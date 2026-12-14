@@ -53,20 +53,31 @@ const CONTACT_REFUSALS: [&str; 5] = [
 /// reserved domain such as `example.com`, a malformed or undeliverable
 /// address). Only the saved contact can fix it, so retrying cannot help.
 pub fn is_contact_rejection(text: &str) -> bool {
-    // The CA's problem type is exact, and the first recognised one is the
-    // CA's own: a later URN is part of a fetched body or another detail (an
-    // `unauthorized` challenge failure whose body quotes `invalidContact`
-    // or says "invalid contact" keeps its challenge diagnosis).
-    for kind in problem_types(text) {
-        if matches!(kind, "invalidContact" | "unsupportedContact") {
-            return true;
-        }
-        if cause_of_problem_type(kind) != CertFailureCause::Unknown {
-            return false;
-        }
-    }
+    // The CA's own wording is whichever comes first in the text: a problem
+    // type it names, or a contact phrase. Anything after a recognised problem
+    // type is part of a fetched body or another detail (an `unauthorized`
+    // challenge failure whose body quotes `invalidContact` or says "invalid
+    // contact" keeps its challenge diagnosis), and a contact phrase that
+    // precedes a later, unrelated URN is still the CA's refusal.
+    let first_type = text
+        .match_indices(ACME_ERROR_URN)
+        .filter_map(|(at, _)| {
+            let kind = problem_types(&text[at..]).next()?;
+            (cause_of_problem_type(kind) != CertFailureCause::Unknown).then_some((at, kind))
+        })
+        .next();
     let lower = text.to_ascii_lowercase();
-    CONTACT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
+    let first_phrase = CONTACT_REFUSALS
+        .iter()
+        .filter_map(|phrase| lower.find(phrase))
+        .min();
+    match (first_type, first_phrase) {
+        (Some((_, kind)), None) => matches!(kind, "invalidContact" | "unsupportedContact"),
+        (Some((at, kind)), Some(phrase_at)) => {
+            phrase_at < at || matches!(kind, "invalidContact" | "unsupportedContact")
+        }
+        (None, phrase) => phrase.is_some(),
+    }
 }
 
 /// Why the last certificate attempt for a domain failed.
@@ -274,11 +285,11 @@ pub fn classify_for(text: &str, challenge: &ChallengeType) -> CertFailureCause {
 /// found no DNS, the contact email is missing, the order poll gave up, or the
 /// CA could not be reached at all.
 pub fn classify(text: &str) -> CertFailureCause {
-    if let Some(cause) = classify_problem(text) {
-        return cause;
-    }
     if is_contact_rejection(text) {
         return CertFailureCause::Config;
+    }
+    if let Some(cause) = classify_problem(text) {
+        return cause;
     }
     let lower = text.to_ascii_lowercase();
 
@@ -377,6 +388,11 @@ mod tests {
         let quoted = "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"urn:ietf:params:acme:error:invalidContact\"";
         assert!(!is_contact_rejection(quoted));
         assert_eq!(classify(quoted), CertFailureCause::UpstreamAnswered);
+        // A contact phrase that comes before a later, unrelated URN is still
+        // the CA refusing the contact.
+        let phrase_first = "Error validating contact(s) :: contact email has forbidden domain \"example.com\" (see urn:ietf:params:acme:error:unauthorized)";
+        assert!(is_contact_rejection(phrase_first));
+        assert_eq!(classify(phrase_first), CertFailureCause::Config);
         assert_eq!(classify(echoed), CertFailureCause::UpstreamAnswered);
     }
 

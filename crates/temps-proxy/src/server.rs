@@ -1469,6 +1469,27 @@ mod preflight_bind_tests {
         }
     }
 
+    /// The startup read that feeds `LoadBalancer::with_external_tls` is the
+    /// settings value alone: the operator's `--disable-https-redirect` flag
+    /// must not leak into it, or `console_force_https` could never tell "TLS
+    /// ends in front" apart from "redirect switched off".
+    #[tokio::test]
+    async fn startup_external_tls_is_the_setting_and_not_the_kill_switch() {
+        for stored in [true, false] {
+            let row = settings::Model {
+                id: 1,
+                data: serde_json::json!({ "external_tls": stored }),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[row]])
+                .into_connection();
+            let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+            assert_eq!(load_external_tls(&service).await.unwrap(), stored);
+        }
+    }
+
     #[tokio::test]
     async fn external_tls_policy_must_be_loaded_before_the_proxy_starts() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1479,6 +1500,16 @@ mod preflight_bind_tests {
             .await
             .unwrap_err();
         assert!(error
+            .to_string()
+            .contains("Cannot start proxy: failed to load external TLS policy"));
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("settings unavailable".to_string())])
+            .into_connection();
+        let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+        assert!(load_external_tls(&service)
+            .await
+            .unwrap_err()
             .to_string()
             .contains("Cannot start proxy: failed to load external TLS policy"));
     }
