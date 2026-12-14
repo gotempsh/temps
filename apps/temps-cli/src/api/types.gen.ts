@@ -2939,9 +2939,11 @@ export type AppSettings = {
      * - `Some(true)` — redirect plain HTTP to HTTPS even before a certificate
      * exists, and even with `--disable-https-redirect`. For operators who
      * terminate TLS at Temps but have not provisioned the cert through
-     * Temps. Never redirects while `external_tls` is on (TLS ends in front
-     * of Temps, so a redirect would loop); the proxy re-reads that setting
-     * for such requests, so a change applies within about 30 s.
+     * Temps. Does not redirect while `external_tls` is on (TLS ends in front
+     * of Temps, so a redirect would loop). A proxy started with it off
+     * re-reads the setting for these requests (cached 30 s), so switching it
+     * on applies within about 30 s; a proxy started with it on keeps
+     * not redirecting until restarted.
      * - `Some(false)` — never redirect, even once a certificate exists.
      *
      * Deliberately operator-set rather than inferred. Temps cannot tell
@@ -49673,9 +49675,11 @@ export type AppSettingsWritable = {
      * - `Some(true)` — redirect plain HTTP to HTTPS even before a certificate
      * exists, and even with `--disable-https-redirect`. For operators who
      * terminate TLS at Temps but have not provisioned the cert through
-     * Temps. Never redirects while `external_tls` is on (TLS ends in front
-     * of Temps, so a redirect would loop); the proxy re-reads that setting
-     * for such requests, so a change applies within about 30 s.
+     * Temps. Does not redirect while `external_tls` is on (TLS ends in front
+     * of Temps, so a redirect would loop). A proxy started with it off
+     * re-reads the setting for these requests (cached 30 s), so switching it
+     * on applies within about 30 s; a proxy started with it on keeps
+     * not redirecting until restarted.
      * - `Some(false)` — never redirect, even once a certificate exists.
      *
      * Deliberately operator-set rather than inferred. Temps cannot tell

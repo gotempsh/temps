@@ -1127,7 +1127,14 @@ impl LoadBalancer {
                 Some(enabled)
             }
             None => {
-                self.external_tls_failed_ms.store(now_ms, Ordering::Relaxed);
+                // From the clock after the read settled, not before it: a read
+                // that ran into its timeout would otherwise start the backoff
+                // already spent, and the next waiter would read again.
+                let failed_at = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                self.external_tls_failed_ms
+                    .store(failed_at, Ordering::Relaxed);
                 None
             }
         }

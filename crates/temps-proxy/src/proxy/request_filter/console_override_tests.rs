@@ -81,8 +81,8 @@ async fn external_tls_in_the_stored_setting_stops_the_redirect() {
     let f = console_behind_kill_switch(vec![settings_row(true); 4]);
     let reply = send(&f.lb, &get_on(CONSOLE_HOST, "/"), "8.8.8.8").await;
     assert!(
-        !reply.head.starts_with("HTTP/1.1 301"),
-        "TLS ends in front, so no redirect: {}",
+        !reply.answered,
+        "TLS ends in front: the request continues to the console, unanswered: {}",
         reply.head
     );
     assert_ne!(reply.status(), "http_to_https_redirect");
@@ -137,8 +137,8 @@ async fn external_tls_switched_on_later_stops_the_redirect_without_the_kill_swit
     f.lb.external_tls = false;
     let reply = send(&f.lb, &get_on(CONSOLE_HOST, "/"), "8.8.8.8").await;
     assert!(
-        !reply.head.starts_with("HTTP/1.1 301"),
-        "TLS ends in front, so no redirect: {}",
+        !reply.answered,
+        "TLS ends in front: the request continues to the console, unanswered: {}",
         reply.head
     );
 }
