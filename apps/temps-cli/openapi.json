@@ -217843,6 +217843,9 @@
           "404": {
             "description": "User not found"
           },
+          "409": {
+            "description": "The user's original email now belongs to another account, or cannot be recovered"
+          },
           "500": {
             "description": "Internal server error"
           }

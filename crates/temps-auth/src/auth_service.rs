@@ -5367,4 +5367,33 @@ mod tests {
             assert!(rows.is_empty(), "{rows:?}");
         }
     }
+
+    #[tokio::test]
+    async fn a_restored_user_signs_in_with_their_original_email() {
+        let (db, auth_service, _) = setup_test_env().await;
+        let user = create_test_user(&db.db, "comeback@example.test", "Password123!").await;
+        let user_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        let login = || {
+            auth_service.login(LoginRequest {
+                email: "comeback@example.test".to_string(),
+                password: "Password123!".to_string(),
+            })
+        };
+
+        user_service.delete_user(user.id).await.unwrap();
+        assert!(
+            matches!(login().await, Err(UserAuthError::InvalidCredentials)),
+            "a deleted user cannot sign in"
+        );
+
+        user_service.restore_user(user.id).await.unwrap();
+        let signed_in = login()
+            .await
+            .expect("the restored user signs in with the address they had");
+        assert_eq!(signed_in.id, user.id);
+        assert_eq!(signed_in.email, "comeback@example.test");
+    }
 }

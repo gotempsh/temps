@@ -66,6 +66,39 @@ pub(crate) fn normalize_user_email(email: &str) -> Option<String> {
     Some(normalized)
 }
 
+const DELETED_EMAIL_PREFIX: &str = "deleted_";
+
+/// The email a soft-deleted user is stored under:
+/// `deleted_<unix seconds>_<original email>`. Rewriting it frees the original
+/// address (`users.email` is unique) while keeping it recoverable by
+/// [`original_email_of_deleted_user`].
+fn deleted_user_email(deleted_at_unix: i64, email: &str) -> String {
+    format!("{DELETED_EMAIL_PREFIX}{deleted_at_unix}_{email}")
+}
+
+/// The email a soft-deleted user held before deletion, read back from the
+/// value [`delete_user`](UserService::delete_user) stored.
+///
+/// Exactly one `deleted_<digits>_` layer is removed: the one the delete
+/// added. A stored value without that layer was not rewritten by the delete
+/// (an administrator may have set a new address on the deleted account), so
+/// it is kept when it is a usable address. Anything else is `None`: the
+/// original cannot be told apart, and guessing could hand the account an
+/// address that is not its own.
+fn original_email_of_deleted_user(stored: &str) -> Option<String> {
+    if let Some(rest) = stored.strip_prefix(DELETED_EMAIL_PREFIX) {
+        if let Some((timestamp, original)) = rest.split_once('_') {
+            if !timestamp.is_empty()
+                && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+                && !original.is_empty()
+            {
+                return Some(original.to_string());
+            }
+        }
+    }
+    normalize_user_email(stored).filter(|normalized| normalized == stored)
+}
+
 /// Result of [`clear_mfa_enrollment`].
 #[derive(Debug, Clone)]
 pub struct ClearedMfaEnrollment {
@@ -152,6 +185,14 @@ pub enum UserServiceError {
 
     #[error("User {0} is not deleted")]
     NotDeleted(i32),
+
+    #[error("Cannot restore user {user_id}: their email {email} is now used by another account")]
+    RestoreEmailTaken { user_id: i32, email: String },
+
+    #[error(
+        "Cannot restore user {user_id}: the original email cannot be recovered from the stored value {stored_email}"
+    )]
+    RestoreEmailUnrecoverable { user_id: i32, stored_email: String },
 
     #[error("Role {0} already assigned to user {1}")]
     RoleAlreadyAssigned(String, i32),
@@ -975,8 +1016,7 @@ impl UserService {
 
         // Soft delete the user by setting deleted_at and changing email to prevent duplicates
         let now = Utc::now();
-        let unix_epoch = now.timestamp();
-        let deleted_email = format!("deleted_{}_{}", unix_epoch, user.email);
+        let deleted_email = deleted_user_email(now.timestamp(), &user.email);
 
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.deleted_at = Set(Some(now));
@@ -1202,10 +1242,22 @@ impl UserService {
         Ok(cleared)
     }
 
+    /// Undo [`delete_user`](Self::delete_user): clear `deleted_at` and put
+    /// back the email the user held before deletion, so they can sign in with
+    /// it again.
+    ///
+    /// The delete freed that address, so another account may hold it now.
+    /// Restore then refuses with [`UserServiceError::RestoreEmailTaken`] and
+    /// changes nothing: the other account keeps its address. An administrator
+    /// can give the deleted user a different email and restore again.
     pub async fn restore_user(&self, user_id: i32) -> Result<UserWithRoles, UserServiceError> {
-        // Check if user exists and is deleted
+        // The row lock serializes this with a concurrent delete or restore of
+        // the same user; the unique index on `users.email` settles a race
+        // with another account claiming the address.
+        let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
@@ -1213,16 +1265,57 @@ impl UserService {
             return Err(UserServiceError::NotDeleted(user_id));
         }
 
-        // Restore the user by setting deleted_at to null
+        let Some(email) = original_email_of_deleted_user(&user.email) else {
+            warn!(
+                user_id,
+                stored_email = %user.email,
+                "Refusing to restore user: the original email cannot be recovered"
+            );
+            return Err(UserServiceError::RestoreEmailUnrecoverable {
+                user_id,
+                stored_email: user.email,
+            });
+        };
+
+        // Compared case-insensitively: sign-in lowercases the address it
+        // looks up, so two accounts differing only in case would share it.
+        let holder = temps_entities::users::Entity::find()
+            .filter(
+                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+                    sea_orm::sea_query::Expr::col(temps_entities::users::Column::Email),
+                ))
+                .eq(email.to_lowercase()),
+            )
+            .filter(temps_entities::users::Column::Id.ne(user_id))
+            .one(&transaction)
+            .await?;
+        if let Some(holder) = holder {
+            warn!(
+                user_id,
+                holder_user_id = holder.id,
+                email = %email,
+                "Refusing to restore user: their email now belongs to another account"
+            );
+            return Err(UserServiceError::RestoreEmailTaken { user_id, email });
+        }
+
         let mut user_update: temps_entities::users::ActiveModel = user.into();
         user_update.deleted_at = Set(None);
+        user_update.email = Set(email.clone());
+        user_update.updated_at = Set(Utc::now());
+        user_update.update(&transaction).await.map_err(|error| {
+            match email_taken_or(error, &email) {
+                UserServiceError::EmailTaken { email } => {
+                    UserServiceError::RestoreEmailTaken { user_id, email }
+                }
+                other => other,
+            }
+        })?;
 
-        let updated_user = user_update.update(self.db.as_ref()).await?;
+        let user_with_roles = user_with_roles_in(&transaction, user_id).await?;
+        transaction.commit().await?;
 
-        // Get user with roles
-        let user_with_roles = self.get_user_with_roles(updated_user.id).await?;
-
-        info!("Restored user {}", user_id);
+        info!(user_id, email = %email, "Restored user with their original email");
         Ok(user_with_roles)
     }
 
@@ -2549,5 +2642,215 @@ mod tests {
             )
             .await
             .expect("encrypted seed must verify"));
+    }
+
+    #[test]
+    fn a_deleted_users_original_email_is_read_back_from_the_stored_value() {
+        let stored = deleted_user_email(1_765_000_000, "alice@example.test");
+        assert_eq!(stored, "deleted_1765000000_alice@example.test");
+        assert_eq!(
+            original_email_of_deleted_user(&stored).as_deref(),
+            Some("alice@example.test")
+        );
+
+        // Only the layer one delete added is removed.
+        assert_eq!(
+            original_email_of_deleted_user("deleted_2_deleted_1_bob@example.test").as_deref(),
+            Some("deleted_1_bob@example.test")
+        );
+
+        // An address that was never rewritten (an administrator set it on the
+        // deleted account) is kept as it is, even one starting `deleted_`.
+        assert_eq!(
+            original_email_of_deleted_user("carol@example.test").as_deref(),
+            Some("carol@example.test")
+        );
+        assert_eq!(
+            original_email_of_deleted_user("deleted_dan@example.test").as_deref(),
+            Some("deleted_dan@example.test")
+        );
+
+        // Neither the delete's shape nor a usable address: nothing to recover.
+        for unrecoverable in [
+            "deleted_123_",
+            "deleted_12a_x",
+            "deleted_",
+            "not an email",
+            "",
+        ] {
+            assert_eq!(
+                original_email_of_deleted_user(unrecoverable),
+                None,
+                "{unrecoverable:?}"
+            );
+        }
+    }
+
+    async fn restore_db() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Database not available, skipping test: {error}");
+                None
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn restoring_a_deleted_user_puts_back_their_original_email() {
+        let Some(db) = restore_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        let created = service
+            .create_user(
+                "Restored".to_string(),
+                "restored@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+        let user_id = created.user.id;
+
+        let deleted = service.delete_user(user_id).await.unwrap();
+        assert_ne!(deleted.email, "restored@example.test");
+
+        let restored = service.restore_user(user_id).await.unwrap();
+        assert_eq!(restored.user.email, "restored@example.test");
+        assert!(restored.user.deleted_at.is_none());
+        assert_eq!(restored.roles.len(), 1, "roles survive the round trip");
+
+        let stored = temps_entities::users::Entity::find_by_id(user_id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.email, "restored@example.test");
+        assert!(stored.deleted_at.is_none());
+
+        // The address is the account's again: a new account cannot take it.
+        let duplicate = service
+            .create_user(
+                "Other".to_string(),
+                "restored@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&duplicate, Err(UserServiceError::EmailTaken { email }) if email == "restored@example.test"),
+            "{duplicate:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_is_refused_when_another_account_took_the_email() {
+        let Some(db) = restore_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        let original = service
+            .create_user(
+                "Original".to_string(),
+                "shared@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+        let deleted = service.delete_user(original.user.id).await.unwrap();
+
+        // The delete freed the address, and a new account claimed it.
+        let newcomer = service
+            .create_user(
+                "Newcomer".to_string(),
+                "shared@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap();
+
+        let newcomer_before = temps_entities::users::Entity::find_by_id(newcomer.user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let result = service.restore_user(original.user.id).await;
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::RestoreEmailTaken { user_id, email })
+                    if *user_id == original.user.id && email == "shared@example.test"
+            ),
+            "{result:?}"
+        );
+        let message = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(message.contains(&original.user.id.to_string()), "{message}");
+        assert!(message.contains("shared@example.test"), "{message}");
+
+        // Neither account changed.
+        let still_deleted = temps_entities::users::Entity::find_by_id(original.user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_deleted, deleted);
+        let newcomer_after = temps_entities::users::Entity::find_by_id(newcomer.user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(newcomer_after, newcomer_before);
+        assert_eq!(newcomer_after.email, "shared@example.test");
+    }
+
+    #[tokio::test]
+    async fn restore_is_refused_when_the_original_email_cannot_be_recovered() {
+        let Some(db) = restore_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        let deleted = temps_entities::users::ActiveModel {
+            email: Set("deleted_123_".to_string()),
+            name: Set("Unrecoverable".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            deleted_at: Set(Some(Utc::now())),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let result = service.restore_user(deleted.id).await;
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::RestoreEmailUnrecoverable { user_id, stored_email })
+                    if *user_id == deleted.id && stored_email == "deleted_123_"
+            ),
+            "{result:?}"
+        );
+        let unchanged = temps_entities::users::Entity::find_by_id(deleted.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged, deleted);
     }
 }

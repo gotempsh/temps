@@ -1884,6 +1884,18 @@ impl From<UserServiceError> for Problem {
             UserServiceError::NotDeleted(user_id) => problem_new(StatusCode::BAD_REQUEST)
                 .with_title("User not deleted")
                 .with_detail(format!("User {} is not deleted", user_id)),
+            e @ UserServiceError::RestoreEmailTaken { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Email already in use")
+                .with_detail(format!(
+                    "{e}. Give the user a different email, then restore them again."
+                )),
+            e @ UserServiceError::RestoreEmailUnrecoverable { .. } => {
+                problem_new(StatusCode::CONFLICT)
+                    .with_title("Original email unrecoverable")
+                    .with_detail(format!(
+                        "{e}. Give the user a valid email, then restore them again."
+                    ))
+            }
             UserServiceError::RoleAlreadyAssigned(role, user_id) => {
                 problem_new(StatusCode::BAD_REQUEST)
                     .with_title("Role already assigned")
@@ -2628,6 +2640,7 @@ async fn update_user(
         (status = 200, description = "User restored successfully", body = RouteUserWithRoles),
         (status = 404, description = "User not found"),
         (status = 400, description = "User is not deleted"),
+        (status = 409, description = "The user's original email now belongs to another account, or cannot be recovered"),
         (status = 403, description = "Forbidden - Non-admin attempt"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
