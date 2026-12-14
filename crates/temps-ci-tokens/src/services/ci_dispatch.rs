@@ -1052,7 +1052,8 @@ impl CiDispatchService {
             id: i32,
         }
         let hash = hex::encode(Sha256::digest(token.as_bytes()));
-        let token = Token::find_by_statement(statement("SELECT id FROM deployment_tokens WHERE id = $1 AND token_hash = $2 AND deployment_id = $3 AND is_active = TRUE AND expires_at > NOW() AND permissions = '[\"build:execute\"]'::jsonb", vec![build.token_id.into(), hash.into(), build.deployment_id.into()])).one(self.db.as_ref()).await?;
+        // `permissions` is a `json` column, which has no equality of its own.
+        let token = Token::find_by_statement(statement("SELECT id FROM deployment_tokens WHERE id = $1 AND token_hash = $2 AND deployment_id = $3 AND is_active = TRUE AND expires_at > NOW() AND permissions::jsonb = '[\"build:execute\"]'::jsonb", vec![build.token_id.into(), hash.into(), build.deployment_id.into()])).one(self.db.as_ref()).await?;
         if token.is_none_or(|token| Some(token.id) != build.token_id) {
             return Err(CiError::Identity {
                 build_id: id.to_string(),
@@ -1877,7 +1878,7 @@ mod tests {
             INSERT INTO deployments VALUES (1, 1, 1, 'running');
             CREATE TABLE deployment_jobs (id INTEGER PRIMARY KEY, deployment_id INTEGER, job_type TEXT, log_id TEXT);
             INSERT INTO deployment_jobs VALUES (1, 1, 'BuildImageJob', 'ci-test-build');
-            CREATE TABLE deployment_tokens (id SERIAL PRIMARY KEY, project_id INTEGER, environment_id INTEGER, deployment_id INTEGER REFERENCES deployments(id) ON DELETE CASCADE, name TEXT, token_hash TEXT, token_prefix TEXT, permissions JSONB, is_active BOOLEAN, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ);").await.unwrap();
+            CREATE TABLE deployment_tokens (id SERIAL PRIMARY KEY, project_id INTEGER, environment_id INTEGER, deployment_id INTEGER REFERENCES deployments(id) ON DELETE CASCADE, name TEXT, token_hash TEXT, token_prefix TEXT, permissions JSON, is_active BOOLEAN, expires_at TIMESTAMPTZ, created_at TIMESTAMPTZ, updated_at TIMESTAMPTZ);").await.unwrap();
         use sea_orm_migration::MigrationTrait;
         temps_migrations::CiBuildDispatchMigration
             .up(&sea_orm_migration::SchemaManager::new(conn.as_ref()))
