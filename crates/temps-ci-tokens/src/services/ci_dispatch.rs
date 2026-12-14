@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use temps_core::EncryptionService;
 use temps_deployer::{
+    build_log_redaction::BuildLogRedactor,
     build_protocol::{BuildLimits, BuildSpec},
     build_verification::{
         verify_runner_report, DispatchedBuild, ImageDigest, ObservedImage, RunnerReport,
@@ -141,8 +142,50 @@ pub struct CiDispatchService {
     encryption: Arc<EncryptionService>,
     root: PathBuf,
     client: reqwest::Client,
+    redactors: Redactors,
     #[cfg(test)]
     test_origin: Option<String>,
+}
+/// What to mask in each running build's output, which reaches
+/// [`CiDispatchService::append_logs`] apart from [`CiDispatchService::execute`].
+/// Held in memory only: the values include secrets the runner never receives,
+/// and a restart ends every build it interrupts. Bounded by the builds
+/// executing, since each removes its own entry.
+type Redactors = Arc<std::sync::Mutex<std::collections::HashMap<Uuid, BuildLogRedactor>>>;
+/// Forgets a build's redactor when its execution ends, however it ends.
+struct RedactorGuard {
+    redactors: Redactors,
+    id: Uuid,
+}
+impl RedactorGuard {
+    fn register(redactors: &Redactors, id: Uuid, redactor: BuildLogRedactor) -> Self {
+        redactors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, redactor);
+        Self {
+            redactors: redactors.clone(),
+            id,
+        }
+    }
+}
+impl Drop for RedactorGuard {
+    fn drop(&mut self) {
+        self.redactors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+/// A batch of runner output as one log entry, masked. The runner sends output in
+/// the pieces the build wrote it in, so a value split between two is masked too.
+fn mask_lines(redactor: &BuildLogRedactor, lines: &[String]) -> String {
+    let mut stream = redactor.stream();
+    let mut masked: Vec<String> = lines.iter().map(|line| stream.push(line)).collect();
+    if let Some(last) = masked.last_mut() {
+        last.push_str(&stream.finish());
+    }
+    masked.join("\n")
 }
 impl CiExecutorSettings {
     pub fn validate(&self) -> Result<(), CiError> {
@@ -232,6 +275,7 @@ impl CiDispatchService {
             encryption,
             root: data_dir.join("ci-builds"),
             client,
+            redactors: Redactors::default(),
             #[cfg(test)]
             test_origin: None,
         })
@@ -624,6 +668,8 @@ impl CiDispatchService {
         }
         let id = Uuid::new_v4();
         let callback = request.log_callback;
+        let _redactor =
+            RedactorGuard::register(&self.redactors, id, request.output_secrets.redactor);
         let (archive, spec) = tokio::task::spawn_blocking(move || {
             temps_deployer::remote::prepare_build_context(&request.request)
         })
@@ -1200,10 +1246,17 @@ impl CiDispatchService {
         }
         let log = Log::find_by_statement(statement("SELECT log_id FROM deployment_jobs WHERE deployment_id = $1 AND job_type = 'BuildImageJob' ORDER BY id LIMIT 1", vec![build.deployment_id.into()])).one(self.db.as_ref()).await?.ok_or_else(|| build_error(id, "Build log does not exist"))?;
         if !logs.lines.is_empty() {
+            let redactor = self
+                .redactors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
             // One durable write per bounded batch, preserving line breaks in
             // the console while avoiding one archive upload per output line.
             log_service
-                .log_info(&log.log_id, logs.lines.join("\n"))
+                .log_info(&log.log_id, mask_lines(&redactor, &logs.lines))
                 .await?;
         }
         Ok(())
@@ -2001,7 +2054,10 @@ mod tests {
                     BuildRequestWithCallback {
                         request,
                         log_callback: None,
-                        output_secrets: Default::default(),
+                        output_secrets: temps_deployer::BuildOutputSecrets {
+                            redactor: BuildLogRedactor::new(["synthetic-secret-2469"]),
+                            ..Default::default()
+                        },
                     },
                     build_target,
                 )
@@ -2041,7 +2097,11 @@ mod tests {
                 id,
                 &work.token,
                 temps_deployer::runner_protocol::RunnerLogs {
-                    lines: vec!["Building image".into(), "Image built".into()],
+                    lines: vec![
+                        "RUN |1 KEY=synthetic-secret-2469 build".into(),
+                        "printed synthetic-sec".into(),
+                        "ret-2469 done".into(),
+                    ],
                 },
                 &logs,
             )
@@ -2049,7 +2109,10 @@ mod tests {
             .unwrap();
         let entries = logs.get_structured_logs("ci-test-build").await.unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].message, "Building image\nImage built");
+        assert_eq!(
+            entries[0].message,
+            "RUN |1 KEY=*** build\nprinted \n*** done"
+        );
         assert!(service
             .append_logs(
                 id,
