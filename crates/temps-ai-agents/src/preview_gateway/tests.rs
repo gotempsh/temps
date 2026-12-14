@@ -281,6 +281,35 @@ async fn a_failed_sandbox_count_says_what_it_was_for() {
     assert!(chain.contains("connection reset"), "{chain}");
 }
 
+/// A failed settings read used to act on the defaults: gateway on, default
+/// name, so a database hiccup started one the operator had switched off.
+#[tokio::test]
+async fn a_supervisor_pass_changes_nothing_when_the_settings_cannot_be_read() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    // Nothing listens here: a pass that went on to Docker fails differently.
+    let docker = Arc::new(
+        Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+            .expect("a Docker client that is never used"),
+    );
+    for pass in [
+        SupervisorPass::Startup,
+        SupervisorPass::Retry,
+        SupervisorPass::HealthCheck,
+    ] {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![DbErr::Custom("pool timed out".to_string())])
+            .into_connection();
+        let PassOutcome::SettingsUnreadable(reason) =
+            supervise_once(&docker, &db, "secret", pass).await
+        else {
+            panic!("{pass:?} acted on settings it could not read");
+        };
+        assert!(reason.contains("left as it is"), "{reason}");
+        assert!(reason.contains("pool timed out"), "{reason}");
+    }
+}
+
 #[test]
 fn gateway_errors_name_the_container_and_keep_the_docker_error() {
     let error = PreviewGatewayError::RemoveContainer {

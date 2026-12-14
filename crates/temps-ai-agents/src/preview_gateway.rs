@@ -443,8 +443,10 @@ impl PreviewGatewaySpec {
     }
 }
 
-/// Read the persisted `preview_gateway` settings from the DB. Falls back to
-/// defaults if the row or field is missing — never errors.
+/// Read the persisted `preview_gateway` settings from the DB, for display.
+/// Falls back to defaults if the row or field is missing or the read fails —
+/// never errors. Anything that changes containers uses [`read_settings`]: the
+/// defaults say the gateway is on, under the default name.
 pub async fn load_settings(db: &DatabaseConnection) -> PreviewGatewaySettings {
     read_settings(db).await.unwrap_or_else(|error| {
         warn!(%error, "failed to load preview gateway settings");
@@ -2063,6 +2065,8 @@ fn export_env(secret: &str) {
 /// - Once the gateway is up, it is checked every
 ///   [`GATEWAY_HEALTH_CHECK_INTERVAL`] and set up again if a container went
 ///   missing or stopped.
+/// - While the settings cannot be read, nothing is changed: defaults would
+///   start a gateway the operator switched off or renamed.
 pub fn spawn_reconcile(
     rt: &tokio::runtime::Runtime,
     docker: Arc<Docker>,
@@ -2126,6 +2130,17 @@ pub fn spawn_reconcile(
                     }
                     delay
                 }
+                // The same pass runs again: a startup pass still has to
+                // remove a gateway that is switched off.
+                PassOutcome::SettingsUnreadable(reason) => {
+                    let delay = retry_delay(failures.saturating_add(1));
+                    if warnings.should_warn(&reason, std::time::Instant::now()) {
+                        warn!(retry_in_secs = delay.as_secs(), "{reason}; trying again");
+                    } else {
+                        debug!(retry_in_secs = delay.as_secs(), "{reason}; trying again");
+                    }
+                    delay
+                }
             };
             tokio::time::sleep(delay).await;
         }
@@ -2150,6 +2165,8 @@ enum PassOutcome {
     Healthy,
     /// Should run and does not, for the reason given; retried with backoff.
     Failed(String),
+    /// Whether it should run is unknown, so nothing was changed.
+    SettingsUnreadable(String),
 }
 
 async fn supervise_once(
@@ -2162,7 +2179,15 @@ async fn supervise_once(
     // settings save, restart or upgrade from the UI waits for it instead of
     // racing it.
     let held = lock_operations().await;
-    let settings = load_settings(db).await;
+    let settings = match read_settings(db).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            return PassOutcome::SettingsUnreadable(format!(
+                "could not read the preview gateway settings, so the gateway was left as it is: \
+                 {error:#}"
+            ))
+        }
+    };
 
     if !should_reconcile(&settings) {
         LAST_FAILURE.clear();
