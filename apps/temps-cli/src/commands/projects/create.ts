@@ -442,11 +442,23 @@ export function publicRepoProvider(gitUrl: string): 'github' | 'gitlab' | null {
   return null
 }
 
+/** Whether a clone URL's path names `owner/name` (ignoring case, a `.git` suffix and a trailing slash). */
+export function gitUrlMatchesRepo(gitUrl: string, owner: string, name: string): boolean {
+  let path: string
+  try {
+    path = new URL(gitUrl).pathname
+  } catch {
+    return false
+  }
+  const normalized = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '')
+  return normalized.toLowerCase() === `${owner}/${name}`.toLowerCase()
+}
+
 /** The default branch of a public repository; throws with the flag to use when it cannot be found. */
 async function resolvePublicDefaultBranch(gitUrl: string, owner: string, name: string): Promise<string> {
   const provider = publicRepoProvider(gitUrl)
   if (!provider) {
-    throw new Error(`Cannot look up the default branch of ${gitUrl}; pass --branch <name>.`)
+    throw new Error('Cannot look up the default branch on this host; pass --branch <name>.')
   }
   const { data, error: apiError } = await getPublicRepository({
     client,
@@ -506,6 +518,10 @@ async function createPublicRepoProject(
     const projectName = options.name ?? (await promptText({ message: 'Project name', required: true }))
     const directory = options.directory || './'
     const gitUrl = options.extra?.git_url || `https://github.com/${parsed.owner}/${parsed.name}.git`
+    if (options.extra?.git_url && !gitUrlMatchesRepo(gitUrl, parsed.owner, parsed.name)) {
+      error(`--git-url does not point at ${parsed.owner}/${parsed.name}; use the clone URL of the repository given with --repo.`)
+      return
+    }
     // An explicit --branch wins; otherwise ask for the repository's default branch.
     const branch = options.branch ?? (await resolvePublicDefaultBranch(gitUrl, parsed.owner, parsed.name))
     info(`Using public repository: ${parsed.owner}/${parsed.name} (${branch}), preset: ${preset}`)

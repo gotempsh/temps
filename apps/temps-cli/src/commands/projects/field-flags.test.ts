@@ -143,6 +143,37 @@ describe('projects create --is-public-repo', () => {
     expect(run.stderr + run.stdout).toContain('--branch')
   })
 
+  test('the error for an unsupported host never prints credentials from the URL', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--git-url', 'https://user:secret-token@git.example.test/acme/web.git', '--preset', 'nixpacks-node', '--is-public-repo', '-y'],
+      { 'GET /presets': presets },
+    )
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr + run.stdout).not.toContain('secret-token')
+  })
+
+  test('a --git-url for another repository than --repo is refused before any lookup', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--git-url', 'https://github.com/acme/fork.git', '--preset', 'nixpacks-node', '--is-public-repo', '-y'],
+      { 'GET /presets': presets },
+    )
+    expect(run.exitCode).toBe(1)
+    expect(run.requests.some((r) => r.startsWith('GET /git/public') || r.startsWith('POST'))).toBe(false)
+    expect(run.stderr + run.stdout).toContain('--git-url')
+  })
+
+  test('a matching --git-url (any case, with .git) is accepted', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--branch', 'main', '--git-url', 'https://github.com/ACME/Web.git', '--preset', 'nixpacks-node', '--is-public-repo', '-y'],
+      { 'GET /presets': presets, 'POST /projects': project },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.bodies.find((b) => b.request.startsWith('POST /projects'))?.body).toMatchObject({ git_url: 'https://github.com/ACME/Web.git' })
+  })
+
   test('rejects a preset the server does not list, naming the valid ones', async () => {
     const run = await runWithApi(
       registerProjectsCommands,

@@ -137,7 +137,15 @@ export async function writeZipFile(archivePath: string, entries: ZipFileEntry[])
     const central: Buffer[] = []
     let offset = 0
     const write = async (chunk: Buffer): Promise<void> => {
-      await handle.write(chunk, 0, chunk.length)
+      // A write may be partial: continue with the unwritten rest, and fail on no progress.
+      let written = 0
+      while (written < chunk.length) {
+        const { bytesWritten } = await handle.write(chunk, written, chunk.length - written)
+        if (bytesWritten <= 0) {
+          throw new Error(`Writing the archive ${archivePath} made no progress after ${offset + written} bytes`)
+        }
+        written += bytesWritten
+      }
       offset += chunk.length
     }
     for (const entry of entries) {
