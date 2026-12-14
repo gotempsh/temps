@@ -65,7 +65,7 @@ use pingora_core::{
 use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{FailToProxy, ProxyHttp, Session as PingoraSession};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use temps_config::deployment_config::EnvironmentDeploymentConfigExt;
@@ -387,6 +387,15 @@ fn legacy_deployment_asset_scope(
         .then_some((origin.environment_id, origin.deployment_id))
 }
 
+/// How long the stored `external_tls` read for the console override is reused.
+const EXTERNAL_TLS_RECHECK_MS: u64 = 30_000;
+
+/// Whether a stored-`external_tls` read from `checked_ms` (0 = never) can
+/// still be reused at `now_ms`.
+fn external_tls_cache_fresh(checked_ms: u64, now_ms: u64) -> bool {
+    checked_ms != 0 && now_ms.saturating_sub(checked_ms) < EXTERNAL_TLS_RECHECK_MS
+}
+
 /// Whether the global HTTPS-redirect kill switch applies to this request.
 ///
 /// `--disable-https-redirect` is the operator's blanket "do not redirect", and
@@ -677,6 +686,12 @@ pub struct LoadBalancer {
     /// Unlike the operator's `--disable-https-redirect` switch, an explicit
     /// `console_force_https` never overrides it.
     external_tls: bool,
+    /// The stored `external_tls`, as last read for the console override, and
+    /// when (milliseconds since `external_tls_epoch`, 0 = never). Refreshed at
+    /// most every `EXTERNAL_TLS_RECHECK_MS`, so the request path reads atomics.
+    external_tls_live: AtomicBool,
+    external_tls_checked_ms: AtomicU64,
+    external_tls_epoch: Instant,
     trust_loopback_forwarded_ip: Arc<AtomicBool>,
     expose_platform_identity: Arc<AtomicBool>,
     /// The header a trusted loopback proxy sends the visitor's JA4 in
@@ -1002,6 +1017,9 @@ impl LoadBalancer {
             cert_host_cache,
             disable_https_redirect,
             external_tls: false,
+            external_tls_live: AtomicBool::new(false),
+            external_tls_checked_ms: AtomicU64::new(0),
+            external_tls_epoch: Instant::now(),
             trust_loopback_forwarded_ip: Arc::new(AtomicBool::new(false)),
             expose_platform_identity: Arc::new(AtomicBool::new(false)),
             loopback_ja4_header: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -1020,6 +1038,31 @@ impl LoadBalancer {
             console_unavailable: None,
             gate: None,
             private_ingress: None,
+        }
+    }
+
+    /// The stored `external_tls`, for the console override only. Cached for
+    /// `EXTERNAL_TLS_RECHECK_MS`; `None` when it cannot be read and no value is
+    /// fresh enough, so the caller can refuse rather than guess.
+    async fn live_external_tls(&self) -> Option<bool> {
+        let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let checked = self.external_tls_checked_ms.load(Ordering::Relaxed);
+        if external_tls_cache_fresh(checked, now_ms) {
+            return Some(self.external_tls_live.load(Ordering::Relaxed));
+        }
+        match self.config_service.external_tls_enabled().await {
+            Ok(enabled) => {
+                self.external_tls_live.store(enabled, Ordering::Relaxed);
+                self.external_tls_checked_ms
+                    .store(now_ms, Ordering::Relaxed);
+                Some(enabled)
+            }
+            Err(error) => {
+                warn!(error = %error, "Failed to read external TLS setting for the console HTTPS override");
+                None
+            }
         }
     }
 

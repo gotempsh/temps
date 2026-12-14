@@ -144,7 +144,7 @@ mod domain_redirect_location_tests {
 #[cfg(test)]
 mod deployment_asset_scope_tests {
     use super::{
-        console_override_needs_live_tls_check, deployment_asset_scope,
+        console_override_needs_live_tls_check, deployment_asset_scope, external_tls_cache_fresh,
         https_redirect_globally_disabled, inherited_https_policy, legacy_deployment_asset_scope,
         should_apply_production_https_default, should_redirect_to_https,
     };
@@ -280,6 +280,15 @@ mod deployment_asset_scope_tests {
             false,
             Some(true)
         ));
+    }
+
+    /// The stored `external_tls` is reused for 30 s, so the console override
+    /// costs atomics, not a database read per request.
+    #[test]
+    fn the_stored_external_tls_is_cached_for_thirty_seconds() {
+        assert!(!external_tls_cache_fresh(0, 1_000));
+        assert!(external_tls_cache_fresh(1_000, 30_999));
+        assert!(!external_tls_cache_fresh(1_000, 31_000));
     }
 
     #[test]

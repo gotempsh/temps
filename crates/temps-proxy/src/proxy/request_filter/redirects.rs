@@ -182,23 +182,30 @@ impl LoadBalancer {
         // computed when no environment resolved.
         let force_https = env_force_https.or(console_force_https);
         // `external_tls` is read once at startup, but `temps setup` can switch
-        // it while this proxy runs. Only when the console override would
-        // actually bypass the kill switch is the stored value read again; a
-        // failed read counts as "TLS ends in front" (no override), so a stale
-        // startup value can never turn into a redirect loop.
-        let external_tls = if console_override_needs_live_tls_check(
-            self.disable_https_redirect,
-            self.external_tls,
-            console_force_https,
-        ) {
-            match self.config_service.external_tls_enabled().await {
-                Ok(enabled) => enabled,
-                Err(error) => {
-                    warn!(
-                        error = %error,
-                        "Failed to read external TLS setting; not overriding the HTTPS redirect switch for the console"
-                    );
-                    true
+        // it while this proxy runs. Only for a plain-HTTP, redirectable
+        // request whose console override would bypass the kill switch is the
+        // stored value consulted (cached for 30 s). When it cannot be read the
+        // TLS owner is unknown: answer 503 rather than forward plaintext
+        // (fail closed) or redirect (a loop if TLS ends in front).
+        let external_tls = if !self.is_https_request(session)
+            && !ctx.path.starts_with(ACME_HTTP01_PREFIX)
+            && !ctx.path.starts_with(INTERNAL_CLUSTER_PREFIX)
+            && console_override_needs_live_tls_check(
+                self.disable_https_redirect,
+                self.external_tls,
+                console_force_https,
+            ) {
+            match self.live_external_tls().await {
+                Some(enabled) => enabled,
+                None => {
+                    let mut resp = ResponseHeader::build(503, None)?;
+                    resp.insert_header("Content-Length", "0")?;
+                    resp.insert_header("Retry-After", "5")?;
+                    resp.insert_header("Cache-Control", "no-store")?;
+                    resp.insert_header("X-Request-ID", &ctx.request_id)?;
+                    ctx.routing_status = "console_https_policy_unavailable".to_string();
+                    session.write_response_header(Box::new(resp), true).await?;
+                    return Ok(Flow::Answered);
                 }
             }
         } else {
