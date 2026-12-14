@@ -94,13 +94,19 @@ async fn load_https_redirect_policy(
     config_service: &temps_config::ConfigService,
     explicitly_disabled: bool,
 ) -> Result<bool> {
-    let external_tls = config_service
+    Ok(explicitly_disabled || load_external_tls(config_service).await?)
+}
+
+/// Whether TLS ends in front of this proxy. Kept apart from the redirect gate
+/// because an explicit `console_force_https` outranks the operator's
+/// `--disable-https-redirect` switch, but never this.
+async fn load_external_tls(config_service: &temps_config::ConfigService) -> Result<bool> {
+    config_service
         .external_tls_enabled()
         .await
         .map_err(|error| {
             anyhow::anyhow!("Cannot start proxy: failed to load external TLS policy: {error}")
-        })?;
-    Ok(explicitly_disabled || external_tls)
+        })
 }
 
 /// `None` means the settings read failed. Keep the last known value until a
@@ -773,6 +779,7 @@ pub fn setup_proxy_server(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let mut lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -787,6 +794,7 @@ pub fn setup_proxy_server(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
     .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
@@ -1340,6 +1348,7 @@ pub fn create_proxy_service(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -1354,6 +1363,7 @@ pub fn create_proxy_service(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
     .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
@@ -1459,6 +1469,27 @@ mod preflight_bind_tests {
         }
     }
 
+    /// The startup read that feeds `LoadBalancer::with_external_tls` is the
+    /// settings value alone: the operator's `--disable-https-redirect` flag
+    /// must not leak into it, or `console_force_https` could never tell "TLS
+    /// ends in front" apart from "redirect switched off".
+    #[tokio::test]
+    async fn startup_external_tls_is_the_setting_and_not_the_kill_switch() {
+        for stored in [true, false] {
+            let row = settings::Model {
+                id: 1,
+                data: serde_json::json!({ "external_tls": stored }),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[row]])
+                .into_connection();
+            let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+            assert_eq!(load_external_tls(&service).await.unwrap(), stored);
+        }
+    }
+
     #[tokio::test]
     async fn external_tls_policy_must_be_loaded_before_the_proxy_starts() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1469,6 +1500,16 @@ mod preflight_bind_tests {
             .await
             .unwrap_err();
         assert!(error
+            .to_string()
+            .contains("Cannot start proxy: failed to load external TLS policy"));
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("settings unavailable".to_string())])
+            .into_connection();
+        let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+        assert!(load_external_tls(&service)
+            .await
+            .unwrap_err()
             .to_string()
             .contains("Cannot start proxy: failed to load external TLS policy"));
     }

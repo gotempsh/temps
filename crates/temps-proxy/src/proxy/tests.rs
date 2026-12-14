@@ -144,8 +144,9 @@ mod domain_redirect_location_tests {
 #[cfg(test)]
 mod deployment_asset_scope_tests {
     use super::{
-        deployment_asset_scope, inherited_https_policy, legacy_deployment_asset_scope,
-        should_apply_production_https_default, should_redirect_to_https,
+        console_override_needs_live_tls_check, deployment_asset_scope, external_tls_cache_fresh,
+        https_redirect_globally_disabled, inherited_https_policy, legacy_deployment_asset_scope,
+        read_within, should_apply_production_https_default, should_redirect_to_https,
     };
     use crate::service::static_asset_lookup::LegacyAssetOrigin;
 
@@ -201,6 +202,93 @@ mod deployment_asset_scope_tests {
             legacy_deployment_asset_scope("legacy-promotion", &origin, "unrelated"),
             None
         );
+    }
+
+    /// A console with its own certificate must not keep serving login over
+    /// plain HTTP because a service unit carries `--disable-https-redirect`:
+    /// an explicit `console_force_https = true` outranks that switch, so the
+    /// request is redirected and its cookie is `Secure`.
+    #[test]
+    fn explicit_console_force_https_outranks_the_kill_switch() {
+        let disabled = https_redirect_globally_disabled(true, false, Some(true));
+        assert!(!disabled);
+        assert!(should_redirect_to_https(
+            disabled,
+            false,
+            "/",
+            Some(true),
+            || false
+        ));
+    }
+
+    #[test]
+    fn the_kill_switch_still_applies_without_an_explicit_console_choice() {
+        for choice in [None, Some(false)] {
+            let disabled = https_redirect_globally_disabled(true, false, choice);
+            assert!(disabled);
+            assert!(!should_redirect_to_https(
+                disabled,
+                false,
+                "/",
+                choice,
+                || true
+            ));
+        }
+        // Not disabled at all: nothing changes.
+        assert!(!https_redirect_globally_disabled(false, false, None));
+        // TLS ending in front wins even without the kill switch.
+        assert!(https_redirect_globally_disabled(false, true, Some(true)));
+    }
+
+    /// TLS ending in front of the proxy would loop on a redirect, so no
+    /// console setting overrides it.
+    #[test]
+    fn external_tls_is_never_overridden_by_console_force_https() {
+        for choice in [None, Some(false), Some(true)] {
+            let disabled = https_redirect_globally_disabled(true, true, choice);
+            assert!(disabled);
+            assert!(!should_redirect_to_https(
+                disabled,
+                false,
+                "/",
+                choice,
+                || true
+            ));
+        }
+    }
+
+    /// The startup `external_tls` can be stale after a setup rerun, so the
+    /// stored value is re-read whenever the console forces HTTPS on the
+    /// strength of it, with or without the kill switch.
+    #[test]
+    fn a_stale_startup_external_tls_is_rechecked_before_forcing_https() {
+        assert!(console_override_needs_live_tls_check(false, Some(true)));
+        assert!(!console_override_needs_live_tls_check(true, Some(true)));
+        assert!(!console_override_needs_live_tls_check(false, None));
+        assert!(!console_override_needs_live_tls_check(false, Some(false)));
+    }
+
+    /// A read that never answers counts as failed once the limit passes.
+    #[tokio::test(start_paused = true)]
+    async fn an_external_tls_read_that_never_answers_times_out() {
+        let limit = std::time::Duration::from_secs(2);
+        let never = std::future::pending::<Result<bool, String>>();
+        assert_eq!(read_within(never, limit).await, None);
+        assert_eq!(
+            read_within(async { Ok::<_, String>(true) }, limit).await,
+            Some(true)
+        );
+        assert_eq!(
+            read_within(async { Err::<bool, _>("down".to_string()) }, limit).await,
+            None
+        );
+    }
+
+    #[test]
+    fn the_stored_external_tls_is_cached_for_thirty_seconds() {
+        assert!(!external_tls_cache_fresh(0, 1_000));
+        assert!(external_tls_cache_fresh(1_000, 30_999));
+        assert!(!external_tls_cache_fresh(1_000, 31_000));
     }
 
     #[test]
