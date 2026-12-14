@@ -18,6 +18,9 @@
 //! running replicas as it was deployed with. Anything else leaves them for
 //! the next deployment or for an operator to resolve.
 //!
+//! That success also closes the alarms [`super::DeploymentFailureAlarms`]
+//! raised for the environment's other failed deployments.
+//!
 //! Event-driven on purpose: a periodic scan for failed recoveries would read
 //! the deployments table every tick with no index to bound it. One lookup per
 //! failed deployment is O(changes). Database failures are retried a few times
@@ -105,7 +108,7 @@ pub struct FailoverRecoveryAlarms {
 }
 
 /// The deployment a failover recovery replaced, when `deployment` is one.
-fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
+pub(crate) fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
     let context = deployment.context_vars.as_ref()?;
     if context.get("trigger").and_then(serde_json::Value::as_str) != Some(FAILOVER_RECOVERY_TRIGGER)
     {
@@ -118,7 +121,8 @@ fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
     )
 }
 
-fn shortened(reason: &str) -> String {
+/// `reason` trimmed, cut to [`MAX_REASON_CHARS`] characters.
+pub(crate) fn shortened(reason: &str) -> String {
     let reason = reason.trim();
     if reason.chars().count() <= MAX_REASON_CHARS {
         return reason.to_string();

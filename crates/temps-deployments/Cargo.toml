@@ -22,6 +22,7 @@ temps-plugin-protocol = { path = "../temps-plugin-protocol" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }
 temps-monitoring = { path = "../temps-monitoring" }
+temps-notifications = { path = "../temps-notifications" }
 temps-entities = { path = "../temps-entities" }
 temps-log-aggregator = { path = "../temps-log-aggregator" }
 temps-error-tracking = { path = "../temps-error-tracking" }

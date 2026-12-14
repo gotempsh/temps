@@ -13803,6 +13803,7 @@ dependencies = [
  "temps-monitoring",
  "temps-network-policy",
  "temps-nodes",
+ "temps-notifications",
  "temps-otel",
  "temps-plugin-protocol",
  "temps-presets",
