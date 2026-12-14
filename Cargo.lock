@@ -13888,6 +13888,7 @@ name = "temps-docker-capture"
 version = "0.1.0-beta.68"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bollard",
  "serde_json",
  "tokio",
