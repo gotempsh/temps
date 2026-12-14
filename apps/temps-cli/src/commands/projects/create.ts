@@ -23,7 +23,7 @@ import {
   warning,
 } from '../../ui/output.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { createProject } from '../../api/sdk.gen.js'
+import { createProject, getPublicRepository } from '../../api/sdk.gen.js'
 import type { RepositoryResponse, SourceType } from '../../api/types.gen.js'
 import {
   DELIVERY_PROVIDER_CHOICES,
@@ -60,6 +60,7 @@ import {
   fetchGitConnections,
 } from '../../lib/git-connection.js'
 import { selectStorageServices } from '../../lib/service-setup.js'
+import { fetchPresetSlugs, unknownPresetMessage } from '../../lib/preset-slugs.js'
 import { CREATE_PROJECT_EXTRA } from './field-flags.js'
 import type { CreateProjectRequest } from '../../api/types.gen.js'
 
@@ -248,6 +249,11 @@ export async function create(options: CreateOptions): Promise<void> {
     return
   }
 
+  if (options.extra?.is_public_repo) {
+    await createPublicRepoProject(options, skipPrompts, deliveryProvider)
+    return
+  }
+
   try {
     // Step 1: Select Git Connection
     let connection
@@ -417,6 +423,147 @@ export async function create(options: CreateOptions): Promise<void> {
 
     newline()
     info(`View your project: temps projects show ${project.slug}`)
+    info(`Deploy your project: temps deploy -p ${project.slug}`)
+  } catch (err) {
+    error(getErrorMessage(err))
+  }
+}
+
+/** Provider slug the public-repository API knows for a clone URL, or null for other hosts. */
+export function publicRepoProvider(gitUrl: string): 'github' | 'gitlab' | null {
+  let host: string
+  try {
+    host = new URL(gitUrl).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+  if (host === 'github.com' || host === 'www.github.com') return 'github'
+  if (host === 'gitlab.com' || host === 'www.gitlab.com') return 'gitlab'
+  return null
+}
+
+/** Whether a clone URL's path names `owner/name` (ignoring case, a `.git` suffix and a trailing slash). */
+export function gitUrlMatchesRepo(gitUrl: string, owner: string, name: string): boolean {
+  let path: string
+  try {
+    path = new URL(gitUrl).pathname
+  } catch {
+    return false
+  }
+  const normalized = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '')
+  return normalized.toLowerCase() === `${owner}/${name}`.toLowerCase()
+}
+
+/** The default branch of a public repository; throws with the flag to use when it cannot be found. */
+async function resolvePublicDefaultBranch(gitUrl: string, owner: string, name: string): Promise<string> {
+  const provider = publicRepoProvider(gitUrl)
+  if (!provider) {
+    throw new Error('Cannot look up the default branch on this host; pass --branch <name>.')
+  }
+  const { data, error: apiError } = await getPublicRepository({
+    client,
+    path: { provider, owner, repo: name },
+  })
+  if (apiError || !data?.default_branch) {
+    throw new Error(
+      `Could not read the default branch of ${owner}/${name} on ${provider} (${getErrorMessage(apiError) || 'no branch reported'}); pass --branch <name>.`
+    )
+  }
+  return data.default_branch
+}
+
+/**
+ * Public repository flow (`--is-public-repo`): the repository is cloned from
+ * its URL, so no git connection is looked up or required.
+ */
+async function createPublicRepoProject(
+  options: CreateOptions,
+  skipPrompts: boolean,
+  deliveryProvider: DeliveryProviderChoice | undefined
+): Promise<void> {
+  try {
+    if (!options.repo) {
+      error('--is-public-repo needs --repo <owner/name>.')
+      process.exitCode = 1
+      return
+    }
+    const parsed = parseRepoPath(options.repo)
+    if (!parsed) {
+      error('Repository must be in owner/name format (e.g., myorg/myrepo or mygroup/subgroup/myrepo)')
+      process.exitCode = 1
+      return
+    }
+    if (options.connection) {
+      warning('--connection is ignored: a public repository is cloned without a git connection.')
+    }
+    let preset = options.preset
+    if (!preset) {
+      if (skipPrompts) {
+        error('--is-public-repo with --yes needs --preset (see `temps presets list`).')
+        process.exitCode = 1
+        return
+      }
+      const slugs = await fetchPresetSlugs()
+      preset = slugs
+        ? await promptSelect({ message: 'Build preset', choices: slugs.map((slug) => ({ name: slug, value: slug })) })
+        : await promptText({ message: 'Build preset slug (see `temps presets list`)', required: true })
+    }
+    const problem = unknownPresetMessage(preset, await fetchPresetSlugs())
+    if (problem) {
+      error(problem)
+      process.exitCode = 1
+      return
+    }
+
+    const projectName = options.name ?? (await promptText({ message: 'Project name', required: true }))
+    const directory = options.directory || './'
+    const gitUrl = options.extra?.git_url || `https://github.com/${parsed.owner}/${parsed.name}.git`
+    if (options.extra?.git_url && !gitUrlMatchesRepo(gitUrl, parsed.owner, parsed.name)) {
+      error(`--git-url does not point at ${parsed.owner}/${parsed.name}; use the clone URL of the repository given with --repo.`)
+      return
+    }
+    // An explicit --branch wins; otherwise ask for the repository's default branch.
+    const branch = options.branch ?? (await resolvePublicDefaultBranch(gitUrl, parsed.owner, parsed.name))
+    info(`Using public repository: ${parsed.owner}/${parsed.name} (${branch}), preset: ${preset}`)
+
+    const project = await withSpinner('Creating project...', async () => {
+      const { data, error: apiError } = await createProject({
+        client,
+        body: {
+          name: projectName,
+          main_branch: branch,
+          directory,
+          preset,
+          repo_name: parsed.name,
+          repo_owner: parsed.owner,
+          git_url: gitUrl,
+          is_public_repo: true,
+          automatic_deploy: true,
+          source_type: 'git',
+          ...(deliveryProvider && { delivery_provider: deliveryProvider }),
+          ...options.extra,
+        },
+      })
+      if (apiError || !data) {
+        throw new Error(getErrorMessage(apiError) || 'Failed to create project')
+      }
+      return data
+    })
+
+    newline()
+    header(`${icons.check} Project Created Successfully`)
+    newline()
+    keyValue('ID', project.id)
+    keyValue('Name', project.name)
+    keyValue('Slug', project.slug)
+    keyValue('Repository', `${parsed.owner}/${parsed.name} (public)`)
+    keyValue('Branch', project.main_branch)
+    keyValue('Preset', preset)
+    newline()
+    if (skipPrompts) {
+      await setDefaultProject(project.slug)
+      success(`Default project set to "${project.slug}"`)
+    }
     info(`Deploy your project: temps deploy -p ${project.slug}`)
   } catch (err) {
     error(getErrorMessage(err))

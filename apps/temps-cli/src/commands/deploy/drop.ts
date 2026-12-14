@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { existsSync, statSync } from 'node:fs'
-import { lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { spawn } from 'node:child_process'
+import { basename, join, resolve } from 'node:path'
 import {
   createProject,
   deleteProject,
@@ -22,6 +21,7 @@ import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
+import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
 import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
 
 interface DropOptions {
@@ -118,9 +118,12 @@ export async function collectDropFiles(
         throw new Error(`Drop does not follow symbolic links: ${join(root, path)}`)
       } else if (isDirectory) {
         await walk(path, rules)
+      } else if (!metadata.isFile()) {
+        // FIFOs, sockets and devices: reading one can block forever.
+        skipped.push(path)
       } else if (/[\r\n]/.test(path)) {
-        // zip reads its file list one name per line and also splits on a
-        // carriage return, so such a name could smuggle in a file left out.
+        // Kept out of archives: such a name is almost always a mistake and
+        // some extractors and tools split on line breaks.
         throw new Error(`Drop cannot package a file whose name contains a line break: ${JSON.stringify(path)}`)
       } else {
         files.push(path)
@@ -138,30 +141,21 @@ export async function zipDirectory(
   if (files.length === 0) {
     throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
   }
+  // Stream each file through deflate into an archive file: only the
+  // compressed archive is read back, never the raw tree.
   const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
-  const archivePath = join(temporaryDirectory, 'source.zip')
+  const cleanup = () => rm(temporaryDirectory, { recursive: true, force: true })
   try {
-    await new Promise<void>((resolvePromise, reject) => {
-      // `-@` reads the file list from stdin; `-nw` takes every name literally
-      // (no wildcard expansion), so a file named `a*b` is just that file.
-      const child = spawn('zip', ['-q', '-nw', archivePath, '-@'], {
-        cwd: directory,
-        stdio: ['pipe', 'ignore', 'ignore'],
-      })
-      child.once('error', reject)
-      child.once('exit', (code) => {
-        if (code === 0) resolvePromise()
-        else reject(new Error(`zip exited with status ${code ?? 'unknown'}`))
-      })
-      child.stdin.end(files.map((file) => `${file}\n`).join(''))
-    })
-    return {
-      data: await readFile(archivePath),
-      skipped,
-      cleanup: () => rm(temporaryDirectory, { recursive: true, force: true }),
+    const entries: ZipFileEntry[] = []
+    for (const file of files) {
+      const metadata = await stat(join(directory, file))
+      entries.push({ name: file, path: join(directory, file), mode: metadata.mode, modified: metadata.mtime })
     }
+    const archivePath = join(temporaryDirectory, 'source.zip')
+    await writeZipFile(archivePath, entries)
+    return { data: await readFile(archivePath), skipped, cleanup }
   } catch (error) {
-    await rm(temporaryDirectory, { recursive: true, force: true })
+    await cleanup()
     throw error
   }
 }
