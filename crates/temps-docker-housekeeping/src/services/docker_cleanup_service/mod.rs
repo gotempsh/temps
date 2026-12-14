@@ -15,7 +15,7 @@ use tracing::{debug, error, info, warn};
 
 use super::local_image_pruning::{
     image_repository, prune_local_images_without_database, unneeded_infra_repositories,
-    LocalImagePrunePolicy, LocalPrunePasses,
+    LocalImagePrunePolicy, LocalPrunePasses, TEMPS_SANDBOX_NODE_REPOSITORY,
 };
 
 /// Trait for Docker operations (mockable for testing)
@@ -1321,6 +1321,50 @@ impl DockerCleanupService {
         }
     }
 
+    /// [`unneeded_infra_repositories`] for this console, less the node sandbox
+    /// image when the operator asked to keep this host prepared for sandboxes
+    /// with it: removing it would only have it downloaded again, every night.
+    async fn unneeded_infra(
+        &self,
+        preview_gateway_enabled: Option<bool>,
+    ) -> &'static [&'static str] {
+        let unneeded = unneeded_infra_repositories(preview_gateway_enabled);
+        if unneeded.is_empty() || self.keeps_node_sandbox_image_prepared().await {
+            return &[];
+        }
+        unneeded
+    }
+
+    /// Whether the operator keeps this host prepared (`keep_prepared`) with the
+    /// node sandbox image. An image not recorded yet may be that one, and so
+    /// may an unreadable row: both count as kept.
+    async fn keeps_node_sandbox_image_prepared(&self) -> bool {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::sandbox_image_preparations as preparations;
+
+        // The control plane's own row is the one without a node.
+        match preparations::Entity::find()
+            .filter(preparations::Column::NodeId.is_null())
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(row)) => {
+                row.keep_prepared
+                    && row.prepared_image.as_deref().is_none_or(|image| {
+                        image_repository(image).as_deref() == Some(TEMPS_SANDBOX_NODE_REPOSITORY)
+                    })
+            }
+            Ok(None) => false,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Could not read whether this host is kept prepared for sandboxes; keeping its node sandbox image"
+                );
+                true
+            }
+        }
+    }
+
     /// Build cache policy for this run: the operator's current
     /// `build_limits` when a `ConfigService` is wired up, otherwise (or on a
     /// read error) the constructor/builder value. Unlike image retention, a
@@ -2186,7 +2230,9 @@ impl DockerCleanupService {
 
         // Remove superseded sandbox/gateway images. Deployment images are
         // the retention pass's job here, so only the infrastructure rule runs.
-        let unneeded = unneeded_infra_repositories(self.preview_gateway_enabled().await);
+        let unneeded = self
+            .unneeded_infra(self.preview_gateway_enabled().await)
+            .await;
         prune_local_images_without_database(
             &self.docker_client,
             LocalImagePrunePolicy::default(),

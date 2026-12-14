@@ -1262,9 +1262,9 @@ async fn ensure_ingress_relay(docker: &Docker, gateway_image_id: &str) -> Result
         relay_image = %image,
         "preview gateway image {gateway_image_id} has no built-in ingress relay \
          ({PREVIEW_GATEWAY_RELAY_LABEL}={PREVIEW_GATEWAY_RELAY_VERSION}), so the relay runs on the \
-         node sandbox image {image}, which is pulled if missing. Use the gateway image this \
-         release pins (leave the image setting empty, or turn automatic upgrades on) to stop \
-         needing it"
+         node sandbox image {image}, which is pulled if missing. To stop needing it, run the \
+         gateway image an official release pins: leave the image setting empty and turn \
+         automatic upgrades on"
     );
     ensure_image_present(docker, &image).await?;
     Ok(IngressRelay::LegacyNode { image })
