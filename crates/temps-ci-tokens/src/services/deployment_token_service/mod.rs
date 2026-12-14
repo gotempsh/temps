@@ -382,6 +382,19 @@ fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
         })
 }
 
+/// `base`, or `base (2)`, `base (3)`, ... : the first not in `taken`.
+fn first_free_token_name(base: &str, taken: &std::collections::HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    // `taken` holds at most `taken.len()` names, so one of the first
+    // `taken.len() + 1` suffixes is free.
+    (2..=taken.len() + 2)
+        .map(|n| format!("{base} ({n})"))
+        .find(|name| !taken.contains(name))
+        .unwrap_or_else(|| format!("{base} ({})", taken.len() + 2))
+}
+
 pub struct DeploymentTokenService {
     db: Arc<DbConnection>,
     encryption_service: Arc<EncryptionService>,
@@ -997,11 +1010,26 @@ impl DeploymentTokenService {
                 ))
             })?;
 
-        let default_name = if let Some(env_id) = environment_id {
+        let base_name = if let Some(env_id) = environment_id {
             format!("Auto-generated for environment {}", env_id)
         } else {
             "Auto-generated project token".to_string()
         };
+        // A token skipped above may already hold the default name (for
+        // example an auto-generated token later restricted by its owner), and
+        // names are unique per project. Leave it untouched and take the first
+        // free name instead, so the deployment still gets a token.
+        let taken_names: std::collections::HashSet<String> = DeploymentTokenEntity::find()
+            .select_only()
+            .column(temps_entities::deployment_tokens::Column::Name)
+            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
+            .filter(temps_entities::deployment_tokens::Column::Name.starts_with(&base_name))
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect();
+        let default_name = first_free_token_name(&base_name, &taken_names);
 
         let new_token = DeploymentTokenActiveModel {
             project_id: Set(project_id),
