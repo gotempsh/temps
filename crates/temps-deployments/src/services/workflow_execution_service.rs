@@ -3011,7 +3011,7 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn user_caused_failures_are_workload_outcomes() {
         use super::WorkflowExecutionError;
@@ -4304,7 +4304,7 @@ mod tests {
     /// Build the service under test with an explicit Docker handle, so the
     /// Dockerless (`--profile control-plane`) paths can be exercised without a
     /// daemon on the machine running the tests.
-    async fn service_with_docker_handle(
+    pub(crate) async fn service_with_docker_handle(
         db: Arc<DbConnection>,
         docker_handle: Arc<DockerHandle>,
     ) -> Result<WorkflowExecutionService, Box<dyn std::error::Error>> {
@@ -4331,7 +4331,7 @@ mod tests {
         ))
     }
 
-    fn disabled_docker_handle() -> Arc<DockerHandle> {
+    pub(crate) fn disabled_docker_handle() -> Arc<DockerHandle> {
         Arc::new(DockerHandle::disabled(
             temps_core::PROFILE_CONTROL_PLANE,
             temps_core::CONTROL_PLANE_DOCKER_REASON,

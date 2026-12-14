@@ -2122,6 +2122,7 @@ WHERE d.id = a.deployment_id
             git_provider_manager,
             queue,
             deployment_gate,
+            temps_core::docker_socket_grant::process_grant(),
             job,
             durable_job_id,
         )
@@ -2525,6 +2526,9 @@ async fn process_git_push_event(
     git_provider_manager: Arc<temps_git::GitProviderManager>,
     queue: Arc<dyn JobQueue>,
     deployment_gate: Option<Arc<dyn temps_core::DeploymentGate>>,
+    // The host Docker grant, injected so tests need not set the process-wide
+    // one; production passes `process_grant()`.
+    docker_socket_grant: &temps_core::docker_socket_grant::DockerSocketGrant,
     job: temps_core::GitPushEventJob,
     durable_job_id: Option<uuid::Uuid>,
 ) -> Result<(), JobProcessorError> {
@@ -2575,7 +2579,7 @@ async fn process_git_push_event(
     // again against the project it loads at execution time.
     let deploy_caller = job.effective_deploy_caller();
     let requires_instance_admin = temps_core::docker_socket_grant::deploy_requires_instance_admin(
-        temps_core::docker_socket_grant::process_grant(),
+        docker_socket_grant,
         &project.slug,
         deploy_caller,
     );
@@ -5114,6 +5118,225 @@ mod tests {
         let deployment = deployment.insert(db).await?;
 
         Ok((deployment.id, deployment.id))
+    }
+
+    /// Holds every deployment at the gate, so an admitted push ends with its
+    /// jobs planned instead of running a build.
+    struct HoldingGate;
+
+    #[async_trait]
+    impl temps_core::DeploymentGate for HoldingGate {
+        async fn check(
+            &self,
+            _project_id: i32,
+            _environment_name: &str,
+            _deployment_id: &str,
+        ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(temps_core::GateDecision::Block {
+                reason: "held by the test".to_string(),
+            })
+        }
+    }
+
+    /// Run a provider webhook push (not a manual trigger) for `slug`'s
+    /// project through the whole Git push handler, with `granted_slug` as the
+    /// only project this control plane grants host Docker access.
+    async fn run_webhook_push(
+        slug: &str,
+        granted_slug: &str,
+    ) -> Result<Option<(TestDatabase, temps_entities::projects::Model)>, Box<dyn std::error::Error>>
+    {
+        if !database_integration_tests_available().await {
+            eprintln!("Database unavailable; skipping Git push handler integration test");
+            return Ok(None);
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+
+        let project = temps_entities::projects::ActiveModel {
+            name: Set(format!("Push {slug}")),
+            slug: Set(slug.to_string()),
+            repo_owner: Set("example-owner".to_string()),
+            repo_name: Set("example-repo".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            is_public_repo: Set(false),
+            enable_preview_environments: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        temps_entities::environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("Production".to_string()),
+            slug: Set("production".to_string()),
+            host: Set(format!("{slug}.example.com")),
+            branch: Set(Some("main".to_string())),
+            upstreams: Set(UpstreamList::default()),
+            subdomain: Set(format!("{slug}.example.com")),
+            deployment_config: Set(Some(temps_entities::deployment_config::DeploymentConfig {
+                automatic_deploy: Some(true),
+                ..Default::default()
+            })),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+
+        let config_service = create_test_config_service(db.clone());
+        let encryption_service = Arc::new(temps_core::EncryptionService::new(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )?);
+        let external_service_manager = Arc::new(temps_providers::ExternalServiceManager::new(
+            db.clone(),
+            encryption_service.clone(),
+            Arc::new(bollard::Docker::connect_with_local_defaults()?),
+            Arc::new(temps_providers::DnsRegistry::new(db.clone())),
+        ));
+        let workflow_planner = Arc::new(WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            external_service_manager,
+            config_service.clone(),
+            create_test_dsn_service(db.clone()),
+            encryption_service.clone(),
+        ));
+        use crate::services::workflow_execution_service::tests as executor_tests;
+        let workflow_executor = Arc::new(
+            executor_tests::service_with_docker_handle(
+                db.clone(),
+                executor_tests::disabled_docker_handle(),
+            )
+            .await?,
+        );
+        let (queue, _events) = temps_queue::BroadcastQueueService::create_broadcast_channel(64);
+        let queue: Arc<dyn JobQueue> = Arc::new(queue);
+        let git_provider_manager = Arc::new(temps_git::GitProviderManager::new(
+            db.clone(),
+            encryption_service,
+            queue.clone(),
+            config_service,
+            Arc::new(temps_core::NoopAuditLogger),
+        ));
+
+        let push = temps_core::GitPushEventJob {
+            owner: "example-owner".to_string(),
+            repo: "example-repo".to_string(),
+            branch: Some("main".to_string()),
+            tag: None,
+            commit: "0123456789abcdef".to_string(),
+            project_id: project.id,
+            manual_trigger: false,
+            // A webhook cannot claim authority, whatever the message says.
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::InstanceAdmin,
+            rollback_from_deployment_id: None,
+            target_environment_id: None,
+            recovery_of_deployment_id: None,
+            commits: Vec::new(),
+        };
+        process_git_push_event(
+            workflow_planner,
+            workflow_executor,
+            db.clone(),
+            git_provider_manager,
+            queue,
+            Some(Arc::new(HoldingGate)),
+            &temps_core::docker_socket_grant::DockerSocketGrant::parse(Some(granted_slug)),
+            push,
+            None,
+        )
+        .await?;
+
+        Ok(Some((test_db, project)))
+    }
+
+    async fn deployments_with_job_counts(
+        db: &DbConnection,
+        project_id: i32,
+    ) -> Result<Vec<(deployments::Model, u64)>, sea_orm::DbErr> {
+        let mut rows = Vec::new();
+        for deployment in deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .all(db)
+            .await?
+        {
+            let jobs = temps_entities::deployment_jobs::Entity::find()
+                .filter(temps_entities::deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .count(db)
+                .await?;
+            rows.push((deployment, jobs));
+        }
+        Ok(rows)
+    }
+
+    /// A provider push to a project holding host Docker access creates
+    /// exactly one failed deployment that names the instance-administrator
+    /// requirement, and no jobs.
+    #[tokio::test]
+    async fn webhook_push_to_a_granted_project_records_one_refused_deployment(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Arrange + Act
+        let Some((test_db, project)) =
+            run_webhook_push("host-docker-app", "host-docker-app").await?
+        else {
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+
+        // Assert
+        let rows = deployments_with_job_counts(db.as_ref(), project.id).await?;
+        assert_eq!(rows.len(), 1, "exactly one deployment row: {rows:?}");
+        let (deployment, jobs) = &rows[0];
+        assert_eq!(deployment.state, "failed");
+        assert_eq!(*jobs, 0, "a refused push must not create jobs");
+        assert_eq!(deployment.commit_sha.as_deref(), Some("0123456789abcdef"));
+        let reason = deployment.cancelled_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("not an instance administrator") && reason.contains("Ask an admin"),
+            "the deployment must say an instance administrator is required: {reason}"
+        );
+        let project = temps_entities::projects::Entity::find_by_id(project.id)
+            .one(db.as_ref())
+            .await?
+            .expect("project should exist");
+        assert_eq!(
+            project.last_deployment, None,
+            "a refused push deploys nothing"
+        );
+        Ok(())
+    }
+
+    /// The same push to a project without host Docker access deploys as
+    /// before: one pending deployment with its jobs planned, held only by the
+    /// test's gate.
+    #[tokio::test]
+    async fn webhook_push_to_an_ungranted_project_deploys_normally(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // Arrange + Act
+        let Some((test_db, project)) = run_webhook_push("ordinary-app", "host-docker-app").await?
+        else {
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+
+        // Assert
+        let rows = deployments_with_job_counts(db.as_ref(), project.id).await?;
+        assert_eq!(rows.len(), 1, "exactly one deployment row: {rows:?}");
+        let (deployment, jobs) = &rows[0];
+        assert_eq!(deployment.state, "pending");
+        assert_eq!(deployment.cancelled_reason, None);
+        assert!(*jobs > 0, "an ordinary push must plan its deployment jobs");
+        let project = temps_entities::projects::Entity::find_by_id(project.id)
+            .one(db.as_ref())
+            .await?
+            .expect("project should exist");
+        assert!(project.last_deployment.is_some());
+        Ok(())
     }
 
     /// A Git deployment of a project that only an instance administrator may
