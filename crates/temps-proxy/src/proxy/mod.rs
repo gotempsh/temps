@@ -397,6 +397,10 @@ fn legacy_deployment_asset_scope(
 /// plain-HTTP console path; 30 s keeps that to a couple per minute.
 const EXTERNAL_TLS_RECHECK_MS: u64 = 30_000;
 
+/// After a failed read, how long before the next attempt: an outage costs one
+/// query per interval, and requests in between get the 503 straight away.
+const EXTERNAL_TLS_RETRY_MS: u64 = 2_000;
+
 /// Whether a stored-`external_tls` read from `checked_ms` (0 = never) can
 /// still be reused at `now_ms`.
 fn external_tls_cache_fresh(checked_ms: u64, now_ms: u64) -> bool {
@@ -698,6 +702,12 @@ pub struct LoadBalancer {
     /// time: `(milliseconds since external_tls_epoch) << 1 | value`, 0 = never. Refreshed at
     /// most every `EXTERNAL_TLS_RECHECK_MS`, so the request path reads atomics.
     external_tls_observed: AtomicU64,
+    /// When the last read failed (same clock, 0 = never): failures are rate
+    /// limited like successes, so an outage is one query per
+    /// `EXTERNAL_TLS_RETRY_MS`, not one per request.
+    external_tls_failed_ms: AtomicU64,
+    /// One reload at a time; the others wait and reuse its result.
+    external_tls_reload: tokio::sync::Mutex<()>,
     external_tls_epoch: Instant,
     trust_loopback_forwarded_ip: Arc<AtomicBool>,
     expose_platform_identity: Arc<AtomicBool>,
@@ -1025,6 +1035,8 @@ impl LoadBalancer {
             disable_https_redirect,
             external_tls: false,
             external_tls_observed: AtomicU64::new(0),
+            external_tls_failed_ms: AtomicU64::new(0),
+            external_tls_reload: tokio::sync::Mutex::new(()),
             external_tls_epoch: Instant::now(),
             trust_loopback_forwarded_ip: Arc::new(AtomicBool::new(false)),
             expose_platform_identity: Arc::new(AtomicBool::new(false)),
@@ -1054,9 +1066,25 @@ impl LoadBalancer {
         let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let observed = self.external_tls_observed.load(Ordering::Relaxed);
-        if external_tls_cache_fresh(observed >> 1, now_ms) {
-            return Some(observed & 1 == 1);
+        let cached = |now_ms: u64| {
+            let observed = self.external_tls_observed.load(Ordering::Relaxed);
+            external_tls_cache_fresh(observed >> 1, now_ms).then_some(observed & 1 == 1)
+        };
+        if let Some(enabled) = cached(now_ms) {
+            return Some(enabled);
+        }
+        // One reload at a time. The waiters find the result (or the recorded
+        // failure) when they get the lock, instead of each querying.
+        let _reload = self.external_tls_reload.lock().await;
+        let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if let Some(enabled) = cached(now_ms) {
+            return Some(enabled);
+        }
+        let failed = self.external_tls_failed_ms.load(Ordering::Relaxed);
+        if failed != 0 && now_ms.saturating_sub(failed) < EXTERNAL_TLS_RETRY_MS {
+            return None;
         }
         match self.config_service.external_tls_enabled().await {
             Ok(enabled) => {
@@ -1065,6 +1093,7 @@ impl LoadBalancer {
                 Some(enabled)
             }
             Err(error) => {
+                self.external_tls_failed_ms.store(now_ms, Ordering::Relaxed);
                 warn!(error = %error, "Failed to read external TLS setting for the console HTTPS override");
                 None
             }

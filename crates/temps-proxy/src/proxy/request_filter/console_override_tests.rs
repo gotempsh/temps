@@ -100,3 +100,29 @@ async fn an_unreadable_external_tls_setting_is_refused_with_a_503() {
     assert!(head.contains("cache-control: no-store"), "{head}");
     assert_eq!(reply.status(), "console_https_policy_unavailable");
 }
+
+/// A failed read is rate limited like a success: the next request does not
+/// query again, so an outage is not one query per request. (Without the
+/// backoff the second request would read the healthy row queued behind the
+/// error and be let through.)
+#[tokio::test]
+async fn a_failed_external_tls_read_is_not_retried_by_every_request() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings_row(false)]])
+            .append_query_errors([DbErr::Custom("settings unavailable".to_string())])
+            .append_query_results([vec![settings_row(true)]])
+            .into_connection(),
+    );
+    let mut f = fixture_with_db(ProxyConfig::default(), db);
+    f.lb.disable_https_redirect = true;
+    f.lb.external_tls = false;
+    for attempt in 0..2 {
+        let reply = send(&f.lb, &get_on(CONSOLE_HOST, "/"), "8.8.8.8").await;
+        assert!(
+            reply.head.starts_with("HTTP/1.1 503"),
+            "request {attempt} must be refused without a fresh read: {}",
+            reply.head
+        );
+    }
+}
