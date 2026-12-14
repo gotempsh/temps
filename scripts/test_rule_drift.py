@@ -249,6 +249,22 @@ class RuleTests(unittest.TestCase):
         )
         self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 5)
 
+    def test_rcgen_default_keys_are_counted_in_production_code_only(self) -> None:
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "use rcgen::generate_simple_self_signed;\n"
+                    "// Not this: rcgen::generate_simple_self_signed(names)\n"
+                    "fn own() { let _ = rcgen::generate_simple_self_signed(names); }\n"
+                    "fn named() { let _ = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256); }\n"
+                    "#[cfg(test)]\nmod tests { fn t() { let _ = rcgen::generate_simple_self_signed(names); } }\n"
+                )
+            },
+        )
+        self.assertEqual(counts(self.root)["temps-demo"].get("rcgen_default_key"), 2)
+
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})
         self.assertNotIn("anyhow_in_library", counts(self.root).get("temps-cli", {}))

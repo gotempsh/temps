@@ -55,6 +55,7 @@ METRICS: dict[str, str] = {
     "files_over_3000_lines": f"production files over {FILE_LINE_LIMIT} lines (split by responsibility)",
     "functions_over_300_lines": f"functions over {FUNCTION_LINE_LIMIT} lines (extract steps)",
     "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
+    "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
 }
 
@@ -369,6 +370,9 @@ _REQWEST_OWN_TLS = re.compile(
 _REQWEST_IMPORT = re.compile(r"\buse\s+reqwest::(\{[^}]*\}|\w+(?:\s+as\s+\w+)?)\s*;")
 _IMPORTED_NAME = re.compile(r"\b(Client|ClientBuilder)\b(?:\s+as\s+(\w+))?")
 _SHARED_HTTP_CLIENT = "crates/temps-core/src/http_client.rs"
+# `KeyPair::generate` is a clippy `disallowed-method`. This helper has the same
+# default key, and many tests use it, where the algorithm does not matter.
+_RCGEN_DEFAULT_KEY = re.compile(r"\bgenerate_simple_self_signed\b")
 # ADR-117 D1: an ingress provider lives in its own module, and the rest of
 # temps-ingress reaches it only through the registry and the traits.
 _PROVIDER_CRATE = "temps-ingress"
@@ -483,6 +487,10 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
         for idx, line in enumerate(lines, start=1):
             if own_tls.search(line):
                 findings.append(Finding("reqwest_client_own_tls", source.rel, idx, line.strip()[:80]))
+
+    for idx, line in enumerate(lines, start=1):
+        if _RCGEN_DEFAULT_KEY.search(line):
+            findings.append(Finding("rcgen_default_key", source.rel, idx, line.strip()[:80]))
 
     if source.crate not in ANYHOW_ALLOWED_CRATES and not source.is_binary_root:
         for idx, line in enumerate(lines, start=1):

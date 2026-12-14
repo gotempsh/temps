@@ -25,6 +25,7 @@ use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+    PKCS_ECDSA_P256_SHA256,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -438,7 +439,8 @@ pub struct NodeCsr {
 /// Call this once when multi-node is first enabled; persist the returned
 /// `key_pem` encrypted and the `cert_pem` for distribution.
 pub fn generate_cluster_ca() -> Result<ClusterCa, PkiError> {
-    let key = KeyPair::generate().map_err(|e| PkiError::KeyGen(e.to_string()))?;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| PkiError::KeyGen(e.to_string()))?;
 
     let mut params = CertificateParams::new(Vec::<String>::new())
         .map_err(|e| PkiError::CertBuild(e.to_string()))?;
@@ -557,7 +559,8 @@ fn rejoin_ack_mac(agent_token_hash: &str, proof: &str) -> Option<hmac::Hmac<Sha2
 /// or server-cert hostname verification fails (ADR-020 WS-2.1). The private key
 /// never leaves the caller.
 pub fn generate_node_keypair_csr(common_name: &str, sans: &[String]) -> Result<NodeCsr, PkiError> {
-    let key = KeyPair::generate().map_err(|e| PkiError::KeyGen(e.to_string()))?;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| PkiError::KeyGen(e.to_string()))?;
 
     let mut params =
         CertificateParams::new(sans.to_vec()).map_err(|e| PkiError::CertBuild(e.to_string()))?;
@@ -720,6 +723,18 @@ mod tests {
         // The proof itself is no acknowledgement.
         assert!(!rejoin_ack_matches(&hash, &proof, &proof));
         assert!(!rejoin_ack_matches(&hash, &proof, "not hex"));
+    }
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to.
+    #[test]
+    fn the_cluster_ca_and_a_node_have_p256_keys() {
+        let ca = generate_cluster_ca().unwrap();
+        let node = generate_node_keypair_csr("worker-1", &["10.0.0.5".to_string()]).unwrap();
+        let algorithms = [&ca.key_pem, &node.key_pem].map(|pem| {
+            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+            KeyPair::from_pem(pem).unwrap().algorithm()
+        });
+        assert_eq!(algorithms, [&PKCS_ECDSA_P256_SHA256; 2]);
     }
 
     #[test]
