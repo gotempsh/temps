@@ -292,7 +292,7 @@ reqwest = { version = "0.12.15", default-features = false, features = ["charset"
 utoipa = { version = "6.0.0", features = ["axum_extras", "debug"] }
 utoipa-swagger-ui = { version = "10.0.2", features = ["axum", "vendored"], default-features = false }
 schemars = { version = "1.2", features = ["preserve_order"] }
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.65.0", default-features = false }
 
 # ============================================================================
 # Cryptography & Security
@@ -312,7 +312,7 @@ hex = "0.4.3"
 # Sigstore project (sigstore/sigstore-rust), verification only: no signing,
 # OIDC or OCI client. `tuf` refreshes the trusted root from Sigstore's TUF
 # repository; the root embedded in the crate is the offline fallback.
-sigstore-verify = { version = "0.17.0", default-features = false, features = ["rustls", "aws-lc-rs", "tuf"] }
+sigstore-verify = { version = "0.18.0", default-features = false, features = ["rustls", "aws-lc-rs", "tuf"] }
 # openidconnect 4.x — bumped from 3.x to clear three transitive
 # rustls-webpki CVEs (RUSTSEC-2026-0098/0099/0104) that came in via
 # oauth2 4 → reqwest 0.11 → rustls 0.21 → rustls-webpki 0.101. 4.x
@@ -411,7 +411,7 @@ redis = { version = "1.3.0", features = ["tokio-comp", "connection-manager"] }
 lettre = { version = "0.11.26", features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "tokio1-native-tls"] }
 
 # Git Providers (GitHub, GitLab)
-octocrab = "0.54.1"
+octocrab = "0.55.5"
 
 # ============================================================================
 # Container Management (Docker)
@@ -440,7 +440,7 @@ regex = "1.11"
 # ============================================================================
 flate2 = "1.0"
 tar = "0.4.45"
-walkdir = "2.5.1"
+walkdir = "3.1.0"
 include_dir = "0.7"
 zip = "9.0"
 zstd = "0.14"
@@ -459,7 +459,7 @@ libc = "0.2"
 # decay returns freed pages to the OS. "profiling"/"stats" are inert unless
 # MALLOC_CONF (_RJEM_MALLOC_CONF outside glibc Linux) is set at process start
 # (see temps-cli/src/main.rs).
-tikv-jemallocator = { version = "0.7", features = ["profiling", "stats"] }
+tikv-jemallocator = { version = "0.8", features = ["profiling", "stats"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 rand = "0.10"
 sysinfo = "0.40.0"
@@ -514,11 +514,11 @@ hickory-proto = { version = "0.26", default-features = false }
 hickory-resolver = "0.26"
 hickory-server = { version = "0.26", default-features = false }
 hmac = "0.13"
-htmd = "0.6"
+htmd = "0.7"
 httparse = "1.10"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "aws-lc-rs"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 image = { version = "0.25.6", default-features = false }
 indicatif = "0.18"
 ipnet = "2.10"
@@ -526,7 +526,7 @@ ipnetwork = "0.21"
 js-sys = "0.3"
 jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 lol_html = "3"
-lopdf = { version = "0.47", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 maplit = "1.0"
 maxminddb = { version = "0.33.0", features = ["mmap"] }
 md5 = "0.8"
@@ -558,7 +558,7 @@ relay-protocol = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
 reqwest-otlp = { package = "reqwest", version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rsa = "0.10"
 rtnetlink = "0.24"
-russh = "0.65"
+russh = "0.66"
 rustix = { version = "1.1.4", features = ["fs"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1.12.0"
