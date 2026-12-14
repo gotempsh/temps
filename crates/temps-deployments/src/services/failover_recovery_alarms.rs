@@ -12,7 +12,9 @@
 //! trigger is `failover_recovery` raises a critical `DeploymentFailed` alarm
 //! naming the environment, the deployment it replaced and why it failed. A
 //! later successful deployment of the environment closes it, together with
-//! any "can't fail over" alarm about the environment.
+//! any "can't fail over" alarm about the environment and the alarms
+//! [`super::DeploymentFailureAlarms`] raised for its other failed
+//! deployments.
 //!
 //! Event-driven on purpose: a periodic scan for failed recoveries would read
 //! the deployments table every tick with no index to bound it. One lookup per
@@ -99,7 +101,7 @@ pub struct FailoverRecoveryAlarms {
 }
 
 /// The deployment a failover recovery replaced, when `deployment` is one.
-fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
+pub(crate) fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
     let context = deployment.context_vars.as_ref()?;
     if context.get("trigger").and_then(serde_json::Value::as_str) != Some(FAILOVER_RECOVERY_TRIGGER)
     {
@@ -112,7 +114,8 @@ fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
     )
 }
 
-fn shortened(reason: &str) -> String {
+/// `reason` trimmed, cut to [`MAX_REASON_CHARS`] characters.
+pub(crate) fn shortened(reason: &str) -> String {
     let reason = reason.trim();
     if reason.chars().count() <= MAX_REASON_CHARS {
         return reason.to_string();
