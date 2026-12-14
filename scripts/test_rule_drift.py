@@ -273,14 +273,24 @@ class RuleTests(unittest.TestCase):
             {
                 "src/lib.rs": '#[path = "wired.rs"]\nmod production;\n#[cfg(test)]\nmod tests;\n',
                 "src/tests.rs": '#[cfg(unix)]\n#[path = "traffic_tests.rs"]\nmod traffic;\n',
-                "src/traffic_tests.rs": '#[path = "more_tests.rs"]\nmod more;\n' + call,
+                "src/traffic_tests.rs": (
+                    '#[path = "more_tests.rs"]\n#[allow(dead_code)]\nmod more;\n'
+                    '#[path = "../src/parent_tests.rs"]\nmod parent;\n'
+                    '/* #[path = "wired.rs"] mod wired; */\n'
+                    "const DOC: &str = r#\"\n#[path = \"quoted.rs\"]\nmod quoted;\n\"#;\n" + call
+                ),
                 "src/more_tests.rs": call,
-                # Loaded the same way, but by production code.
+                "src/parent_tests.rs": call,
+                # Loaded by production code, or only mentioned in a test file.
                 "src/wired.rs": call,
+                "src/quoted.rs": call,
             },
         )
         found = rule_drift.collect(self.root)["temps-demo"].findings
-        self.assertEqual([f.path for f in found if f.metric == "rcgen_default_key"], ["crates/temps-demo/src/wired.rs"])
+        self.assertEqual(
+            [f.path for f in found if f.metric == "rcgen_default_key"],
+            ["crates/temps-demo/src/quoted.rs", "crates/temps-demo/src/wired.rs"],
+        )
 
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})

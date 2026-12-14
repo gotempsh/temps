@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -191,7 +192,7 @@ def matching_brace(masked: str, open_index: int) -> int:
 # Helpers shared between crates' tests sit behind a `test-support` feature that
 # only dev-dependencies turn on, so they are test code too.
 _CFG_TEST = re.compile(r'^(\s*)#\[cfg\((?:test|any\(test, feature = "test-support"\))\)\]\s*$')
-_PATH_MOD = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
+_PATH_MOD = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
 _OUT_OF_LINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 
 
@@ -340,8 +341,12 @@ def _out_of_line_test_files(crate_dir: Path) -> set[Path]:
     pending = [path for path in found if path.is_file()]
     while pending:
         path = pending.pop()
-        for module in _PATH_MOD.finditer(path.read_text(encoding="utf-8", errors="replace")):
-            loaded = path.parent / module.group(1)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        masked = mask_source(text)
+        for module in _PATH_MOD.finditer(text):
+            if masked[module.start()] != "#":
+                continue  # in a comment or a string
+            loaded = Path(os.path.normpath(path.parent / module.group(1)))
             if loaded not in found and loaded.is_file():
                 found.add(loaded)
                 pending.append(loaded)
