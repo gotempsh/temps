@@ -113,6 +113,26 @@ export function createZip(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...chunks, ...central, end])
 }
 
+/** The part of a file handle `writeFully` needs. */
+export interface Writable {
+  write(buffer: Buffer, offset: number, length: number): Promise<{ bytesWritten: number }>
+}
+
+/**
+ * Write all of `chunk`. A write may be partial, so continue with the unwritten
+ * rest; a write that makes no progress throws instead of leaving a truncated file.
+ */
+export async function writeFully(handle: Writable, chunk: Buffer, label: string, position: number): Promise<void> {
+  let written = 0
+  while (written < chunk.length) {
+    const { bytesWritten } = await handle.write(chunk, written, chunk.length - written)
+    if (bytesWritten <= 0) {
+      throw new Error(`Writing ${label} made no progress after ${position + written} bytes`)
+    }
+    written += bytesWritten
+  }
+}
+
 export interface ZipFileEntry {
   /** Path inside the archive, `/`-separated. */
   name: string
@@ -137,15 +157,7 @@ export async function writeZipFile(archivePath: string, entries: ZipFileEntry[])
     const central: Buffer[] = []
     let offset = 0
     const write = async (chunk: Buffer): Promise<void> => {
-      // A write may be partial: continue with the unwritten rest, and fail on no progress.
-      let written = 0
-      while (written < chunk.length) {
-        const { bytesWritten } = await handle.write(chunk, written, chunk.length - written)
-        if (bytesWritten <= 0) {
-          throw new Error(`Writing the archive ${archivePath} made no progress after ${offset + written} bytes`)
-        }
-        written += bytesWritten
-      }
+      await writeFully(handle, chunk, archivePath, offset)
       offset += chunk.length
     }
     for (const entry of entries) {

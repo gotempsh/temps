@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { crc32, createZip, writeZipFile } from './zip.js'
+import { crc32, createZip, writeFully, writeZipFile } from './zip.js'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -86,4 +86,28 @@ test('writeZipFile streams files into an archive unzip accepts, with the right b
   expect(check.status).toBe(0)
   const out = spawnSync('unzip', ['-p', archive, 'sub/big.txt'], { maxBuffer: 1 << 28 })
   expect(Buffer.compare(out.stdout, big)).toBe(0)
+})
+
+test('writeFully continues after a short write until every byte is written', async () => {
+  const received: Buffer[] = []
+  const handle = {
+    async write(buffer: Buffer, offset: number, length: number) {
+      const n = Math.min(3, length) // never more than 3 bytes per call
+      received.push(Buffer.from(buffer.subarray(offset, offset + n)))
+      return { bytesWritten: n }
+    },
+  }
+  await writeFully(handle, Buffer.from('0123456789'), 'a.zip', 0)
+  expect(Buffer.concat(received).toString()).toBe('0123456789')
+})
+
+test('writeFully fails when a write makes no progress, naming the file and position', async () => {
+  let calls = 0
+  const handle = {
+    async write(_b: Buffer, _o: number, length: number) {
+      calls++
+      return { bytesWritten: calls === 1 ? Math.min(4, length) : 0 }
+    },
+  }
+  await expect(writeFully(handle, Buffer.from('0123456789'), 'a.zip', 100)).rejects.toThrow('a.zip made no progress after 104 bytes')
 })
