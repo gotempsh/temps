@@ -687,10 +687,10 @@ pub struct LoadBalancer {
     /// `console_force_https` never overrides it.
     external_tls: bool,
     /// The stored `external_tls`, as last read for the console override, and
-    /// when (milliseconds since `external_tls_epoch`, 0 = never). Refreshed at
+    /// when, as one word so a reader never pairs a value with another read's
+    /// time: `(milliseconds since external_tls_epoch) << 1 | value`, 0 = never. Refreshed at
     /// most every `EXTERNAL_TLS_RECHECK_MS`, so the request path reads atomics.
-    external_tls_live: AtomicBool,
-    external_tls_checked_ms: AtomicU64,
+    external_tls_observed: AtomicU64,
     external_tls_epoch: Instant,
     trust_loopback_forwarded_ip: Arc<AtomicBool>,
     expose_platform_identity: Arc<AtomicBool>,
@@ -1017,8 +1017,7 @@ impl LoadBalancer {
             cert_host_cache,
             disable_https_redirect,
             external_tls: false,
-            external_tls_live: AtomicBool::new(false),
-            external_tls_checked_ms: AtomicU64::new(0),
+            external_tls_observed: AtomicU64::new(0),
             external_tls_epoch: Instant::now(),
             trust_loopback_forwarded_ip: Arc::new(AtomicBool::new(false)),
             expose_platform_identity: Arc::new(AtomicBool::new(false)),
@@ -1048,15 +1047,14 @@ impl LoadBalancer {
         let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let checked = self.external_tls_checked_ms.load(Ordering::Relaxed);
-        if external_tls_cache_fresh(checked, now_ms) {
-            return Some(self.external_tls_live.load(Ordering::Relaxed));
+        let observed = self.external_tls_observed.load(Ordering::Relaxed);
+        if external_tls_cache_fresh(observed >> 1, now_ms) {
+            return Some(observed & 1 == 1);
         }
         match self.config_service.external_tls_enabled().await {
             Ok(enabled) => {
-                self.external_tls_live.store(enabled, Ordering::Relaxed);
-                self.external_tls_checked_ms
-                    .store(now_ms, Ordering::Relaxed);
+                self.external_tls_observed
+                    .store((now_ms << 1) | u64::from(enabled), Ordering::Relaxed);
                 Some(enabled)
             }
             Err(error) => {
