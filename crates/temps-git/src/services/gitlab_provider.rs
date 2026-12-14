@@ -2479,6 +2479,39 @@ mod repository_file_tree_tests {
     }
 
     #[tokio::test]
+    async fn latest_commit_of_a_missing_ref_is_commit_not_found() {
+        let mut server = mockito::Server::new_async().await;
+        let missing = server
+            .mock(
+                "GET",
+                "/api/v4/projects/example%2Fapp/repository/commits/no-such-branch",
+            )
+            .with_status(404)
+            .with_body(r#"{"message":"404 Commit Not Found"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = GitLabProvider::new(
+            Some(server.url()),
+            AuthMethod::PersonalAccessToken {
+                token: "test-token".to_string(),
+            },
+        );
+
+        let error = provider
+            .get_latest_commit("test-token", "example", "app", "no-such-branch")
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                if repository == "example/app" && commit_sha == "no-such-branch"),
+            "{error:?}"
+        );
+        missing.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn file_reads_classify_a_404_as_a_missing_file() {
         let mut server = mockito::Server::new_async().await;
         let missing = server

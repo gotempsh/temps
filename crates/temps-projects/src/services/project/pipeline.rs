@@ -448,6 +448,76 @@ mod tests {
         }
     }
 
+    mod rejected_refs_queue_no_job {
+        use super::super::super::tests::{
+            create_test_services, project_for_hosting_lock_test, MockJobQueue,
+        };
+        use super::*;
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        fn environment(project_id: i32) -> temps_entities::environments::Model {
+            serde_json::from_value(serde_json::json!({
+                "id": 3, "name": "production", "slug": "production",
+                "subdomain": "production.example.test", "host": "production.example.test",
+                "upstreams": [], "created_at": chrono::Utc::now(),
+                "updated_at": chrono::Utc::now(), "project_id": project_id,
+                "is_preview": false, "protected": false, "sleeping": false,
+                "shield_exempt_paths": [], "egress_recording": false,
+                "ingress_mode": "legacy", "workload_mode": "legacy"
+            }))
+            .expect("valid environment fixture")
+        }
+
+        async fn trigger(
+            project: temps_entities::projects::Model,
+            extra_results: Vec<Vec<temps_entities::git_provider_connections::Model>>,
+        ) -> (
+            Result<(i32, i32, Option<String>, Option<String>, Option<String>), ProjectError>,
+            usize,
+        ) {
+            let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![project.clone()]])
+                .append_query_results([vec![environment(project.id)]]);
+            for result in extra_results {
+                mock = mock.append_query_results([result]);
+            }
+            let queue = Arc::new(MockJobQueue::new());
+            let service =
+                create_test_services(Arc::new(mock.into_connection()), queue.clone()).await;
+            let result = service
+                .trigger_pipeline(project.id, 3, Some("no-such-branch".into()), None, None)
+                .await;
+            (result, queue.get_jobs().await.len())
+        }
+
+        #[tokio::test]
+        async fn a_ref_lookup_that_fails_on_the_provider_connection_is_generic_and_queues_nothing()
+        {
+            let mut project = project_for_hosting_lock_test("ordinary-app");
+            project.git_provider_connection_id = Some(5);
+            let (result, queued) = trigger(project, vec![Vec::new()]).await;
+            assert!(
+                matches!(&result, Err(ProjectError::Other(m))
+                    if m == "Could not resolve the ref on the git provider; try again"),
+                "{result:?}"
+            );
+            assert_eq!(queued, 0, "a rejected ref must not queue a pipeline job");
+        }
+
+        #[tokio::test]
+        async fn a_public_repo_on_an_unsupported_host_is_rejected_and_queues_nothing() {
+            let mut project = project_for_hosting_lock_test("ordinary-app");
+            project.is_public_repo = true;
+            project.git_url = Some("https://git.example.test/owner/repo.git".into());
+            let (result, queued) = trigger(project, Vec::new()).await;
+            assert!(
+                matches!(&result, Err(ProjectError::InvalidInput(m)) if m.contains("Unknown git provider")),
+                "{result:?}"
+            );
+            assert_eq!(queued, 0);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Manual triggers resolve branches, tags and commits of public repos
     // ------------------------------------------------------------------
