@@ -1405,6 +1405,7 @@ impl temps_deployer::ImageBuilder for CiImageBuilder {
                 temps_deployer::BuildRequestWithCallback {
                     request,
                     log_callback: None,
+                    output_secrets: Default::default(),
                 },
                 self.target.clone(),
             )
@@ -2000,6 +2001,7 @@ mod tests {
                     BuildRequestWithCallback {
                         request,
                         log_callback: None,
+                        output_secrets: Default::default(),
                     },
                     build_target,
                 )

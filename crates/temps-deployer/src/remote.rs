@@ -1935,6 +1935,7 @@ impl ImageBuilder for RemoteNodeDeployer {
         self.build_image_with_callback(BuildRequestWithCallback {
             request,
             log_callback: None,
+            output_secrets: Default::default(),
         })
         .await
     }
@@ -1946,7 +1947,11 @@ impl ImageBuilder for RemoteNodeDeployer {
         let BuildRequestWithCallback {
             request,
             log_callback,
+            output_secrets,
         } = request;
+        // A worker never receives a secret value, but its output is masked
+        // like a local build's before it reaches the deployment log.
+        let log_callback = output_secrets.redactor.wrap_callback(log_callback);
         // The job refuses this earlier with a fuller explanation. This guards
         // the rule itself: secret values never leave the control plane.
         if !request.build_secrets.is_empty() {

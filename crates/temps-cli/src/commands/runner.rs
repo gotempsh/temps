@@ -255,6 +255,7 @@ async fn build_and_push(
             log_path: scratch.path().join("build.log"),
         },
         log_callback: Some(log_callback),
+        output_secrets: Default::default(),
     });
     let (built, ()) = tokio::try_join!(
         async { build.await.map_err(anyhow::Error::from) },
