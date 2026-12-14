@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { describe, expect, test } from 'bun:test'
+import type { SecurityConfig } from '@/api/client'
+import {
+  securityToForm,
+  securityToPayload,
+  type FeatureSwitch,
+  type SecurityFormValues,
+} from './security-features'
+
+const states = (
+  stored: SecurityConfig | undefined,
+  parent?: SecurityConfig
+): [FeatureSwitch, FeatureSwitch] => {
+  const form = securityToForm(stored, parent)
+  return [form.headers.state, form.rateLimiting.state]
+}
+
+/** What saving sends (as JSON) after `change` edits the form. */
+function save(
+  stored: SecurityConfig | undefined,
+  change: (form: SecurityFormValues) => void,
+  parent?: SecurityConfig
+): unknown {
+  const baseline = securityToForm(stored, parent)
+  const form = structuredClone(baseline)
+  change(form)
+  const payload = securityToPayload(stored, baseline, form)
+  return payload && JSON.parse(JSON.stringify(payload))
+}
+
+describe('securityToForm', () => {
+  test('reads each feature from its own switch', () => {
+    expect(states(undefined)).toEqual(['inherit', 'inherit'])
+    expect(
+      states({ headers: { enabled: true }, rateLimiting: { enabled: false } })
+    ).toEqual(['on', 'off'])
+    expect(
+      states({
+        enabled: true,
+        headers: { enabled: false },
+        rateLimiting: { enabled: true },
+      })
+    ).toEqual(['off', 'on'])
+  })
+
+  test('shows what a configuration saved with the shared switch does', () => {
+    const headers = { preset: 'strict' }
+    const rateLimiting = { maxRequestsPerMinute: 5 }
+    expect(states({ enabled: true, headers, rateLimiting })).toEqual([
+      'on',
+      'on',
+    ])
+    // Off only withheld the service's limits: the instance's still apply.
+    expect(states({ enabled: false, headers, rateLimiting })).toEqual([
+      'off',
+      'inherit',
+    ])
+    expect(states({ headers, rateLimiting })).toEqual(['on', 'inherit'])
+    // "Inherit from global" never reached the proxy: it adds no headers.
+    expect(states({ enabled: true, headers: {}, rateLimiting: {} })).toEqual([
+      'off',
+      'on',
+    ])
+    expect(states({ headers: {}, rateLimiting: {} })).toEqual([
+      'off',
+      'inherit',
+    ])
+  })
+
+  test("an environment's shared off reads as off where the service limits", () => {
+    const old = { enabled: false, rateLimiting: {} }
+    expect(states(old, { rateLimiting: { enabled: true } })[1]).toBe('off')
+    expect(states(old, { rateLimiting: { enabled: false } })[1]).toBe('inherit')
+    expect(states(old, undefined)[1]).toBe('inherit')
+  })
+})
+
+describe('securityToPayload', () => {
+  test('sends nothing when neither feature was changed', () => {
+    for (const stored of [
+      undefined,
+      {},
+      { enabled: true, headers: {}, rateLimiting: {} },
+      { enabled: false, headers: { preset: 'strict' } },
+      { headers: { enabled: true }, rateLimiting: { enabled: false } },
+    ] satisfies (SecurityConfig | undefined)[]) {
+      expect(save(stored, () => {})).toBeUndefined()
+    }
+  })
+
+  test('turning one feature on leaves the other not set', () => {
+    expect(
+      save(undefined, (form) => {
+        form.headers.state = 'on'
+      })
+    ).toEqual({ headers: { enabled: true } })
+    expect(
+      save(undefined, (form) => {
+        form.rateLimiting.state = 'on'
+        form.rateLimiting.maxRequestsPerMinute = 30
+        // What an emptied number input holds.
+        form.rateLimiting.maxRequestsPerHour = NaN
+      })
+    ).toEqual({
+      rateLimiting: {
+        enabled: true,
+        maxRequestsPerMinute: 30,
+        whitelistIps: [],
+        blacklistIps: [],
+      },
+    })
+  })
+
+  test('changing one feature keeps the other and everything else as stored', () => {
+    const stored = {
+      enabled: true,
+      headers: { preset: 'strict' },
+      rateLimiting: { maxRequestsPerMinute: 5, whitelistIps: ['192.0.2.1'] },
+      attackMode: 'off',
+    } satisfies SecurityConfig
+    expect(
+      save(stored, (form) => {
+        form.rateLimiting.state = 'off'
+      })
+    ).toEqual({
+      ...stored,
+      rateLimiting: {
+        ...stored.rateLimiting,
+        enabled: false,
+        blacklistIps: [],
+      },
+    })
+    expect(
+      save(stored, (form) => {
+        form.headers.state = 'off'
+      })
+    ).toEqual({ ...stored, headers: { enabled: false, preset: 'strict' } })
+  })
+
+  test('back to "not set" drops the shared switch but keeps the other feature', () => {
+    const stored = {
+      enabled: true,
+      headers: { preset: 'strict' },
+      rateLimiting: { maxRequestsPerMinute: 5 },
+    } satisfies SecurityConfig
+    const headersInherit = save(stored, (form) => {
+      form.headers.state = 'inherit'
+    }) as SecurityConfig
+    expect(headersInherit).toEqual({
+      rateLimiting: { enabled: true, maxRequestsPerMinute: 5 },
+    })
+    expect(states(headersInherit)).toEqual(['inherit', 'on'])
+
+    const limitsInherit = save(stored, (form) => {
+      form.rateLimiting.state = 'inherit'
+    }) as SecurityConfig
+    expect(limitsInherit).toEqual({
+      headers: { enabled: true, preset: 'strict' },
+    })
+    expect(states(limitsInherit)).toEqual(['on', 'inherit'])
+  })
+
+  test('only "custom" keeps header values, so a preset or inherit applies', () => {
+    const stored = {
+      headers: {
+        enabled: true,
+        preset: 'custom',
+        xFrameOptions: 'DENY',
+      },
+    } satisfies SecurityConfig
+    expect(
+      save(stored, (form) => {
+        form.headers.preset = 'strict'
+      })
+    ).toEqual({ headers: { enabled: true, preset: 'strict' } })
+    expect(
+      save(stored, (form) => {
+        form.headers.preset = ''
+      })
+    ).toEqual({ headers: { enabled: true } })
+    expect(
+      save(stored, (form) => {
+        form.headers.referrerPolicy = 'origin'
+      })
+    ).toEqual({
+      headers: { ...stored.headers, referrerPolicy: 'origin' },
+    })
+  })
+})

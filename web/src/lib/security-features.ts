@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * Security headers and rate limiting of a service or an environment
+ * (`deployment_config.security`), between the API shape and the forms.
+ *
+ * Each feature has its own `enabled`. `security.enabled` is the older switch
+ * both shared; it still answers for a feature whose own is not set, so these
+ * functions read it the way the proxy does and never write it.
+ */
+import type { SecurityConfig, SecurityHeadersConfig } from '@/api/client'
+
+/** 'inherit' is "not set": the level above decides. */
+export type FeatureSwitch = 'inherit' | 'on' | 'off'
+
+export interface SecurityFormValues {
+  headers: {
+    state: FeatureSwitch
+    /** '' is "Inherit from global". */
+    preset: string
+    contentSecurityPolicy: string
+    xFrameOptions: string
+    strictTransportSecurity: string
+    referrerPolicy: string
+  }
+  rateLimiting: {
+    state: FeatureSwitch
+    maxRequestsPerMinute?: number
+    maxRequestsPerHour?: number
+    whitelistIps: string[]
+    blacklistIps: string[]
+  }
+}
+
+const OWN_HEADERS = [
+  'contentSecurityPolicy',
+  'xFrameOptions',
+  'strictTransportSecurity',
+  'referrerPolicy',
+] as const
+
+const fromFlag = (enabled: boolean): FeatureSwitch => (enabled ? 'on' : 'off')
+
+function headersState(security: SecurityConfig): FeatureSwitch {
+  const headers = security.headers
+  if (headers?.preset?.toLowerCase() === 'disabled') return 'off'
+  if (headers?.enabled != null) return fromFlag(headers.enabled)
+  if (security.enabled === false) return 'off'
+  if (!headers) return 'inherit'
+  // Saved as "Inherit from global" before headers had their own switch. The
+  // proxy adds none for it, so it must not read as on.
+  const unset =
+    headers.preset == null && OWN_HEADERS.every((key) => headers[key] == null)
+  return unset ? 'off' : 'on'
+}
+
+function rateLimitState(
+  security: SecurityConfig,
+  parent: SecurityConfig | null | undefined
+): FeatureSwitch {
+  const own = security.rateLimiting?.enabled
+  if (own != null) return fromFlag(own)
+  const parentState = parent ? rateLimitState(parent, null) : 'inherit'
+  if (security.enabled === true) {
+    return security.rateLimiting || parent?.rateLimiting ? 'on' : 'inherit'
+  }
+  // The shared `false` only withheld the limits set here and above, never the
+  // instance's. That is "off" only where there were limits above to withhold.
+  if (security.enabled === false) {
+    return parentState === 'on' ? 'off' : 'inherit'
+  }
+  return 'inherit'
+}
+
+/**
+ * The form values for a stored configuration. `parent` is the service's, for
+ * an environment.
+ */
+export function securityToForm(
+  stored: SecurityConfig | null | undefined,
+  parent?: SecurityConfig | null
+): SecurityFormValues {
+  const security = stored ?? {}
+  const headers = security.headers
+  const ownHeaders = OWN_HEADERS.some((key) => headers?.[key])
+  const preset = headers?.preset?.toLowerCase() ?? ''
+  return {
+    headers: {
+      state: headersState(security),
+      // Headers of its own replace the preset, whatever its name.
+      preset: ownHeaders ? 'custom' : preset === 'disabled' ? '' : preset,
+      contentSecurityPolicy: headers?.contentSecurityPolicy ?? '',
+      xFrameOptions: headers?.xFrameOptions ?? '',
+      strictTransportSecurity: headers?.strictTransportSecurity ?? '',
+      referrerPolicy: headers?.referrerPolicy ?? '',
+    },
+    rateLimiting: {
+      state: rateLimitState(security, parent),
+      maxRequestsPerMinute:
+        security.rateLimiting?.maxRequestsPerMinute ?? undefined,
+      maxRequestsPerHour:
+        security.rateLimiting?.maxRequestsPerHour ?? undefined,
+      whitelistIps: security.rateLimiting?.whitelistIps ?? [],
+      blacklistIps: security.rateLimiting?.blacklistIps ?? [],
+    },
+  }
+}
+
+/** What to store for the headers, or undefined to store nothing. */
+function headersConfig({
+  state,
+  preset,
+  ...own
+}: SecurityFormValues['headers']): SecurityHeadersConfig | undefined {
+  if (state === 'inherit') return undefined
+  const config: SecurityHeadersConfig = { enabled: state === 'on' }
+  if (preset) config.preset = preset
+  if (preset === 'custom') {
+    for (const key of OWN_HEADERS) {
+      if (own[key]) config[key] = own[key]
+    }
+  }
+  return config
+}
+
+/** A number input left empty holds NaN. */
+const limit = (value: number | undefined) =>
+  Number.isFinite(value) ? value : undefined
+
+function rateLimitConfig({
+  state,
+  ...limits
+}: SecurityFormValues['rateLimiting']): SecurityConfig['rateLimiting'] {
+  if (state === 'inherit') return undefined
+  return {
+    enabled: state === 'on',
+    maxRequestsPerMinute: limit(limits.maxRequestsPerMinute),
+    maxRequestsPerHour: limit(limits.maxRequestsPerHour),
+    whitelistIps: limits.whitelistIps,
+    blacklistIps: limits.blacklistIps,
+  }
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+
+/**
+ * The `security` to save, or undefined when the form changed neither feature,
+ * so saving another setting leaves both alone. `baseline` is what the form
+ * started from and `stored` what the server holds. A feature that was not
+ * changed keeps its stored configuration as it is.
+ */
+export function securityToPayload(
+  stored: SecurityConfig | null | undefined,
+  baseline: SecurityFormValues,
+  form: SecurityFormValues
+): SecurityConfig | undefined {
+  const headers = headersConfig(form.headers)
+  const rateLimiting = rateLimitConfig(form.rateLimiting)
+  const headersChanged = !same(headers, headersConfig(baseline.headers))
+  const rateLimitChanged = !same(
+    rateLimiting,
+    rateLimitConfig(baseline.rateLimiting)
+  )
+  if (!headersChanged && !rateLimitChanged) return undefined
+
+  const next: SecurityConfig = { ...stored }
+  if (headersChanged) next.headers = headers
+  if (rateLimitChanged) next.rateLimiting = rateLimiting
+
+  // Storing nothing means "inherit" only once the older shared switch is gone.
+  // The other feature may still be reading it, so write down what it said.
+  const inherits =
+    (headersChanged && !headers) || (rateLimitChanged && !rateLimiting)
+  if (inherits && next.enabled != null) {
+    delete next.enabled
+    if (
+      !headersChanged &&
+      next.headers?.enabled == null &&
+      baseline.headers.state !== 'inherit'
+    ) {
+      next.headers = {
+        ...next.headers,
+        enabled: baseline.headers.state === 'on',
+      }
+    }
+    if (
+      !rateLimitChanged &&
+      next.rateLimiting?.enabled == null &&
+      baseline.rateLimiting.state !== 'inherit'
+    ) {
+      next.rateLimiting = {
+        ...next.rateLimiting,
+        enabled: baseline.rateLimiting.state === 'on',
+      }
+    }
+  }
+  return next
+}

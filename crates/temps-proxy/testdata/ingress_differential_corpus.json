@@ -268,6 +268,47 @@
       ]
     },
     {
+      "name": "project security headers on leave rate limiting to the instance",
+      "host": "shop.example.test",
+      "instance": { "enabled": false, "max_requests_per_minute": 1 },
+      "project_security": { "headers": { "enabled": true }, "rateLimiting": {} },
+      "requests": [
+        { "ip": "203.0.113.43", "repeat": 3 }
+      ]
+    },
+    {
+      "name": "project rate limiting switched off lifts the instance limits, keeps the instance blacklist",
+      "host": "shop.example.test",
+      "instance": {
+        "enabled": true,
+        "max_requests_per_minute": 1,
+        "blacklist_ips": ["203.0.113.66"]
+      },
+      "project_security": {
+        "enabled": true,
+        "rateLimiting": { "enabled": false, "maxRequestsPerMinute": 1, "blacklistIps": ["203.0.113.99"] }
+      },
+      "requests": [
+        { "ip": "203.0.113.44", "repeat": 3 },
+        { "ip": "203.0.113.99", "repeat": 2 },
+        { "ip": "203.0.113.66" }
+      ]
+    },
+    {
+      "name": "environment shared switch saved before the split outranks the project's own switch",
+      "host": "app.example.test",
+      "project_security": {
+        "rateLimiting": { "enabled": false }
+      },
+      "environment_security": {
+        "enabled": true,
+        "rateLimiting": { "maxRequestsPerMinute": 1 }
+      },
+      "requests": [
+        { "ip": "203.0.113.45", "repeat": 3 }
+      ]
+    },
+    {
       "name": "environment security overrides the project rate limit",
       "host": "app.example.test",
       "project_security": {

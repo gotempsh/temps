@@ -9,9 +9,13 @@
 //! - the instance policy (`AppSettings.rate_limiting`), applied when its
 //!   `enabled` flag is set, counted per client IP across all project traffic;
 //! - a project/environment policy (`DeploymentConfig.security.rate_limiting`),
-//!   applied when that level's security switch is on. Its limits replace the
-//!   instance limits for that environment; a limit it leaves unset inherits
-//!   the instance value. Counted per (environment, client IP).
+//!   applied when its own `enabled` is on. Its limits replace the instance
+//!   limits for that environment; a limit it leaves unset inherits the
+//!   instance value. Counted per (environment, client IP). Switched off, it
+//!   lifts the instance limits there as well.
+//!
+//! `SecurityConfig::rate_limit_feature` decides which of the two applies,
+//! including for configurations saved before the feature had its own switch.
 //!
 //! Blacklist entries from either active policy reject with 403; whitelist
 //! entries are exempt from counting. Entries are IPs or CIDR ranges.
@@ -45,6 +49,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use temps_entities::deployment_config::{SecurityConfig, SecurityFeature};
 
 /// Upper bound on (scope, client IP) pairs tracked by one proxy process.
 pub const MAX_TRACKED_CLIENTS: usize = 100_000;
@@ -393,24 +398,21 @@ impl RateLimiter {
 /// `instance` is `AppSettings.rate_limiting`; `project` is the effective
 /// (project merged with environment) security config. Returns the scope to
 /// count under, the policy, and the instance blacklist, which applies even
-/// when a project policy replaces the instance limits. `None` when neither
-/// policy is active.
+/// when a project policy replaces or lifts the instance limits. `None` when
+/// neither policy is active.
 pub fn resolve_policy<'a>(
     instance: &'a temps_config::RateLimitSettings,
-    project: Option<&'a temps_entities::deployment_config::SecurityConfig>,
+    project: Option<&'a SecurityConfig>,
     environment_id: i32,
 ) -> Option<ResolvedRateLimit<'a>> {
-    let project_rl = project
-        .filter(|security| security.enabled == Some(true))
-        .and_then(|security| security.rate_limiting.as_ref());
     let instance_blacklist: &'a [String] = if instance.enabled {
         &instance.blacklist_ips
     } else {
         &[]
     };
 
-    if let Some(project_rl) = project_rl {
-        return Some(ResolvedRateLimit {
+    match project.map_or(SecurityFeature::Inherit, SecurityConfig::rate_limit_feature) {
+        SecurityFeature::On(project_rl) => Some(ResolvedRateLimit {
             scope: RateLimitScope::Environment(environment_id),
             policy: RateLimitPolicy {
                 per_minute: project_rl
@@ -423,11 +425,19 @@ pub fn resolve_policy<'a>(
                 blacklist: &project_rl.blacklist_ips,
             },
             instance_blacklist,
-        });
-    }
-
-    if instance.enabled {
-        return Some(ResolvedRateLimit {
+        }),
+        SecurityFeature::Off if instance_blacklist.is_empty() => None,
+        SecurityFeature::Off => Some(ResolvedRateLimit {
+            scope: RateLimitScope::Environment(environment_id),
+            policy: RateLimitPolicy {
+                per_minute: 0,
+                per_hour: 0,
+                whitelist: &[],
+                blacklist: &[],
+            },
+            instance_blacklist,
+        }),
+        SecurityFeature::Inherit if instance.enabled => Some(ResolvedRateLimit {
             scope: RateLimitScope::Instance,
             policy: RateLimitPolicy {
                 per_minute: instance.max_requests_per_minute,
@@ -436,9 +446,9 @@ pub fn resolve_policy<'a>(
                 blacklist: &instance.blacklist_ips,
             },
             instance_blacklist: &[],
-        });
+        }),
+        SecurityFeature::Inherit => None,
     }
-    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -463,7 +473,7 @@ impl ResolvedRateLimit<'_> {
 mod tests {
     use super::*;
     use temps_config::RateLimitSettings;
-    use temps_entities::deployment_config::{RateLimitConfig, SecurityConfig};
+    use temps_entities::deployment_config::RateLimitConfig;
 
     const T0: u64 = 1_800_000_000; // minute- and hour-aligned
     const _: () = assert!(T0.is_multiple_of(3600));
@@ -842,6 +852,7 @@ mod tests {
         let security = project(
             Some(true),
             Some(RateLimitConfig {
+                enabled: None,
                 max_requests_per_minute: Some(2),
                 max_requests_per_hour: None,
                 whitelist_ips: vec![],
@@ -868,6 +879,7 @@ mod tests {
         let security = project(
             Some(false),
             Some(RateLimitConfig {
+                enabled: None,
                 max_requests_per_minute: Some(1),
                 max_requests_per_hour: None,
                 whitelist_ips: vec![],
@@ -883,6 +895,7 @@ mod tests {
         let security = project(
             Some(true),
             Some(RateLimitConfig {
+                enabled: None,
                 max_requests_per_minute: Some(500),
                 max_requests_per_hour: None,
                 whitelist_ips: vec![],
@@ -899,5 +912,149 @@ mod tests {
             resolved.check(&limiter, ip("192.0.2.67"), T0),
             RateLimitDecision::Allow
         );
+    }
+
+    /// Who limits a request, as the proxy resolves it from the stored
+    /// settings: "none", "instance", "lifted" (only the instance blacklist
+    /// left) or the service's own per-minute limit.
+    fn limited_by(
+        instance_enabled: bool,
+        project: serde_json::Value,
+        environment: serde_json::Value,
+    ) -> String {
+        use temps_config::deployment_config::DeploymentConfigExt;
+        let config = |security| {
+            serde_json::from_value::<temps_entities::deployment_config::DeploymentConfig>(
+                serde_json::json!({ "security": security }),
+            )
+            .unwrap()
+        };
+        let effective = config(project).merge(&config(environment));
+        let settings = instance(instance_enabled);
+        match resolve_policy(&settings, effective.security.as_ref(), 4) {
+            None => "none".into(),
+            Some(resolved) if resolved.scope == RateLimitScope::Instance => "instance".into(),
+            Some(resolved) if !resolved.policy.has_limits() => {
+                assert_eq!(resolved.instance_blacklist, settings.blacklist_ips);
+                "lifted".into()
+            }
+            Some(resolved) => format!("{}/min", resolved.policy.per_minute),
+        }
+    }
+
+    #[test]
+    fn security_headers_and_rate_limiting_switch_independently() {
+        use serde_json::json;
+        let unset = || json!(null);
+        // (project security, with the instance limits off, with them on)
+        for (project, off, on) in [
+            // Headers on, limits not chosen: the console used to send an
+            // empty `rateLimiting`, which must not start limiting.
+            (
+                json!({ "headers": { "enabled": true } }),
+                "none",
+                "instance",
+            ),
+            (
+                json!({ "headers": { "enabled": true }, "rateLimiting": {} }),
+                "none",
+                "instance",
+            ),
+            (
+                json!({ "headers": { "enabled": true }, "rateLimiting": { "enabled": false } }),
+                "none",
+                "lifted",
+            ),
+            (
+                json!({ "headers": { "enabled": false }, "rateLimiting": { "enabled": true } }),
+                "60/min",
+                "60/min",
+            ),
+            (
+                json!({
+                    "headers": { "enabled": true },
+                    "rateLimiting": { "enabled": true, "maxRequestsPerMinute": 7 }
+                }),
+                "7/min",
+                "7/min",
+            ),
+            (
+                json!({ "headers": { "enabled": false }, "rateLimiting": { "enabled": false } }),
+                "none",
+                "lifted",
+            ),
+        ] {
+            assert_eq!(
+                limited_by(false, project.clone(), unset()),
+                off,
+                "{project}"
+            );
+            assert_eq!(limited_by(true, project.clone(), unset()), on, "{project}");
+        }
+    }
+
+    #[test]
+    fn settings_saved_with_the_shared_switch_limit_as_before() {
+        use serde_json::json;
+        let shared = |enabled: serde_json::Value| {
+            json!({
+                "enabled": enabled, "headers": {}, "rateLimiting": { "maxRequestsPerMinute": 7 }
+            })
+        };
+        for (project, off, on) in [
+            (shared(json!(true)), "7/min", "7/min"),
+            (shared(json!(false)), "none", "instance"),
+            (shared(json!(null)), "none", "instance"),
+            (json!({ "enabled": true }), "none", "instance"),
+            (json!(null), "none", "instance"),
+        ] {
+            assert_eq!(
+                limited_by(false, project.clone(), json!(null)),
+                off,
+                "{project}"
+            );
+            assert_eq!(
+                limited_by(true, project.clone(), json!(null)),
+                on,
+                "{project}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_and_environment_switches_combine_across_old_and_new_settings() {
+        use serde_json::json;
+        let own = |enabled: bool| json!({ "rateLimiting": { "enabled": enabled } });
+        let shared = |enabled: bool, limit: u32| json!({ "enabled": enabled, "rateLimiting": { "maxRequestsPerMinute": limit } });
+        for (project, environment, off, on) in [
+            (own(true), json!({}), "60/min", "60/min"),
+            (own(false), json!({}), "none", "lifted"),
+            (own(true), own(false), "none", "lifted"),
+            (own(false), own(true), "60/min", "60/min"),
+            // Old project, new environment.
+            (shared(true, 7), own(false), "none", "lifted"),
+            (shared(false, 7), own(true), "7/min", "7/min"),
+            (
+                shared(true, 7),
+                json!({ "headers": { "enabled": false } }),
+                "7/min",
+                "7/min",
+            ),
+            // New project, old environment: the environment still decides.
+            (own(true), shared(false, 3), "none", "instance"),
+            (own(false), shared(true, 3), "3/min", "3/min"),
+            // Old on both.
+            (shared(true, 7), shared(true, 3), "3/min", "3/min"),
+            (shared(true, 7), shared(false, 3), "none", "instance"),
+            (shared(false, 7), shared(true, 3), "3/min", "3/min"),
+        ] {
+            let case = format!("project {project}, environment {environment}");
+            assert_eq!(
+                limited_by(false, project.clone(), environment.clone()),
+                off,
+                "{case}"
+            );
+            assert_eq!(limited_by(true, project, environment), on, "{case}");
+        }
     }
 }

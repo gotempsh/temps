@@ -927,7 +927,17 @@ pub(super) mod static_path_route_redirect_tests {
     /// Load balancer over an in-memory database: serving a redirect never
     /// queries it, so these tests need no Docker.
     pub(in crate::proxy) fn load_balancer(data_dir: &std::path::Path) -> Result<LoadBalancer> {
-        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        load_balancer_with_db(
+            data_dir,
+            MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+        )
+    }
+
+    pub(in crate::proxy) fn load_balancer_with_db(
+        data_dir: &std::path::Path,
+        db: sea_orm::DatabaseConnection,
+    ) -> Result<LoadBalancer> {
+        let db = Arc::new(db);
         let mut config = temps_config::ServerConfig::new(
             "127.0.0.1:3000".to_string(),
             "postgresql://test@localhost/test".to_string(),

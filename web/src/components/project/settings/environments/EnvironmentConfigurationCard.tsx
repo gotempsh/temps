@@ -33,6 +33,12 @@ import {
   targetNodesToPayload,
 } from '@/lib/environment-placement'
 import { ComposePlacementPanel } from './ComposePlacementPanel'
+import { FeatureSwitchSelect } from '../FeatureSwitchSelect'
+import {
+  securityToForm,
+  securityToPayload,
+  type SecurityFormValues,
+} from '@/lib/security-features'
 import { projectHasGitRepo } from '@/lib/project-git'
 import {
   environmentShieldModeToPayload,
@@ -87,23 +93,6 @@ interface EnvironmentConfigurationCardProps {
   project: ProjectResponse
   environment: EnvironmentResponse
   onUpdate: () => void
-}
-
-interface SecurityConfig {
-  enabled?: boolean
-  headers?: {
-    preset?: string
-    contentSecurityPolicy?: string
-    xFrameOptions?: string
-    strictTransportSecurity?: string
-    referrerPolicy?: string
-  }
-  rateLimiting?: {
-    maxRequestsPerMinute?: number
-    maxRequestsPerHour?: number
-    whitelistIps?: string[]
-    blacklistIps?: string[]
-  }
 }
 
 /** Select value for the tri-state environment HTTP→HTTPS redirect override. */
@@ -257,32 +246,37 @@ export function EnvironmentConfigurationCard({
       environment.deployment_config?.security?.passwordProtection?.enabled ??
       false,
     password: '',
-    security: {
-      enabled: environment.deployment_config?.security?.enabled ?? false,
-      headers: {
-        preset: environment.deployment_config?.security?.headers?.preset ?? '',
-        contentSecurityPolicy:
-          environment.deployment_config?.security?.headers
-            ?.contentSecurityPolicy ?? '',
-        xFrameOptions:
-          environment.deployment_config?.security?.headers?.xFrameOptions ?? '',
-        strictTransportSecurity:
-          environment.deployment_config?.security?.headers
-            ?.strictTransportSecurity ?? '',
-        referrerPolicy:
-          environment.deployment_config?.security?.headers?.referrerPolicy ??
-          '',
-      },
-      rateLimiting: {
-        maxRequestsPerMinute:
-          environment.deployment_config?.security?.rateLimiting
-            ?.maxRequestsPerMinute ?? undefined,
-        maxRequestsPerHour:
-          environment.deployment_config?.security?.rateLimiting
-            ?.maxRequestsPerHour ?? undefined,
-      },
-    } as SecurityConfig,
+    // What the form changed, or null while it changed neither feature.
+    security: null as SecurityFormValues | null,
   })
+
+  const storedSecurity = environment.deployment_config?.security
+  const storedSecurityForm = securityToForm(
+    storedSecurity,
+    project.deployment_config?.security
+  )
+  const security = formData.security ?? storedSecurityForm
+  const setHeaders = (change: Partial<SecurityFormValues['headers']>) =>
+    setFormData((prev) => {
+      const current = prev.security ?? storedSecurityForm
+      return {
+        ...prev,
+        security: { ...current, headers: { ...current.headers, ...change } },
+      }
+    })
+  const setRateLimiting = (
+    change: Partial<SecurityFormValues['rateLimiting']>
+  ) =>
+    setFormData((prev) => {
+      const current = prev.security ?? storedSecurityForm
+      return {
+        ...prev,
+        security: {
+          ...current,
+          rateLimiting: { ...current.rateLimiting, ...change },
+        },
+      }
+    })
 
   const routingDirty = useRef({ policy: false, nodes: false })
   const routingRevision = useRef({ policy: 0, nodes: 0 })
@@ -370,33 +364,7 @@ export function EnvironmentConfigurationCard({
         environment.deployment_config?.security?.passwordProtection?.enabled ??
         false,
       password: '',
-      security: {
-        enabled: environment.deployment_config?.security?.enabled ?? false,
-        headers: {
-          preset:
-            environment.deployment_config?.security?.headers?.preset ?? '',
-          contentSecurityPolicy:
-            environment.deployment_config?.security?.headers
-              ?.contentSecurityPolicy ?? '',
-          xFrameOptions:
-            environment.deployment_config?.security?.headers?.xFrameOptions ??
-            '',
-          strictTransportSecurity:
-            environment.deployment_config?.security?.headers
-              ?.strictTransportSecurity ?? '',
-          referrerPolicy:
-            environment.deployment_config?.security?.headers?.referrerPolicy ??
-            '',
-        },
-        rateLimiting: {
-          maxRequestsPerMinute:
-            environment.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerMinute ?? undefined,
-          maxRequestsPerHour:
-            environment.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerHour ?? undefined,
-        },
-      } as SecurityConfig,
+      security: null,
     }))
   }, [environment, healthForm])
 
@@ -562,7 +530,16 @@ export function EnvironmentConfigurationCard({
         max_concurrent_connections: formData.max_concurrent_connections
           ? parseInt(formData.max_concurrent_connections)
           : null,
-        security: formData.security,
+        // Left out unless the form changed it, so saving anything else leaves
+        // both features as they are. The password has its own field below; the
+        // server keeps the stored one when it is absent here.
+        security: securityToPayload(
+          storedSecurity
+            ? { ...storedSecurity, passwordProtection: undefined }
+            : undefined,
+          storedSecurityForm,
+          security
+        ),
         password: formData.password_enabled
           ? formData.password || null
           : formData.password_enabled === false &&
@@ -1497,7 +1474,7 @@ export function EnvironmentConfigurationCard({
               </Select>
             </div>
 
-            <div className="flex items-start sm:items-center gap-3 p-3 border rounded-lg">
+            <div className="flex flex-col gap-3 p-3 border rounded-lg sm:flex-row sm:items-center">
               <div className="flex-1 min-w-0">
                 <Label
                   htmlFor="env-security-headers"
@@ -1506,55 +1483,37 @@ export function EnvironmentConfigurationCard({
                   Security headers
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  Enable security headers
+                  Apply security headers to HTTP responses
                 </p>
               </div>
-              <Switch
+              <FeatureSwitchSelect
                 id="env-security-headers"
-                checked={formData.security?.enabled ?? false}
-                onCheckedChange={(checked) =>
-                  setFormData((prev) => ({
-                    ...prev,
-                    security: {
-                      ...prev.security,
-                      enabled: checked,
-                    },
-                  }))
-                }
+                value={security.headers.state}
+                onChange={(state) => setHeaders({ state })}
+                inheritLabel="Inherit from service"
               />
             </div>
 
-            {formData.security?.enabled && (
+            {security.headers.state === 'on' && (
               <div className="space-y-4 p-4 border rounded-lg bg-muted/30">
                 <div>
-                  <Label>Header preset</Label>
+                  <Label htmlFor="env-security-preset">Header preset</Label>
                   <Select
-                    value={formData.security?.headers?.preset ?? ''}
-                    onValueChange={(value) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        security: {
-                          ...prev.security,
-                          headers: {
-                            ...prev.security?.headers,
-                            preset: value,
-                          },
-                        },
-                      }))
-                    }
+                    value={security.headers.preset}
+                    onValueChange={(preset) => setHeaders({ preset })}
                   >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select preset" />
+                    <SelectTrigger id="env-security-preset">
+                      <SelectValue placeholder="Inherit" />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="strict">Strict</SelectItem>
                       <SelectItem value="moderate">Moderate</SelectItem>
                       <SelectItem value="permissive">Permissive</SelectItem>
+                      {security.headers.preset === 'custom' && (
+                        <SelectItem value="custom">Custom</SelectItem>
+                      )}
                     </SelectContent>
                   </Select>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    Choose a preset or customize headers manually
-                  </p>
                 </div>
               </div>
             )}
@@ -1616,60 +1575,66 @@ export function EnvironmentConfigurationCard({
               </div>
             )}
 
-            <div className="space-y-4 p-4 border rounded-lg">
-              <h4 className="text-sm font-medium">Rate limiting</h4>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="flex flex-col gap-3 p-3 border rounded-lg sm:flex-row sm:items-center">
+              <div className="flex-1 min-w-0">
+                <Label
+                  htmlFor="env-rate-limiting"
+                  className="text-sm font-medium"
+                >
+                  Rate limiting
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  Limit requests per IP address
+                </p>
+              </div>
+              <FeatureSwitchSelect
+                id="env-rate-limiting"
+                value={security.rateLimiting.state}
+                onChange={(state) => setRateLimiting({ state })}
+                inheritLabel="Inherit from service"
+              />
+            </div>
+
+            {security.rateLimiting.state === 'on' && (
+              <div className="grid grid-cols-1 gap-4 p-4 border rounded-lg bg-muted/30 md:grid-cols-2">
                 <div>
-                  <Label>Max requests per minute</Label>
+                  <Label htmlFor="env-max-requests-per-minute">
+                    Max requests per minute
+                  </Label>
                   <Input
+                    id="env-max-requests-per-minute"
                     type="number"
-                    value={
-                      formData.security?.rateLimiting?.maxRequestsPerMinute ??
-                      ''
-                    }
+                    value={security.rateLimiting.maxRequestsPerMinute ?? ''}
                     onChange={(e) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        security: {
-                          ...prev.security,
-                          rateLimiting: {
-                            ...prev.security?.rateLimiting,
-                            maxRequestsPerMinute: e.target.value
-                              ? parseInt(e.target.value)
-                              : undefined,
-                          },
-                        },
-                      }))
+                      setRateLimiting({
+                        maxRequestsPerMinute: e.target.value
+                          ? parseInt(e.target.value)
+                          : undefined,
+                      })
                     }
-                    placeholder="e.g., 600"
+                    placeholder="Inherit"
                   />
                 </div>
                 <div>
-                  <Label>Max requests per hour</Label>
+                  <Label htmlFor="env-max-requests-per-hour">
+                    Max requests per hour
+                  </Label>
                   <Input
+                    id="env-max-requests-per-hour"
                     type="number"
-                    value={
-                      formData.security?.rateLimiting?.maxRequestsPerHour ?? ''
-                    }
+                    value={security.rateLimiting.maxRequestsPerHour ?? ''}
                     onChange={(e) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        security: {
-                          ...prev.security,
-                          rateLimiting: {
-                            ...prev.security?.rateLimiting,
-                            maxRequestsPerHour: e.target.value
-                              ? parseInt(e.target.value)
-                              : undefined,
-                          },
-                        },
-                      }))
+                      setRateLimiting({
+                        maxRequestsPerHour: e.target.value
+                          ? parseInt(e.target.value)
+                          : undefined,
+                      })
                     }
-                    placeholder="e.g., 10000"
+                    placeholder="Inherit"
                   />
                 </div>
               </div>
-            </div>
+            )}
           </div>
         </SettingsSection>
 

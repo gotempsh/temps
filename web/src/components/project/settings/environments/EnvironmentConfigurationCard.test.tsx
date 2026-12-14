@@ -562,3 +562,153 @@ test('invalid probe path stays reachable after disabling health checks', async (
     path: '/ready?full=true',
   })
 })
+
+type StoredSecurity = NonNullable<
+  EnvironmentResponse['deployment_config']
+>['security']
+
+/** The card for one stored security configuration, and the saves it sends. */
+function renderSecurity(
+  security: StoredSecurity,
+  projectSecurity?: StoredSecurity
+) {
+  const sent: Record<string, unknown>[] = []
+  const environmentWith = (id: number, stored: StoredSecurity) =>
+    ({
+      id,
+      name: 'production',
+      slug: 'production',
+      branch: 'main',
+      deployment_config: { security: stored },
+    }) as EnvironmentResponse
+  const environment = environmentWith(1, security)
+  mockApi({
+    'GET /internal/nodes': () => jsonResponse({ nodes: [] }),
+    'PUT /projects/1/environments/1/settings': async (request) => {
+      sent.push(await request.json())
+      return jsonResponse(environment)
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  const card = (shown: EnvironmentResponse) => (
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <EnvironmentConfigurationCard
+          project={
+            {
+              id: 1,
+              slug: 'app',
+              source_type: 'manual',
+              deployment_config: { security: projectSecurity },
+            } as ProjectResponse
+          }
+          environment={shown}
+          onUpdate={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  const view = render(card(environment))
+  return {
+    view,
+    sent,
+    headers: () => view.getByLabelText('Security headers'),
+    limits: () => view.getByLabelText('Rate limiting'),
+    choose: (trigger: HTMLElement, option: string) => {
+      fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+      fireEvent.keyDown(view.getByRole('option', { name: option }), {
+        key: 'Enter',
+      })
+    },
+    save: () =>
+      fireEvent.submit(
+        view.getByRole('button', { name: 'Save changes' }).closest('form')!
+      ),
+    show: (id: number, stored: StoredSecurity) =>
+      view.rerender(card(environmentWith(id, stored))),
+  }
+}
+
+test('saving another environment setting leaves headers and rate limits as they are', async () => {
+  const { view, sent, headers, limits, save } = renderSecurity(undefined)
+  expect(headers().textContent).toContain('Inherit from service')
+  expect(limits().textContent).toContain('Inherit from service')
+  fireEvent.click(view.getByLabelText(/^Password protection/))
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).not.toHaveProperty('security')
+})
+
+test('turning on environment rate limiting leaves headers alone', async () => {
+  const { view, sent, headers, limits, choose, save } =
+    renderSecurity(undefined)
+
+  // Rate limits work without the headers, and only show once they are on.
+  expect(view.queryByLabelText('Max requests per minute')).toBeNull()
+  choose(limits(), 'On')
+  expect(headers().textContent).toContain('Inherit from service')
+  expect(view.queryByLabelText('Header preset')).toBeNull()
+  fireEvent.change(view.getByLabelText('Max requests per minute'), {
+    target: { value: '30' },
+  })
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({
+    rateLimiting: {
+      enabled: true,
+      maxRequestsPerMinute: 30,
+      whitelistIps: [],
+      blacklistIps: [],
+    },
+  })
+})
+
+test('turning on environment headers leaves rate limiting alone', async () => {
+  const { view, sent, headers, limits, choose, save } =
+    renderSecurity(undefined)
+  choose(headers(), 'On')
+  expect(limits().textContent).toContain('Inherit from service')
+  expect(view.queryByLabelText('Max requests per minute')).toBeNull()
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({ headers: { enabled: true } })
+})
+
+test('a changed environment switch keeps the stored lists and never sends the password', async () => {
+  const { sent, limits, choose, save } = renderSecurity(
+    {
+      enabled: false,
+      headers: { preset: '' },
+      rateLimiting: { whitelistIps: ['192.0.2.1'] },
+      passwordProtection: { enabled: true, passwordHash: 'synthetic-hash' },
+    },
+    { rateLimiting: { enabled: true } }
+  )
+  // The older shared switch, off, withheld the service's limits here.
+  expect(limits().textContent).toContain('Off')
+  choose(limits(), 'On')
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({
+    enabled: false,
+    headers: { preset: '' },
+    rateLimiting: {
+      enabled: true,
+      whitelistIps: ['192.0.2.1'],
+      blacklistIps: [],
+    },
+  })
+  expect(sent[0].password).toBeNull()
+})
+
+test('another environment shows its own switches', () => {
+  const { headers, limits, choose, show } = renderSecurity({
+    headers: { enabled: true },
+  })
+  choose(limits(), 'Off')
+  show(2, { rateLimiting: { enabled: true } })
+  expect(headers().textContent).toContain('Inherit from service')
+  expect(limits().textContent).toContain('On')
+})

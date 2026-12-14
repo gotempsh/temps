@@ -4,6 +4,7 @@
 //! Security response headers: the project or global preset, and the proxy-owned headers no application may send.
 
 use super::*;
+use temps_entities::deployment_config::{SecurityConfig, SecurityFeature, SecurityHeadersConfig};
 
 /// Say a response came from this proxy. Upstream responses get this in
 /// `upstream_response_filter`; anything the proxy answers itself bypasses that
@@ -27,253 +28,156 @@ pub(super) fn strip_proxy_owned_response_headers(response: &mut ResponseHeader) 
     response.remove_header(temps_core::gate::GATE_HEADER);
 }
 
+/// The header values to add, borrowed from wherever they are configured.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SecurityHeaderValues<'a> {
+    content_security_policy: Option<&'a str>,
+    x_frame_options: Option<&'a str>,
+    strict_transport_security: Option<&'a str>,
+    referrer_policy: Option<&'a str>,
+}
+
+impl<'a> SecurityHeaderValues<'a> {
+    /// A preset's values. An unknown preset has none, like `disabled`.
+    fn preset(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("strict") {
+            Self {
+                content_security_policy: Some("default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"),
+                x_frame_options: Some("DENY"),
+                strict_transport_security: Some("max-age=31536000; includeSubDomains; preload"),
+                referrer_policy: Some("strict-origin-when-cross-origin"),
+            }
+        } else if name.eq_ignore_ascii_case("moderate") {
+            Self {
+                content_security_policy: Some("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https:; frame-ancestors 'self'"),
+                x_frame_options: Some("SAMEORIGIN"),
+                strict_transport_security: Some("max-age=31536000; includeSubDomains"),
+                referrer_policy: Some("no-referrer-when-downgrade"),
+            }
+        } else if name.eq_ignore_ascii_case("permissive") {
+            Self {
+                content_security_policy: Some("default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; font-src 'self' data: https:; connect-src 'self' https:; frame-ancestors *"),
+                x_frame_options: Some("ALLOW-FROM *"),
+                strict_transport_security: Some("max-age=31536000"),
+                referrer_policy: Some("origin"),
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    fn project(headers: &'a SecurityHeadersConfig) -> Self {
+        Self {
+            content_security_policy: headers.content_security_policy.as_deref(),
+            x_frame_options: headers.x_frame_options.as_deref(),
+            strict_transport_security: headers.strict_transport_security.as_deref(),
+            referrer_policy: headers.referrer_policy.as_deref(),
+        }
+    }
+
+    fn instance(headers: &'a temps_config::SecurityHeadersSettings) -> Self {
+        Self {
+            content_security_policy: headers.content_security_policy.as_deref(),
+            x_frame_options: Some(&headers.x_frame_options),
+            strict_transport_security: Some(&headers.strict_transport_security),
+            referrer_policy: Some(&headers.referrer_policy),
+        }
+    }
+
+    fn apply(&self, response: &mut ResponseHeader) {
+        for (name, value) in [
+            ("Content-Security-Policy", self.content_security_policy),
+            ("X-Frame-Options", self.x_frame_options),
+            ("Strict-Transport-Security", self.strict_transport_security),
+            ("Referrer-Policy", self.referrer_policy),
+        ] {
+            let Some(value) = value.filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            if let Err(e) = response.insert_header(name, value) {
+                warn!("Failed to set {} header: {}", name, e);
+            }
+        }
+    }
+}
+
+/// Which security headers a project's responses get.
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectSecurityHeaders<'a> {
+    /// These, without reading the instance settings.
+    Values(SecurityHeaderValues<'a>),
+    /// The instance's, when it adds any.
+    FollowInstance,
+    /// The instance's values, whether or not it adds them by default: the
+    /// project switched its headers on without choosing any of its own.
+    InstanceValues,
+    /// None, whatever the instance says.
+    None,
+}
+
+fn project_security_headers(security: Option<&SecurityConfig>) -> ProjectSecurityHeaders<'_> {
+    let Some(security) = security else {
+        return ProjectSecurityHeaders::FollowInstance;
+    };
+    let headers = match security.headers_feature() {
+        SecurityFeature::Inherit => return ProjectSecurityHeaders::FollowInstance,
+        SecurityFeature::Off => return ProjectSecurityHeaders::None,
+        SecurityFeature::On(headers) => headers,
+    };
+    match headers.preset.as_deref() {
+        Some(preset) if preset.eq_ignore_ascii_case("disabled") => ProjectSecurityHeaders::None,
+        // A header of the project's own replaces the preset as a whole.
+        _ if headers.has_own_headers() => {
+            ProjectSecurityHeaders::Values(SecurityHeaderValues::project(headers))
+        }
+        Some(preset) => ProjectSecurityHeaders::Values(SecurityHeaderValues::preset(preset)),
+        None => ProjectSecurityHeaders::InstanceValues,
+    }
+}
+
 impl LoadBalancer {
-    /// Apply security headers from project settings or global config
-    ///
-    /// Attempts to use project-level security settings first (via temps-routes),
-    /// then falls back to global config service settings if project is unavailable
+    /// Add the security headers the project's settings ask for, or the
+    /// instance's when the project has none of its own
+    /// ([`SecurityConfig::headers_feature`]).
     pub(super) async fn apply_security_headers(
         &self,
         response: &mut ResponseHeader,
         project: Option<&projects::Model>,
     ) -> Result<()> {
-        use temps_entities::deployment_config::SecurityHeadersConfig;
-
-        // Map preset names to default header values
-        fn get_preset_headers(preset: &str) -> SecurityHeadersConfig {
-            match preset.to_lowercase().as_str() {
-                "strict" => SecurityHeadersConfig {
-                    preset: Some("strict".to_string()),
-                    content_security_policy: Some(
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'".to_string()
-                    ),
-                    x_frame_options: Some("DENY".to_string()),
-                    strict_transport_security: Some("max-age=31536000; includeSubDomains; preload".to_string()),
-                    referrer_policy: Some("strict-origin-when-cross-origin".to_string()),
-                },
-                "moderate" => SecurityHeadersConfig {
-                    preset: Some("moderate".to_string()),
-                    content_security_policy: Some(
-                        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https:; frame-ancestors 'self'".to_string()
-                    ),
-                    x_frame_options: Some("SAMEORIGIN".to_string()),
-                    strict_transport_security: Some("max-age=31536000; includeSubDomains".to_string()),
-                    referrer_policy: Some("no-referrer-when-downgrade".to_string()),
-                },
-                "permissive" => SecurityHeadersConfig {
-                    preset: Some("permissive".to_string()),
-                    content_security_policy: Some(
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: https:; font-src 'self' data: https:; connect-src 'self' https:; frame-ancestors *".to_string()
-                    ),
-                    x_frame_options: Some("ALLOW-FROM *".to_string()),
-                    strict_transport_security: Some("max-age=31536000".to_string()),
-                    referrer_policy: Some("origin".to_string()),
-                },
-                "disabled" => SecurityHeadersConfig {
-                    preset: Some("disabled".to_string()),
-                    content_security_policy: None,
-                    x_frame_options: None,
-                    strict_transport_security: None,
-                    referrer_policy: None,
-                },
-                _ => SecurityHeadersConfig {
-                    preset: Some(preset.to_string()),
-                    content_security_policy: None,
-                    x_frame_options: None,
-                    strict_transport_security: None,
-                    referrer_policy: None,
-                },
+        let security = project
+            .and_then(|project| project.deployment_config.as_ref())
+            .and_then(|config| config.security.as_ref());
+        let even_if_disabled = match project_security_headers(security) {
+            ProjectSecurityHeaders::None => return Ok(()),
+            ProjectSecurityHeaders::Values(values) => {
+                values.apply(response);
+                return Ok(());
             }
-        }
-
-        // Try to get security headers from project configuration first
-        // Returns: None = no config (should check global), Some(config) = explicit config from project
-        let (project_has_explicit_config, headers_config) = if let Some(proj) = project {
-            debug!(
-                "Applying security headers for project id={}, slug={}",
-                proj.id, proj.slug
-            );
-            if let Some(ref deploy_config) = proj.deployment_config {
-                debug!(
-                    "Project {} has deployment_config, security field: {}",
-                    proj.id,
-                    deploy_config.security.is_some()
-                );
-                if let Some(ref security) = deploy_config.security {
-                    debug!(
-                        "Security config present: enabled={}, headers={}, rate_limiting={}, attack_mode={}",
-                        security.enabled.unwrap_or(true),
-                        security.headers.is_some(),
-                        security.rate_limiting.is_some(),
-                        security.attack_mode.is_some()
-                    );
-
-                    // Check if security is explicitly disabled at project level
-                    if security.enabled == Some(false) {
-                        debug!("Security headers are explicitly disabled at project level - skipping global fallback");
-                        return Ok(());
-                    }
-
-                    if let Some(ref headers) = security.headers {
-                        // Check if we have a preset but no individual headers configured
-                        let has_preset = headers.preset.is_some();
-                        let has_individual_headers = headers.content_security_policy.is_some()
-                            || headers.x_frame_options.is_some()
-                            || headers.strict_transport_security.is_some()
-                            || headers.referrer_policy.is_some();
-
-                        // Check if preset is "disabled"
-                        let preset_disabled = has_preset
-                            && headers.preset.as_ref().map(|p| p.to_lowercase())
-                                == Some("disabled".to_string());
-
-                        if preset_disabled {
-                            debug!("Project has security headers preset set to 'disabled' - skipping global fallback");
-                            return Ok(());
-                        }
-
-                        if has_preset && !has_individual_headers {
-                            // Use preset to generate default headers
-                            if let Some(preset_name) = headers.preset.as_ref() {
-                                debug!(
-                                    "Using preset '{}' to generate security headers from project config",
-                                    preset_name
-                                );
-                                (true, Some(get_preset_headers(preset_name)))
-                            } else {
-                                // has_preset was true but preset is None — should not happen,
-                                // fall through to global config
-                                (false, None)
-                            }
-                        } else if has_individual_headers {
-                            // Use individual headers as configured
-                            debug!(
-                                "Using custom security headers from project: preset={:?}, csp={}, x_frame={}, hsts={}, referrer={}",
-                                headers.preset,
-                                headers.content_security_policy.is_some(),
-                                headers.x_frame_options.is_some(),
-                                headers.strict_transport_security.is_some(),
-                                headers.referrer_policy.is_some()
-                            );
-                            (true, Some(headers.clone()))
-                        } else {
-                            // No preset and no individual headers - project has config but empty, don't fall back to global
-                            debug!("Project has security config but no headers or preset configured - skipping global fallback");
-                            (true, None)
-                        }
-                    } else {
-                        debug!("Project has security config but no headers configured (headers field is None) - allowing global fallback");
-                        (false, None)
-                    }
-                } else {
-                    debug!("Project has deployment_config but no security config (security field is None) - allowing global fallback");
-                    (false, None)
-                }
-            } else {
-                debug!("Project {} has no deployment_config field (is None) - allowing global fallback", proj.id);
-                (false, None)
-            }
-        } else {
-            debug!("No project context available for security headers - allowing global fallback");
-            (false, None)
+            ProjectSecurityHeaders::FollowInstance => false,
+            ProjectSecurityHeaders::InstanceValues => true,
         };
-
-        // If project didn't have explicit config, check global settings
-        let headers_config = if !project_has_explicit_config && headers_config.is_none() {
-            debug!("No explicit project-level security headers, checking global settings");
-            match self.config_service.settings().await {
-                Ok(settings) => {
-                    let headers = &settings.security_headers;
-                    if !headers.enabled {
-                        debug!("Security headers are disabled in global settings");
-                        return Ok(());
-                    }
-                    debug!("Using global security headers: preset={}", headers.preset);
-                    Some(SecurityHeadersConfig {
-                        preset: Some(headers.preset.clone()),
-                        content_security_policy: headers.content_security_policy.clone(),
-                        x_frame_options: Some(headers.x_frame_options.clone()),
-                        strict_transport_security: Some(headers.strict_transport_security.clone()),
-                        referrer_policy: Some(headers.referrer_policy.clone()),
-                    })
-                }
-                Err(e) => {
-                    warn!("Failed to get settings for security headers: {}", e);
-                    return Ok(()); // Don't fail the request if we can't get settings
+        match self.config_service.settings().await {
+            Ok(settings) => {
+                let headers = &settings.security_headers;
+                if headers.enabled || even_if_disabled {
+                    SecurityHeaderValues::instance(headers).apply(response);
                 }
             }
-        } else {
-            headers_config
-        };
-
-        // Apply headers from configuration
-        if let Some(config) = headers_config {
-            let mut headers_applied = Vec::new();
-
-            // Apply Content-Security-Policy
-            if let Some(ref csp) = config.content_security_policy {
-                if !csp.is_empty() {
-                    if let Err(e) = response.insert_header("Content-Security-Policy", csp) {
-                        warn!("Failed to set Content-Security-Policy header: {}", e);
-                    } else {
-                        headers_applied.push("Content-Security-Policy");
-                    }
-                }
-            }
-
-            // Apply X-Frame-Options
-            if let Some(ref x_frame) = config.x_frame_options {
-                if !x_frame.is_empty() {
-                    if let Err(e) = response.insert_header("X-Frame-Options", x_frame) {
-                        warn!("Failed to set X-Frame-Options header: {}", e);
-                    } else {
-                        headers_applied.push("X-Frame-Options");
-                    }
-                }
-            }
-
-            // Apply Strict-Transport-Security
-            if let Some(ref hsts) = config.strict_transport_security {
-                if !hsts.is_empty() {
-                    if let Err(e) = response.insert_header("Strict-Transport-Security", hsts) {
-                        warn!("Failed to set Strict-Transport-Security header: {}", e);
-                    } else {
-                        headers_applied.push("Strict-Transport-Security");
-                    }
-                }
-            }
-
-            // Apply Referrer-Policy
-            if let Some(ref policy) = config.referrer_policy {
-                if !policy.is_empty() {
-                    if let Err(e) = response.insert_header("Referrer-Policy", policy) {
-                        warn!("Failed to set Referrer-Policy header: {}", e);
-                    } else {
-                        headers_applied.push("Referrer-Policy");
-                    }
-                }
-            }
-
-            if headers_applied.is_empty() {
-                debug!("No security headers to apply (all configs empty)");
-            } else {
-                debug!(
-                    "Applied {} security headers: {:?}",
-                    headers_applied.len(),
-                    headers_applied
-                );
-            }
-        } else {
-            debug!("No security headers configuration available");
+            // The response still goes out when the settings cannot be read.
+            Err(e) => warn!(
+                project_id = project.map(|project| project.id),
+                "Failed to get settings for security headers: {}", e
+            ),
         }
-
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod security_headers_tests {
-    use super::super::static_serving::static_path_route_redirect_tests::load_balancer;
+    use super::super::static_serving::static_path_route_redirect_tests::{
+        load_balancer, load_balancer_with_db,
+    };
     use super::strip_proxy_owned_response_headers;
     use pingora_http::ResponseHeader;
     use temp_dir::TempDir;
@@ -319,10 +223,7 @@ mod security_headers_tests {
         let project = project_with_security(SecurityConfig {
             headers: Some(SecurityHeadersConfig {
                 preset: Some("strict".to_string()),
-                content_security_policy: None,
-                x_frame_options: None,
-                strict_transport_security: None,
-                referrer_policy: None,
+                ..SecurityHeadersConfig::default()
             }),
             ..SecurityConfig::default()
         });
@@ -357,6 +258,123 @@ mod security_headers_tests {
 
         assert!(header(&response, "X-Frame-Options").is_none());
         assert!(header(&response, "Content-Security-Policy").is_none());
+        Ok(())
+    }
+
+    /// The response's `Referrer-Policy` for a project with this stored
+    /// security configuration. The instance's is `same-origin`.
+    async fn referrer_policy(
+        instance_enabled: bool,
+        security: serde_json::Value,
+    ) -> anyhow::Result<Option<String>> {
+        let dir = TempDir::new()?;
+        let now = chrono::Utc::now();
+        let mut settings = temps_config::AppSettings::default();
+        settings.security_headers.enabled = instance_enabled;
+        settings.security_headers.referrer_policy = "same-origin".into();
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![temps_entities::settings::Model {
+                id: 1,
+                data: serde_json::to_value(settings)?,
+                created_at: now,
+                updated_at: now,
+            }]])
+            .into_connection();
+        let lb = load_balancer_with_db(dir.path(), db)?;
+        let project = project_with_security(serde_json::from_value(security)?);
+        let mut response = ResponseHeader::build(200, None)?;
+        lb.apply_security_headers(&mut response, Some(&project))
+            .await?;
+        Ok(header(&response, "Referrer-Policy").map(str::to_string))
+    }
+
+    #[tokio::test]
+    async fn security_headers_follow_their_own_switch() -> anyhow::Result<()> {
+        use serde_json::json;
+        let strict = Some("strict-origin-when-cross-origin");
+        let instance = Some("same-origin");
+        // (stored security, with the instance headers off, with them on)
+        for (security, off, on) in [
+            // On without a preset is "Inherit from global".
+            (
+                json!({ "headers": { "enabled": true } }),
+                instance,
+                instance,
+            ),
+            (
+                json!({ "headers": { "enabled": true, "preset": "strict" }, "rateLimiting": { "enabled": false } }),
+                strict,
+                strict,
+            ),
+            (
+                json!({ "headers": { "enabled": true, "preset": "strict" }, "rateLimiting": { "enabled": true } }),
+                strict,
+                strict,
+            ),
+            // Limits off say nothing about headers.
+            (
+                json!({ "rateLimiting": { "enabled": false } }),
+                None,
+                instance,
+            ),
+            (
+                json!({ "rateLimiting": { "enabled": true } }),
+                None,
+                instance,
+            ),
+            (
+                json!({ "headers": { "enabled": false, "preset": "strict" }, "rateLimiting": { "enabled": true } }),
+                None,
+                None,
+            ),
+            (
+                json!({ "headers": { "enabled": false }, "rateLimiting": { "enabled": false } }),
+                None,
+                None,
+            ),
+            (json!({}), None, instance),
+        ] {
+            assert_eq!(
+                referrer_policy(false, security.clone()).await?.as_deref(),
+                off,
+                "{security}"
+            );
+            assert_eq!(
+                referrer_policy(true, security.clone()).await?.as_deref(),
+                on,
+                "{security}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn headers_saved_with_the_shared_switch_apply_as_before() -> anyhow::Result<()> {
+        use serde_json::json;
+        let strict = Some("strict-origin-when-cross-origin");
+        for (security, expected) in [
+            (
+                json!({ "enabled": true, "headers": { "preset": "strict" } }),
+                strict,
+            ),
+            (json!({ "headers": { "preset": "strict" } }), strict),
+            (
+                json!({ "enabled": false, "headers": { "preset": "strict" } }),
+                None,
+            ),
+            (json!({ "enabled": true }), Some("same-origin")),
+            // Saved as "Inherit from global", which never applied any. Live
+            // sites do not gain a Content-Security-Policy until someone
+            // switches their headers on.
+            (json!({ "enabled": true, "headers": {} }), None),
+            (json!({ "headers": {}, "rateLimiting": {} }), None),
+        ] {
+            assert_eq!(
+                referrer_policy(true, security.clone()).await?.as_deref(),
+                expected,
+                "{security}"
+            );
+        }
         Ok(())
     }
 
