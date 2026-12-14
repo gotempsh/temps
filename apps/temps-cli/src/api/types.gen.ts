@@ -34444,6 +34444,13 @@ export type RateLimitConfig = {
      */
     blacklistIps?: Array<string>;
     /**
+     * Whether these rate limits apply. Absent inherits: an environment from
+     * its project, a project from the instance. `true` replaces the instance
+     * limits, and a limit left unset uses the instance's number. `false`
+     * lifts the instance limits too; the instance blacklist still applies.
+     */
+    enabled?: boolean | null;
+    /**
      * Override rate limit per hour
      */
     maxRequestsPerHour?: number | null;
@@ -38504,8 +38511,10 @@ export type SecurityConfig = {
     attackMode?: string | null;
     challengeConfig?: ChallengeConfig | null;
     /**
-     * Enable/disable security features at this level
-     * If None, inherits from parent level
+     * Older switch shared by security headers and rate limiting, kept for
+     * configurations saved before each had its own. It is only read for a
+     * feature whose own `enabled` is not set. Prefer `headers.enabled` and
+     * `rateLimiting.enabled`.
      */
     enabled?: boolean | null;
     geoRestrictions?: GeoRestrictionsConfig | null;
@@ -38522,6 +38531,13 @@ export type SecurityHeadersConfig = {
      * Custom CSP (only used if preset is "custom")
      */
     contentSecurityPolicy?: string | null;
+    /**
+     * Whether security headers are added. Absent inherits: an environment
+     * from its project, a project from the instance. `true` with no preset
+     * and no header of its own uses the instance's headers; `false` adds
+     * none, even when the instance does.
+     */
+    enabled?: boolean | null;
     /**
      * Use a preset: "strict", "moderate", "permissive", "disabled", "custom"
      */

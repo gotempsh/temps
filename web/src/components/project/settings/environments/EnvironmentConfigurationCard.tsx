@@ -33,7 +33,7 @@ import {
   targetNodesToPayload,
 } from '@/lib/environment-placement'
 import { ComposePlacementPanel } from './ComposePlacementPanel'
-import { FeatureSwitchSelect } from '../FeatureSwitchSelect'
+import { FeatureSwitchControl } from '../FeatureSwitchControl'
 import {
   securityToForm,
   securityToPayload,
@@ -1474,20 +1474,10 @@ export function EnvironmentConfigurationCard({
               </Select>
             </div>
 
-            <div className="flex flex-col gap-3 p-3 border rounded-lg sm:flex-row sm:items-center">
-              <div className="flex-1 min-w-0">
-                <Label
-                  htmlFor="env-security-headers"
-                  className="text-sm font-medium"
-                >
-                  Security headers
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  Apply security headers to HTTP responses
-                </p>
-              </div>
-              <FeatureSwitchSelect
-                id="env-security-headers"
+            <div className="p-3 border rounded-lg">
+              <FeatureSwitchControl
+                label="Security headers"
+                description="Apply security headers to HTTP responses"
                 value={security.headers.state}
                 onChange={(state) => setHeaders({ state })}
                 inheritLabel="Inherit from service"
@@ -1575,20 +1565,10 @@ export function EnvironmentConfigurationCard({
               </div>
             )}
 
-            <div className="flex flex-col gap-3 p-3 border rounded-lg sm:flex-row sm:items-center">
-              <div className="flex-1 min-w-0">
-                <Label
-                  htmlFor="env-rate-limiting"
-                  className="text-sm font-medium"
-                >
-                  Rate limiting
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  Limit requests per IP address
-                </p>
-              </div>
-              <FeatureSwitchSelect
-                id="env-rate-limiting"
+            <div className="p-3 border rounded-lg">
+              <FeatureSwitchControl
+                label="Rate limiting"
+                description="Limit requests per IP address"
                 value={security.rateLimiting.state}
                 onChange={(state) => setRateLimiting({ state })}
                 inheritLabel="Inherit from service"

@@ -33,7 +33,7 @@ import {
   ShieldCheck,
   TrafficCone,
 } from 'lucide-react'
-import { FeatureSwitchSelect } from './FeatureSwitchSelect'
+import { FeatureSwitchControl } from './FeatureSwitchControl'
 import {
   securityToForm,
   securityToPayload,
@@ -428,26 +428,19 @@ export function ProjectSecuritySettings({
         icon={ShieldCheck}
       >
         <div className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-0.5">
-              <Label htmlFor="security-enabled">Enable security headers</Label>
-              <p className="text-sm text-muted-foreground">
-                Apply security headers to HTTP responses
-              </p>
-            </div>
-            <Controller
-              control={control}
-              name="security.headers.state"
-              render={({ field }) => (
-                <FeatureSwitchSelect
-                  id="security-enabled"
-                  value={field.value}
-                  onChange={field.onChange}
-                  inheritLabel="Inherit from global"
-                />
-              )}
-            />
-          </div>
+          <Controller
+            control={control}
+            name="security.headers.state"
+            render={({ field }) => (
+              <FeatureSwitchControl
+                label="Enable security headers"
+                description="Apply security headers to HTTP responses"
+                value={field.value}
+                onChange={field.onChange}
+                inheritLabel="Inherit from global"
+              />
+            )}
+          />
 
           {securityConfig.headers.state === 'on' && (
             <>
@@ -548,28 +541,19 @@ export function ProjectSecuritySettings({
         icon={TrafficCone}
       >
         <div className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-0.5">
-              <Label htmlFor="rate-limiting-enabled">
-                Enable rate limiting
-              </Label>
-              <p className="text-sm text-muted-foreground">
-                Limit requests per IP address
-              </p>
-            </div>
-            <Controller
-              control={control}
-              name="security.rateLimiting.state"
-              render={({ field }) => (
-                <FeatureSwitchSelect
-                  id="rate-limiting-enabled"
-                  value={field.value}
-                  onChange={field.onChange}
-                  inheritLabel="Inherit from global"
-                />
-              )}
-            />
-          </div>
+          <Controller
+            control={control}
+            name="security.rateLimiting.state"
+            render={({ field }) => (
+              <FeatureSwitchControl
+                label="Enable rate limiting"
+                description="Limit requests per IP address"
+                value={field.value}
+                onChange={field.onChange}
+                inheritLabel="Inherit from global"
+              />
+            )}
+          />
 
           {securityConfig.rateLimiting.state === 'on' && (
             <>

@@ -9,6 +9,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { EnvironmentResponse, ProjectResponse } from '@/api/client'
@@ -611,17 +612,17 @@ function renderSecurity(
     </QueryClientProvider>
   )
   const view = render(card(environment))
+  /** The state a feature shows: what it inherits, "Off" or "On". */
+  const shown = (feature: string) =>
+    view.getByLabelText(feature).querySelector('[aria-checked="true"]')
+      ?.textContent
   return {
     view,
     sent,
-    headers: () => view.getByLabelText('Security headers'),
-    limits: () => view.getByLabelText('Rate limiting'),
-    choose: (trigger: HTMLElement, option: string) => {
-      fireEvent.keyDown(trigger, { key: 'ArrowDown' })
-      fireEvent.keyDown(view.getByRole('option', { name: option }), {
-        key: 'Enter',
-      })
-    },
+    headers: () => shown('Security headers'),
+    limits: () => shown('Rate limiting'),
+    choose: (feature: 'Security headers' | 'Rate limiting', name: string) =>
+      fireEvent.click(within(view.getByLabelText(feature)).getByText(name)),
     save: () =>
       fireEvent.submit(
         view.getByRole('button', { name: 'Save changes' }).closest('form')!
@@ -633,8 +634,8 @@ function renderSecurity(
 
 test('saving another environment setting leaves headers and rate limits as they are', async () => {
   const { view, sent, headers, limits, save } = renderSecurity(undefined)
-  expect(headers().textContent).toContain('Inherit from service')
-  expect(limits().textContent).toContain('Inherit from service')
+  expect(headers()).toBe('Inherit from service')
+  expect(limits()).toBe('Inherit from service')
   fireEvent.click(view.getByLabelText(/^Password protection/))
   save()
   await waitFor(() => expect(sent).toHaveLength(1))
@@ -642,13 +643,12 @@ test('saving another environment setting leaves headers and rate limits as they 
 })
 
 test('turning on environment rate limiting leaves headers alone', async () => {
-  const { view, sent, headers, limits, choose, save } =
-    renderSecurity(undefined)
+  const { view, sent, headers, choose, save } = renderSecurity(undefined)
 
   // Rate limits work without the headers, and only show once they are on.
   expect(view.queryByLabelText('Max requests per minute')).toBeNull()
-  choose(limits(), 'On')
-  expect(headers().textContent).toContain('Inherit from service')
+  choose('Rate limiting', 'On')
+  expect(headers()).toBe('Inherit from service')
   expect(view.queryByLabelText('Header preset')).toBeNull()
   fireEvent.change(view.getByLabelText('Max requests per minute'), {
     target: { value: '30' },
@@ -666,10 +666,9 @@ test('turning on environment rate limiting leaves headers alone', async () => {
 })
 
 test('turning on environment headers leaves rate limiting alone', async () => {
-  const { view, sent, headers, limits, choose, save } =
-    renderSecurity(undefined)
-  choose(headers(), 'On')
-  expect(limits().textContent).toContain('Inherit from service')
+  const { view, sent, limits, choose, save } = renderSecurity(undefined)
+  choose('Security headers', 'On')
+  expect(limits()).toBe('Inherit from service')
   expect(view.queryByLabelText('Max requests per minute')).toBeNull()
   save()
   await waitFor(() => expect(sent).toHaveLength(1))
@@ -687,8 +686,8 @@ test('a changed environment switch keeps the stored lists and never sends the pa
     { rateLimiting: { enabled: true } }
   )
   // The older shared switch, off, withheld the service's limits here.
-  expect(limits().textContent).toContain('Off')
-  choose(limits(), 'On')
+  expect(limits()).toBe('Off')
+  choose('Rate limiting', 'On')
   save()
   await waitFor(() => expect(sent).toHaveLength(1))
   expect(sent[0].security).toEqual({
@@ -707,8 +706,8 @@ test('another environment shows its own switches', () => {
   const { headers, limits, choose, show } = renderSecurity({
     headers: { enabled: true },
   })
-  choose(limits(), 'Off')
+  choose('Rate limiting', 'Off')
   show(2, { rateLimiting: { enabled: true } })
-  expect(headers().textContent).toContain('Inherit from service')
-  expect(limits().textContent).toContain('On')
+  expect(headers()).toBe('Inherit from service')
+  expect(limits()).toBe('On')
 })

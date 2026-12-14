@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import type { ProjectResponse, SecurityConfig } from '@/api/client'
@@ -24,20 +30,20 @@ const project = {
   deployment_config: {},
 } as unknown as ProjectResponse
 
-function settings(shown: ProjectResponse = project) {
+function settings(current: ProjectResponse = project) {
   return (
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <ProjectSecuritySettings project={shown} refetch={() => {}} />
+        <ProjectSecuritySettings project={current} refetch={() => {}} />
       </MemoryRouter>
     </QueryClientProvider>
   )
 }
 
 let client = new QueryClient()
-function renderSettings(shown?: ProjectResponse) {
+function renderSettings(current?: ProjectResponse) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(settings(shown))
+  return render(settings(current))
 }
 
 const withSecurity = (
@@ -53,16 +59,17 @@ const withSecurity = (
 })
 
 type View = ReturnType<typeof renderSettings>
-const headersSwitch = (view: View) =>
-  view.getByRole('combobox', { name: 'Enable security headers' })
-const limitsSwitch = (view: View) =>
-  view.getByRole('combobox', { name: 'Enable rate limiting' })
-function choose(view: View, trigger: HTMLElement, option: string) {
-  fireEvent.keyDown(trigger, { key: 'ArrowDown' })
-  fireEvent.keyDown(view.getByRole('option', { name: option }), {
-    key: 'Enter',
-  })
-}
+const HEADERS = 'Enable security headers'
+const LIMITS = 'Enable rate limiting'
+const option = (view: View, feature: string, name: string) =>
+  within(view.getByRole('radiogroup', { name: feature })).getByText(name)
+/** The state a feature shows: what it inherits, "Off" or "On". */
+const shown = (view: View, feature: string) =>
+  view
+    .getByRole('radiogroup', { name: feature })
+    .querySelector('[aria-checked="true"]')?.textContent
+const choose = (view: View, feature: string, name: string) =>
+  fireEvent.click(option(view, feature, name))
 const clickSave = (view: View) =>
   fireEvent.click(view.getByRole('button', { name: /^Save/ }))
 
@@ -120,11 +127,11 @@ test('the page has one Save, enabled by a change in any group and cleared by sav
 test('turning on security headers leaves rate limiting alone', async () => {
   const sent = recordSecurity()
   const view = renderSettings()
-  expect(headersSwitch(view).textContent).toContain('Inherit from global')
-  expect(limitsSwitch(view).textContent).toContain('Inherit from global')
+  expect(shown(view, HEADERS)).toBe('Inherit from global')
+  expect(shown(view, LIMITS)).toBe('Inherit from global')
 
-  choose(view, headersSwitch(view), 'On')
-  expect(limitsSwitch(view).textContent).toContain('Inherit from global')
+  choose(view, HEADERS, 'On')
+  expect(shown(view, LIMITS)).toBe('Inherit from global')
   // Only the fields of the feature that is on.
   expect(view.getByLabelText('Security preset')).toBeTruthy()
   expect(view.queryByLabelText('Max requests per minute')).toBeNull()
@@ -137,8 +144,8 @@ test('turning on rate limiting leaves security headers alone', async () => {
   const sent = recordSecurity()
   const view = renderSettings()
 
-  choose(view, limitsSwitch(view), 'On')
-  expect(headersSwitch(view).textContent).toContain('Inherit from global')
+  choose(view, LIMITS, 'On')
+  expect(shown(view, HEADERS)).toBe('Inherit from global')
   expect(view.queryByLabelText('Security preset')).toBeNull()
   fireEvent.change(view.getByLabelText('Max requests per minute'), {
     target: { value: '30' },
@@ -164,11 +171,11 @@ test('turning off one feature of an older configuration keeps the other on', asy
     rateLimiting: { maxRequestsPerMinute: 5 },
   }
   const view = renderSettings(withSecurity(stored))
-  expect(headersSwitch(view).textContent).toContain('On')
-  expect(limitsSwitch(view).textContent).toContain('On')
+  expect(shown(view, HEADERS)).toBe('On')
+  expect(shown(view, LIMITS)).toBe('On')
 
-  choose(view, limitsSwitch(view), 'Off')
-  expect(headersSwitch(view).textContent).toContain('On')
+  choose(view, LIMITS, 'Off')
+  expect(shown(view, HEADERS)).toBe('On')
   clickSave(view)
   await waitFor(() => expect(sent).toHaveLength(1))
   expect(sent[0]).toEqual({
@@ -187,13 +194,13 @@ test('a second save before the refetch keeps what the first one changed', async 
   const view = renderSettings()
   const save = view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement
 
-  choose(view, headersSwitch(view), 'On')
+  choose(view, HEADERS, 'On')
   clickSave(view)
   await waitFor(() => expect(sent).toHaveLength(1))
   await waitFor(() => expect(save.disabled).toBe(true))
 
   // `project` is still the one from before the first save.
-  choose(view, limitsSwitch(view), 'Off')
+  choose(view, LIMITS, 'Off')
   clickSave(view)
   await waitFor(() => expect(sent).toHaveLength(2))
   expect(sent[1]).toEqual({
@@ -209,9 +216,9 @@ test('switching to another project shows its own switches', () => {
       rateLimiting: { enabled: false },
     })
   )
-  choose(view, headersSwitch(view), 'Off')
+  choose(view, HEADERS, 'Off')
 
   view.rerender(settings(withSecurity({ rateLimiting: { enabled: true } }, 8)))
-  expect(headersSwitch(view).textContent).toContain('Inherit from global')
-  expect(limitsSwitch(view).textContent).toContain('On')
+  expect(shown(view, HEADERS)).toBe('Inherit from global')
+  expect(shown(view, LIMITS)).toBe('On')
 })
