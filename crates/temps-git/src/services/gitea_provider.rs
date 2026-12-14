@@ -1020,34 +1020,21 @@ impl GitProviderService for GiteaProvider {
             )));
         }
 
-        #[derive(Deserialize)]
-        struct GiteaGitCommit {
-            sha: String,
-            message: String,
-            author: GiteaGitCommitActor,
-            committer: GiteaGitCommitActor,
-        }
-
-        #[derive(Deserialize)]
-        struct GiteaGitCommitActor {
-            name: String,
-            email: String,
-            date: String,
-        }
-
-        let commit: GiteaGitCommit = response.json().await.map_err(|e| {
+        // The single-commit endpoint answers with the same nested shape as
+        // the commit list: `message`, `author` and `committer` sit under `commit`.
+        let commit: GiteaCommit = response.json().await.map_err(|e| {
             GitProviderError::ApiError(format!("Failed to parse commit response: {}", e))
         })?;
 
-        let date = chrono::DateTime::parse_from_rfc3339(&commit.committer.date)
+        let date = chrono::DateTime::parse_from_rfc3339(&commit.commit.committer.date)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(|_| chrono::Utc::now());
 
         Ok(Commit {
             sha: commit.sha,
-            message: commit.message,
-            author: commit.author.name,
-            author_email: commit.author.email,
+            message: commit.commit.message,
+            author: commit.commit.author.name,
+            author_email: commit.commit.author.email,
             date,
         })
     }
@@ -1776,6 +1763,44 @@ mod tests {
         );
         list.assert_async().await;
         single.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_an_existing_ref_parses_the_nested_commit_shape() {
+        let mut server = mockito::Server::new_async().await;
+        let sha = "a".repeat(40);
+        let found = server
+            .mock("GET", "/api/v1/repos/example/app/git/commits/main")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "sha": sha,
+                    "commit": {
+                        "message": "Initial commit",
+                        "author": {"name": "Example Author", "email": "author@example.test"},
+                        "committer": {"name": "Example Author", "email": "author@example.test",
+                                      "date": "2026-01-02T03:04:05Z"}
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+
+        let commit = provider
+            .get_latest_commit("test-token", "example", "app", "main")
+            .await
+            .expect("an existing ref resolves");
+
+        assert_eq!(commit.sha, sha);
+        assert_eq!(commit.message, "Initial commit");
+        assert_eq!(commit.author, "Example Author");
+        assert_eq!(commit.author_email, "author@example.test");
+        assert_eq!(commit.date.to_rfc3339(), "2026-01-02T03:04:05+00:00");
+        found.assert_async().await;
     }
 
     #[tokio::test]
