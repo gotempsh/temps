@@ -999,5 +999,4 @@ mod tests {
             .expect("page=0 and page_size=0 are served, not rejected");
         assert_eq!((items.len(), total), (0, 0));
     }
-
 }

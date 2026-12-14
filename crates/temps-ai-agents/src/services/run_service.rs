@@ -1179,6 +1179,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_runs_serve_a_zero_page_size_without_panicking() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<agent_runs::Model>::new()])
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<agent_runs::Model>::new()])
+            .into_connection();
+        let svc = AgentRunService::new(Arc::new(db));
+
+        let (runs, total) = svc.list_runs(10, Some(0), Some(0)).await.unwrap();
+        assert_eq!((runs.len(), total), (0, 0));
+        let (runs, total) = svc.list_runs_for_agent(3, Some(0), Some(0)).await.unwrap();
+        assert_eq!((runs.len(), total), (0, 0));
+    }
+
+    #[tokio::test]
     async fn test_check_cooldown_no_recent_runs() {
         // count_row(0) → count = 0 → not on cooldown
         let db = MockDatabase::new(DatabaseBackend::Postgres)

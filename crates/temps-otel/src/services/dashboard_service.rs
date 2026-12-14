@@ -607,6 +607,21 @@ mod tests {
         assert_eq!(items.len(), 2);
     }
 
+    /// #2435: `page_size=0` and `page=0` never reach the paginator as zero.
+    #[tokio::test]
+    async fn test_list_serves_a_zero_page_size_without_panicking() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<Model>::new()])
+            .into_connection();
+        let service = MetricDashboardService::new(Arc::new(db));
+        let (items, total) = service
+            .list(7, Some(0), Some(0))
+            .await
+            .expect("a zero page and page size are served");
+        assert_eq!((items.len(), total), (0, 0));
+    }
+
     #[test]
     fn test_tile_label_filters_valid_passes() {
         let mut layout = sample_layout();

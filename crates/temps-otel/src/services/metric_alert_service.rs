@@ -1622,6 +1622,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_list_serves_a_zero_page_size_without_panicking() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<Model>::new()])
+            .into_connection();
+        let service = MetricAlertService::new(Arc::new(db));
+        let (items, total) = service
+            .list(7, Some(0), Some(0))
+            .await
+            .expect("a zero page and page size are served");
+        assert_eq!((items.len(), total), (0, 0));
+    }
+
+    #[tokio::test]
     async fn test_list_enabled() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![sample_model(1), sample_model(2)]])

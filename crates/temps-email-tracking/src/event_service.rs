@@ -369,6 +369,31 @@ impl EmailEventService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: `page_size=0` reaches the paginator as one, not zero.
+    #[tokio::test]
+    async fn listing_events_with_a_zero_page_size_does_not_panic() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items".to_string(),
+                Value::BigInt(Some(0)),
+            )])]])
+            .append_query_results([Vec::<temps_entities::email_events::Model>::new()])
+            .into_connection();
+        let service = EmailEventService::new(Arc::new(db));
+        let (items, total) = service
+            .list_events(ListEmailEventsOptions {
+                email_id: None,
+                event_type: None,
+                page: Some(0),
+                page_size: Some(0),
+            })
+            .await
+            .expect("a zero page and page size are served");
+        assert_eq!((items.len(), total), (0, 0));
+    }
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait};
     use temps_entities::{email_domains, email_providers, suppressed_recipients};
     use temps_test_utils::TestDatabase;
