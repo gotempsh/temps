@@ -150,7 +150,7 @@ const CONTROL_PLANE_RESTART_JOB_REASON: &str = "Control plane restarted while th
 pub(crate) const CONTROL_PLANE_RESTART_FAILED_REASON: &str =
     "Control plane restarted during deployment";
 
-fn is_restart_interrupted_durable_deployment(deployment: &deployments::Model) -> bool {
+pub(crate) fn is_restart_interrupted_durable_deployment(deployment: &deployments::Model) -> bool {
     matches!(deployment.state.as_str(), "cancelled" | "failed")
         && matches!(
             deployment.cancelled_reason.as_deref(),

@@ -34,6 +34,8 @@
 //! - `numbering`: unique deployment slugs from the project's atomic counter
 //! - `cancel`: cancellation of running deployments, and the bulk cancel and
 //!   source-archive cleanup a deletion runs
+//! - `restart_orphans`: removal at startup of the containers deployments a
+//!   server restart interrupted left running
 
 use futures::Stream;
 use sea_orm::{
@@ -83,6 +85,7 @@ mod numbering;
 mod promote;
 mod queries;
 mod redeploy;
+mod restart_orphans;
 mod reuse;
 mod rollback;
 mod route_confirm;
@@ -99,6 +102,7 @@ pub use failover_recovery::RecoveryPlacement;
 pub use failover_return::{CapacityRestore, ReturnedReplica};
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
+pub use restart_orphans::RestartOrphanSweep;
 pub(crate) use route_confirm::wait_for_separate_proxies;
 pub use route_confirm::{PROXY_ROUTE_APPLY_TIMEOUT, ROUTE_REMOVAL_CONFIRM_TIMEOUT};
 

@@ -459,6 +459,17 @@ impl TempsPlugin for DeploymentsPlugin {
                     ))
                 })?;
 
+            // The deployments just cancelled may have started a container
+            // that only their (now gone) deploy job knew about. Remove those
+            // in the background: Docker must not hold up startup, and a
+            // failure is logged and retried at the next startup.
+            let restart_orphan_sweeper = deployment_service.clone();
+            tokio::spawn(async move {
+                restart_orphan_sweeper
+                    .remove_restart_orphaned_containers()
+                    .await;
+            });
+
             // Get encryption service for deployment token encryption (needed by cron service and workflow planner)
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
 

@@ -144,7 +144,7 @@ mock! {
 }
 
 mock! {
-    ContainerDeployer {}
+    pub(crate) ContainerDeployer {}
     #[async_trait::async_trait]
     impl temps_deployer::ContainerDeployer for ContainerDeployer {
         async fn exec_in_container(&self, container_id: &str, command: Vec<String>, timeout: std::time::Duration) -> Result<temps_deployer::ExecResult, temps_deployer::DeployerError>;
