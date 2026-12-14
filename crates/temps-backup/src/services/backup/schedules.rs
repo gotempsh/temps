@@ -131,6 +131,29 @@ async fn schedule_member_ids(
         .collect())
 }
 
+/// [`schedule_member_ids`] inside the update transaction, taking a share lock
+/// on every membership row. A replacement writes only its delta, so a retained
+/// target is never re-inserted (and FK-checked); without the lock a service
+/// deleted after this read would cascade away its membership before commit and
+/// could leave the schedule with no targets. A deletion that already removed a
+/// row shows up as a changed membership instead.
+async fn locked_schedule_member_ids(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+) -> Result<BTreeSet<i32>, BackupError> {
+    use temps_entities::backup_schedule_services::{Column, Entity};
+    Ok(Entity::find()
+        .select_only()
+        .column(Column::ServiceId)
+        .filter(Column::ScheduleId.eq(id))
+        .lock_shared()
+        .into_tuple::<i32>()
+        .all(txn)
+        .await?
+        .into_iter()
+        .collect())
+}
+
 impl BackupService {
     /// Normalize and validate an explicit schedule target list before it is
     /// written. Returning the de-duplicated IDs keeps create, update, and the
@@ -983,7 +1006,7 @@ impl BackupService {
         // Authorization ran before the transaction. Never apply a replacement
         // to different targets, even if the concurrent edit kept the same count.
         let members_changed = match previous_ids {
-            Some(ids) => schedule_member_ids(&txn, id).await? != ids,
+            Some(ids) => locked_schedule_member_ids(&txn, id).await? != ids,
             None => false,
         };
         if members_changed

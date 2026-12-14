@@ -717,7 +717,7 @@ async fn schedule_replacement_rejects_a_different_membership_under_lock() {
             .append_query_results(vec![vec![member(9)]])
             .into_connection(),
     );
-    let service = make_scope_test_service(db);
+    let service = make_scope_test_service(db.clone());
     let update = service
         .prepare_schedule_update(
             6,
@@ -737,6 +737,18 @@ async fn schedule_replacement_rejects_a_different_membership_under_lock() {
             BackupError::ScheduleTargetsChanged { schedule_id: 6 }
         ),
         "{error:?}"
+    );
+
+    // The re-read under the schedule lock also share-locks the membership
+    // rows, so a concurrent service deletion cannot cascade away a retained
+    // target between this check and the commit.
+    drop(service);
+    let statements = transaction_statements(db);
+    assert!(
+        statements
+            .iter()
+            .any(|sql| sql.contains("backup_schedule_services") && sql.contains("FOR SHARE")),
+        "membership re-check is not locked: {statements:#?}"
     );
 }
 
