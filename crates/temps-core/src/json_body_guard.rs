@@ -17,7 +17,7 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::Request,
+    extract::{MatchedPath, Request},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -178,6 +178,160 @@ fn display_path(path: &str) -> String {
     } else {
         path.to_string()
     }
+}
+
+/// Middleware rejecting a request whose decoded URL path segments or query
+/// parameters contain a NUL character (`%00`), with a 400 Problem Details
+/// naming the parameter.
+///
+/// Double-encoded `%2500` decodes once to the literal characters `%00` (not a
+/// NUL byte) and is allowed through untouched.
+pub async fn reject_nul_in_url(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if let Some(seg_idx) = path
+        .trim_start_matches('/')
+        .split('/')
+        .position(percent_contains_nul)
+    {
+        let param = matched_path_param(&request, path, seg_idx).unwrap_or_else(|| "path".into());
+        return url_nul_problem("Path parameter", &param);
+    }
+
+    if let Some(query) = request.uri().query() {
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (raw_key, raw_val) = match pair.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (pair, None),
+            };
+            if percent_contains_nul(raw_key) {
+                let name = decode_query_key(raw_key);
+                return url_nul_problem("Query parameter", &name);
+            }
+            if raw_val.is_some_and(percent_contains_nul) {
+                let name = decode_query_key(raw_key);
+                return url_nul_problem("Query parameter", &name);
+            }
+        }
+    }
+
+    next.run(request).await
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Whether `raw` contains a raw `0x00` byte or a single-pass percent-encoded
+/// `%00`. Advances by 3 bytes on valid `%XX` escapes so `%2500` decodes to
+/// `%00` (literal) rather than NUL.
+fn percent_contains_nul(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return true;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                if (hi << 4) | lo == 0 {
+                    return true;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn decode_query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    let decoded = String::from_utf8_lossy(&out).replace('\0', "\\u0000");
+    if decoded.is_empty() {
+        "(query)".to_string()
+    } else {
+        decoded
+    }
+}
+
+fn matched_path_param(request: &Request, path: &str, seg_idx: usize) -> Option<String> {
+    let matched = request.extensions().get::<MatchedPath>()?.as_str();
+    let path_segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let matched_segs: Vec<&str> = matched.trim_start_matches('/').split('/').collect();
+
+    // Support both top-level and nested routers (where `MatchedPath` includes
+    // the mount prefix stripped from `request.uri().path()`).
+    let template = if let Some(wild_pos) = matched_segs
+        .iter()
+        .position(|s| s.starts_with("{*") || s.starts_with('*'))
+    {
+        let prefix_len = matched_segs.len().saturating_sub(path_segs.len());
+        let target = prefix_len + seg_idx;
+        if target >= wild_pos {
+            matched_segs[wild_pos]
+        } else {
+            matched_segs.get(target).copied()?
+        }
+    } else if matched_segs.len() >= path_segs.len() {
+        let offset = matched_segs.len() - path_segs.len();
+        matched_segs.get(offset + seg_idx).copied()?
+    } else {
+        matched_segs.get(seg_idx).copied()?
+    };
+
+    extract_param_name(template).map(str::to_string)
+}
+
+fn extract_param_name(seg: &str) -> Option<&str> {
+    if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let name = inner.strip_prefix('*').unwrap_or(inner);
+        return (!name.is_empty()).then_some(name);
+    }
+    if let Some(name) = seg.strip_prefix(':').or_else(|| seg.strip_prefix('*')) {
+        return (!name.is_empty()).then_some(name);
+    }
+    None
+}
+
+fn url_nul_problem(kind: &str, param: &str) -> Response {
+    problemdetails::new(StatusCode::BAD_REQUEST)
+        .with_type(INVALID_REQUEST_PROBLEM_TYPE)
+        .with_title("Invalid Request")
+        .with_detail(format!(
+            "{kind} '{param}' contains a NUL character (\\u0000), which cannot be stored; \
+             remove it and send the request again"
+        ))
+        .with_value("field", param)
+        .into_response()
 }
 
 fn nul_problem(field: &str) -> Response {
@@ -347,5 +501,99 @@ mod tests {
         // axum's own rejection of the truncated body, not this check's 400.
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.get("field").is_none(), "{body}");
+    }
+
+    fn url_app() -> Router {
+        use axum::{
+            extract::{Path, Query},
+            routing::{delete, get},
+        };
+        use std::collections::HashMap;
+
+        Router::new()
+            .route(
+                "/projects",
+                get(|Query(q): Query<HashMap<String, String>>| async move { Json(q) }),
+            )
+            .route(
+                "/projects/by-slug/{slug}",
+                get(|Path(slug): Path<String>| async move { Json(serde_json::json!({"slug": slug})) }),
+            )
+            .route(
+                "/settings/secrets/{name}",
+                delete(|Path(name): Path<String>| async move { Json(serde_json::json!({"name": name})) }),
+            )
+            .layer(axum::middleware::from_fn(reject_nul_in_url))
+    }
+
+    async fn send_url(method: &str, uri: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request");
+        let response = url_app().oneshot(request).await.expect("router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_a_query_value_is_a_400_naming_the_parameter() {
+        let (status, body) = send_url("GET", "/projects?search=a%00b").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], INVALID_REQUEST_PROBLEM_TYPE);
+        assert_eq!(body["field"], "search");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(detail.contains("'search'"), "{detail}");
+        assert!(!detail.to_lowercase().contains("sql"), "{detail}");
+        assert!(!detail.to_lowercase().contains("database"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_a_query_key_is_a_400() {
+        let (status, body) = send_url("GET", "/projects?a%00b=1").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["field"], "a\\u0000b");
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_a_path_segment_is_a_400_naming_the_path_param() {
+        let (status, body) = send_url("GET", "/projects/by-slug/a%00b").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], INVALID_REQUEST_PROBLEM_TYPE);
+        assert_eq!(body["field"], "slug");
+        let detail = body["detail"].as_str().expect("detail");
+        assert!(detail.contains("'slug'"), "{detail}");
+
+        let (del_status, del_body) = send_url("DELETE", "/settings/secrets/a%00b").await;
+        assert_eq!(del_status, StatusCode::BAD_REQUEST);
+        assert_eq!(del_body["field"], "name");
+    }
+
+    #[tokio::test]
+    async fn double_encoded_percent_2500_is_not_a_nul_and_passes_through() {
+        let (status, body) = send_url("GET", "/projects?search=a%2500b").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["search"], "a%00b");
+
+        let (p_status, p_body) = send_url("GET", "/projects/by-slug/a%2500b").await;
+        assert_eq!(p_status, StatusCode::OK);
+        assert_eq!(p_body["slug"], "a%00b");
+    }
+
+    #[tokio::test]
+    async fn clean_url_and_invalid_percent_escape_reach_handler() {
+        let (status, body) = send_url("GET", "/projects?search=hello+world").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["search"], "hello world");
+
+        assert!(!percent_contains_nul("abc%2500def"));
+        assert!(!percent_contains_nul("abc%ZZdef"));
+        assert!(!percent_contains_nul("abc%0"));
+        assert!(percent_contains_nul("abc%25%00def"));
     }
 }
