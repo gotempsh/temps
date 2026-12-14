@@ -109,6 +109,13 @@ pub enum BackupError {
     #[error("Cleanup preview is stale: {detail}. Run a new dry-run preview before deleting")]
     CleanupPreviewStale { detail: String },
 
+    /// A schedule's targets changed between authorizing an update and
+    /// applying it. Nothing was written; reload the schedule and retry.
+    #[error(
+        "Backup schedule {schedule_id} was not updated: its targets changed while the update was being authorized; reload the schedule and retry"
+    )]
+    ScheduleTargetsChanged { schedule_id: i32 },
+
     /// Another request changed which S3 source is the default while this one
     /// was writing it. Nothing was saved; repeating the request is safe.
     #[error(

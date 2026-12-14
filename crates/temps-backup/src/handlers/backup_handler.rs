@@ -117,6 +117,10 @@ impl From<BackupError> for Problem {
                 .with_title("Cleanup Preview Is Stale")
                 .with_detail(error.to_string()),
 
+            BackupError::ScheduleTargetsChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Backup Schedule Targets Changed")
+                .with_detail(error.to_string()),
+
             BackupError::Unsupported(_) => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup Cannot Be Safely Deleted")
                 .with_detail(error.to_string()),
@@ -304,6 +308,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::BackupHasRestoreHistory { .. }
         | BackupError::PartialDeletion { .. }
         | BackupError::CleanupPreviewStale { .. }
+        | BackupError::ScheduleTargetsChanged { .. }
         | BackupError::DefaultSourceConflict { .. }
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
@@ -3451,10 +3456,6 @@ async fn update_backup_schedule(
     Json(request): Json<UpdateBackupScheduleRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsWrite);
-    let update = app_state
-        .backup_service
-        .prepare_schedule_update(id, request.clone(), schedule_authority(&auth))
-        .await?;
     if let Some(service_ids) = request.service_ids.as_deref() {
         require_schedule_attach_access(
             &app_state,
@@ -3479,6 +3480,11 @@ async fn update_backup_schedule(
     }
     require_admin_for_instance_wide_schedule(&app_state, &auth, id, "update").await?;
 
+    // Read current memberships only once the caller may touch the schedule.
+    let update = app_state
+        .backup_service
+        .prepare_schedule_update(id, request.clone(), schedule_authority(&auth))
+        .await?;
     require_schedule_target_changes(&app_state, &auth, id, update.additions(), update.removals())
         .await?;
 

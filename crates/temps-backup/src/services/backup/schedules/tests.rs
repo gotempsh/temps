@@ -731,7 +731,13 @@ async fn schedule_replacement_rejects_a_different_membership_under_lock() {
         .apply_schedule_update(update)
         .await
         .expect_err("the new membership was never authorized");
-    assert!(matches!(error, BackupError::Forbidden { .. }), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            BackupError::ScheduleTargetsChanged { schedule_id: 6 }
+        ),
+        "{error:?}"
+    );
 }
 
 /// The rule itself: only the combination "scoped caller + instance-wide

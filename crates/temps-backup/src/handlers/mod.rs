@@ -8,6 +8,8 @@ pub(crate) mod database_backup;
 pub(crate) mod pg_upgrade_handler;
 pub(crate) mod restore_handler;
 #[cfg(test)]
+mod schedule_update_route_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod types;
 

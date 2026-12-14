@@ -990,12 +990,7 @@ impl BackupService {
             || locked.target_all_services != existing.target_all_services
             || locked.include_control_plane != existing.include_control_plane
         {
-            return Err(BackupError::Forbidden {
-                resource: format!("backup schedule {id}"),
-                detail:
-                    "Schedule targets changed during authorization. Reload the schedule and retry."
-                        .to_string(),
-            });
+            return Err(BackupError::ScheduleTargetsChanged { schedule_id: id });
         }
 
         active.updated_at = Set(Utc::now());
