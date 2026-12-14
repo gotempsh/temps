@@ -26,6 +26,8 @@ pub mod sentry_compat_handlers;
 pub mod source_control_handler;
 pub mod source_map_handlers;
 pub mod types;
+#[cfg(test)]
+mod page_size_tests;
 
 pub mod feedback_handler;
 
