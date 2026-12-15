@@ -196,6 +196,24 @@ fn platform_build_args(
     args
 }
 
+/// The warning a platform built on worker `worker` gets when registry
+/// credentials are configured. Credentials, like build secrets, never leave
+/// the control plane, so the worker pulls `FROM` images anonymously; `None`
+/// when there are none to miss.
+fn worker_registry_credentials_warning(
+    credentials: &temps_deployer::BuildRegistryCredentials,
+    platform: &str,
+    worker: &str,
+) -> Option<String> {
+    (!credentials.is_empty()).then(|| {
+        format!(
+            "[{platform}] Building on worker '{worker}': registry credentials stay on the \
+             control plane, so the worker pulls FROM images anonymously; a private base image \
+             will fail to pull there."
+        )
+    })
+}
+
 /// The variables among `names` that a framework inlines at build time,
 /// sorted and de-duplicated. Names only: values never leave the planner.
 pub(crate) fn build_inlined_variables<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -3128,12 +3146,25 @@ impl BuildImageJob {
             ),
         )
         .await?;
+        if let Some(warning) = worker_registry_credentials_warning(
+            &self.build_config.registry_credentials,
+            platform,
+            &target.node_name,
+        ) {
+            self.log_with_level(context, LogLevel::Warning, warning)
+                .await?;
+        }
         let request = temps_deployer::BuildRequestWithCallback {
             request: BuildRequest {
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                // Intentionally none: registry credentials, like build
+                // secrets, never leave the control plane
+                // (`BuildRequest.registry_credentials` is `#[serde(skip)]`),
+                // so the worker pulls `FROM` images anonymously. The warning
+                // above tells the user so.
                 registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: self.build_config.cache_from.clone(),
@@ -4097,6 +4128,38 @@ mod tests {
     use temps_deployer::{
         BuildRequest, BuildRequestWithCallback, BuildResult, BuilderError, ImageBuilder,
     };
+
+    /// A platform built on a worker warns that its `FROM` images are pulled
+    /// anonymously only when registry credentials are configured, names the
+    /// platform and the worker, and never shows the credentials.
+    #[test]
+    fn a_worker_build_warns_only_when_registry_credentials_stay_behind() {
+        assert_eq!(
+            worker_registry_credentials_warning(
+                &temps_deployer::BuildRegistryCredentials::default(),
+                "linux/arm64",
+                "arm-worker",
+            ),
+            None
+        );
+        let credentials = temps_deployer::BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            temps_deployer::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some("registry-pw".to_string()),
+                identity_token: None,
+                server_address: None,
+            },
+        )
+        .expect("names a registry");
+        let warning =
+            worker_registry_credentials_warning(&credentials, "linux/arm64", "arm-worker")
+                .expect("credentials are configured");
+        assert!(warning.starts_with("[linux/arm64] Building on worker 'arm-worker'"));
+        assert!(warning.contains("pulls FROM images anonymously"));
+        assert!(!warning.contains("registry-pw"));
+        assert!(!warning.contains("builder"));
+    }
 
     #[test]
     fn nextjs_workspace_context_is_limited_to_generated_workspace_builds() {
