@@ -376,13 +376,20 @@ impl S3LifecycleService {
     }
 }
 
-/// Collect distinct, positive retention values across schedules. Sorted
-/// ascending so the rule order in the S3 console is human-readable.
+/// Collect distinct retention values across schedules, from one day to the
+/// longest a schedule may be given. Sorted ascending so the rule order in the
+/// S3 console is human-readable.
+///
+/// A longer period, stored before schedules had an upper bound, gets no rule:
+/// a store that computes the expiry in nanoseconds overflows past 292 years,
+/// which can expire an object at once or fail every request that matches the
+/// rule. Without a rule the store keeps the object, and the application-side
+/// retention still applies.
 fn distinct_retentions(schedules: &[temps_entities::backup_schedules::Model]) -> Vec<i32> {
     let mut vals: Vec<i32> = schedules
         .iter()
         .map(|s| s.retention_period)
-        .filter(|n| *n > 0)
+        .filter(|n| (1..=super::backup::MAX_SCHEDULE_RETENTION_DAYS).contains(n))
         .collect();
     vals.sort_unstable();
     vals.dedup();
@@ -639,6 +646,8 @@ mod tests {
             schedule_with_retention(4, 0, true), // zero == "no retention"
             schedule_with_retention(5, -1, true), // negative defensive
             schedule_with_retention(6, 90, true),
+            schedule_with_retention(7, 3651, true), // past the bound
+            schedule_with_retention(8, i32::MAX, true),
         ];
         assert_eq!(distinct_retentions(&schedules), vec![7, 30, 90]);
     }

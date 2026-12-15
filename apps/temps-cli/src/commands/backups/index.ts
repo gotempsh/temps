@@ -1189,17 +1189,20 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return data
   })
 
+  const skipped = previewFailureWarnings(preview)
   if (options.dryRun) {
     if (options.json) {
       json(preview)
       return
     }
+    for (const line of skipped) warning(line)
     info(`Dry run: ${preview.expired} backup${preview.expired === 1 ? '' : 's'} would be deleted`)
     for (const backupId of preview.candidate_backup_ids) info(backupId)
     if (preview.candidate_backup_ids_truncated) warning('More candidates remain beyond this 100-backup batch')
     return
   }
 
+  if (!options.json) for (const line of skipped) warning(line)
   if (preview.candidate_backup_ids.length === 0) {
     info('No expired backups found')
     return
@@ -1321,6 +1324,16 @@ export function parseCleanupScheduleId(value?: string): number | undefined {
     throw new Error('--schedule-id must be a positive integer')
   }
   return scheduleId
+}
+
+/**
+ * What a cleanup preview could not evaluate. The server skips a schedule
+ * whose retention period it cannot evaluate, keeps all of its backups and
+ * reports it here with the fix, while the other schedules are still
+ * previewed; without these lines the skip would go unnoticed.
+ */
+export function previewFailureWarnings(preview: RetentionCleanupReport): string[] {
+  return preview.failures.map((failure) => `${failure.backup_id}: ${failure.reason}`)
 }
 
 /**

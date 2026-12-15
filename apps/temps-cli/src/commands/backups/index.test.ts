@@ -8,6 +8,7 @@ import {
   formatRetainedUntil,
   maskSecret,
   parseCleanupScheduleId,
+  previewFailureWarnings,
   resolveRestartConsent,
   validateCreateScheduleAutomation,
   type RetentionCleanupReport,
@@ -303,5 +304,38 @@ describe('backups test-s3-source-connection', () => {
       { 'POST /backups/s3-sources/3/test': { success: true, checked_from: 'service_container' } })
     expect(run.error).toBeUndefined()
     expect(run.requests).toEqual(['POST /backups/s3-sources/3/test?service_id=7'])
+  })
+})
+
+describe('previewFailureWarnings', () => {
+  const preview = (failures: RetentionCleanupReport['failures']): RetentionCleanupReport => ({
+    dry_run: true,
+    schedule_id: null,
+    expired: 0,
+    deleted: 0,
+    failed: failures.length,
+    failures,
+    candidate_backup_ids: [],
+    candidate_backup_ids_truncated: false,
+  })
+
+  test('names every schedule the preview skipped, with the reason', () => {
+    expect(
+      previewFailureWarnings(
+        preview([
+          {
+            backup_id: 'schedule:3',
+            reason:
+              "Backup schedule 'archive' (id 3) was skipped and its backups were kept: Validation error: retention_period 2147483647 days is outside the supported date range. Set a retention period between 1 and 3650 days",
+          },
+        ]),
+      ),
+    ).toEqual([
+      "schedule:3: Backup schedule 'archive' (id 3) was skipped and its backups were kept: Validation error: retention_period 2147483647 days is outside the supported date range. Set a retention period between 1 and 3650 days",
+    ])
+  })
+
+  test('is empty when every schedule was evaluated', () => {
+    expect(previewFailureWarnings(preview([]))).toEqual([])
   })
 })
