@@ -2106,8 +2106,13 @@ impl GitProviderService for GitHubProvider {
             .await?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
+            // GitHub answers 422 ("No commit found for SHA") for a commit the
+            // repository does not have, and 404 when the repository itself
+            // is not visible: both mean the commit cannot be deployed.
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            ) {
                 return Err(GitProviderError::CommitNotFound {
                     repository: format!("{}/{}", owner, repo),
                     commit_sha: reference.to_string(),
@@ -3121,6 +3126,42 @@ mod tag_pagination_tests {
                 token: "test-token".to_string(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_commit_github_cannot_find_is_reported_as_not_found() {
+        install_test_crypto_provider();
+        let mut server = mockito::Server::new_async().await;
+        // GitHub answers 422 for a SHA that is not in the repository.
+        let unknown_sha = server
+            .mock("GET", "/repos/temps/example/commits/deadbeef")
+            .with_status(422)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":"No commit found for SHA: deadbeef"}"#)
+            .create_async()
+            .await;
+        let unknown_repo = server
+            .mock("GET", "/repos/temps/missing/commits/deadbeef")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":"Not Found"}"#)
+            .create_async()
+            .await;
+        let provider = provider(server.url());
+
+        for repo in ["example", "missing"] {
+            let error = provider
+                .get_commit("test-token", "temps", repo, "deadbeef")
+                .await
+                .expect_err("an unknown commit must fail");
+            assert!(
+                matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                    if repository == &format!("temps/{repo}") && commit_sha == "deadbeef"),
+                "{error:?}"
+            );
+        }
+        unknown_sha.assert_async().await;
+        unknown_repo.assert_async().await;
     }
 
     #[tokio::test]
