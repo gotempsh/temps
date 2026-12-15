@@ -2765,6 +2765,76 @@ async fn a_stored_invalid_name_stays_editable_but_cannot_be_renamed_to_another()
     );
 }
 
+/// A port edit the current container cannot take was stored and reported as
+/// applied (#2454 review): the engine refuses the recreation at start, but
+/// the edit had already been saved. The data-safety check now runs before the
+/// save, so when it cannot pass -- here, no Docker to inspect -- nothing is
+/// stored and the edit is refused.
+#[tokio::test]
+async fn a_port_edit_is_checked_before_it_is_saved() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping a_port_edit_is_checked_before_it_is_saved: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let mut stored = encrypted_service_model(0, serde_json::json!({"port": "6379"}));
+    stored.name = "port-edit-cache".to_string();
+    stored.slug = Some("port-edit-cache".to_string());
+    stored.service_type = "redis".to_string();
+    stored.status = "stopped".to_string();
+    let mut stored: external_services::ActiveModel = stored.into();
+    stored.id = sea_orm::ActiveValue::NotSet;
+    let stored = sea_orm::ActiveModelTrait::insert(stored, db.as_ref())
+        .await
+        .expect("insert a stopped service");
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(
+            bollard::Docker::connect_with_http(
+                "http://127.0.0.1:1",
+                1,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .expect("an HTTP Docker client is built without connecting"),
+        ),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+
+    let result = manager
+        .update_service(
+            stored.id,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([("port".to_string(), JsonValue::from("6390"))]),
+                docker_image: None,
+            },
+        )
+        .await;
+
+    assert!(
+        result.is_err(),
+        "the port edit could not be checked: {result:?}"
+    );
+    let port = manager
+        .get_service_parameters(stored.id)
+        .await
+        .expect("read the stored parameters")
+        .get("port")
+        .cloned();
+    assert_eq!(
+        port,
+        Some(JsonValue::from("6379")),
+        "a port edit that was not checked must not be stored"
+    );
+}
+
 /// A new service whose parameters are refused while it initializes reports
 /// the refusal as a validation failure under its own ID, not as a failed
 /// start wrapping a placeholder ID.

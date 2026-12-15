@@ -377,6 +377,19 @@ pub fn validate_service_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The first host port parameter whose value differs between `before` and
+/// `after` (a service's stored and edited parameters), if any. A changed host
+/// port means a new container (#2454).
+pub fn changed_port_parameter(
+    before: &HashMap<String, JsonValue>,
+    after: &HashMap<String, JsonValue>,
+) -> Option<&'static str> {
+    PORT_PARAMETERS
+        .iter()
+        .copied()
+        .find(|key| before.get(*key) != after.get(*key))
+}
+
 /// Every host port in `params` is a port number a container can be published
 /// on, checked before Docker is asked to bind it (#2455).
 ///
@@ -1982,6 +1995,28 @@ mod tests {
 
     /// Every engine refuses a bad port on creation and on update, so no
     /// engine is left handing one to Docker.
+    #[test]
+    fn a_changed_host_port_is_found_and_an_unchanged_one_is_not() {
+        let stored = HashMap::from([
+            ("port".to_string(), json!("5432")),
+            ("console_port".to_string(), json!("9001")),
+            ("password".to_string(), json!("unchanged-secret")),
+        ]);
+        assert_eq!(changed_port_parameter(&stored, &stored.clone()), None);
+
+        let mut edited = stored.clone();
+        edited.insert("password".to_string(), json!("another-secret"));
+        assert_eq!(changed_port_parameter(&stored, &edited), None);
+
+        edited.insert("console_port".to_string(), json!("9101"));
+        assert_eq!(
+            changed_port_parameter(&stored, &edited),
+            Some("console_port")
+        );
+        edited.insert("port".to_string(), json!("5433"));
+        assert_eq!(changed_port_parameter(&stored, &edited), Some("port"));
+    }
+
     #[test]
     fn every_engine_refuses_a_bad_port_on_creation_and_on_update() {
         for key in [

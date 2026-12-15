@@ -1090,6 +1090,18 @@ impl ExternalServiceManager {
         if existing_params.get("docker_image") != previous_image.as_ref() {
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
                 .await?;
+        } else if let Some(port) =
+            parameter_strategies::changed_port_parameter(&stored_params, &existing_params)
+        {
+            // So does an edited host port (#2454). Refused here, before it is
+            // saved, so an edit the container cannot take is reported as
+            // refused instead of stored and never applied.
+            self.ensure_recreate_keeps_data(
+                &service,
+                &existing_params,
+                &format!("changing its '{port}'"),
+            )
+            .await?;
         }
         // Enabling a MongoDB replica set also means a new container (the
         // flag is on its command line): refuse before saving when the data
