@@ -64858,9 +64858,29 @@ export type CreateEmailDomainErrors = {
      */
     403: unknown;
     /**
+     * Email provider not found
+     */
+    404: unknown;
+    /**
+     * Domain already exists
+     */
+    409: unknown;
+    /**
+     * The email provider rejected its credentials
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
+    /**
+     * Email provider unreachable
+     */
+    502: unknown;
+    /**
+     * Email provider timed out
+     */
+    504: unknown;
 };
 
 export type CreateEmailDomainResponses = {
@@ -78566,6 +78586,10 @@ export type UpdatePreferencesData = {
 };
 
 export type UpdatePreferencesErrors = {
+    /**
+     * A preference has a value that can never work (the problem names the field)
+     */
+    400: unknown;
     /**
      * Unauthorized
      */

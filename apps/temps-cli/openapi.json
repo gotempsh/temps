@@ -132193,8 +132193,23 @@
           "403": {
             "description": "Insufficient permissions"
           },
+          "404": {
+            "description": "Email provider not found"
+          },
+          "409": {
+            "description": "Domain already exists"
+          },
+          "422": {
+            "description": "The email provider rejected its credentials"
+          },
           "500": {
             "description": "Internal server error"
+          },
+          "502": {
+            "description": "Email provider unreachable"
+          },
+          "504": {
+            "description": "Email provider timed out"
           }
         },
         "security": [
@@ -153365,6 +153380,9 @@
               }
             },
             "description": "Successfully updated preferences"
+          },
+          "400": {
+            "description": "A preference has a value that can never work (the problem names the field)"
           },
           "401": {
             "description": "Unauthorized"
