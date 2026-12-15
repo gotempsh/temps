@@ -97098,6 +97098,14 @@
               }
             ]
           },
+          "container_exec_enabled": {
+            "description": "Allow or refuse running commands and opening a terminal in this\nenvironment's containers (`.../containers/{container_id}/exec` and\n`.../terminal`). Off by default. Changing it requires the\n`containers:exec` permission as well as `environments:write`, and is\naudit-logged. Absent leaves it unchanged.",
+            "example": true,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "cpu_limit": {
             "description": "Maximum (limit) CPU in microcores. Send JSON `null` to clear → \"no limit\".\nAbsent leaves the current value unchanged.",
             "format": "int32",
@@ -180472,6 +180480,12 @@
               }
             },
             "description": "Environment settings updated successfully"
+          },
+          "401": {
+            "description": "Missing or invalid authentication"
+          },
+          "403": {
+            "description": "Missing environments:write, or containers:exec when container_exec_enabled is sent"
           },
           "404": {
             "description": "Project or environment not found"
