@@ -1099,7 +1099,12 @@ impl TemplateServiceCreator {
             }
             _ => self
                 .project_service
-                .queue_initial_deployment(project.id)
+                .queue_initial_deployment_as(
+                    project.id,
+                    temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
+                        docker_socket_authorized,
+                    ),
+                )
                 .await
                 .map_err(Problem::from),
         }
