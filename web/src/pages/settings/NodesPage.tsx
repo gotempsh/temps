@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { PageHeader, SettingsSurface } from '@temps-sdk/ds'
+import {
+  PageHeader,
+  RecordLink,
+  RecordRow,
+  SettingsSurface,
+} from '@temps-sdk/ds'
 import { Badge } from '@/components/ui/badge'
 import {
   Card,
@@ -696,7 +701,6 @@ function NodeTable({
   mesh: WireguardMeshStatusResponse | undefined
   overlay: ClusterNetworkNode[] | undefined
 }) {
-  const navigate = useNavigate()
   const overlayNodes = new Map(overlay?.map((node) => [node.id, node]))
   const showOverlay = overlay?.some((node) => node.compute_cidr) ?? false
   const showMesh = mesh !== undefined && mesh.state !== 'disabled'
@@ -725,18 +729,17 @@ function NodeTable({
           {nodes.map((node) => {
             const meshNode = meshNodes.get(node.id)
             return (
-              <TableRow
-                key={node.id}
-                className="cursor-pointer hover:bg-accent/50"
-                onClick={() => navigate(`/settings/nodes/${node.id}`)}
-              >
+              <RecordRow key={node.id} className="hover:bg-accent/50">
                 <TableCell>
                   <div className="flex items-center gap-2">
                     <Server className="h-4 w-4 text-muted-foreground shrink-0" />
                     <div className="min-w-0">
-                      <span className="font-medium truncate max-w-[200px] block">
+                      <RecordLink
+                        to={`/settings/nodes/${node.id}`}
+                        className="max-w-[200px]"
+                      >
                         {node.name}
-                      </span>
+                      </RecordLink>
                       <div className="flex flex-wrap items-center gap-1 mt-0.5">
                         <Badge
                           variant="outline"
@@ -822,7 +825,7 @@ function NodeTable({
                     <NodeRowActions node={node} />
                   )}
                 </TableCell>
-              </TableRow>
+              </RecordRow>
             )
           })}
         </TableBody>

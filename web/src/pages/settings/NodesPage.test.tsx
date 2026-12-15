@@ -86,6 +86,9 @@ test('a worker that takes no deployments says why to screen readers too', () => 
   })
   const html = render(client)
   expect(html).toContain('No deployments')
+  // The name is a real link to the node's page, where the reason is an
+  // alert: keyboard users reach it without the row's click.
+  expect(html).toMatch(/<a [^>]*href="\/settings\/nodes\/2"[^>]*>.*worker-a/)
   expect(html).toContain(`<span class="sr-only">: ${message}</span>`)
   client.clear()
 })
