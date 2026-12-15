@@ -416,11 +416,7 @@ impl BackupCommand {
             "{}",
             format!("Reading backup metadata from: {}", backup.metadata_location).bright_white()
         );
-        let metadata_key = backup.metadata_location.trim_start_matches('/').to_string();
-        let binding = metadata_key
-            .replace("backup.sql.gz", "metadata.json")
-            .replace("backup.postgresql.gz", "metadata.json");
-        let metadata_key = binding;
+        let metadata_key = Self::manifest_key(&backup.metadata_location);
         let metadata_key = metadata_key.as_str();
         let metadata_data = rt.block_on(async {
             let response = s3_client
@@ -797,6 +793,25 @@ impl BackupCommand {
             gateway,
             cloud_link,
             addresses: check_addresses(restored_db).await,
+        }
+    }
+
+    /// The manifest key of an index entry. Entries written by older servers
+    /// may name the dump instead: only a final `backup.sql.gz` or
+    /// `backup.postgresql.gz` is replaced, never a directory that shares the
+    /// name.
+    fn manifest_key(metadata_location: &str) -> String {
+        let key = metadata_location.trim_start_matches('/');
+        let (directory, file) = match key.rsplit_once('/') {
+            Some((directory, file)) => (Some(directory), file),
+            None => (None, key),
+        };
+        if !matches!(file, "backup.sql.gz" | "backup.postgresql.gz") {
+            return key.to_string();
+        }
+        match directory {
+            Some(directory) => format!("{directory}/metadata.json"),
+            None => "metadata.json".to_string(),
         }
     }
 
@@ -2202,11 +2217,7 @@ impl BackupCommand {
 
         // Download and parse metadata.json
         println!("{}", "Reading backup metadata...".bright_white());
-        let metadata_key = backup.metadata_location.trim_start_matches('/').to_string();
-        let binding = metadata_key
-            .replace("backup.sql.gz", "metadata.json")
-            .replace("backup.postgresql.gz", "metadata.json");
-        let metadata_key = binding;
+        let metadata_key = Self::manifest_key(&backup.metadata_location);
         let metadata_key = metadata_key.as_str();
 
         let metadata_data = rt.block_on(async {
@@ -2840,6 +2851,35 @@ mod tests {
             .await
             .expect_err("the index does not exist")
             .to_string()
+    }
+
+    #[test]
+    fn manifest_key_replaces_only_a_final_dump_file_name() {
+        for (location, key) in [
+            (
+                "/archive/backups/2026/id/metadata.json",
+                "archive/backups/2026/id/metadata.json",
+            ),
+            (
+                "backups/2026/id/backup.sql.gz",
+                "backups/2026/id/metadata.json",
+            ),
+            (
+                "backups/2026/id/backup.postgresql.gz",
+                "backups/2026/id/metadata.json",
+            ),
+            (
+                "archive/backup.sql.gz/backups/2026/id/metadata.json",
+                "archive/backup.sql.gz/backups/2026/id/metadata.json",
+            ),
+            (
+                "archive/backup.sql.gz/backups/2026/id/backup.sql.gz",
+                "archive/backup.sql.gz/backups/2026/id/metadata.json",
+            ),
+            ("backup.sql.gz", "metadata.json"),
+        ] {
+            assert_eq!(BackupCommand::manifest_key(location), key, "{location}");
+        }
     }
 
     /// `temps backup list` with the wrong bucket path used to say only

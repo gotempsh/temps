@@ -586,6 +586,12 @@ impl TempsPlugin for BackupPlugin {
                                 backup_id,
                                 "Published manual control-plane backup to the recovery index"
                             ),
+                            Ok(crate::services::RecoverySetPublication::Withdrawn {
+                                backup_id,
+                            }) => info!(
+                                backup_id,
+                                "Control-plane backup was deleted while being published; it is not in the recovery index"
+                            ),
                             Ok(crate::services::RecoverySetPublication::Incomplete {
                                 schedule_run_id,
                                 failed_backup_ids,

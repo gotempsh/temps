@@ -520,9 +520,9 @@ fn backup_index_entry(backup: &Backup) -> serde_json::Value {
         "created_at": backup.started_at.to_rfc3339(),
         "size_bytes": backup.size_bytes.unwrap_or(0),
         "location": backup.s3_location.clone(),
-        "metadata_location": backup.s3_location
-            .replace("backup.sql.gz", "metadata.json")
-            .replace("backup.postgresql.gz", "metadata.json")
+        // The key the manifest writer uses: only the dump's file name is
+        // replaced, never a directory that happens to share it.
+        "metadata_location": crate::engines::v2_common::derive_metadata_key(&backup.s3_location)
     })
 }
 
@@ -1032,6 +1032,31 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_core::EncryptionService;
+
+    #[test]
+    fn index_entry_names_the_manifest_next_to_the_dump() {
+        for (dump, manifest) in [
+            (
+                "instance/backups/2026/01/02/id/backup.sql.gz",
+                "instance/backups/2026/01/02/id/metadata.json",
+            ),
+            (
+                "backups/2026/01/02/id/backup.postgresql.gz",
+                "backups/2026/01/02/id/metadata.json",
+            ),
+            // A directory named like a dump file keeps its name.
+            (
+                "archive/backup.sql.gz/backups/2026/01/02/id/backup.sql.gz",
+                "archive/backup.sql.gz/backups/2026/01/02/id/metadata.json",
+            ),
+        ] {
+            let backup = Backup {
+                s3_location: dump.to_string(),
+                ..make_test_backup_model(1)
+            };
+            assert_eq!(backup_index_entry(&backup)["metadata_location"], manifest);
+        }
+    }
 
     #[tokio::test]
     async fn denied_service_prefix_leaves_sibling_dumps_and_unrelated_snapshots_visible(

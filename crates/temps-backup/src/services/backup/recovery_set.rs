@@ -42,6 +42,11 @@ pub enum RecoverySetPublication {
         schedule_run_id: i64,
         backup_id: String,
     },
+    /// The control-plane backup was deleted while it was being published:
+    /// nothing was left in the index or beside its artifact.
+    Withdrawn {
+        backup_id: String,
+    },
 }
 
 /// How long after it was taken a manual control-plane backup whose
@@ -293,13 +298,19 @@ impl BackupService {
             }));
         }
 
-        self.publish_control_plane_manifest(
-            control_plane,
-            control_plane_metadata,
-            Some(schedule_run_id),
-            external_service_backups,
-        )
-        .await?;
+        if !self
+            .publish_control_plane_manifest(
+                control_plane,
+                control_plane_metadata,
+                Some(schedule_run_id),
+                external_service_backups,
+            )
+            .await?
+        {
+            return Ok(RecoverySetPublication::Withdrawn {
+                backup_id: control_plane.backup_id.clone(),
+            });
+        }
 
         Ok(RecoverySetPublication::Published {
             schedule_run_id,
@@ -334,8 +345,14 @@ impl BackupService {
                 backup_id: backup.backup_id.clone(),
             });
         }
-        self.publish_control_plane_manifest(backup, &metadata, None, Vec::new())
-            .await?;
+        if !self
+            .publish_control_plane_manifest(backup, &metadata, None, Vec::new())
+            .await?
+        {
+            return Ok(RecoverySetPublication::Withdrawn {
+                backup_id: backup.backup_id.clone(),
+            });
+        }
         Ok(RecoverySetPublication::ManualPublished {
             backup_id: backup.backup_id.clone(),
         })
@@ -345,13 +362,20 @@ impl BackupService {
     /// add the backup to the source's `index.json`, then mark the row
     /// published. The marker is written last, so a failure at any step leaves
     /// the backup to be published again by the next event or reconciliation.
+    ///
+    /// `Ok(false)` when the backup was deleted meanwhile. Deletion commits
+    /// its `deleting` tombstone before it touches S3, so the row is read
+    /// again after the index write: if it is still completed, any deletion
+    /// started later and removes the entry itself; otherwise the manifest
+    /// and entry written here are withdrawn. Either way a deleted backup is
+    /// never left in the index.
     async fn publish_control_plane_manifest(
         &self,
         control_plane: &Backup,
         control_plane_metadata: &serde_json::Value,
         schedule_run_id: Option<i64>,
         external_service_backups: Vec<serde_json::Value>,
-    ) -> Result<(), BackupError> {
+    ) -> Result<bool, BackupError> {
         let s3_source = temps_entities::s3_sources::Entity::find_by_id(control_plane.s3_source_id)
             .one(self.db.as_ref())
             .await?
@@ -442,6 +466,9 @@ impl BackupService {
         metadata["manifest_authentication"] = json!(manifest_authentication);
         let metadata_key =
             crate::engines::v2_common::derive_metadata_key(&control_plane.s3_location);
+        if !self.backup_is_still_completed(control_plane.id).await? {
+            return Ok(false);
+        }
         s3_client
             .put_object()
             .bucket(&s3_source.bucket_name)
@@ -458,6 +485,11 @@ impl BackupService {
             })?;
         self.update_backup_index(&s3_client, &s3_source, control_plane)
             .await?;
+        if !self.backup_is_still_completed(control_plane.id).await? {
+            self.withdraw_published_backup(&s3_client, &s3_source, control_plane, &metadata_key)
+                .await?;
+            return Ok(false);
+        }
 
         let mut updated_metadata =
             control_plane_metadata.as_object().cloned().ok_or_else(|| {
@@ -477,6 +509,47 @@ impl BackupService {
         let mut active = (*control_plane).clone().into_active_model();
         active.metadata = Set(serde_json::Value::Object(updated_metadata).to_string());
         active.update(self.db.as_ref()).await?;
+        Ok(true)
+    }
+
+    /// Whether backup `id` still exists and is completed, as opposed to
+    /// deleted or being deleted.
+    async fn backup_is_still_completed(&self, id: i32) -> Result<bool, BackupError> {
+        Ok(temps_entities::backups::Entity::find_by_id(id)
+            .one(self.db.as_ref())
+            .await?
+            .is_some_and(|row| row.state == "completed"))
+    }
+
+    /// Undo a publication whose backup was deleted while it ran: remove its
+    /// index entry and the manifest written beside the (deleted) artifact.
+    async fn withdraw_published_backup(
+        &self,
+        s3_client: &S3Client,
+        s3_source: &temps_entities::s3_sources::Model,
+        control_plane: &Backup,
+        metadata_key: &str,
+    ) -> Result<(), BackupError> {
+        warn!(
+            backup_id = %control_plane.backup_id,
+            "Control-plane backup was deleted while it was being published; withdrawing it from the recovery index"
+        );
+        self.remove_backup_from_index(s3_client, s3_source, &control_plane.backup_id)
+            .await?;
+        if let Err(error) = s3_client
+            .delete_object()
+            .bucket(&s3_source.bucket_name)
+            .key(metadata_key)
+            .send()
+            .await
+        {
+            warn!(
+                backup_id = %control_plane.backup_id,
+                metadata_key,
+                error = %crate::engines::v2_common::describe_sdk_error("delete recovery metadata", &error),
+                "Could not remove the manifest of a deleted control-plane backup"
+            );
+        }
         Ok(())
     }
 
@@ -1179,6 +1252,135 @@ mod tests {
             expected.insert(backup.backup_id.clone());
         }
         assert_eq!(ids, expected);
+    }
+
+    /// A completed manual control-plane backup row with its artifact in the
+    /// fixture's bucket.
+    async fn insert_manual_control_plane_backup(fixture: &RustfsFixture) -> Backup {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+
+        let db = fixture.test_db.db.clone();
+        let user = temps_entities::users::ActiveModel {
+            name: Set("Manual backup operator".into()),
+            email: Set(format!("manual-backup-{}@example.invalid", Uuid::new_v4())),
+            password_hash: Set(None),
+            email_verified: Set(true),
+            must_change_password: Set(false),
+            mfa_enabled: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert user");
+        let backup_uuid = Uuid::new_v4().to_string();
+        let artifact_key = format!("instance/backups/2026/01/02/{backup_uuid}/backup.sql.gz");
+        fixture
+            .client
+            .put_object()
+            .bucket(&fixture.source.bucket_name)
+            .key(&artifact_key)
+            .body(b"-- control plane dump\n".to_vec().into())
+            .send()
+            .await
+            .expect("upload artifact");
+        let mut row = make_test_backup_model(0);
+        row.backup_id = backup_uuid;
+        row.name = "Manual backup".to_string();
+        row.s3_source_id = fixture.source.id;
+        row.s3_location = artifact_key;
+        row.created_by = user.id;
+        row.metadata = serde_json::json!({"engine": "control_plane"}).to_string();
+        let mut active = row.into_active_model();
+        active.id = sea_orm::ActiveValue::NotSet;
+        active.insert(db.as_ref()).await.expect("insert backup row")
+    }
+
+    async fn object_exists(fixture: &RustfsFixture, key: &str) -> bool {
+        fixture
+            .client
+            .head_object()
+            .bucket(&fixture.source.bucket_name)
+            .key(key)
+            .send()
+            .await
+            .is_ok()
+    }
+
+    /// A backup deleted while it is being published is never left in the
+    /// index: publication checks the row before writing, and withdraws what
+    /// it wrote when the row is gone or deleting afterwards.
+    #[tokio::test]
+    async fn integration_backup_deleted_during_publication_is_not_left_in_the_index() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+
+        let Some(fixture) = rustfs_fixture("deleted-during-publication").await else {
+            return;
+        };
+        let db = fixture.test_db.db.clone();
+
+        // Deletion tombstoned the row after publication read it.
+        let deleting = insert_manual_control_plane_backup(&fixture).await;
+        let mut tombstone = deleting.clone().into_active_model();
+        tombstone.state = Set("deleting".to_string());
+        tombstone.update(db.as_ref()).await.expect("tombstone");
+        let metadata: serde_json::Value =
+            serde_json::from_str(&deleting.metadata).expect("metadata JSON");
+        let published = fixture
+            .service
+            .publish_control_plane_manifest(&deleting, &metadata, None, Vec::new())
+            .await
+            .expect("publication of a deleting backup");
+        assert!(!published, "a deleting backup is not published");
+        let deleting_manifest =
+            crate::engines::v2_common::derive_metadata_key(&deleting.s3_location);
+        assert!(!object_exists(&fixture, &deleting_manifest).await);
+        assert!(
+            !object_exists(&fixture, "instance/backups/index.json").await,
+            "no index entry was written"
+        );
+
+        // Deletion finished after publication wrote the index: the entry and
+        // manifest are withdrawn, and other backups stay listed.
+        let deleted = insert_manual_control_plane_backup(&fixture).await;
+        let kept = insert_manual_control_plane_backup(&fixture).await;
+        for backup in [&deleted, &kept] {
+            assert_eq!(
+                fixture
+                    .service
+                    .publish_recovery_set_if_complete(backup.id)
+                    .await
+                    .expect("publish"),
+                RecoverySetPublication::ManualPublished {
+                    backup_id: backup.backup_id.clone()
+                }
+            );
+        }
+        let deleted_manifest = crate::engines::v2_common::derive_metadata_key(&deleted.s3_location);
+        assert!(object_exists(&fixture, &deleted_manifest).await);
+        fixture
+            .service
+            .withdraw_published_backup(
+                &fixture.client,
+                &fixture.source,
+                &deleted,
+                &deleted_manifest,
+            )
+            .await
+            .expect("withdraw");
+        assert_eq!(
+            index_backup_ids(&read_index(&fixture).await),
+            BTreeSet::from([kept.backup_id.clone()])
+        );
+        assert!(!object_exists(&fixture, &deleted_manifest).await);
+        assert!(
+            object_exists(
+                &fixture,
+                &crate::engines::v2_common::derive_metadata_key(&kept.s3_location)
+            )
+            .await
+        );
     }
 
     /// An index that exists but is not JSON is reported, never replaced:
