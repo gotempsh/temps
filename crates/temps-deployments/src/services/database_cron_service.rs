@@ -205,6 +205,24 @@ pub struct DatabaseCronConfigService {
     workflows: OnceLock<Arc<dyn temps_core::WorkflowControl>>,
 }
 
+/// What the scheduler does with a due cron, given the runs it has started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// No run of this cron is in flight: start one.
+    Start,
+    /// The due occurrence is the one a task already holds, still waiting for
+    /// a slot or running: it is neither started again nor skipped. A task
+    /// advances `next_run` only once it has a slot, so until then every
+    /// sweep reads the occurrence it is waiting to run.
+    AlreadyHeld,
+    /// A later occurrence came due while the previous run is still going:
+    /// skip it, as the `forbid` policy says.
+    Overlaps,
+    /// The run of this very occurrence ended after the due crons were read,
+    /// before it advanced `next_run`: a stale read, not a new occurrence.
+    JustRan,
+}
+
 /// The cron runs a scheduler has started and not yet reaped. Dropping it
 /// aborts them.
 ///
@@ -215,8 +233,12 @@ struct CronRuns {
     tasks: JoinSet<()>,
     /// The cron each task runs, so a finished (or panicked) task frees it.
     by_task: HashMap<task::Id, i32>,
-    /// Crons with a task in `tasks`.
-    in_flight: HashSet<i32>,
+    /// Crons with a task in `tasks`, with the due time of the occurrence
+    /// that task holds (`None`: a never-scheduled cron being seeded).
+    in_flight: HashMap<i32, Option<UtcDateTime>>,
+    /// Crons whose task was reaped since the sweep began, with the due time
+    /// of the occurrence it held.
+    finished: HashMap<i32, Option<UtcDateTime>>,
     permits: Arc<Semaphore>,
 }
 
@@ -225,8 +247,36 @@ impl CronRuns {
         Self {
             tasks: JoinSet::new(),
             by_task: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
+            finished: HashMap::new(),
             permits: Arc::new(Semaphore::new(max_concurrent)),
+        }
+    }
+
+    /// Start a sweep: forget the runs reaped during the previous one.
+    fn begin_sweep(&mut self) {
+        self.finished.clear();
+    }
+
+    /// Record the task `task_id` started to run `cron_id`'s occurrence due
+    /// at `due_at`.
+    fn hold(&mut self, task_id: task::Id, cron_id: i32, due_at: Option<UtcDateTime>) {
+        self.by_task.insert(task_id, cron_id);
+        self.in_flight.insert(cron_id, due_at);
+    }
+
+    /// Decide what to do with `cron_id`, read as due at `due_at`.
+    ///
+    /// Reaps first, so a run that ended while the due crons were being read,
+    /// or while an earlier cron of this sweep was handled, is not counted as
+    /// still running.
+    fn admit(&mut self, cron_id: i32, due_at: Option<UtcDateTime>) -> Admission {
+        self.reap();
+        match self.in_flight.get(&cron_id) {
+            Some(held) if *held == due_at => Admission::AlreadyHeld,
+            Some(_) => Admission::Overlaps,
+            None if self.finished.get(&cron_id) == Some(&due_at) => Admission::JustRan,
+            None => Admission::Start,
         }
     }
 
@@ -245,7 +295,9 @@ impl CronRuns {
                 }
             };
             if let Some(cron_id) = self.by_task.remove(&task_id) {
-                self.in_flight.remove(&cron_id);
+                if let Some(due_at) = self.in_flight.remove(&cron_id) {
+                    self.finished.insert(cron_id, due_at);
+                }
             }
         }
     }
@@ -740,11 +792,12 @@ impl DatabaseCronConfigService {
     /// endpoint takes to answer (#2450).
     ///
     /// A cron is never processed twice at once. An occurrence that comes due
-    /// while the previous one is still running (or waiting for a slot) is
-    /// skipped and recorded as such: the `forbid` concurrency policy every
-    /// `http` cron is stored with. Each run records its own result, as before.
+    /// while the previous one is still running is skipped and recorded as
+    /// such: the `forbid` concurrency policy every `http` cron is stored
+    /// with. An occurrence still waiting for a slot is not skipped: it runs
+    /// once a slot frees up. Each run records its own result, as before.
     async fn run_due_crons(self: &Arc<Self>, runs: &mut CronRuns, now: DateTime<Utc>) {
-        runs.reap();
+        runs.begin_sweep();
 
         let crons_list = match Self::due_crons_query(now).all(self.db.as_ref()).await {
             Ok(crons_list) => crons_list,
@@ -753,6 +806,9 @@ impl DatabaseCronConfigService {
                 return;
             }
         };
+        // Reaped after the read, not before it: a run that ended while the
+        // due crons were read is then not counted as still running.
+        runs.reap();
 
         if crons_list.is_empty() {
             return;
@@ -765,19 +821,37 @@ impl DatabaseCronConfigService {
         );
 
         for cron in crons_list {
-            if runs.in_flight.contains(&cron.id) {
-                if let Err(e) = self.skip_in_flight(&cron, now).await {
-                    error!(
+            match runs.admit(cron.id, cron.next_run) {
+                Admission::Start => {}
+                Admission::AlreadyHeld => {
+                    debug!(
                         cron_id = cron.id,
-                        project_id = cron.project_id,
-                        "Failed to record the skipped occurrence of a cron whose previous run \
-                         is still in progress: {e}"
+                        "Cron's due occurrence is already waiting for a slot or running"
                     );
+                    continue;
                 }
-                continue;
+                Admission::JustRan => {
+                    debug!(
+                        cron_id = cron.id,
+                        "Cron's due occurrence ran while the due crons were read"
+                    );
+                    continue;
+                }
+                Admission::Overlaps => {
+                    if let Err(e) = self.skip_in_flight(&cron, now).await {
+                        error!(
+                            cron_id = cron.id,
+                            project_id = cron.project_id,
+                            "Failed to record the skipped occurrence of a cron whose previous \
+                             run is still in progress: {e}"
+                        );
+                    }
+                    continue;
+                }
             }
 
             let cron_id = cron.id;
+            let due_at = cron.next_run;
             let service = Arc::clone(self);
             let permits = Arc::clone(&runs.permits);
             let handle = runs.tasks.spawn(async move {
@@ -794,8 +868,7 @@ impl DatabaseCronConfigService {
                     );
                 }
             });
-            runs.by_task.insert(handle.id(), cron_id);
-            runs.in_flight.insert(cron_id);
+            runs.hold(handle.id(), cron_id, due_at);
         }
     }
 
@@ -1655,7 +1728,23 @@ fn request_failure(error: &reqwest::Error) -> String {
 mod tests {
     use super::*;
 
+    mod concurrency;
     mod deployed_secret;
+
+    /// A migrated test database, or `None` (with the reason printed) when no
+    /// container runtime is available. Any other setup failure fails the test.
+    async fn database_or_skip() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker unavailable; skipping: {error}");
+                None
+            }
+            Err(error) => panic!("failed to prepare test database: {error}"),
+        }
+    }
 
     fn replica_row(
         node_id: Option<i32>,
@@ -3309,7 +3398,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             runs.reap();
-            if !runs.in_flight.contains(&cron_id) {
+            if !runs.in_flight.contains_key(&cron_id) {
                 return;
             }
             assert!(
@@ -3369,7 +3458,10 @@ mod tests {
         let fast_runs = executions_of(db.as_ref(), fast.id).await;
         assert_eq!(fast_runs.len(), 1, "{fast_runs:?}");
         assert_eq!(fast_runs[0].status_code, 200);
-        assert!(runs.in_flight.contains(&slow.id), "/slow is still waiting");
+        assert!(
+            runs.in_flight.contains_key(&slow.id),
+            "/slow is still waiting"
+        );
         assert!(executions_of(db.as_ref(), slow.id).await.is_empty());
 
         // The next minutes: the fast cron runs again on time; the slow one is
@@ -3410,7 +3502,7 @@ mod tests {
             "a skipped occurrence advances the due time: {:?}",
             slow_row.next_run
         );
-        assert!(runs.in_flight.contains(&slow.id), "only one /slow call");
+        assert!(runs.in_flight.contains_key(&slow.id), "only one /slow call");
 
         // Dropping the runs aborts the call that is still waiting.
         drop(runs);
