@@ -108492,7 +108492,7 @@ export type CreateSavedInsightData = {
 
 export type CreateSavedInsightErrors = {
     /**
-     * Invalid name or definition; the detail names the field
+     * Invalid name or definition, such as a funnel step with no next step; the detail names the field
      */
     400: unknown;
     /**
@@ -108504,7 +108504,7 @@ export type CreateSavedInsightErrors = {
      */
     403: unknown;
     /**
-     * Project not found
+     * Project not found, or the funnel, deployment, flag change or alarm the definition names is not in the project
      */
     404: unknown;
     /**
@@ -108636,7 +108636,7 @@ export type UpdateSavedInsightData = {
 
 export type UpdateSavedInsightErrors = {
     /**
-     * Invalid name or definition; the detail names the field
+     * Invalid name or definition, such as a funnel step with no next step; the detail names the field
      */
     400: unknown;
     /**
@@ -108648,7 +108648,7 @@ export type UpdateSavedInsightErrors = {
      */
     403: unknown;
     /**
-     * No saved insight with this id in the project
+     * No saved insight with this id in the project, or the funnel, deployment, flag change or alarm the definition names is not in it
      */
     404: unknown;
     /**

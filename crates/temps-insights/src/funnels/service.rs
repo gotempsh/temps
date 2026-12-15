@@ -92,6 +92,29 @@ pub fn share(count: i64, total: i64) -> f64 {
     }
 }
 
+/// Whether `step` of a funnel with `steps` steps has a next step to drop off
+/// before. Saved insights check their definition with this too, so one that
+/// is accepted can run.
+pub(crate) fn check_drop_off_step(
+    project_id: i32,
+    funnel_id: i32,
+    step: u32,
+    steps: usize,
+) -> Result<(), InsightsError> {
+    let step = step as usize;
+    if step == 0 || step >= steps {
+        return Err(InsightsError::validation(
+            project_id,
+            format!(
+                "step must be between 1 and {} for funnel {funnel_id}, which has {steps} steps \
+                 (the last step has no next step to drop off before)",
+                steps.saturating_sub(1)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl DropOffService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -144,17 +167,8 @@ impl DropOffService {
                 id: funnel_id.to_string(),
             })?;
         let steps = funnel.step_names.len();
+        check_drop_off_step(project_id, funnel_id, query.step, steps)?;
         let step = query.step as usize;
-        if step == 0 || step >= steps {
-            return Err(InsightsError::validation(
-                project_id,
-                format!(
-                    "step must be between 1 and {} for funnel {funnel_id}, which has {steps} steps \
-                     (the last step has no next step to drop off before)",
-                    steps.saturating_sub(1)
-                ),
-            ));
-        }
 
         let cohort = Cohort::new(&funnel, step, window);
         let counts = self.counts(project_id, &cohort).await?;

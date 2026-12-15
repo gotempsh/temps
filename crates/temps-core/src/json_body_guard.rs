@@ -10,10 +10,12 @@
 //! string answered with a 500 carrying the database error. Rejecting it once,
 //! before any handler runs, turns all of them into a 400 naming the field.
 //!
-//! Control plane only: the middleware is layered on the admin router, never
-//! on the proxy or the public ingest routes. A body without the escape costs
-//! one byte scan; only a body that contains `\u0000` is parsed again to name
-//! the field.
+//! The middleware is layered on the admin router, never on the proxy or the
+//! public ingest routes. Those routes already buffer their body in their own
+//! extractor, so they call [`nul_field`] and [`nul_problem`] on it directly
+//! instead of buffering it a second time. A body without the escape costs one
+//! byte scan; only a body that contains `\u0000` is parsed again to name the
+//! field.
 
 use axum::{
     body::{Body, Bytes},
@@ -57,18 +59,21 @@ pub async fn reject_nul_in_json_body(request: Request, next: Next) -> Response {
 }
 
 fn is_json_request(request: &Request) -> bool {
-    request
-        .headers()
+    is_json_content_type(request.headers())
+}
+
+/// Whether the `Content-Type` is one axum's `Json` accepts: a well-formed
+/// media type that is `application/json` or an `application/*+json` type,
+/// parsed with the same rules (`mime`), so `text/json`, `text/*+json` and a
+/// malformed parameter (`application/json; charset`) are not.
+pub fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            let essence = value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            essence == "application/json" || essence.ends_with("+json")
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .is_some_and(|mime| {
+            mime.type_() == mime::APPLICATION
+                && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
         })
 }
 
@@ -108,9 +113,10 @@ async fn buffer_bounded(body: Body, limit: usize) -> Buffered {
     Buffered::Complete(Bytes::from(buffered))
 }
 
-/// The path of the first string holding a NUL, or `None` when the body has
-/// none (or is not valid JSON, which the handler's extractor reports).
-fn nul_field(bytes: &[u8]) -> Option<String> {
+/// The path of the first string (or object key) holding a NUL, or `None`
+/// when the body has none (or is not valid JSON, which the handler's
+/// extractor reports). Allocation-free unless the body has a `\u0000`.
+pub fn nul_field(bytes: &[u8]) -> Option<String> {
     if !has_nul_escape(bytes) {
         return None;
     }
@@ -123,7 +129,7 @@ fn nul_field(bytes: &[u8]) -> Option<String> {
 /// odd run of backslashes (`\\u0000` is the six characters `\u0000`, not a
 /// NUL). JSON cannot carry a raw 0x00 inside a string, so the escape is the
 /// only way a NUL arrives.
-fn has_nul_escape(bytes: &[u8]) -> bool {
+pub fn has_nul_escape(bytes: &[u8]) -> bool {
     const ESCAPE: &[u8] = b"\\u0000";
     let mut start = 0;
     while let Some(offset) = bytes[start..]
@@ -333,7 +339,8 @@ fn url_nul_problem(kind: &str, param: &str) -> Response {
         .into_response()
 }
 
-fn nul_problem(field: &str) -> Response {
+/// The 400 Problem Details answer for a NUL in `field`.
+pub fn nul_problem(field: &str) -> Response {
     problemdetails::new(StatusCode::BAD_REQUEST)
         .with_type(INVALID_REQUEST_PROBLEM_TYPE)
         .with_title("Invalid Request")
@@ -426,6 +433,26 @@ mod tests {
         let (status, body) = send("application/json", r#"{"name":"ok","n":[1,2]}"#).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({"name":"ok","n":[1,2]}));
+    }
+
+    #[test]
+    fn json_content_types_are_the_ones_axum_accepts() {
+        let is_json = |content_type: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                content_type.parse().expect("valid header value"),
+            );
+            is_json_content_type(&headers)
+        };
+        assert!(is_json("application/json"));
+        assert!(is_json("Application/JSON; charset=utf-8"));
+        assert!(is_json("application/cloudevents+json"));
+        assert!(!is_json("text/json"));
+        assert!(!is_json("text/example+json"));
+        assert!(!is_json("application/jsonp"));
+        assert!(!is_json("application/json; charset"), "malformed parameter");
+        assert!(!is_json("text/plain"));
     }
 
     #[tokio::test]
