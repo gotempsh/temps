@@ -1124,6 +1124,7 @@ async fn insert_deployment_token(
         environment_id: Set(Some(environment_id)),
         deployment_id: Set(None),
         name: Set(format!("deployment-token-{}", &token[3..15])),
+        permissions: Set(Some(serde_json::json!(["events:write"]))),
         token_hash: Set(hex::encode(hasher.finalize())),
         token_prefix: Set(token[..8].into()),
         is_active: Set(is_active),

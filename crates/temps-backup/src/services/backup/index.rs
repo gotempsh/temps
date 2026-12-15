@@ -502,6 +502,160 @@ fn extract_trailing_segment(prefix: &str) -> String {
     }
 }
 
+/// How many times an index read-modify-write is retried when another writer
+/// changed the index between the read and the conditional write. Scheduled
+/// runs, manual backups and deletions all write the same object; ten attempts
+/// with backoff absorb bursts that three back-to-back attempts did not.
+const BACKUP_INDEX_WRITE_ATTEMPTS: u32 = 10;
+
+/// The entry `temps backup list` and `temps backup restore` read for one
+/// control-plane backup. `size_bytes` is always a number: the CLI parses it as
+/// one, and a single `null` would make the whole index unreadable.
+fn backup_index_entry(backup: &Backup) -> serde_json::Value {
+    json!({
+        "id": backup.id,
+        "backup_id": backup.backup_id,
+        "name": backup.name,
+        "type": backup.backup_type,
+        "created_at": backup.started_at.to_rfc3339(),
+        "size_bytes": backup.size_bytes.unwrap_or(0),
+        "location": backup.s3_location.clone(),
+        // The key the manifest writer uses: only the dump's file name is
+        // replaced, never a directory that happens to share it.
+        "metadata_location": crate::engines::v2_common::derive_metadata_key(&backup.s3_location)
+    })
+}
+
+/// Whether a conditional write lost a race with another writer. S3 answers
+/// 412 `PreconditionFailed`; some providers answer 409
+/// `ConditionalRequestConflict` while a competing write is still in flight.
+fn index_write_conflicted(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some("PreconditionFailed" | "ConditionalRequestConflict")
+    )
+}
+
+/// Backoff before retry `attempt` (1-based): 50 ms doubling to 1.6 s, plus up
+/// to half of that again at random so writers that collided once do not
+/// collide again in lockstep.
+fn index_retry_delay(attempt: u32) -> std::time::Duration {
+    let base_ms = 50_u64 << attempt.saturating_sub(1).min(5);
+    let jitter_ms = (Uuid::new_v4().as_u128() as u64) % (base_ms / 2 + 1);
+    std::time::Duration::from_millis(base_ms + jitter_ms)
+}
+
+/// Read `backups/index.json`, apply `mutate` to its `backups` array and write
+/// it back only if nobody else wrote it meanwhile (`If-Match` on the ETag that
+/// was read, `If-None-Match: *` when it did not exist). On a lost race the
+/// whole cycle starts again from a fresh read, so concurrent writers never
+/// drop each other's entries. An index that exists but cannot be parsed is
+/// never overwritten: the error names it so an operator can repair it.
+///
+/// `mutate` returns whether it changed anything; when it did not, nothing is
+/// written.
+async fn modify_backup_index<F>(
+    client: &S3Client,
+    source: &S3Source,
+    operation: &str,
+    mut mutate: F,
+) -> Result<(), BackupError>
+where
+    F: FnMut(&mut Vec<serde_json::Value>) -> bool,
+{
+    let key = build_s3_key(&source.bucket_path, "backups/index.json");
+    let location = format!("s3://{}/{}", source.bucket_name, key);
+    for attempt in 1..=BACKUP_INDEX_WRITE_ATTEMPTS {
+        let (mut index, etag) = match client
+            .get_object()
+            .bucket(&source.bucket_name)
+            .key(&key)
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let etag = response.e_tag().map(str::to_owned).ok_or_else(|| {
+                    BackupError::S3(format!(
+                        "S3 provider omitted ETag for {location}; refusing an unconditional index update to {operation}"
+                    ))
+                })?;
+                let bytes = response.body.collect().await.map_err(|error| {
+                    BackupError::S3(format!(
+                        "Failed to read {location} body to {operation}: {error}"
+                    ))
+                })?;
+                let index =
+                    serde_json::from_slice::<serde_json::Value>(&bytes.into_bytes()).map_err(
+                        |error| {
+                            BackupError::Validation(format!(
+                                "Backup index {location} is not valid JSON, so it was left unchanged instead of being replaced ({operation}): {error}"
+                            ))
+                        },
+                    )?;
+                (index, Some(etag))
+            }
+            Err(error) if error.as_service_error().and_then(|e| e.code()) == Some("NoSuchKey") => (
+                json!({ "backups": [], "last_updated": Utc::now().to_rfc3339() }),
+                None,
+            ),
+            Err(error) => {
+                return Err(BackupError::S3(format!(
+                    "Failed to read {location} to {operation}: {}",
+                    crate::engines::v2_common::describe_sdk_error("get backup index", &error)
+                )));
+            }
+        };
+        let entries = index
+            .get_mut("backups")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| {
+                BackupError::Validation(format!(
+                    "Backup index {location} has no backups array, so it was left unchanged ({operation})"
+                ))
+            })?;
+        if !mutate(entries) {
+            return Ok(());
+        }
+        index["last_updated"] = json!(Utc::now().to_rfc3339());
+
+        let request = client
+            .put_object()
+            .bucket(&source.bucket_name)
+            .key(&key)
+            .body(serde_json::to_vec(&index)?.into())
+            .content_type("application/json");
+        let request = match etag {
+            Some(etag) => request.if_match(etag),
+            None => request.if_none_match("*"),
+        };
+        match request.send().await {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if index_write_conflicted(error.as_service_error().and_then(|e| e.code())) =>
+            {
+                debug!(
+                    index = %location,
+                    attempt,
+                    operation,
+                    "Backup index changed under a concurrent writer; retrying"
+                );
+                if attempt < BACKUP_INDEX_WRITE_ATTEMPTS {
+                    tokio::time::sleep(index_retry_delay(attempt)).await;
+                }
+            }
+            Err(error) => {
+                return Err(BackupError::S3(format!(
+                    "Failed to write {location} to {operation}: {}",
+                    crate::engines::v2_common::describe_sdk_error("put backup index", &error)
+                )));
+            }
+        }
+    }
+    Err(BackupError::S3(format!(
+        "Concurrent updates prevented writing {location} to {operation} after {BACKUP_INDEX_WRITE_ATTEMPTS} attempts"
+    )))
+}
+
 impl BackupService {
     /// Remove a control-plane backup from the optional discovery index.
     /// Conditional writes prevent one concurrent backup/index update from
@@ -512,86 +666,19 @@ impl BackupService {
         source: &S3Source,
         backup_id: &str,
     ) -> Result<(), BackupError> {
-        let key = build_s3_key(&source.bucket_path, "backups/index.json");
-        for attempt in 1..=3 {
-            let response = match client
-                .get_object()
-                .bucket(&source.bucket_name)
-                .key(&key)
-                .send()
-                .await
-            {
-                Ok(response) => response,
-                Err(error)
-                    if error.as_service_error().and_then(|e| e.code()) == Some("NoSuchKey") =>
-                {
-                    return Ok(());
-                }
-                Err(error) => {
-                    return Err(BackupError::S3(format!(
-                        "Failed to read s3://{}/{}: {}",
-                        source.bucket_name, key, error
-                    )));
-                }
-            };
-            let etag = response.e_tag().map(str::to_owned).ok_or_else(|| {
-                BackupError::S3(format!(
-                    "S3 provider omitted ETag for s3://{}/{}; refusing an unconditional index update",
-                    source.bucket_name, key
-                ))
-            })?;
-            let bytes = response.body.collect().await.map_err(|error| {
-                BackupError::S3(format!(
-                    "Failed to read s3://{}/{} body: {}",
-                    source.bucket_name, key, error
-                ))
-            })?;
-            let mut index: serde_json::Value = serde_json::from_slice(&bytes.into_bytes())?;
-            let entries = index
-                .get_mut("backups")
-                .and_then(serde_json::Value::as_array_mut)
-                .ok_or_else(|| {
-                    BackupError::Validation(format!(
-                        "S3 backup index s3://{}/{} has no backups array",
-                        source.bucket_name, key
-                    ))
-                })?;
-            let original_len = entries.len();
-            entries.retain(|entry| {
-                entry.get("backup_id").and_then(serde_json::Value::as_str) != Some(backup_id)
-            });
-            if entries.len() == original_len {
-                return Ok(());
-            }
-            index["last_updated"] = json!(Utc::now().to_rfc3339());
-            let mut request = client
-                .put_object()
-                .bucket(&source.bucket_name)
-                .key(&key)
-                .body(serde_json::to_vec(&index)?.into())
-                .content_type("application/json");
-            request = request.if_match(etag);
-            match request.send().await {
-                Ok(_) => return Ok(()),
-                Err(error)
-                    if error.as_service_error().and_then(|e| e.code())
-                        == Some("PreconditionFailed")
-                        && attempt < 3 =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(BackupError::S3(format!(
-                        "Failed to update s3://{}/{}: {}",
-                        source.bucket_name, key, error
-                    )));
-                }
-            }
-        }
-        Err(BackupError::S3(format!(
-            "Concurrent updates prevented removing backup {} from s3://{}/{}",
-            backup_id, source.bucket_name, key
-        )))
+        modify_backup_index(
+            client,
+            source,
+            &format!("remove backup {backup_id}"),
+            |entries| {
+                let original_len = entries.len();
+                entries.retain(|entry| {
+                    entry.get("backup_id").and_then(serde_json::Value::as_str) != Some(backup_id)
+                });
+                entries.len() != original_len
+            },
+        )
+        .await
     }
 
     /// Generate metadata for a backup
@@ -673,99 +760,32 @@ impl BackupService {
         }))
     }
 
-    /// Update the source's backup index
+    /// Add `backup` to the source's `backups/index.json`, replacing any entry
+    /// with the same backup ID. Safe against concurrent writers: see
+    /// [`modify_backup_index`].
     pub(super) async fn update_backup_index(
         &self,
         s3_client: &S3Client,
         s3_source: &temps_entities::s3_sources::Model,
         backup: &Backup,
-    ) -> Result<()> {
-        let index_key = build_s3_key(&s3_source.bucket_path, "backups/index.json");
-        for attempt in 1..=3 {
-            let (mut index, etag) = match s3_client
-                .get_object()
-                .bucket(&s3_source.bucket_name)
-                .key(&index_key)
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    let etag = response.e_tag().map(str::to_owned).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "S3 provider omitted ETag for s3://{}/{}",
-                            s3_source.bucket_name,
-                            index_key
-                        )
-                    })?;
-                    let data = response.body.collect().await?.to_vec();
-                    (
-                        serde_json::from_slice::<serde_json::Value>(&data)?,
-                        Some(etag),
-                    )
-                }
-                Err(error)
-                    if error.as_service_error().and_then(|value| value.code())
-                        == Some("NoSuchKey") =>
-                {
-                    (
-                        json!({
-                            "backups": [],
-                            "last_updated": Utc::now().to_rfc3339()
-                        }),
-                        None,
-                    )
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let backups = index
-                .get_mut("backups")
-                .and_then(serde_json::Value::as_array_mut)
-                .ok_or_else(|| anyhow::anyhow!("S3 backup index has no backups array"))?;
-            backups.retain(|entry| {
-                entry.get("backup_id").and_then(serde_json::Value::as_str)
-                    != Some(backup.backup_id.as_str())
-            });
-            backups.push(json!({
-                "id": backup.id,
-                "backup_id": backup.backup_id,
-                "name": backup.name,
-                "type": backup.backup_type,
-                "created_at": backup.started_at.to_rfc3339(),
-                "size_bytes": backup.size_bytes,
-                "location": backup.s3_location.clone(),
-                "metadata_location": backup.s3_location
-                    .replace("backup.sql.gz", "metadata.json")
-                    .replace("backup.postgresql.gz", "metadata.json")
-            }));
-            index["last_updated"] = json!(Utc::now().to_rfc3339());
-
-            let mut request = s3_client
-                .put_object()
-                .bucket(&s3_source.bucket_name)
-                .key(&index_key)
-                .body(serde_json::to_vec(&index)?.into())
-                .content_type("application/json");
-            request = match etag {
-                Some(etag) => request.if_match(etag),
-                None => request.if_none_match("*"),
-            };
-            match request.send().await {
-                Ok(_) => return Ok(()),
-                Err(error)
-                    if error.as_service_error().and_then(|value| value.code())
-                        == Some("PreconditionFailed")
-                        && attempt < 3 =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(anyhow::anyhow!(
-            "Concurrent updates prevented writing s3://{}/{}",
-            s3_source.bucket_name,
-            index_key
-        ))
+    ) -> Result<(), BackupError> {
+        let entry = backup_index_entry(backup);
+        modify_backup_index(
+            s3_client,
+            s3_source,
+            &format!("add backup {}", backup.backup_id),
+            |entries| {
+                entries.retain(|existing| {
+                    existing
+                        .get("backup_id")
+                        .and_then(serde_json::Value::as_str)
+                        != Some(backup.backup_id.as_str())
+                });
+                entries.push(entry.clone());
+                true
+            },
+        )
+        .await
     }
 
     /// List every backup visible on an S3 source.
@@ -1012,6 +1032,31 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_core::EncryptionService;
+
+    #[test]
+    fn index_entry_names_the_manifest_next_to_the_dump() {
+        for (dump, manifest) in [
+            (
+                "instance/backups/2026/01/02/id/backup.sql.gz",
+                "instance/backups/2026/01/02/id/metadata.json",
+            ),
+            (
+                "backups/2026/01/02/id/backup.postgresql.gz",
+                "backups/2026/01/02/id/metadata.json",
+            ),
+            // A directory named like a dump file keeps its name.
+            (
+                "archive/backup.sql.gz/backups/2026/01/02/id/backup.sql.gz",
+                "archive/backup.sql.gz/backups/2026/01/02/id/metadata.json",
+            ),
+        ] {
+            let backup = Backup {
+                s3_location: dump.to_string(),
+                ..make_test_backup_model(1)
+            };
+            assert_eq!(backup_index_entry(&backup)["metadata_location"], manifest);
+        }
+    }
 
     #[tokio::test]
     async fn denied_service_prefix_leaves_sibling_dumps_and_unrelated_snapshots_visible(

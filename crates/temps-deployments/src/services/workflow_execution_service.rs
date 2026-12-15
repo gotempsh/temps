@@ -39,8 +39,11 @@ use crate::services::failure_classifier::{
     classify_failure_reason, compose_security_check, FAILURE_CLASSIFIER_VERSION,
 };
 
+mod abandoned_cleanup;
 mod job_registry;
 mod superseded_cleanup;
+
+pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
 pub use superseded_cleanup::{
     SupersededCleanupPass, MAX_ENVIRONMENTS_PER_PASS, SUPERSEDED_CLEANUP_SETTLE_SECS,
 };
@@ -524,6 +527,9 @@ pub struct WorkflowExecutionService {
     /// capture never overlaps one of the same deployment.
     capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
     docker_handle: Arc<DockerHandle>,
+    /// The instance the runner routes also use: a CI build's output is masked
+    /// with what this service registers there.
+    ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     /// How long one container's stop and removal may take in a teardown. Always
     /// `CONTAINER_TEARDOWN_TIMEOUT_SECS` outside tests, which shorten it.
     container_teardown_timeout: std::time::Duration,
@@ -579,6 +585,7 @@ impl WorkflowExecutionService {
         screenshot_service: Arc<ScreenshotService>,
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
+        ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     ) -> Self {
         Self {
             db,
@@ -595,6 +602,7 @@ impl WorkflowExecutionService {
             screenshot_service,
             capture_guard,
             docker_handle,
+            ci_dispatch,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
             ),
@@ -1068,7 +1076,7 @@ impl WorkflowExecutionService {
         deployment: &deployments::Model,
         db_jobs: &[deployment_jobs::Model],
     ) -> Result<WorkflowBuilder, WorkflowExecutionError> {
-        self.preflight_dedicated_placement(project, environment, deployment, db_jobs)
+        self.preflight_placement(project, environment, deployment, db_jobs)
             .await?;
 
         for db_job in db_jobs {
@@ -1121,16 +1129,17 @@ impl WorkflowExecutionService {
     }
 
     /// Fail a deployment whose replicas could only land on dedicated nodes it
-    /// does not pin, before its source is downloaded or built.
+    /// does not pin, or on workers that are online but blocked (full disk,
+    /// address that is not private), before its source is downloaded or built.
     ///
     /// Replicas are placed by `DeployImageJob`, after the build, because the
     /// image's platforms narrow the pool. This runs that same placement now,
     /// with no platform constraint: platforms only ever remove nodes, so a
-    /// pool that holds nothing but unpinned dedicated nodes now holds nothing
-    /// later either, and the build would be wasted. Only that answer fails
-    /// the deployment here. Every other placement outcome is still decided by
+    /// pool that holds nothing but unpinned dedicated or blocked nodes now
+    /// holds nothing later either, and the build would be wasted. Only those
+    /// answers fail the deployment here. Every other placement outcome is still decided by
     /// `DeployImageJob` with the image in hand, as before.
-    async fn preflight_dedicated_placement(
+    async fn preflight_placement(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
@@ -1173,6 +1182,19 @@ impl WorkflowExecutionService {
                     source
                 );
                 Err(WorkflowExecutionError::DedicatedNodesNotPinned {
+                    deployment_id: deployment.id,
+                    source,
+                })
+            }
+            Err(source @ crate::services::node_service::NodeError::WorkersBlocked { .. }) => {
+                warn!(
+                    deployment_id = deployment.id,
+                    project_slug = %project.slug,
+                    environment_id = environment.id,
+                    "Failing deployment before the build: {}",
+                    source
+                );
+                Err(WorkflowExecutionError::WorkersBlocked {
                     deployment_id: deployment.id,
                     source,
                 })
@@ -2919,6 +2941,16 @@ pub enum WorkflowExecutionError {
         source: crate::services::node_service::NodeError,
     },
 
+    /// Every worker that could take the deployment is online but cannot run
+    /// it: its disk is almost full, or app ports are never published on its
+    /// address.
+    #[error("Deployment {deployment_id} has no node to run on: {source}")]
+    WorkersBlocked {
+        deployment_id: i32,
+        #[source]
+        source: crate::services::node_service::NodeError,
+    },
+
     /// A mixed-architecture deployment has a target architecture that no
     /// reachable worker of that architecture can build. Builds are never
     /// emulated, so the deployment stops before anything is built.
@@ -2981,6 +3013,8 @@ impl WorkflowExecutionError {
             // The operator's placement configuration, recorded on the
             // deployment as its failure reason.
             | Self::DedicatedNodesNotPinned { .. }
+            // The state of the workers it could use, recorded with the fix.
+            | Self::WorkersBlocked { .. }
             // The cluster's state: a target architecture has no reachable
             // worker. Recorded on the deployment with the fix.
             | Self::NoBuilderForArchitecture { .. }
@@ -3011,7 +3045,10 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod abandoned_cleanup;
+    mod ci_build_output;
+
     #[test]
     fn user_caused_failures_are_workload_outcomes() {
         use super::WorkflowExecutionError;
@@ -4244,6 +4281,22 @@ mod tests {
         Ok((project, environment, deployment))
     }
 
+    fn test_ci_dispatch(
+        db: &Arc<DbConnection>,
+    ) -> Arc<crate::services::ci_dispatch::CiDispatchService> {
+        Arc::new(
+            crate::services::ci_dispatch::CiDispatchService::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::EncryptionService::new(TEST_MASTER_KEY)
+                        .expect("test encryption key"),
+                ),
+                std::env::temp_dir(),
+            )
+            .expect("CI dispatch service"),
+        )
+    }
+
     // Helper function to create mock config service for tests
     fn create_mock_config_service(db: Arc<DbConnection>) -> Arc<temps_config::ConfigService> {
         let server_config = Arc::new(
@@ -4294,6 +4347,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4304,7 +4358,7 @@ mod tests {
     /// Build the service under test with an explicit Docker handle, so the
     /// Dockerless (`--profile control-plane`) paths can be exercised without a
     /// daemon on the machine running the tests.
-    async fn service_with_docker_handle(
+    pub(crate) async fn service_with_docker_handle(
         db: Arc<DbConnection>,
         docker_handle: Arc<DockerHandle>,
     ) -> Result<WorkflowExecutionService, Box<dyn std::error::Error>> {
@@ -4313,7 +4367,7 @@ mod tests {
         let screenshot_service = Arc::new(ScreenshotService::new(config_service.clone()).await?);
 
         Ok(WorkflowExecutionService::new(
-            db,
+            db.clone(),
             Arc::new(queue) as Arc<dyn temps_core::JobQueue>,
             Arc::new(MockGitProvider),
             Arc::new(MockImageBuilder { should_fail: false }),
@@ -4328,10 +4382,11 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
+            test_ci_dispatch(&db),
         ))
     }
 
-    fn disabled_docker_handle() -> Arc<DockerHandle> {
+    pub(crate) fn disabled_docker_handle() -> Arc<DockerHandle> {
         Arc::new(DockerHandle::disabled(
             temps_core::PROFILE_CONTROL_PLANE,
             temps_core::CONTROL_PLANE_DOCKER_REASON,
@@ -5071,19 +5126,9 @@ mod tests {
         assert!(built.contains("target_platforms: []"), "{built}");
         println!("node, no worker => {built}");
 
-        // CI: never silently local, so a missing prerequisite is an error.
-        environment.deployment_config = at(BuildLocation::Ci);
-        let error = service
-            .create_job_from_record(&project, &environment, &deployment, &db_job)
-            .await
-            .expect_err("a CI build without its encryption service must not build locally");
-        assert_eq!(
-            error.to_string(),
-            "Invalid job config: CI build encryption service unavailable"
-        );
-
-        // CI with its prerequisites still needs a worker to receive the
+        // CI: never silently local. It still needs a worker to receive the
         // artifacts when this host's builder knows no platform of its own.
+        environment.deployment_config = at(BuildLocation::Ci);
         service.set_encryption_service(Arc::new(temps_core::EncryptionService::new(
             TEST_MASTER_KEY,
         )?));
@@ -5219,6 +5264,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Should fail with NoJobsFound error
@@ -5298,6 +5344,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5378,6 +5425,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5828,6 +5876,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let reread = |id: i32| {
@@ -5972,6 +6021,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -6053,6 +6103,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -6175,6 +6226,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let removed = service
@@ -6293,6 +6345,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6685,6 +6738,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it
@@ -7236,7 +7290,7 @@ mod tests {
                 service.set_node_scheduler(dedicated_scheduler(local_workloads_enabled));
                 Ok::<_, Box<dyn std::error::Error>>(
                     service
-                        .preflight_dedicated_placement(&project, &environment, &deployment, &jobs)
+                        .preflight_placement(&project, &environment, &deployment, &jobs)
                         .await,
                 )
             }

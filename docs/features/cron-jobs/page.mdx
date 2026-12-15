@@ -254,7 +254,9 @@ Temps automatically handles cron authentication for you:
 Authorization: Bearer <CRON_SECRET>
 ```
 
-You don't need to configure anything. The secret is generated per project/environment and stays stable across redeployments.
+You don't need to configure anything. The scheduler sends the value the environment's current deployment was started with, so creating, restricting or revoking a deployment token does not break the crons of a running app. The exception is a deployment for which Temps recorded no value, such as a rollback or promotion made by an older Temps version: its crons get the environment's current token, and a token change can make them fail with 401 until you redeploy (see [Troubleshooting](#troubleshooting)). A redeploy can give the app another value; crons switch to it when the new deployment starts serving. Read the variable instead of copying its value.
+
+Temps sets `CRON_SECRET` itself: a project variable with that name is replaced.
 
 **Verify in your endpoint:**
 
@@ -661,6 +663,7 @@ For long-running tasks, consider:
     - Verify your endpoint reads `process.env.CRON_SECRET` (Node.js) or `os.environ['CRON_SECRET']` (Python)
     - Check that your auth check compares against `Bearer ${process.env.CRON_SECRET}`
     - Redeploy your application if the secret was not injected (older deployments before this feature may not have it)
+    - Redeploy once if the app was last rolled back or promoted by a Temps version that did not record the secret. The server log then says it cannot read the `CRON_SECRET` the deployment was started with
   </Property>
   <Property name="Timeout errors">
     **Cause:** Job takes longer than 5-minute default timeout.

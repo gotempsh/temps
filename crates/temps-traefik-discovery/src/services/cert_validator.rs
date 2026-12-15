@@ -1041,7 +1041,8 @@ mod tests {
     fn generate_test_cert_and_key(cn: &str) -> (String, String) {
         use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 
-        let key_pair = KeyPair::generate().expect("key generation");
+        let key_pair =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key generation");
         let mut params = CertificateParams::new(vec![cn.to_string()]).expect("CertificateParams");
         params.distinguished_name = DistinguishedName::new();
         let cert = params

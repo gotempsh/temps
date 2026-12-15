@@ -26,6 +26,11 @@ FROM debian:bookworm-slim AS runtime
 # token before crossing into a tenant sandbox.
 LABEL sh.temps.preview-gateway-security-protocol="strip-token-v1"
 
+# The binary also runs the host-published ingress relay
+# (`temps-preview-gateway relay`), so the supervisor runs that container on
+# this image instead of pulling the sandbox image for it.
+LABEL sh.temps.preview-gateway-relay="tcp-relay-v1"
+
 # Debug tooling kept in the image deliberately: the gateway sits on a
 # private docker network with no host port, so the only way to poke it
 # is `docker exec`. Shipping curl/wget/ss/dig/bash is worth ~30 MB.

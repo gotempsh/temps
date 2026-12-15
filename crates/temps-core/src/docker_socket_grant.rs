@@ -215,7 +215,7 @@ pub fn reserved_slug_reason(slug: &str) -> String {
 /// with `DeploymentsCreate` on it could otherwise deploy an image and command
 /// of their choosing into a container that gets `/var/run/docker.sock` — host
 /// root by a route that never touches the slug.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DeployCaller {
     /// An ordinary principal holding `DeploymentsCreate`. The fail-closed
     /// default, so a deploy path that never considered this cannot be the one

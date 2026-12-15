@@ -567,6 +567,34 @@ impl DeploymentService {
         }
     }
 
+    /// The config recorded on a rollback's or promotion's deploy job: the
+    /// variables its containers were started with, sealed as the planner seals
+    /// a normal deployment's. The cron scheduler reads the `CRON_SECRET` to
+    /// send from there.
+    ///
+    /// `None` when there are none, or they cannot be sealed: the containers
+    /// already run, and a cron then falls back to the current token.
+    pub(super) fn sealed_reuse_variables(
+        &self,
+        deployment_id: i32,
+        variables: &HashMap<String, String>,
+    ) -> Option<serde_json::Value> {
+        let mut config = serde_json::Map::new();
+        if let Err(error) = crate::services::sensitive_envelope::write_sealed(
+            &mut config,
+            self.encryption_service.as_ref(),
+            "environment_variables",
+            variables,
+        ) {
+            warn!(
+                deployment_id,
+                error = %error,
+                "Could not record the variables this deployment was started with"
+            );
+        }
+        (!config.is_empty()).then_some(serde_json::Value::Object(config))
+    }
+
     pub(super) async fn complete_static_reuse(
         &self,
         project: &projects::Model,

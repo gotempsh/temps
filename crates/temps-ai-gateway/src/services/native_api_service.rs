@@ -1525,6 +1525,9 @@ fn reject_shared_state(value: &serde_json::Value) -> Result<(), AiGatewayError> 
                 ) && !value.is_null()
                     || field == "background" && value == &serde_json::Value::Bool(true)
                     || field == "type" && value == "item_reference"
+                    // An assistant message can refer to previously generated audio.
+                    // Inline audio data and output voice/format options are stateless.
+                    || field == "audio" && value.get("id").is_some_and(|id| !id.is_null())
                 {
                     return Err(AiGatewayError::Validation {
                         message: format!("'{field}' references provider account state; use X-Provider-Api-Key for a Responses request with your own key. Batch inputs must be stateless."),
@@ -2440,6 +2443,40 @@ mod tests {
     fn batch_inputs_cannot_bypass_shared_account_isolation() {
         let content = r#"{"custom_id":"a","method":"POST","url":"/v1/responses","body":{"model":"gpt-4o","previous_response_id":"resp_other"}}"#;
         assert!(validation_message(validate(content)).contains("provider account state"));
+    }
+
+    #[test]
+    fn batch_chat_rejects_stored_audio_but_accepts_inline_audio_and_output_options() {
+        let mut line = serde_json::json!({
+            "custom_id": "audio",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": "gpt-4o-audio-preview",
+                "messages": [
+                    {"role":"user","content":[
+                        {"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}
+                    ]}
+                ],
+                "modalities": ["text", "audio"],
+                "audio": {"voice":"alloy","format":"wav"}
+            }
+        });
+        assert_eq!(
+            validate(&line.to_string())
+                .expect("stateless audio")
+                .request_count,
+            1
+        );
+
+        line["body"]["messages"][0] = serde_json::json!({
+            "role":"assistant", "audio":{"id":"audio_previous"}
+        });
+        let message = validation_message(validate(&line.to_string()));
+        assert!(
+            message.contains("'audio' references provider account state"),
+            "{message}"
+        );
     }
 
     #[test]

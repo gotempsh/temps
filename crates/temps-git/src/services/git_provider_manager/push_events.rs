@@ -314,6 +314,7 @@ impl GitProviderManager {
                 project_id: project.id,
                 // Real git provider webhook — honour automatic_deploy.
                 manual_trigger: false,
+                deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
                 rollback_from_deployment_id: None,
                 // Webhook: infer the target environment(s) from the branch.
                 target_environment_id: None,
@@ -863,7 +864,8 @@ mod tests {
                     "the pushed commit messages reach error tracking"
                 );
                 assert!(
-                    !job.manual_trigger,
+                    !job.manual_trigger
+                        && !job.effective_deploy_caller().may_deploy_granted_project(),
                     "a webhook push honours automatic_deploy"
                 );
             }

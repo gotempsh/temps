@@ -58,6 +58,7 @@ impl From<ComposePlacementError> for Problem {
                 .with_title("Invalid Compose Stack Move")
                 .with_detail(error.to_string()),
             ComposePlacementError::HomeNodeUnavailable { .. }
+            | ComposePlacementError::HomeNodeBlocked { .. }
             | ComposePlacementError::NoPlacement { .. }
             | ComposePlacementError::PinnedConcurrently { .. }
             | ComposePlacementError::MovedConcurrently { .. } => {

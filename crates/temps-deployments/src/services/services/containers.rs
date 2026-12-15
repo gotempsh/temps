@@ -776,6 +776,12 @@ impl DeploymentService {
         .await?;
 
         let deployer = self.deployer_for_node(container.node_id).await?;
+        // Held until the row says `running`; see [`retained_start_lock`].
+        let lifecycle_lock = retained_start_lock(&container, environment_id);
+        let _lifecycle_guard = match &lifecycle_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         deployer
             .start_container(&container.container_id)
             .await
@@ -838,6 +844,12 @@ impl DeploymentService {
         )
         .await;
         let deployer = self.deployer_for_node(container.node_id).await?;
+        // Held until the row says `running`; see [`retained_start_lock`].
+        let lifecycle_lock = retained_start_lock(&container, environment_id);
+        let _lifecycle_guard = match &lifecycle_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         deployer
             .stop_container_with_grace(&container.container_id, grace)
             .await
@@ -1019,4 +1031,21 @@ impl temps_monitoring::ContainerRuntimeResolver for DeploymentService {
             }
         })
     }
+}
+
+/// The environment's lifecycle lock when `container` is one kept, stopped,
+/// for the logs of a failed deployment. The cleanup that stops such a
+/// container when Docker starts it again reads its row and stops it under this
+/// lock; a start from the console holds it until the row says `running`, so
+/// the cleanup never stops a container the user has just started.
+/// `environment_id` is the one the container was found in.
+fn retained_start_lock(
+    container: &deployment_containers::Model,
+    environment_id: i32,
+) -> Option<Arc<tokio::sync::Mutex<()>>> {
+    container
+        .status
+        .as_deref()
+        .is_some_and(|status| status.starts_with("retained:"))
+        .then(|| crate::jobs::mark_deployment_complete::environment_lifecycle_lock(environment_id))
 }

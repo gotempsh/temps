@@ -52,6 +52,7 @@ pub type ImageImportStream =
 pub const SCRATCH_DIR_NAME: &str = "deployment-scratch";
 
 pub mod build_gate;
+pub mod build_log_redaction;
 pub mod build_protocol;
 pub mod build_timings;
 pub mod build_verification;
@@ -468,6 +469,20 @@ impl std::fmt::Debug for BuildSecrets {
 pub struct BuildRequestWithCallback {
     pub request: BuildRequest,
     pub log_callback: Option<LogCallback>,
+    /// Secret values this build must keep out of its output. Never serialized.
+    pub output_secrets: BuildOutputSecrets,
+}
+
+/// What a build must keep out of everything it records.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOutputSecrets {
+    /// Masks secret values in the deployment log, the build's log file and
+    /// the server log.
+    pub redactor: build_log_redaction::BuildLogRedactor,
+    /// Build arguments passed with a secret value, sorted. BuildKit records
+    /// every build argument with its value in its build history, so a builder
+    /// that can removes this build's history record when any is set.
+    pub history_secret_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -8,6 +8,7 @@ pub use services::*;
 pub mod compose_check_service;
 pub use temps_nodes::services::compose_placement;
 pub mod container_operations;
+pub mod container_ownership;
 pub use container_operations::*;
 
 pub mod types;

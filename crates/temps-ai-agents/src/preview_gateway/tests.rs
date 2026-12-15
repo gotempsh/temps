@@ -281,6 +281,35 @@ async fn a_failed_sandbox_count_says_what_it_was_for() {
     assert!(chain.contains("connection reset"), "{chain}");
 }
 
+/// A failed settings read used to act on the defaults: gateway on, default
+/// name, so a database hiccup started one the operator had switched off.
+#[tokio::test]
+async fn a_supervisor_pass_changes_nothing_when_the_settings_cannot_be_read() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    // Nothing listens here: a pass that went on to Docker fails differently.
+    let docker = Arc::new(
+        Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+            .expect("a Docker client that is never used"),
+    );
+    for pass in [
+        SupervisorPass::Startup,
+        SupervisorPass::Retry,
+        SupervisorPass::HealthCheck,
+    ] {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![DbErr::Custom("pool timed out".to_string())])
+            .into_connection();
+        let PassOutcome::SettingsUnreadable(reason) =
+            supervise_once(&docker, &db, "secret", pass).await
+        else {
+            panic!("{pass:?} acted on settings it could not read");
+        };
+        assert!(reason.contains("left as it is"), "{reason}");
+        assert!(reason.contains("pool timed out"), "{reason}");
+    }
+}
+
 #[test]
 fn gateway_errors_name_the_container_and_keep_the_docker_error() {
     let error = PreviewGatewayError::RemoveContainer {
@@ -861,6 +890,9 @@ async fn recreated_custom_gateway_preserves_db_owned_legacy_sandbox_network() {
         host_port: 0,
         shared_secret: String::new(),
     };
+    let relay = IngressRelay::LegacyNode {
+        image: image.clone(),
+    };
     let test_result: Result<bool> = async {
         ensure_network(&docker, &control_network).await?;
         ensure_ingress_network_named(&docker, &ingress_network).await?;
@@ -877,7 +909,7 @@ async fn recreated_custom_gateway_preserves_db_owned_legacy_sandbox_network() {
         )
         .await?;
 
-        create_and_start_on_ingress(&docker, &spec, &image, &HashSet::new(), &ingress_network)
+        create_and_start_on_ingress(&docker, &spec, &relay, &HashSet::new(), &ingress_network)
             .await?;
         docker
             .connect_network(
@@ -891,7 +923,7 @@ async fn recreated_custom_gateway_preserves_db_owned_legacy_sandbox_network() {
         let preserved = HashSet::from([sandbox_network.clone()]);
 
         remove_gateway_pair(&docker, &gateway_name).await?;
-        create_and_start_on_ingress(&docker, &spec, &image, &preserved, &ingress_network).await?;
+        create_and_start_on_ingress(&docker, &spec, &relay, &preserved, &ingress_network).await?;
         Ok(docker
             .inspect_container(&gateway_name, None::<InspectContainerOptions>)
             .await
@@ -1134,4 +1166,199 @@ fn a_recorded_setup_error_never_carries_the_shared_secret() {
 
     record_outcome_in(&record, &Ok(()), &spec);
     assert_eq!(record.get(), None);
+}
+
+#[test]
+fn only_a_gateway_image_labelled_with_the_relay_protocol_runs_the_relay() {
+    let labelled = HashMap::from([(
+        PREVIEW_GATEWAY_RELAY_LABEL.to_string(),
+        PREVIEW_GATEWAY_RELAY_VERSION.to_string(),
+    )]);
+    assert_eq!(
+        gateway_image_relay(Some(&labelled), "sha256:gateway"),
+        Some(IngressRelay::GatewayImage {
+            image_id: "sha256:gateway".to_string()
+        })
+    );
+    let other_version = HashMap::from([(
+        PREVIEW_GATEWAY_RELAY_LABEL.to_string(),
+        "tcp-relay-v0".to_string(),
+    )]);
+    assert_eq!(
+        gateway_image_relay(Some(&other_version), "sha256:gateway"),
+        None
+    );
+    assert_eq!(gateway_image_relay(None, "sha256:gateway"), None);
+}
+
+fn relay_test_spec() -> PreviewGatewaySpec {
+    PreviewGatewaySpec {
+        image: "ghcr.io/gotempsh/temps-preview-gateway@sha256:abc".to_string(),
+        container_name: "temps-preview-gateway".to_string(),
+        network: PREVIEW_GATEWAY_NETWORK.to_string(),
+        host_port: 8090,
+        shared_secret: "router-only-secret".to_string(),
+    }
+}
+
+/// What Docker reports for a container created from `body`: the given
+/// configuration, plus the environment the image itself declares.
+fn inspected_config(body: &ContainerCreateBody) -> bollard::models::ContainerConfig {
+    let mut env = body.env.clone().unwrap_or_default();
+    env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string());
+    bollard::models::ContainerConfig {
+        image: body.image.clone(),
+        entrypoint: body.entrypoint.clone(),
+        cmd: body.cmd.clone(),
+        user: body.user.clone(),
+        env: Some(env),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_ingress_relay_runs_the_gateway_binary_on_the_gateway_image() {
+    let spec = relay_test_spec();
+    let relay = IngressRelay::GatewayImage {
+        image_id: "sha256:gateway-image-id".to_string(),
+    };
+    let body = ingress_container_body(&spec, &relay, PREVIEW_GATEWAY_INGRESS_NETWORK);
+
+    assert_eq!(body.image.as_deref(), Some("sha256:gateway-image-id"));
+    assert_eq!(
+        body.entrypoint,
+        Some(vec!["/usr/local/bin/temps-preview-gateway".to_string()])
+    );
+    assert_eq!(body.cmd, Some(vec!["relay".to_string()]));
+    assert_eq!(body.user.as_deref(), Some("65532:65532"));
+    let env = body.env.clone().unwrap_or_default();
+    assert!(env.contains(&"PREVIEW_GATEWAY_UPSTREAM=temps-preview-gateway".to_string()));
+    assert!(env.contains(&"LISTEN_ADDR=0.0.0.0:8080".to_string()));
+    assert!(
+        !env.iter().any(|entry| entry.contains("router-only-secret")),
+        "the relay never receives the router's shared secret: {env:?}"
+    );
+    let rendered = format!("{body:?}");
+    assert!(
+        !rendered.contains("temps-sandbox") && !rendered.contains("require(\"net\")"),
+        "no sandbox image or Node.js script: {rendered}"
+    );
+
+    let host_config = body.host_config.expect("hardened host config");
+    assert_eq!(
+        host_config.network_mode.as_deref(),
+        Some(PREVIEW_GATEWAY_INGRESS_NETWORK)
+    );
+    assert_eq!(host_config.readonly_rootfs, Some(true));
+    assert_eq!(host_config.cap_drop, Some(vec!["ALL".to_string()]));
+    let binding = host_config
+        .port_bindings
+        .and_then(|bindings| bindings.get("8080/tcp").cloned().flatten())
+        .and_then(|bindings| bindings.first().cloned())
+        .expect("the relay publishes the gateway port");
+    assert_eq!(binding.host_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(binding.host_port.as_deref(), Some("8090"));
+}
+
+#[test]
+fn a_relay_left_on_the_sandbox_image_is_replaced_by_the_gateway_relay() {
+    let spec = relay_test_spec();
+    let gateway_relay = IngressRelay::GatewayImage {
+        image_id: "sha256:gateway-image-id".to_string(),
+    };
+    let expected = ingress_container_body(&spec, &gateway_relay, PREVIEW_GATEWAY_INGRESS_NETWORK);
+
+    // The relay an earlier release created: Node.js on the sandbox image.
+    let legacy = ingress_container_body(
+        &spec,
+        &IngressRelay::LegacyNode {
+            image: "ghcr.io/gotempsh/temps-sandbox-node@sha256:old".to_string(),
+        },
+        PREVIEW_GATEWAY_INGRESS_NETWORK,
+    );
+    assert_eq!(legacy.entrypoint, Some(vec!["node".to_string()]));
+    assert!(
+        !ingress_config_matches(Some(&inspected_config(&legacy)), &expected),
+        "the old relay must count as drift, so reconciliation recreates it"
+    );
+
+    // One created by this release matches, and so is left running.
+    assert!(ingress_config_matches(
+        Some(&inspected_config(&expected)),
+        &expected
+    ));
+
+    // A gateway update changes the image ID, which recreates the relay too.
+    let updated = ingress_container_body(
+        &spec,
+        &IngressRelay::GatewayImage {
+            image_id: "sha256:newer-gateway-image-id".to_string(),
+        },
+        PREVIEW_GATEWAY_INGRESS_NETWORK,
+    );
+    assert!(!ingress_config_matches(
+        Some(&inspected_config(&expected)),
+        &updated
+    ));
+    assert!(!ingress_config_matches(None, &expected));
+}
+
+/// After `temps backup restore`, a gateway container left by the target
+/// host's own install carries that install's secret, not the restored one;
+/// the restore must report it, since the restored server will not use it.
+#[test]
+fn restored_gateway_state_reports_a_container_with_another_secret() {
+    use super::{classify_restored_gateway, RestoredGatewayState};
+    let settings = temps_config::PreviewGatewaySettings {
+        enabled: true,
+        container_name: "restored-gateway".to_string(),
+        shared_secret: "restored-secret".to_string(),
+        ..Default::default()
+    };
+    let name = || "restored-gateway".to_string();
+
+    assert_eq!(
+        classify_restored_gateway(&settings, Some(Some("target-host-secret"))),
+        RestoredGatewayState::OtherSecret {
+            container_name: name()
+        }
+    );
+    assert_eq!(
+        classify_restored_gateway(&settings, Some(Some("restored-secret"))),
+        RestoredGatewayState::Matches {
+            container_name: name()
+        }
+    );
+    // A container without a secret is adopted, as the server does.
+    assert_eq!(
+        classify_restored_gateway(&settings, Some(None)),
+        RestoredGatewayState::Matches {
+            container_name: name()
+        }
+    );
+    assert_eq!(
+        classify_restored_gateway(&settings, None),
+        RestoredGatewayState::Absent {
+            container_name: name()
+        }
+    );
+    let disabled = temps_config::PreviewGatewaySettings {
+        enabled: false,
+        ..settings.clone()
+    };
+    assert_eq!(
+        classify_restored_gateway(&disabled, Some(Some("target-host-secret"))),
+        RestoredGatewayState::Disabled
+    );
+    // An empty configured name means the default container.
+    let default_name = temps_config::PreviewGatewaySettings {
+        container_name: String::new(),
+        ..settings
+    };
+    assert_eq!(
+        classify_restored_gateway(&default_name, None),
+        RestoredGatewayState::Absent {
+            container_name: super::PREVIEW_GATEWAY_CONTAINER.to_string()
+        }
+    );
 }

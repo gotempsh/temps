@@ -41,6 +41,8 @@ pub(crate) enum PinnedNodeState {
     Edge,
     /// The node does not match the environment's label selector.
     LabelsMismatch,
+    /// Online, but it cannot take workloads (full disk, public address).
+    Blocked(temps_core::node_placement::NodePlacementBlock),
 }
 
 impl std::fmt::Display for PinnedNodeState {
@@ -52,6 +54,7 @@ impl std::fmt::Display for PinnedNodeState {
             Self::BuildOnly => f.write_str("build-only"),
             Self::Edge => f.write_str("an edge node"),
             Self::LabelsMismatch => f.write_str("does not match the label selector"),
+            Self::Blocked(block) => write!(f, "{block}"),
         }
     }
 }
@@ -85,8 +88,9 @@ pub(crate) struct BlockedRecovery {
 /// run (or the environment is not pinned, so the scheduler decides).
 ///
 /// Mirrors the scheduler's filters for named nodes: active with a heartbeat
-/// newer than `heartbeat_threshold_secs`, neither build-only nor an edge, and
-/// matching the label selector. A pin that names the control plane is never
+/// newer than `heartbeat_threshold_secs`, neither build-only nor an edge,
+/// matching the label selector, and not blocked (full disk, address that is
+/// not private). A pin that names the control plane is never
 /// blocked here; whether it can host is the scheduler's call.
 pub(crate) fn unavailable_pins(
     placement: &RecoveryPlacement,
@@ -129,7 +133,7 @@ pub(crate) fn unavailable_pins(
         {
             PinnedNodeState::LabelsMismatch
         } else {
-            return None;
+            PinnedNodeState::Blocked(node.placement_block()?)
         };
         unavailable.push(PinnedNode {
             id,
@@ -328,6 +332,23 @@ mod tests {
             node(3, "worker-3", "active", 5),
         ];
         assert_eq!(pins(&placement(Some(vec![2, 3])), &nodes), None);
+    }
+
+    #[test]
+    fn a_pin_to_a_worker_with_a_full_disk_blocks_the_recovery() {
+        let mut full = node(3, "worker-3", "active", 5);
+        full.capacity = serde_json::json!({
+            "disk_used_bytes": 40_000_000_000_u64, "disk_total_bytes": 40_000_000_000_u64,
+        });
+        let nodes = [node(2, "worker-2", "offline", 600), full];
+        let blocked = pins(&placement(Some(vec![2, 3])), &nodes).expect("nothing can run it");
+        assert!(
+            blocked[1]
+                .to_string()
+                .contains("'worker-3' (has almost no free disk"),
+            "{}",
+            blocked[1]
+        );
     }
 
     #[test]
