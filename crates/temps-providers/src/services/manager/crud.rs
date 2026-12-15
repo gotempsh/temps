@@ -376,6 +376,15 @@ impl ExternalServiceManager {
     fn plan_creation(
         request: &CreateExternalServiceRequest,
     ) -> Result<CreationPlan, ExternalServiceError> {
+        // Every container and volume is named after the service, so a name
+        // Docker will not accept is the caller's mistake to fix, not a 500
+        // from the daemon half way through creation (#2455).
+        parameter_strategies::validate_service_name(&request.name).map_err(|reason| {
+            ExternalServiceError::ParameterValidationFailed {
+                service_id: 0,
+                reason,
+            }
+        })?;
         #[allow(deprecated)]
         if request.service_type == ServiceType::Minio {
             return Err(ExternalServiceError::ParameterValidationFailed {
@@ -1077,6 +1086,15 @@ impl ExternalServiceManager {
         // name lock is never held across a container call. The save below
         // reserves the name again, atomically with the write.
         if let Some(new_name) = request.name.as_deref() {
+            // A rename renames every container and volume too, so the new
+            // name has to be one Docker accepts (#2455). Resending the
+            // current name is not a rename: a service stored under a name
+            // that predates the rule stays editable.
+            if new_name != service.name {
+                parameter_strategies::validate_service_name(new_name).map_err(|reason| {
+                    ExternalServiceError::ParameterValidationFailed { service_id, reason }
+                })?;
+            }
             self.ensure_service_name_available(service_id, new_name)
                 .await?;
         }

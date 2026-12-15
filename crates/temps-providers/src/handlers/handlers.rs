@@ -1171,7 +1171,14 @@ async fn create_service(
             if let Some(problem) = worker_node_required(&e) {
                 return Err(problem);
             }
-            if error_msg.contains("validation failed") {
+            // A rejected name, port or password is the caller's to fix: a
+            // 400 naming the field and the rule, before any container or
+            // volume was created (#2455). Matched on the variant, not on the
+            // message, so a reworded error cannot turn it into a 500.
+            if matches!(
+                e,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ) {
                 return Err(bad_request().detail(&error_msg).build());
             }
             Err(external_service_problem(
@@ -1380,7 +1387,10 @@ async fn update_service(
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
-            if e.to_string().contains("validation failed") {
+            if matches!(
+                e,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ) {
                 Err(bad_request().detail(e.to_string()).build())
             } else {
                 Err(external_service_problem(

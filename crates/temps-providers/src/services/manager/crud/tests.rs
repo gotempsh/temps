@@ -1571,7 +1571,7 @@ async fn test_get_service_by_name() {
     let mut params = HashMap::new();
     params.insert(
         "password".to_string(),
-        JsonValue::String("test".to_string()),
+        JsonValue::String("test-password".to_string()),
     );
 
     let request = CreateExternalServiceRequest {
@@ -1612,7 +1612,7 @@ async fn test_get_service_by_slug() {
     let mut params = HashMap::new();
     params.insert(
         "password".to_string(),
-        JsonValue::String("test".to_string()),
+        JsonValue::String("test-password".to_string()),
     );
 
     let raw_name = "Service-By-Slug-Test";
@@ -2541,6 +2541,119 @@ async fn create_cluster_with_too_many_members_writes_nothing() {
             ExternalServiceError::ClusterMemberLimitExceeded { requested: 11, .. }
         ),
         "{err:?}"
+    );
+}
+
+/// The reported bug (#2455): an empty name was accepted, and a name Docker
+/// refuses failed half way through creation as a 500. Both are now refused
+/// before anything is written, as the validation failure the handler maps
+/// to a 400.
+#[test]
+fn a_creation_with_an_empty_or_docker_invalid_name_is_refused_before_anything_is_written() {
+    let request = |name: &str| CreateExternalServiceRequest {
+        name: name.to_string(),
+        service_type: ServiceType::Redis,
+        version: None,
+        parameters: HashMap::new(),
+        node_id: None,
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    };
+    for name in ["", "   ", "my cache", "cache/1"] {
+        let error = ExternalServiceManager::plan_creation(&request(name))
+            .err()
+            .unwrap_or_else(|| panic!("the name {name:?} was accepted"));
+        assert!(
+            matches!(
+                error,
+                ExternalServiceError::ParameterValidationFailed { .. }
+            ),
+            "the name {name:?} is refused as a validation failure, not {error:?}"
+        );
+    }
+    assert!(ExternalServiceManager::plan_creation(&request("my-cache_1.0")).is_ok());
+}
+
+/// A service stored under a name that predates the rule (#2455) still loads
+/// and stays editable: resending its own name is not a rename. Renaming it
+/// to another invalid name is refused and changes nothing.
+#[tokio::test]
+async fn a_stored_invalid_name_stays_editable_but_cannot_be_renamed_to_another() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping a_stored_invalid_name_stays_editable_but_cannot_be_renamed_to_another: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let legacy_name = "Legacy cache";
+    let mut stored = encrypted_service_model(0, serde_json::json!({"port": "6379"}));
+    stored.name = legacy_name.to_string();
+    stored.slug = Some("legacy-cache".to_string());
+    stored.service_type = "redis".to_string();
+    stored.status = "stopped".to_string();
+    let mut stored: external_services::ActiveModel = stored.into();
+    stored.id = sea_orm::ActiveValue::NotSet;
+    let stored = sea_orm::ActiveModelTrait::insert(stored, db.as_ref())
+        .await
+        .expect("insert a service stored under a legacy name");
+    // The key `encrypted_service_model` encrypts with; a stopped service's
+    // edit never reaches Docker, so an unreachable daemon is enough.
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(
+            bollard::Docker::connect_with_http(
+                "http://127.0.0.1:1",
+                1,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .expect("an HTTP Docker client is built without connecting"),
+        ),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+
+    let loaded = manager
+        .get_service_info(stored.id)
+        .await
+        .expect("a service with a legacy name still loads");
+    assert_eq!(loaded.name, legacy_name);
+
+    let rename = |name: &str| UpdateExternalServiceRequest {
+        name: Some(name.to_string()),
+        parameters: HashMap::new(),
+        docker_image: None,
+    };
+    let refused = manager
+        .update_service(stored.id, rename("another bad name"))
+        .await
+        .expect_err("a rename to a name Docker refuses");
+    assert!(
+        matches!(
+            refused,
+            ExternalServiceError::ParameterValidationFailed { service_id, .. } if service_id == stored.id
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        manager.get_service(stored.id).await.expect("reload").name,
+        legacy_name,
+        "a refused rename changes nothing"
+    );
+
+    // Past the name check, the edit goes on to the engine, which this test
+    // has no daemon for: whatever it returns, the name was not refused.
+    let resent = manager.update_service(stored.id, rename(legacy_name)).await;
+    assert!(
+        !matches!(
+            resent,
+            Err(ExternalServiceError::ParameterValidationFailed { .. })
+        ),
+        "resending the stored name is not a rename: {resent:?}"
     );
 }
 
