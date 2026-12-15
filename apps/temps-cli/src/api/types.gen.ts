@@ -2936,8 +2936,14 @@ export type AppSettings = {
      * the console hostname has actually completed TLS provisioning. An
      * HTTP-only install, and an install whose TLS is terminated upstream,
      * are both left alone.
-     * - `Some(true)` — always redirect. For operators who terminate TLS at
-     * Temps but have not provisioned the cert through Temps.
+     * - `Some(true)` — redirect plain HTTP to HTTPS even before a certificate
+     * exists, and even with `--disable-https-redirect`. For operators who
+     * terminate TLS at Temps but have not provisioned the cert through
+     * Temps. Does not redirect while `external_tls` is on (TLS ends in front
+     * of Temps, so a redirect would loop). A proxy started with it off
+     * re-reads the setting for these requests (cached 30 s), so switching it
+     * on applies within about 30 s; a proxy started with it on keeps
+     * not redirecting until restarted.
      * - `Some(false)` — never redirect, even once a certificate exists.
      *
      * Deliberately operator-set rather than inferred. Temps cannot tell
@@ -28344,7 +28350,9 @@ export type OnDemandCertAttemptResponse = {
      * host on port 80), `"challenge_mismatch"` (something answered on port 80,
      * but not with the challenge token; attempts recorded before
      * `"unreachable"` existed also used it when the CA could not connect),
-     * `"timeout"`, `"internal"`.
+     * `"timeout"`, `"invalid_contact"` (the CA refused the saved ACME contact
+     * email; set a deliverable one in the Let's Encrypt settings or rerun
+     * setup with `--email`), `"internal"`.
      */
     error_category?: string | null;
     /**
@@ -31461,6 +31469,12 @@ export type PreviewGatewaySettings = {
  */
 export type PreviewGatewaySettingsMasked = {
     auto_upgrade: boolean;
+    /**
+     * Whether Temps runs the shared preview gateway. Read-only here: it is
+     * changed through `PATCH /preview-gateway/settings`, and a generic
+     * `PUT /settings` keeps the stored value.
+     */
+    enabled: boolean;
     host_port: number;
     image: string;
     shared_secret_set: boolean;
@@ -33591,6 +33605,66 @@ export type ProxyLogsPaginatedResponse = {
 };
 
 /**
+ * A sandbox's public-access rules.
+ */
+export type PublicAccessResponse = {
+    /**
+     * The ports the sandbox declared when it was created. A rule may only
+     * name one of these; empty means the sandbox declared none and any
+     * port is accepted.
+     */
+    declared_ports: Array<number>;
+    /**
+     * Sandbox public id (`sbx_...`).
+     */
+    id: string;
+    /**
+     * The mode every path **not** named by a rule is still gated by.
+     */
+    preview_access: SandboxPreviewAccess;
+    /**
+     * Client networks allowed to open the preview URLs. Checked before the
+     * rules below, so it restricts public paths too. Empty = any address.
+     */
+    preview_allowed_cidrs: Array<string>;
+    /**
+     * The rules, sorted by port. Empty = nothing is public.
+     */
+    rules: Array<PublicAccessRuleResponse>;
+};
+
+/**
+ * One port's rule, with the address it applies to.
+ */
+export type PublicAccessRuleResponse = {
+    /**
+     * The public paths, or `null` when the whole port is public.
+     */
+    paths?: Array<string> | null;
+    /**
+     * The port inside the sandbox.
+     */
+    port: number;
+    /**
+     * The addresses this rule makes public. An exact path is a callable
+     * address as it stands; an entry whose last segment is a lone `*` (a
+     * prefix, or the whole port) is a pattern, so a caller replaces the
+     * `*` with the path it calls.
+     */
+    public_urls: Array<string>;
+    /**
+     * The port's preview address. Stable for the sandbox's whole life: it
+     * is derived from the sandbox's public id, so restarting, pausing and
+     * resuming never change it.
+     */
+    url: string;
+    /**
+     * Whether every path on this port is public.
+     */
+    whole_port: boolean;
+};
+
+/**
  * Current state of a public component (one selected monitor), or of the page
  * as a whole.
  */
@@ -33961,6 +34035,26 @@ export type PublicMaintenance = {
  * Whether a public maintenance window has started.
  */
 export type PublicMaintenanceStatus = 'scheduled' | 'in_progress';
+
+/**
+ * One port's public surface.
+ */
+export type PublicPortRule = {
+    /**
+     * The public paths on that port. Omitted (or `null`) makes the whole
+     * port public; an empty list is refused, since it reads either way.
+     *
+     * Each entry is an exact path (`/api/hook`) or a prefix: a path whose
+     * last segment is a lone `*`, such as `/api/events` with that segment
+     * added. A prefix matches itself and anything below it, never a longer
+     * sibling name.
+     */
+    paths?: Array<string> | null;
+    /**
+     * The port inside the workload this rule is about, 1-65535.
+     */
+    port: number;
+};
 
 /**
  * Response for preset detection
@@ -35293,6 +35387,21 @@ export type ReplaceOwnershipRulesRequest = {
      * At most 50; the first match wins.
      */
     rules: Array<OwnershipRuleRequest>;
+};
+
+/**
+ * Request body for `PUT /v1/sandboxes/{id}/public-access`: the complete
+ * new rule list. Required, because the call replaces the whole setting —
+ * an omitted member could never be read as "clear it". Send
+ * `{"rules": []}` to make nothing public.
+ */
+export type ReplacePublicAccessBody = {
+    /**
+     * At most 20 rules, at most one per port. A rule's `paths` may hold at
+     * most 20 patterns of at most 256 characters; omit `paths` to make the
+     * whole port public.
+     */
+    rules: Array<PublicPortRule>;
 };
 
 /**
@@ -40190,6 +40299,25 @@ export type SetProjectIpAccessRequest = {
      * listed clients; `deny` blocks listed clients.
      */
     mode: IpAccessMode;
+};
+
+/**
+ * Request body for `POST /v1/sandboxes/{id}/public-access`: one port's
+ * rule, replacing that port's rule if it had one and leaving every other
+ * port alone.
+ */
+export type SetPublicPortRuleBody = {
+    /**
+     * The public paths on that port. Omit (or send `null`) to make the
+     * whole port public; an empty list is refused, since it reads both
+     * ways.
+     */
+    paths?: Array<string> | null;
+    /**
+     * The port inside the sandbox, 1-65535. When the sandbox declared its
+     * ports, this must be one of them.
+     */
+    port: number;
 };
 
 export type SetRepositoryInheritanceRequest = {
@@ -49544,8 +49672,14 @@ export type AppSettingsWritable = {
      * the console hostname has actually completed TLS provisioning. An
      * HTTP-only install, and an install whose TLS is terminated upstream,
      * are both left alone.
-     * - `Some(true)` — always redirect. For operators who terminate TLS at
-     * Temps but have not provisioned the cert through Temps.
+     * - `Some(true)` — redirect plain HTTP to HTTPS even before a certificate
+     * exists, and even with `--disable-https-redirect`. For operators who
+     * terminate TLS at Temps but have not provisioned the cert through
+     * Temps. Does not redirect while `external_tls` is on (TLS ends in front
+     * of Temps, so a redirect would loop). A proxy started with it off
+     * re-reads the setting for these requests (cached 30 s), so switching it
+     * on applies within about 30 s; a proxy started with it on keeps
+     * not redirecting until restarted.
      * - `Some(false)` — never redirect, even once a certificate exists.
      *
      * Deliberately operator-set rather than inferred. Temps cannot tell
@@ -94076,10 +94210,16 @@ export type CreateEnvironmentErrors = {
      */
     404: unknown;
     /**
+     * An environment with this name already exists in the project
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateEnvironmentError = CreateEnvironmentErrors[keyof CreateEnvironmentErrors];
 
 export type CreateEnvironmentResponses = {
     /**
@@ -119976,6 +120116,190 @@ export type SandboxAttachProjectResponses = {
 };
 
 export type SandboxAttachProjectResponse = SandboxAttachProjectResponses[keyof SandboxAttachProjectResponses];
+
+export type SandboxGetPublicAccessData = {
+    body?: never;
+    path: {
+        /**
+         * Sandbox public id (`sbx_...`)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/v1/sandboxes/{id}/public-access';
+};
+
+export type SandboxGetPublicAccessErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Sandbox not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SandboxGetPublicAccessResponses = {
+    /**
+     * The sandbox's public-access rules
+     */
+    200: PublicAccessResponse;
+};
+
+export type SandboxGetPublicAccessResponse = SandboxGetPublicAccessResponses[keyof SandboxGetPublicAccessResponses];
+
+export type SandboxSetPublicPortRuleData = {
+    body: SetPublicPortRuleBody;
+    path: {
+        /**
+         * Sandbox public id (`sbx_...`)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/v1/sandboxes/{id}/public-access';
+};
+
+export type SandboxSetPublicPortRuleErrors = {
+    /**
+     * An invalid rule: a port the sandbox does not declare, a path that is `/` or `*`, a misplaced `*`, or more rules or paths than allowed
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Sandbox not found
+     */
+    404: unknown;
+    /**
+     * The sandbox is managed by an agent run
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SandboxSetPublicPortRuleResponses = {
+    /**
+     * The port's rule was set
+     */
+    200: PublicAccessResponse;
+};
+
+export type SandboxSetPublicPortRuleResponse = SandboxSetPublicPortRuleResponses[keyof SandboxSetPublicPortRuleResponses];
+
+export type SandboxReplacePublicAccessData = {
+    body: ReplacePublicAccessBody;
+    path: {
+        /**
+         * Sandbox public id (`sbx_...`)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/v1/sandboxes/{id}/public-access';
+};
+
+export type SandboxReplacePublicAccessErrors = {
+    /**
+     * An invalid rule: a port the sandbox does not declare, a path that is `/` or `*`, a misplaced `*`, or more rules or paths than allowed
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Sandbox not found
+     */
+    404: unknown;
+    /**
+     * The sandbox is managed by an agent run
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SandboxReplacePublicAccessResponses = {
+    /**
+     * Public access replaced
+     */
+    200: PublicAccessResponse;
+};
+
+export type SandboxReplacePublicAccessResponse = SandboxReplacePublicAccessResponses[keyof SandboxReplacePublicAccessResponses];
+
+export type SandboxRemovePublicPortRuleData = {
+    body?: never;
+    path: {
+        /**
+         * Sandbox public id (`sbx_...`)
+         */
+        id: string;
+        /**
+         * The port whose rule to remove
+         */
+        port: number;
+    };
+    query?: never;
+    url: '/v1/sandboxes/{id}/public-access/{port}';
+};
+
+export type SandboxRemovePublicPortRuleErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Sandbox not found, or it has no rule for that port
+     */
+    404: unknown;
+    /**
+     * The sandbox is managed by an agent run
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SandboxRemovePublicPortRuleResponses = {
+    /**
+     * The port's rule was removed
+     */
+    200: PublicAccessResponse;
+};
+
+export type SandboxRemovePublicPortRuleResponse = SandboxRemovePublicPortRuleResponses[keyof SandboxRemovePublicPortRuleResponses];
 
 export type ResizeSandboxData = {
     body: ResizeSandboxBody;

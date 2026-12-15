@@ -62,6 +62,8 @@ macro_rules! stage {
 
 mod access;
 mod admin_gate;
+#[cfg(test)]
+mod console_override_tests;
 mod hostname;
 mod identity;
 mod inbound;

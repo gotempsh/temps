@@ -13,7 +13,8 @@ use crate::handlers::authz::{
     require_backup_access, require_backup_collection_access,
     require_backup_collection_scope_access, require_global_backup_admin,
     require_instance_wide_schedule_admin, require_schedule_access, require_schedule_attach_access,
-    require_service_access, require_whole_services_access, schedule_authority,
+    require_schedule_target_changes, require_service_access, require_whole_services_access,
+    schedule_authority,
 };
 use crate::handlers::types::BackupAppState;
 use crate::services::BackupTriggerParams;
@@ -114,6 +115,10 @@ impl From<BackupError> for Problem {
 
             BackupError::CleanupPreviewStale { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Cleanup Preview Is Stale")
+                .with_detail(error.to_string()),
+
+            BackupError::ScheduleTargetsChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Backup Schedule Targets Changed")
                 .with_detail(error.to_string()),
 
             BackupError::Unsupported(_) => problemdetails::new(StatusCode::CONFLICT)
@@ -303,6 +308,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::BackupHasRestoreHistory { .. }
         | BackupError::PartialDeletion { .. }
         | BackupError::CleanupPreviewStale { .. }
+        | BackupError::ScheduleTargetsChanged { .. }
         | BackupError::DefaultSourceConflict { .. }
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
@@ -1363,6 +1369,17 @@ fn default_page_size() -> i64 {
     20
 }
 
+/// The `(page, page_size)` the per-service backup list serves, which is also
+/// what its body reports: the page within `1..=MAX_PAGE`, the size within
+/// `1..=100`. The service applies the same bounds, so the echo never claims a
+/// size (0, negative or 10 000) that was not used.
+fn clamp_service_backup_page(page: i64, page_size: i64) -> (i64, i64) {
+    (
+        page.clamp(1, temps_core::config::MAX_PAGE as i64),
+        page_size.clamp(1, 100),
+    )
+}
+
 /// List all backups for a specific external service (DB-only, no S3 scan).
 ///
 /// Returns a paginated list of backups that belong to this service.
@@ -1401,17 +1418,18 @@ async fn list_external_service_backups(
     )
     .await?;
 
+    let (page, page_size) = clamp_service_backup_page(params.page, params.page_size);
     let (entries, total) = app_state
         .backup_service
-        .list_external_service_backups(service_id, params.page, params.page_size)
+        .list_external_service_backups(service_id, page, page_size)
         .await
         .map_err(Problem::from)?;
 
     let response = ServiceBackupListResponse {
         backups: entries.into_iter().map(Into::into).collect(),
         total,
-        page: params.page,
-        page_size: params.page_size,
+        page,
+        page_size,
     };
 
     Ok(Json(response))
@@ -3474,9 +3492,17 @@ async fn update_backup_schedule(
     }
     require_admin_for_instance_wide_schedule(&app_state, &auth, id, "update").await?;
 
+    // Read current memberships only once the caller may touch the schedule.
+    let update = app_state
+        .backup_service
+        .prepare_schedule_update(id, request.clone(), schedule_authority(&auth))
+        .await?;
+    require_schedule_target_changes(&app_state, &auth, id, update.additions(), update.removals())
+        .await?;
+
     let schedule = app_state
         .backup_service
-        .update_backup_schedule(id, request.clone(), schedule_authority(&auth))
+        .apply_schedule_update(update)
         .await?;
 
     let audit = BackupScheduleUpdatedAudit {
@@ -3821,6 +3847,15 @@ async fn list_backup_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: the per-service backup list reports the page it served.
+    #[test]
+    fn service_backup_list_echoes_the_served_page() {
+        assert_eq!(clamp_service_backup_page(1, 0), (1, 1));
+        assert_eq!(clamp_service_backup_page(0, -5), (1, 1));
+        assert_eq!(clamp_service_backup_page(2, 10_000), (2, 100));
+        assert_eq!(clamp_service_backup_page(3, 25), (3, 25));
+    }
 
     /// A pass without a service tells MongoDB, Redis and MariaDB users it
     /// covers their backups, and sends only PostgreSQL users to the check

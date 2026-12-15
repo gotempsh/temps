@@ -153,7 +153,7 @@ fn expiring_wildcard_certificate(domain_id: i32) -> Certificate {
             .expect("certificate parameters");
     params.not_before = issued;
     params.not_after = issued + time::Duration::days(90);
-    let key = rcgen::KeyPair::generate().expect("key pair");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key pair");
     let certificate = params.self_signed(&key).expect("self-signed certificate");
     Certificate {
         id: domain_id,

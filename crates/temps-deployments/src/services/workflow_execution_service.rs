@@ -524,6 +524,9 @@ pub struct WorkflowExecutionService {
     /// capture never overlaps one of the same deployment.
     capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
     docker_handle: Arc<DockerHandle>,
+    /// The instance the runner routes also use: a CI build's output is masked
+    /// with what this service registers there.
+    ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     /// How long one container's stop and removal may take in a teardown. Always
     /// `CONTAINER_TEARDOWN_TIMEOUT_SECS` outside tests, which shorten it.
     container_teardown_timeout: std::time::Duration,
@@ -579,6 +582,7 @@ impl WorkflowExecutionService {
         screenshot_service: Arc<ScreenshotService>,
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
+        ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     ) -> Self {
         Self {
             db,
@@ -595,6 +599,7 @@ impl WorkflowExecutionService {
             screenshot_service,
             capture_guard,
             docker_handle,
+            ci_dispatch,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
             ),
@@ -3012,6 +3017,8 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod ci_build_output;
+
     #[test]
     fn user_caused_failures_are_workload_outcomes() {
         use super::WorkflowExecutionError;
@@ -4244,6 +4251,22 @@ pub(crate) mod tests {
         Ok((project, environment, deployment))
     }
 
+    fn test_ci_dispatch(
+        db: &Arc<DbConnection>,
+    ) -> Arc<crate::services::ci_dispatch::CiDispatchService> {
+        Arc::new(
+            crate::services::ci_dispatch::CiDispatchService::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::EncryptionService::new(TEST_MASTER_KEY)
+                        .expect("test encryption key"),
+                ),
+                std::env::temp_dir(),
+            )
+            .expect("CI dispatch service"),
+        )
+    }
+
     // Helper function to create mock config service for tests
     fn create_mock_config_service(db: Arc<DbConnection>) -> Arc<temps_config::ConfigService> {
         let server_config = Arc::new(
@@ -4294,6 +4317,7 @@ pub(crate) mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4313,7 +4337,7 @@ pub(crate) mod tests {
         let screenshot_service = Arc::new(ScreenshotService::new(config_service.clone()).await?);
 
         Ok(WorkflowExecutionService::new(
-            db,
+            db.clone(),
             Arc::new(queue) as Arc<dyn temps_core::JobQueue>,
             Arc::new(MockGitProvider),
             Arc::new(MockImageBuilder { should_fail: false }),
@@ -4328,6 +4352,7 @@ pub(crate) mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
+            test_ci_dispatch(&db),
         ))
     }
 
@@ -5071,19 +5096,9 @@ pub(crate) mod tests {
         assert!(built.contains("target_platforms: []"), "{built}");
         println!("node, no worker => {built}");
 
-        // CI: never silently local, so a missing prerequisite is an error.
-        environment.deployment_config = at(BuildLocation::Ci);
-        let error = service
-            .create_job_from_record(&project, &environment, &deployment, &db_job)
-            .await
-            .expect_err("a CI build without its encryption service must not build locally");
-        assert_eq!(
-            error.to_string(),
-            "Invalid job config: CI build encryption service unavailable"
-        );
-
-        // CI with its prerequisites still needs a worker to receive the
+        // CI: never silently local. It still needs a worker to receive the
         // artifacts when this host's builder knows no platform of its own.
+        environment.deployment_config = at(BuildLocation::Ci);
         service.set_encryption_service(Arc::new(temps_core::EncryptionService::new(
             TEST_MASTER_KEY,
         )?));
@@ -5219,6 +5234,7 @@ pub(crate) mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Should fail with NoJobsFound error
@@ -5298,6 +5314,7 @@ pub(crate) mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5378,6 +5395,7 @@ pub(crate) mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5828,6 +5846,7 @@ pub(crate) mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let reread = |id: i32| {
@@ -5972,6 +5991,7 @@ pub(crate) mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -6053,6 +6073,7 @@ pub(crate) mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -6175,6 +6196,7 @@ pub(crate) mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let removed = service
@@ -6293,6 +6315,7 @@ pub(crate) mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6685,6 +6708,7 @@ pub(crate) mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it

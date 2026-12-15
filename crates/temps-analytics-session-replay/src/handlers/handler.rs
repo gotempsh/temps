@@ -453,7 +453,7 @@ pub async fn get_project_session_replays(
     debug!("Getting session replays for project: {}", query.project_id);
 
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100); // Cap at 100 items per page
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match state
         .session_replay_service
@@ -515,7 +515,7 @@ pub async fn get_visitor_sessions(
     debug!("Getting session replays for visitor: {}", visitor_id);
 
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100); // Cap at 100 items per page
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match state
         .session_replay_service
@@ -2735,5 +2735,64 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         test_db.cleanup().await;
+    }
+    /// #2435: `per_page=0` is served and echoed as 1, `101` as 100.
+    #[tokio::test]
+    async fn the_project_replay_list_clamps_per_page() {
+        use axum::response::IntoResponse;
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "num_items".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let user = temps_entities::users::Model {
+                id: 1,
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                password_hash: None,
+                email_verified: true,
+                email_verification_token: None,
+                email_verification_expires: None,
+                password_reset_token: None,
+                password_reset_expires: None,
+                must_change_password: false,
+                deleted_at: None,
+                mfa_secret: None,
+                mfa_enabled: false,
+                mfa_recovery_codes: None,
+                oidc_subject: None,
+                oidc_provider_id: None,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            let response = get_project_session_replays(
+                RequireAuth(temps_authz::AuthContext::new_session(
+                    user,
+                    temps_authz::Role::Admin,
+                )),
+                State(build_state(db)),
+                Query(GetProjectSessionReplaysQuery {
+                    project_id: 1,
+                    environment_id: None,
+                    page: None,
+                    per_page: Some(requested),
+                }),
+            )
+            .await
+            .expect("served")
+            .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["per_page"], served, "requested {requested}");
+        }
     }
 }

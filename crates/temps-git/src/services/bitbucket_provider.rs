@@ -1020,6 +1020,12 @@ impl GitProviderService for BitbucketProvider {
             .send_with_retry(|| self.apply_auth(client.get(&url)))
             .await?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(GitProviderError::CommitNotFound {
+                repository: format!("{}/{}", owner, repo),
+                commit_sha: branch.to_string(),
+            });
+        }
         if !response.status().is_success() {
             return Err(GitProviderError::ApiError(format!(
                 "Failed to get latest commit for {}/{} on {}: {}",
@@ -1827,6 +1833,37 @@ mod tests {
             .unwrap();
             assert_eq!(repo.into_repository().clone_url, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_a_missing_ref_is_commit_not_found() {
+        let mut server = mockito::Server::new_async().await;
+        let missing = server
+            .mock("GET", "/repositories/example/app/commits/no-such-branch")
+            .match_query(mockito::Matcher::Any)
+            .with_status(404)
+            .with_body(r#"{"type":"error"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = BitbucketProvider::with_api_base(
+            AuthMethod::PersonalAccessToken {
+                token: "test-token".to_string(),
+            },
+            server.url(),
+        );
+
+        let error = provider
+            .get_latest_commit("test-token", "example", "app", "no-such-branch")
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                if repository == "example/app" && commit_sha == "no-such-branch"),
+            "{error:?}"
+        );
+        missing.assert_async().await;
     }
 
     fn make_pat_provider() -> BitbucketProvider {

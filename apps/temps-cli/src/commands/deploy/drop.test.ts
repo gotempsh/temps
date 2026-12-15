@@ -134,6 +134,15 @@ describe('drop archive preparation', () => {
     await expect(zipDirectory(directory)).rejects.toThrow('line break')
   })
 
+  test('leaves out a named pipe instead of blocking on it', async () => {
+    const directory = await fixtureDirectory()
+    await writeFile(join(directory, 'index.html'), 'ok')
+    if (spawnSync('mkfifo', [join(directory, 'pipe')]).status !== 0) return
+    const { files, skipped } = await collectDropFiles(directory)
+    expect(files).toEqual(['index.html'])
+    expect(skipped).toEqual(['pipe'])
+  })
+
   test('refuses a folder where everything is ignored', async () => {
     const directory = await fixtureDirectory()
     await writeFile(join(directory, '.gitignore'), '*\n')

@@ -221,7 +221,7 @@ export function detectStaticDir(dir?: string): string | null {
 // ─── Git Remote Detection ────────────────────────────────────────────────────
 
 export interface DetectedGitRemote {
-  /** Full remote URL */
+  /** Inferred HTTPS clone URL without local credentials or URL parameters. */
   url: string
   /** Repository owner (org or user) */
   owner: string
@@ -255,29 +255,29 @@ export function detectGitRemote(dir?: string): DetectedGitRemote | null {
  * Parse a git URL (HTTPS or SSH) into its components.
  */
 export function parseGitUrl(url: string): DetectedGitRemote | null {
-  // HTTPS format: https://github.com/owner/repo.git
-  const httpsMatch = url.match(/^https?:\/\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/)
-  if (httpsMatch) {
-    return {
-      url,
-      host: httpsMatch[1]!,
-      owner: httpsMatch[2]!,
-      repo: httpsMatch[3]!,
-    }
-  }
+  if (/[\s\\]/.test(url)) return null
 
-  // SSH format: git@github.com:owner/repo.git
-  const sshMatch = url.match(/^git@([^:]+):([^/]+)\/([^/]+?)(?:\.git)?$/)
-  if (sshMatch) {
-    return {
-      url,
-      host: sshMatch[1]!,
-      owner: sshMatch[2]!,
-      repo: sshMatch[3]!,
-    }
-  }
+  // Normalize Git's scp-style syntax before parsing. Only web remotes can
+  // supply an HTTPS port; an SSH listener's port is unrelated to cloning over HTTPS.
+  const scp = url.match(/^git@(\[[^\]]+\]|[^:@/?#]+):(.+)$/)
+  const remote = scp ? `ssh://${scp[1]}/${scp[2]}` : url
+  if (!/^(https?|ssh):\/\/[^/?#]/i.test(remote)) return null
 
-  return null
+  try {
+    const parsed = new URL(remote.replace(/^ssh:/i, 'https:'))
+    const host = /^ssh:/i.test(remote) ? parsed.hostname : parsed.host
+    const path = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/?$/)
+    if (!host || !path) return null
+    const owner = path[1]!
+    const repo = path[2]!.replace(/\.git$/, '')
+    if (!repo || repo === '.' || repo === '..') return null
+
+    // Origin may include local userinfo, query parameters or a fragment.
+    // Never retain those in the metadata shared with the wizard or sandbox.
+    return { url: `https://${host}/${owner}/${repo}.git`, host, owner, repo }
+  } catch {
+    return null
+  }
 }
 
 /**

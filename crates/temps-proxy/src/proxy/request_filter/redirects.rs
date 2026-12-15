@@ -181,8 +181,40 @@ impl LoadBalancer {
         // Exactly one of these can be set: `console_force_https` is only
         // computed when no environment resolved.
         let force_https = env_force_https.or(console_force_https);
-        let production_https = if should_apply_production_https_default(
+        // `external_tls` is read once at startup, but `temps setup` can switch
+        // it while this proxy runs. For a plain-HTTP, redirectable console
+        // request under `console_force_https = true` (with or without the
+        // kill switch) the stored value is consulted (cached for 30 s). When it cannot be read the
+        // TLS owner is unknown: answer 503 rather than forward plaintext
+        // (fail closed) or redirect (a loop if TLS ends in front).
+        let external_tls = if !self.is_https_request(session)
+            && !ctx.path.starts_with(ACME_HTTP01_PREFIX)
+            && !ctx.path.starts_with(INTERNAL_CLUSTER_PREFIX)
+            && console_override_needs_live_tls_check(self.external_tls, console_force_https)
+        {
+            match self.live_external_tls().await {
+                Some(enabled) => enabled,
+                None => {
+                    let mut resp = ResponseHeader::build(503, None)?;
+                    resp.insert_header("Content-Length", "0")?;
+                    resp.insert_header("Retry-After", "5")?;
+                    resp.insert_header("Cache-Control", "no-store")?;
+                    resp.insert_header("X-Request-ID", &ctx.request_id)?;
+                    ctx.routing_status = "console_https_policy_unavailable".to_string();
+                    session.write_response_header(Box::new(resp), true).await?;
+                    return Ok(Flow::Answered);
+                }
+            }
+        } else {
+            self.external_tls
+        };
+        let globally_disabled = https_redirect_globally_disabled(
             self.disable_https_redirect,
+            external_tls,
+            console_force_https,
+        );
+        let production_https = if should_apply_production_https_default(
+            globally_disabled,
             // A tunnel's visitor is already on HTTPS (ADR-107 D3); a plain
             // TLS check here would redirect it to itself forever.
             self.is_https_request(session),
@@ -204,7 +236,7 @@ impl LoadBalancer {
             false
         };
         let needs_redirect = should_redirect_to_https(
-            self.disable_https_redirect,
+            globally_disabled,
             // A tunnel's visitor is already on HTTPS (ADR-107 D3); a plain
             // TLS check here would redirect it to itself forever.
             self.is_https_request(session),

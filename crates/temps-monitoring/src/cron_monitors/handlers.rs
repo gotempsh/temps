@@ -125,7 +125,7 @@ pub async fn list(
         .list_monitors(
             project_id,
             query.page.unwrap_or(1),
-            query.page_size.unwrap_or(20),
+            temps_core::pagination::clamp_page_size(query.page_size),
         )
         .await?;
     Ok(Json(result))
@@ -250,7 +250,7 @@ pub async fn runs(
             project_id,
             monitor_id,
             query.page.unwrap_or(1),
-            query.page_size.unwrap_or(20),
+            temps_core::pagination::clamp_page_size(query.page_size),
         )
         .await?;
     Ok(Json(result))
@@ -507,5 +507,55 @@ mod tests {
             call(Some(auth), "GET", "/projects/1/cron-monitors").await,
             StatusCode::FORBIDDEN
         );
+    }
+    /// #2435: the list serves and echoes the clamped page size (the service
+    /// itself rejects a size outside 1-100, so the handler must clamp first).
+    #[tokio::test]
+    async fn the_list_serves_and_echoes_the_clamped_page_size() {
+        use axum::response::IntoResponse;
+        use sea_orm::Value;
+        use std::collections::BTreeMap;
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "id".to_string(),
+                        Value::Int(Some(1)),
+                    )])]])
+                    .append_query_results([vec![BTreeMap::from([(
+                        "n".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let state = Arc::new(CronMonitorsState {
+                service: Arc::new(CronMonitorService::new(db.clone())),
+                alarms: Arc::new(crate::AlarmService::new(
+                    db,
+                    Arc::new(super::super::tests::Notifications),
+                    Arc::new(super::super::tests::Queue),
+                )),
+                audit: Arc::new(NoAudit),
+                project_access_checker: None,
+            });
+            let response = list(
+                RequireAuth(session(temps_authz::Role::Admin)),
+                State(state),
+                Path(1),
+                Query(CronMonitorQuery {
+                    page: None,
+                    page_size: Some(requested),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK, "requested {requested}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["page_size"], served, "requested {requested}");
+        }
     }
 }

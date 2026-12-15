@@ -23,7 +23,7 @@
 
 use axum::http::StatusCode;
 use std::collections::{BTreeMap, BTreeSet};
-use temps_auth::{deny_deployment_token, Permission};
+use temps_auth::{deny_deployment_token, permission_guard, Permission};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::BackupScheduleAuthority;
 use tracing::error;
@@ -732,6 +732,43 @@ pub(crate) async fn require_schedule_attach_access(
     Ok(())
 }
 
+/// A replacement must observe the same grants and project boundaries as
+/// dedicated attach and detach calls. Global mode changes have no explicit IDs.
+pub(crate) async fn require_schedule_target_changes(
+    app_state: &BackupAppState,
+    auth: &temps_auth::AuthContext,
+    id: i32,
+    additions: Option<&[i32]>,
+    removals: Option<&[i32]>,
+) -> Result<(), Problem> {
+    if let Some(added) = additions {
+        permission_guard!(auth, BackupsCreate);
+        require_schedule_attach_access(app_state, auth, id, added, Permission::BackupsCreate)
+            .await?;
+    }
+    if let Some(removed) = removals {
+        permission_guard!(auth, BackupsDelete);
+        require_schedule_access(
+            app_state,
+            auth,
+            id,
+            Permission::BackupsDelete,
+            "detach services from",
+        )
+        .await?;
+        require_services_access(
+            app_state,
+            auth,
+            removed,
+            Permission::BackupsDelete,
+            "external service",
+            "backup",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn project_permission_decisions(
     checker: &dyn temps_core::ProjectAccessChecker,
     user_id: i32,
@@ -1055,6 +1092,54 @@ mod tests {
             oidc_provider_id: None,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn schedule_replacement_requires_each_applicable_membership_grant() {
+        use crate::handlers::test_support::{test_state, RecordingAuditLogger};
+        use std::sync::Arc;
+        let state = test_state(
+            Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            ),
+            Arc::new(RecordingAuditLogger::default()),
+            None,
+        );
+        for create in [false, true] {
+            for delete in [false, true] {
+                let mut grants = vec![Permission::BackupsWrite];
+                if create {
+                    grants.push(Permission::BackupsCreate);
+                }
+                if delete {
+                    grants.push(Permission::BackupsDelete);
+                }
+                let auth = temps_auth::AuthContext::new_api_key(
+                    nv1_user(),
+                    None,
+                    Some(grants),
+                    "scheduler".to_string(),
+                    7,
+                );
+                for (added, removed, allowed) in [
+                    (None, None, true),
+                    (Some(&[7][..]), None, create),
+                    (None, Some(&[9][..]), delete),
+                    (Some(&[7][..]), Some(&[9][..]), create && delete),
+                ] {
+                    let result =
+                        require_schedule_target_changes(&state, &auth, 1, added, removed).await;
+                    if allowed {
+                        result.expect("the key holds every applicable grant");
+                    } else {
+                        assert_eq!(
+                            result.expect_err("missing grant").status_code,
+                            StatusCode::FORBIDDEN
+                        );
+                    }
+                }
+            }
         }
     }
 

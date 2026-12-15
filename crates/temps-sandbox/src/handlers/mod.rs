@@ -11,6 +11,7 @@ pub mod image_preparation;
 pub mod placement;
 pub mod preview_access;
 pub mod project_attach;
+pub mod public_access;
 pub mod sandboxes;
 pub(crate) mod shared_streams;
 pub mod snapshots;
@@ -102,6 +103,10 @@ pub struct SandboxAppState {
         sandboxes::create_preview_link,
         sandboxes::clear_preview_password,
         preview_access::update_preview_access,
+        public_access::get_public_access,
+        public_access::replace_public_access,
+        public_access::set_public_port_rule,
+        public_access::remove_public_port_rule,
         project_attach::attach_sandbox_project,
         sandboxes::resize_sandbox,
         sandboxes::set_egress_policy,
@@ -173,6 +178,11 @@ pub struct SandboxAppState {
         sandboxes::SetPreviewPasswordResponse,
         preview_access::UpdatePreviewAccessBody,
         preview_access::PreviewAccessResponse,
+        public_access::ReplacePublicAccessBody,
+        public_access::SetPublicPortRuleBody,
+        public_access::PublicAccessResponse,
+        public_access::PublicAccessRuleResponse,
+        temps_workload::PublicPortRule,
         project_attach::AttachSandboxProjectBody,
         project_attach::SandboxProjectResponse,
         temps_entities::ingress_mode::SandboxPreviewAccess,
@@ -345,6 +355,8 @@ mod tests {
             "/v1/sandboxes/{id}/project",
             "/v1/sandboxes/{id}/preview-link",
             "/v1/sandboxes/{id}/preview-access",
+            "/v1/sandboxes/{id}/public-access",
+            "/v1/sandboxes/{id}/public-access/{port}",
             "/v1/sandboxes/{id}/events",
             "/v1/sandboxes/{id}/resize",
             "/v1/sandboxes/{id}/terminal",

@@ -1194,6 +1194,10 @@ pub struct ProviderConfigMasked {
 /// Preview gateway settings with `shared_secret` elided.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PreviewGatewaySettingsMasked {
+    /// Whether Temps runs the shared preview gateway. Read-only here: it is
+    /// changed through `PATCH /preview-gateway/settings`, and a generic
+    /// `PUT /settings` keeps the stored value.
+    pub enabled: bool,
     pub image: String,
     pub host_port: u16,
     pub auto_upgrade: bool,
@@ -1358,6 +1362,7 @@ impl From<AppSettings> for AppSettingsResponse {
             },
             ai_config: settings.ai_config,
             preview_gateway: PreviewGatewaySettingsMasked {
+                enabled: settings.preview_gateway.enabled,
                 image: settings.preview_gateway.image,
                 host_port: settings.preview_gateway.host_port,
                 auto_upgrade: settings.preview_gateway.auto_upgrade,
@@ -7238,6 +7243,22 @@ mod tests {
         assert!(json.contains("\"credential_saved\":true"));
         assert!(json.contains("\"shared_secret_set\":true"));
         assert!(json.contains("\"has_join_token\":true"));
+    }
+
+    // Regression (#2405): the settings response omitted the preview gateway's
+    // on/off switch, so a reader of `GET /api/settings` could not tell that
+    // the gateway can be turned off, or whether it is.
+    #[test]
+    fn response_surfaces_whether_the_preview_gateway_is_enabled() {
+        let enabled = AppSettingsResponse::from(AppSettings::default());
+        assert!(enabled.preview_gateway.enabled);
+
+        let mut settings = AppSettings::default();
+        settings.preview_gateway.enabled = false;
+        let response = AppSettingsResponse::from(settings);
+        assert!(!response.preview_gateway.enabled);
+        let json = serde_json::to_value(&response).expect("serialize response");
+        assert_eq!(json["preview_gateway"]["enabled"], serde_json::json!(false));
     }
 
     // Regression: the GET /api/settings response must surface `monitoring` so

@@ -974,57 +974,11 @@ impl GitProviderService for GiteaProvider {
         repo: &str,
         branch: &str,
     ) -> Result<Commit, GitProviderError> {
-        let client = self.get_client()?;
-        let headers = self.get_headers(access_token)?;
-
-        let url = format!(
-            "{}/repos/{}/{}/commits?sha={}&limit=1",
-            self.api_base(),
-            owner,
-            repo,
-            urlencoding::encode(branch)
-        );
-
-        let response = self
-            .send_with_retry(|| client.get(&url).headers(headers.clone()))
-            .await?;
-
-        if !response.status().is_success() {
-            return Err(GitProviderError::ApiError(format!(
-                "Failed to get latest commit for {}/{} on {}: {}",
-                owner,
-                repo,
-                branch,
-                response.status()
-            )));
-        }
-
-        let commits: Vec<GiteaCommit> = response
-            .json()
-            .await
-            .map_err(|e| GitProviderError::ApiError(format!("Failed to parse commits: {}", e)))?;
-
-        commits
-            .into_iter()
-            .next()
-            .map(|c| {
-                let date = chrono::DateTime::parse_from_rfc3339(&c.commit.committer.date)
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now());
-                Commit {
-                    sha: c.sha,
-                    message: c.commit.message,
-                    author: c.commit.author.name,
-                    author_email: c.commit.author.email,
-                    date,
-                }
-            })
-            .ok_or_else(|| {
-                GitProviderError::ApiError(format!(
-                    "No commits found for {}/{} on branch {}",
-                    owner, repo, branch
-                ))
-            })
+        // The single-commit endpoint resolves a branch or tag name and answers
+        // 404 for a missing ref. `/commits?sha=<ref>` answers 500 for one on
+        // Gitea 1.22, which would surface as an opaque provider failure
+        // instead of the "ref not found" error callers map to a 400.
+        self.get_commit(access_token, owner, repo, branch).await
     }
 
     async fn get_commit(
@@ -1066,34 +1020,21 @@ impl GitProviderService for GiteaProvider {
             )));
         }
 
-        #[derive(Deserialize)]
-        struct GiteaGitCommit {
-            sha: String,
-            message: String,
-            author: GiteaGitCommitActor,
-            committer: GiteaGitCommitActor,
-        }
-
-        #[derive(Deserialize)]
-        struct GiteaGitCommitActor {
-            name: String,
-            email: String,
-            date: String,
-        }
-
-        let commit: GiteaGitCommit = response.json().await.map_err(|e| {
+        // The single-commit endpoint answers with the same nested shape as
+        // the commit list: `message`, `author` and `committer` sit under `commit`.
+        let commit: GiteaCommit = response.json().await.map_err(|e| {
             GitProviderError::ApiError(format!("Failed to parse commit response: {}", e))
         })?;
 
-        let date = chrono::DateTime::parse_from_rfc3339(&commit.committer.date)
+        let date = chrono::DateTime::parse_from_rfc3339(&commit.commit.committer.date)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(|_| chrono::Utc::now());
 
         Ok(Commit {
             sha: commit.sha,
-            message: commit.message,
-            author: commit.author.name,
-            author_email: commit.author.email,
+            message: commit.commit.message,
+            author: commit.commit.author.name,
+            author_email: commit.commit.author.email,
             date,
         })
     }
@@ -1783,6 +1724,83 @@ mod tests {
 
         assert_eq!(id, "7");
         hook.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_a_missing_ref_uses_the_single_commit_endpoint_and_is_commit_not_found(
+    ) {
+        let mut server = mockito::Server::new_async().await;
+        // Gitea 1.22 answers 500 for an unknown ref on `/commits?sha=`; the
+        // list endpoint must not be used at all.
+        let list = server
+            .mock("GET", "/api/v1/repos/example/app/commits")
+            .match_query(mockito::Matcher::Any)
+            .with_status(500)
+            .expect(0)
+            .create_async()
+            .await;
+        let single = server
+            .mock(
+                "GET",
+                "/api/v1/repos/example/app/git/commits/no-such-branch",
+            )
+            .with_status(404)
+            .with_body(r#"{"message":"object does not exist"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+
+        let error = provider
+            .get_latest_commit("test-token", "example", "app", "no-such-branch")
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                if repository == "example/app" && commit_sha == "no-such-branch"),
+            "{error:?}"
+        );
+        list.assert_async().await;
+        single.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_an_existing_ref_parses_the_nested_commit_shape() {
+        let mut server = mockito::Server::new_async().await;
+        let sha = "a".repeat(40);
+        let found = server
+            .mock("GET", "/api/v1/repos/example/app/git/commits/main")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "sha": sha,
+                    "commit": {
+                        "message": "Initial commit",
+                        "author": {"name": "Example Author", "email": "author@example.test"},
+                        "committer": {"name": "Example Author", "email": "author@example.test",
+                                      "date": "2026-01-02T03:04:05Z"}
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = make_provider(&server.url());
+
+        let commit = provider
+            .get_latest_commit("test-token", "example", "app", "main")
+            .await
+            .expect("an existing ref resolves");
+
+        assert_eq!(commit.sha, sha);
+        assert_eq!(commit.message, "Initial commit");
+        assert_eq!(commit.author, "Example Author");
+        assert_eq!(commit.author_email, "author@example.test");
+        assert_eq!(commit.date.to_rfc3339(), "2026-01-02T03:04:05+00:00");
+        found.assert_async().await;
     }
 
     #[tokio::test]

@@ -596,7 +596,7 @@ fn certificate_expiring_in(days: i64) -> String {
     params.not_after =
         rcgen::date_time_ymd(expiry.year(), expiry.month() as u8, expiry.day() as u8);
     params
-        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .self_signed(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
         .unwrap()
         .pem()
 }

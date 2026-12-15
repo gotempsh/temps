@@ -511,7 +511,7 @@ async fn list_all_email_events(
         })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let (events, total) = state
         .event_service
@@ -568,7 +568,7 @@ async fn list_email_events(
     })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let (events, total) = state
         .event_service

@@ -412,7 +412,9 @@ pub struct OnDemandCertAttemptResponse {
     /// host on port 80), `"challenge_mismatch"` (something answered on port 80,
     /// but not with the challenge token; attempts recorded before
     /// `"unreachable"` existed also used it when the CA could not connect),
-    /// `"timeout"`, `"internal"`.
+    /// `"timeout"`, `"invalid_contact"` (the CA refused the saved ACME contact
+    /// email; set a deliverable one in the Let's Encrypt settings or rerun
+    /// setup with `--email`), `"internal"`.
     pub error_category: Option<String>,
     /// End-to-end issuance duration in milliseconds (0/None for skipped).
     pub duration_ms: Option<i32>,

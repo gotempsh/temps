@@ -7,7 +7,7 @@ export const metadata = {
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-10
+> Generated on: 2026-12-13
 
 ## Installation
 
@@ -367,7 +367,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--repo <repository>` | Repository in owner/name format (nested groups supported: group/subgroup/name) | - | No |
 | `--branch <branch>` | Git branch | - | No |
 | `--directory <directory>` | Root directory (relative to repo) | - | No |
-| `--preset <preset>` | Build preset (e.g., nextjs, nodejs, static, docker) | - | No |
+| `--preset <preset>` | Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile) | - | No |
 | `--connection <id>` | Git connection ID | - | No |
 | `--manual` | Create a manual (non-git) service - deploy via Docker image or static files | - | No |
 | `--source-type <type>` | Manual deployment method: manual (flexible), docker_image, or static_files | - | No |
@@ -380,6 +380,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
 | `--custom-domain <value>` | Custom domain to attach to the production environment | - | No |
 | `--expected-slug <value>` | Fail unless the project gets exactly this URL slug | - | No |
+| `--git-url <value>` | Clone URL of a public repository (default: `https://github.com/<owner>/<name>.git`; needs --is-public-repo) | - | No |
 | `--is-on-demand` | Start containers on the first request and stop them when idle | - | No |
 | `--no-is-on-demand` | Set is_on_demand to false | - | No |
 | `--is-public-repo` | The repository is public (cloned without a git connection) | - | No |
@@ -510,7 +511,7 @@ Update git repository settings
 | `--repo <repo>` | Repository name | - | No |
 | `--branch <branch>` | Main branch | - | No |
 | `--directory <directory>` | App directory path | - | No |
-| `--preset <preset>` | Build preset (auto, nextjs, nodejs, static, docker, rust, go, python) | - | No |
+| `--preset <preset>` | Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile) | - | No |
 | `--connection <id>` | Git connection ID (links the project to an actual clone-access connection; omit to leave the existing connection unchanged) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts, use provided/existing values (for automation) | - | No |

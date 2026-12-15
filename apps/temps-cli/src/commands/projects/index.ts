@@ -49,7 +49,7 @@ export function registerProjectsCommands(program: Command): void {
       .option('--repo <repository>', 'Repository in owner/name format (nested groups supported: group/subgroup/name)')
       .option('--branch <branch>', 'Git branch')
       .option('--directory <directory>', 'Root directory (relative to repo)')
-      .option('--preset <preset>', 'Build preset (e.g., nextjs, nodejs, static, docker)')
+      .option('--preset <preset>', 'Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile)')
       .option('--connection <id>', 'Git connection ID')
       .option('--manual', 'Create a manual (non-git) service - deploy via Docker image or static files')
       .option(
@@ -141,7 +141,7 @@ export function registerProjectsCommands(program: Command): void {
       .option('--repo <repo>', 'Repository name')
       .option('--branch <branch>', 'Main branch')
       .option('--directory <directory>', 'App directory path')
-      .option('--preset <preset>', 'Build preset (auto, nextjs, nodejs, static, docker, rust, go, python)')
+      .option('--preset <preset>', 'Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile)')
       .option('--connection <id>', 'Git connection ID (links the project to an actual clone-access connection; omit to leave the existing connection unchanged)')
       .option('--json', 'Output in JSON format')
       .option('-y, --yes', 'Skip prompts, use provided/existing values (for automation)'),

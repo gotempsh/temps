@@ -1766,6 +1766,17 @@ impl GitProviderService for GitHubProvider {
             .await?;
 
         if !response.status().is_success() {
+            // 404 (no such repo/ref) and 422 ("No commit found for SHA") are how
+            // GitHub answers a ref that does not exist.
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            ) {
+                return Err(GitProviderError::CommitNotFound {
+                    repository: format!("{}/{}", owner, repo),
+                    commit_sha: branch.to_string(),
+                });
+            }
             return Err(github_response_error(
                 response,
                 format!("read the latest commit from {owner}/{repo}@{branch}"),

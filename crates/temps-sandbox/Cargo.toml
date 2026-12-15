@@ -27,7 +27,7 @@ temps-pty-agent = { path = "../temps-pty-agent" }
 # OTel log store.
 temps-network-policy = { path = "../temps-network-policy" }
 temps-otel = { path = "../temps-otel" }
-temps-workload = { path = "../temps-workload" }
+temps-workload = { path = "../temps-workload", features = ["openapi"] }
 temps-workload-egress = { path = "../temps-workload-egress" }
 temps-workload-netpol = { path = "../temps-workload-netpol" }
 bollard = { workspace = true }

@@ -15,6 +15,7 @@ import {
 import { withSpinner } from '../../ui/spinner.js'
 import { promptText, promptConfirm, promptSelect } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, error, keyValue } from '../../ui/output.js'
+import { fetchPresetSlugs, unknownPresetMessage } from '../../lib/preset-slugs.js'
 import { fetchGitConnections, findRepositoryByName } from '../../lib/git-connection.js'
 import { MICROCORES_PER_CORE, parseCores, type CpuParseResult } from '../../lib/cpu.js'
 import { DEPLOYMENT_CONFIG_EXTRA, GIT_EXTRA, SETTINGS_EXTRA, UPDATE_PROJECT_EXTRA } from './field-flags.js'
@@ -384,26 +385,34 @@ export async function updateGitAction(
       default: project.directory || '',
     })
 
-    preset = options.preset ?? await promptSelect({
-      message: 'Build preset',
-      choices: [
-        { name: 'Auto-detect', value: 'auto' },
-        { name: 'Next.js', value: 'nextjs' },
-        { name: 'Node.js', value: 'nodejs' },
-        { name: 'Static', value: 'static' },
-        { name: 'Docker', value: 'docker' },
-        { name: 'Rust', value: 'rust' },
-        { name: 'Go', value: 'go' },
-        { name: 'Python', value: 'python' },
-      ],
-    })
+    if (options.preset) {
+      preset = options.preset
+    } else {
+      // The choices are what the server accepts, not a hard-coded guess.
+      const slugs = await fetchPresetSlugs()
+      preset = slugs
+        ? await promptSelect({
+            message: 'Build preset',
+            choices: slugs.map((slug) => ({ name: slug, value: slug })),
+          })
+        : await promptText({ message: 'Build preset slug (see `temps presets list`)', default: project.preset ?? '' })
+    }
   } else if (options.yes) {
     // In automation mode, use provided values or keep existing
     repoOwner = repoOwner ?? project.repo_owner ?? ''
     repoName = repoName ?? project.repo_name ?? ''
     mainBranch = mainBranch ?? project.main_branch
     directory = directory ?? project.directory ?? ''
-    preset = preset ?? project.preset ?? 'auto'
+    preset = preset ?? project.preset ?? undefined
+  }
+
+  if (options.preset) {
+    const problem = unknownPresetMessage(options.preset, await fetchPresetSlugs())
+    if (problem) {
+      error(problem)
+      process.exitCode = 1
+      return
+    }
   }
 
   // Resolve the git provider connection — same shape as `projects create`.

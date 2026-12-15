@@ -43,6 +43,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::access::{AccessApp, AccessPolicyAnswer};
+use super::certificate_check::Listener;
 use super::edge_rules::HttpPolicy;
 use super::model::{
     AccessBinding, AddressAudience, AddressReachability, Audience, Decision, DnsRecordState,
@@ -340,7 +341,14 @@ pub trait RunOps: Send + Sync {
         label: &str,
         record_type: &str,
     ) -> Result<(), String>;
-    async fn certificate_exists(&self, host: &str) -> Result<bool, String>;
+    /// Whether a certificate `listener` can serve already covers `host`, or
+    /// `host` has a record of its own that covers nothing (expired, or not
+    /// issued), or neither.
+    async fn certificate_state(
+        &self,
+        host: &str,
+        listener: Listener,
+    ) -> Result<CertificateState, String>;
     /// Creates the certificate's record, validated by `challenge`
     /// (`http-01` or `dns-01`); issuing it is [`Self::finish_certificate`].
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String>;
@@ -682,6 +690,20 @@ fn sentence_start(name: &str) -> String {
     }
 }
 
+/// What the certificate step finds for an address.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CertificateState {
+    /// An unexpired, active certificate the listener can serve covers it.
+    Covered,
+    /// The address has a certificate record of its own that covers nothing:
+    /// expired, or never issued. The run renews it in place and does not
+    /// take it over, so undoing the run leaves it.
+    Recorded,
+    /// Nothing covers it and it has no record: the run creates one.
+    #[default]
+    Missing,
+}
+
 /// What a run is asked to do, resolved from the plan when it starts and
 /// stored with the run so a resume does the same.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -710,6 +732,13 @@ pub struct RunInput {
     pub token: Option<String>,
     /// A direct ingress and the address DNS points at.
     pub direct: Option<(String, IpAddr)>,
+    /// `direct` is a worker's listener, which is only ever sent the
+    /// certificate named exactly like an address it serves, never a
+    /// wildcard. `Some(false)` for the control plane's. `None` for a run
+    /// stored before this was recorded: [`RunInput::direct_listener`] then
+    /// reads it from what that run stored.
+    #[serde(default)]
+    pub direct_on_worker: Option<bool>,
     /// For Let's Encrypt; the signed-in user's.
     pub acme_email: Option<String>,
     /// The `direct` record's type at `address` as the plan saw it: what
@@ -746,6 +775,35 @@ pub struct RunInput {
     /// stored.
     #[serde(skip)]
     pub tailscale_credential: Option<TailscaleCredential>,
+}
+
+impl RunInput {
+    /// The listener that ends TLS for the address: a worker's direct or
+    /// private listener, or the control plane's.
+    ///
+    /// A run stored before `direct_on_worker` was recorded is read from what
+    /// it did store: a direct way in names the control plane's ingress
+    /// `control-plane` and a worker's by the worker, and a private one keeps
+    /// the node it is for in its audience.
+    pub fn direct_listener(&self) -> Listener {
+        let on_worker = self.direct_on_worker.unwrap_or_else(|| match self.option {
+            PlanOptionKind::PrivateWorker => self
+                .audience
+                .as_ref()
+                .and_then(|(after, _)| after.private_node_id)
+                .is_some_and(|node| node != temps_core::CONTROL_PLANE_NODE_ID),
+            PlanOptionKind::DirectManagedDns | PlanOptionKind::DirectManualDns => self
+                .direct
+                .as_ref()
+                .is_some_and(|(name, _)| name != super::service::CONTROL_PLANE),
+            _ => false,
+        });
+        if on_worker {
+            Listener::Worker
+        } else {
+            Listener::ControlPlane
+        }
+    }
 }
 
 /// A Tailscale OAuth client, decrypted for the length of a call.
@@ -2247,12 +2305,20 @@ impl Runner<'_> {
                 let intent = Intent::Certificate {
                     domain: address.clone(),
                 };
+                // A record the address already had is renewed in place,
+                // never journaled: undo must not delete what the run did
+                // not create.
+                let mut renew_existing = false;
                 if !self.known(&intent) {
-                    match self.ops.certificate_exists(&address).await {
-                        Ok(true) => {
+                    // A worker is never sent a wildcard key: only a row
+                    // named like the address spares it an order.
+                    let listener = input.direct_listener();
+                    match self.ops.certificate_state(&address, listener).await {
+                        Ok(CertificateState::Covered) => {
                             return Outcome::Skipped("A certificate already covers it.".into())
                         }
-                        Ok(false) => {}
+                        Ok(CertificateState::Recorded) => renew_existing = true,
+                        Ok(CertificateState::Missing) => {}
                         Err(error) => return Outcome::Failed(error),
                     }
                 }
@@ -2264,21 +2330,25 @@ impl Runner<'_> {
                     );
                 };
                 let challenge = input.certificate_challenge.as_deref().unwrap_or("http-01");
-                match self.begin(&intent).await {
-                    Err(hold) => return hold.into(),
-                    Ok(Begin::Have(_)) => {}
-                    Ok(Begin::Go) => {
-                        if let Err(error) = self.ops.start_certificate(&address, challenge).await {
-                            self.finish_failed(&intent, true).await;
-                            return Outcome::Failed(error);
+                if !renew_existing {
+                    match self.begin(&intent).await {
+                        Err(hold) => return hold.into(),
+                        Ok(Begin::Have(_)) => {}
+                        Ok(Begin::Go) => {
+                            if let Err(error) =
+                                self.ops.start_certificate(&address, challenge).await
+                            {
+                                self.finish_failed(&intent, true).await;
+                                return Outcome::Failed(error);
+                            }
+                            self.finish(
+                                &intent.key(input.run_id),
+                                Some(RunResource::Certificate {
+                                    domain: address.clone(),
+                                }),
+                            )
+                            .await;
                         }
-                        self.finish(
-                            &intent.key(input.run_id),
-                            Some(RunResource::Certificate {
-                                domain: address.clone(),
-                            }),
-                        )
-                        .await;
                     }
                 }
                 self.set(
@@ -2296,6 +2366,11 @@ impl Runner<'_> {
                     .finish_certificate(&address, &email, challenge)
                     .await
                 {
+                    Ok(()) if renew_existing => Outcome::Done(Some(
+                        "Renewed by Let's Encrypt. The certificate's record was already there, \
+                         so undoing this setup leaves it."
+                            .into(),
+                    )),
                     Ok(()) => Outcome::Done(Some("Issued by Let's Encrypt.".into())),
                     Err(error) => Outcome::Failed(error),
                 }
@@ -3380,6 +3455,8 @@ mod tests {
         published_after: usize,
         reachable: bool,
         resolves: bool,
+        /// What the certificate step finds.
+        certificate: CertificateState,
         polls: Mutex<usize>,
         /// What `find` answers, by intent key without the run prefix.
         found: Mutex<Vec<(String, RunResource)>>,
@@ -3646,9 +3723,13 @@ mod tests {
             self.log(format!("remove_dns_record {host} {label} {record_type}"));
             Ok(())
         }
-        async fn certificate_exists(&self, _host: &str) -> Result<bool, String> {
-            self.log("certificate_exists");
-            Ok(false)
+        async fn certificate_state(
+            &self,
+            _host: &str,
+            listener: Listener,
+        ) -> Result<CertificateState, String> {
+            self.log(format!("certificate_state {listener:?}"));
+            Ok(self.certificate)
         }
         async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<(), String> {
             self.log(format!("challenge {challenge}"));
@@ -4495,6 +4576,7 @@ mod tests {
             }),
             token: Some("secret-token".into()),
             direct: None,
+            direct_on_worker: Some(false),
             acme_email: None,
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
@@ -4943,8 +5025,102 @@ mod tests {
             new_tunnel: None,
             token: None,
             direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+            direct_on_worker: Some(true),
             dns_before,
             ..token_input()
+        }
+    }
+
+    /// A worker's listener is never sent a wildcard key, so the run asks
+    /// whether a certificate covers the address for that listener, and for
+    /// the control plane's otherwise.
+    #[tokio::test]
+    async fn the_certificate_check_names_the_listener_that_ends_tls() {
+        for (on_worker, expected) in [
+            (true, "certificate_state Worker"),
+            (false, "certificate_state ControlPlane"),
+        ] {
+            let ops = Fake {
+                reachable: true,
+                ..Default::default()
+            };
+            let input = RunInput {
+                option: PlanOptionKind::DirectManualDns,
+                steps: steps(&[StepKind::IssueCertificate]),
+                new_tunnel: None,
+                token: None,
+                direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+                direct_on_worker: Some(on_worker),
+                ..token_input()
+            };
+            execute(&input, &ops, &Saved::default(), timing()).await;
+            assert!(
+                ops.calls().contains(&expected.to_string()),
+                "{:?}",
+                ops.calls()
+            );
+        }
+    }
+
+    /// An address whose own certificate record covers nothing (expired, or
+    /// never issued) has it renewed in place: the run does not create it,
+    /// journal it, or delete it on undo, whether issuing succeeds or fails.
+    #[tokio::test]
+    async fn an_existing_certificate_record_is_renewed_and_never_undone() {
+        for fails in [false, true] {
+            let ops = Fake {
+                reachable: true,
+                certificate: CertificateState::Recorded,
+                fail: if fails {
+                    vec!["finish_certificate"]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let input = RunInput {
+                option: PlanOptionKind::DirectManualDns,
+                steps: steps(&[StepKind::IssueCertificate]),
+                new_tunnel: None,
+                token: None,
+                direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+                direct_on_worker: Some(true),
+                acme_email: Some("ops@example.com".into()),
+                ..token_input()
+            };
+            let record = execute(&input, &ops, &Saved::default(), timing()).await;
+            let calls = ops.calls();
+            assert!(
+                calls.iter().any(|c| c.starts_with("issue over")),
+                "{calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|c| c.starts_with("challenge ")),
+                "the record was created again: {calls:?}"
+            );
+            assert!(
+                !record
+                    .created()
+                    .iter()
+                    .any(|r| matches!(r, RunResource::Certificate { .. })),
+                "{:?}",
+                record.created()
+            );
+            assert_eq!(
+                record.steps[0].status == RunStepStatus::Done,
+                !fails,
+                "{:?}",
+                record.steps
+            );
+            let mut journal = record.journal.clone();
+            undo(&mut journal, &ops, 0, &Journaled::default()).await;
+            assert!(
+                !ops.calls()
+                    .iter()
+                    .any(|c| c.starts_with("delete_certificate")),
+                "undo deleted a record the run did not create: {:?}",
+                ops.calls()
+            );
         }
     }
 
@@ -6436,6 +6612,40 @@ mod tests {
         );
     }
 
+    /// A run stored before `direct_on_worker` existed reads it back unset,
+    /// and its listener comes from what it stored: the direct ingress's
+    /// name, or the private node in its audience.
+    #[test]
+    fn a_run_stored_without_direct_on_worker_keeps_its_listener() {
+        let stored_without_flag = |input: RunInput| {
+            let mut stored = serde_json::to_value(input).expect("a run input serializes");
+            let removed = stored
+                .as_object_mut()
+                .and_then(|fields| fields.remove("direct_on_worker"));
+            assert!(removed.is_some());
+            let back: RunInput = serde_json::from_value(stored).expect("an older stored run reads");
+            assert_eq!(back.direct_on_worker, None);
+            back
+        };
+        // A worker's direct ingress, by its name.
+        let worker = stored_without_flag(direct_input(7, PlannedRecord::default()));
+        assert_eq!(worker.direct_listener(), Listener::Worker);
+        // The control plane's direct ingress.
+        let mut control_plane = direct_input(7, PlannedRecord::default());
+        if let Some((name, _)) = control_plane.direct.as_mut() {
+            *name = "control-plane".to_string();
+        }
+        let control_plane = stored_without_flag(control_plane);
+        assert_eq!(control_plane.direct_listener(), Listener::ControlPlane);
+        // A private listener, by the node in its audience (a worker's).
+        let private = stored_without_flag(private_input(7));
+        assert_eq!(private.direct_listener(), Listener::Worker);
+        // A run that recorded it keeps what it recorded.
+        let mut recorded = direct_input(7, PlannedRecord::default());
+        recorded.direct_on_worker = Some(false);
+        assert_eq!(recorded.direct_listener(), Listener::ControlPlane);
+    }
+
     #[test]
     fn the_token_is_never_serialized_with_the_input() {
         let input = token_input();
@@ -6524,7 +6734,7 @@ mod tests {
         );
         assert!(!calls.iter().any(|c| c.starts_with("write_dns_record")
             || c.starts_with("challenge")
-            || c == "certificate_exists"));
+            || c.starts_with("certificate_state")));
         assert_eq!(
             ops.audience
                 .lock()

@@ -1717,7 +1717,7 @@ pub async fn get_page_path_visitors(
     let start_date: UtcDateTime = query.start_date.into();
     let end_date: UtcDateTime = query.end_date.into();
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100);
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match app_state
         .analytics_service
@@ -2269,6 +2269,26 @@ pub struct RecentActivityQuery {
     pub limit: Option<i32>,
 }
 
+/// An omitted filter means all environments only for a project-wide caller.
+/// Apply the same bound on every poll, including those with a cursor.
+fn recent_activity_environment(
+    auth: &temps_authz::context::AuthContext,
+    requested: Option<i32>,
+) -> Result<Option<i32>, Problem> {
+    let bound = auth
+        .deployment_token_info()
+        .and_then(|token| token.environment_id)
+        .or_else(|| auth.api_key_scope().and_then(|scope| scope.environment_id));
+    match (bound, requested) {
+        (Some(allowed), Some(requested)) if requested != allowed => {
+            Err(temps_core::error_builder::forbidden()
+                .detail("Recent activity is restricted to the credential's environment")
+                .build())
+        }
+        _ => Ok(bound.or(requested)),
+    }
+}
+
 /// Get recent activity events for real-time activity feed
 #[utoipa::path(
     tag = "Analytics",
@@ -2298,11 +2318,12 @@ pub async fn get_recent_activity(
     project_scope_guard!(auth, query.project_id);
     project_access_guard!(auth, query.project_id, app_state.project_access_checker);
 
+    let environment_id = recent_activity_environment(&auth, query.environment_id)?;
     match app_state
         .analytics_service
         .get_recent_activity(
             query.project_id,
-            query.environment_id,
+            environment_id,
             query.since_id,
             query.limit,
         )
@@ -2405,7 +2426,7 @@ pub async fn get_event_visitors(
     let start_date: UtcDateTime = query.start_date.into();
     let end_date: UtcDateTime = query.end_date.into();
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
+    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
 
     match app_state
         .analytics_service
@@ -2463,7 +2484,7 @@ pub async fn get_event_entries(
     let start_date: UtcDateTime = query.start_date.into();
     let end_date: UtcDateTime = query.end_date.into();
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
+    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
 
     match app_state
         .analytics_service
@@ -2706,6 +2727,28 @@ mod enrich_handler_tests {
             "app-token".to_string(),
             permissions,
         )
+    }
+
+    #[test]
+    fn recent_activity_confines_omitted_and_explicit_environment_filters() {
+        let scoped =
+            AuthContext::new_deployment_token(1, Some(7), None, 9, "app-token".to_string(), vec![]);
+        for requested in [None, Some(7)] {
+            assert_eq!(
+                recent_activity_environment(&scoped, requested).unwrap(),
+                Some(7)
+            );
+        }
+        let denied = recent_activity_environment(&scoped, Some(8)).unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+
+        let project = token(1, vec![]);
+        for requested in [None, Some(8)] {
+            assert_eq!(
+                recent_activity_environment(&project, requested).unwrap(),
+                requested
+            );
+        }
     }
 
     fn status_of(result: Result<impl IntoResponse, Problem>) -> Option<StatusCode> {
@@ -3170,5 +3213,132 @@ mod enrich_handler_tests {
             .map(|problem| serde_json::to_string(&problem.body).unwrap())
             .unwrap_or_default();
         assert!(detail.contains("Visitor 987654 not found"), "{detail}");
+    }
+    /// A handler state over a mock database holding `results` in order.
+    fn mock_state(
+        results: Vec<Vec<std::collections::BTreeMap<String, sea_orm::Value>>>,
+    ) -> Arc<AppState> {
+        let mut mock = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        for rows in results {
+            mock = mock.append_query_results([rows]);
+        }
+        let db = Arc::new(mock.into_connection());
+        let crypto =
+            Arc::new(temps_core::CookieCrypto::new("test_key_32_bytes_long_for_tests").unwrap());
+        Arc::new(AppState {
+            analytics_service: Arc::new(crate::analytics::AnalyticsService::new(
+                db.clone(),
+                crypto.clone(),
+            )),
+            project_access_checker: None,
+            api_traffic_service: Arc::new(ApiTrafficService::new(
+                db.clone(),
+                Arc::new(UnavailableAi),
+            )),
+            audit_service: Arc::new(CapturingAudit::default()),
+            enrich_budget: Arc::new(crate::visitor_audit::EnrichWriteBudget::new(
+                3,
+                std::time::Duration::from_secs(60),
+            )),
+            visitor_identity: Arc::new(crate::visitor_identity::VisitorIdentityService::new(
+                db, crypto,
+            )),
+        })
+    }
+
+    fn count_rows(column: &str) -> Vec<std::collections::BTreeMap<String, sea_orm::Value>> {
+        vec![std::collections::BTreeMap::from([(
+            column.to_string(),
+            sea_orm::Value::BigInt(Some(0)),
+        )])]
+    }
+
+    async fn per_page_of(response: impl IntoResponse) -> serde_json::Value {
+        let response = response.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["per_page"].clone()
+    }
+
+    fn admin_auth() -> RequireAuth {
+        RequireAuth(AuthContext::new_session(
+            crate::ingest_keys::test_fixtures::user_model(1),
+            temps_authz::permissions::Role::Admin,
+        ))
+    }
+
+    fn window() -> (temps_core::DateTime, temps_core::DateTime) {
+        let end = chrono::Utc::now();
+        (
+            temps_core::DateTime(end - chrono::Duration::days(1)),
+            temps_core::DateTime(end),
+        )
+    }
+
+    /// #2435: `per_page=0` is served and echoed as 1, `101` as 100, on the
+    /// page-path visitors, event visitors and event entries lists.
+    #[tokio::test]
+    async fn the_visitor_and_entry_lists_clamp_per_page() {
+        let (start_date, end_date) = window();
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let got = per_page_of(
+                get_page_path_visitors(
+                    admin_auth(),
+                    State(mock_state(vec![count_rows("count"), Vec::new()])),
+                    Query(requests::PagePathVisitorsQuery {
+                        page_path: "/".to_string(),
+                        project_id: 1,
+                        environment_id: None,
+                        start_date,
+                        end_date,
+                        page: None,
+                        per_page: Some(requested),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(got, served, "page-path visitors, requested {requested}");
+
+            let got = per_page_of(
+                get_event_visitors(
+                    admin_auth(),
+                    State(mock_state(vec![count_rows("total_count"), Vec::new()])),
+                    Query(requests::EventVisitorsQuery {
+                        event_name: "signup".to_string(),
+                        project_id: 1,
+                        environment_id: None,
+                        start_date,
+                        end_date,
+                        page: None,
+                        per_page: Some(requested),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(got, served, "event visitors, requested {requested}");
+
+            let got = per_page_of(
+                get_event_entries(
+                    admin_auth(),
+                    State(mock_state(vec![count_rows("total_count"), Vec::new()])),
+                    Query(requests::EventEntriesQuery {
+                        event_name: "signup".to_string(),
+                        project_id: 1,
+                        environment_id: None,
+                        start_date,
+                        end_date,
+                        page: None,
+                        per_page: Some(requested),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(got, served, "event entries, requested {requested}");
+        }
     }
 }

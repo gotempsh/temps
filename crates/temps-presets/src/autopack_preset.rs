@@ -95,6 +95,21 @@ pub(crate) fn render(
         }
     }
 
+    // A variable that is not public is a secret: autopack mounts it with
+    // `RUN --mount=type=secret,env=` in its install and build steps, so its
+    // value is never a build argument BuildKit records (#2408).
+    for name in config.build_secrets.into_iter().flatten() {
+        if is_build_arg_name(name) {
+            env.add_secret(name.as_str());
+        } else {
+            warn!(
+                variable = %name.escape_debug(),
+                "autopack: not serving variable to the build step: secret names must be \
+                 letters, digits and underscores, not starting with a digit"
+            );
+        }
+    }
+
     // Map the platform's own build settings onto autopack's configuration
     // surface, so the existing UI keeps working unchanged.
     if let Some(command) = config.install_command {

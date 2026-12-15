@@ -158,3 +158,37 @@ async fn get_branch_keeps_a_provider_failure_distinct_from_a_missing_branch() {
     );
     lookup.assert_async().await;
 }
+
+#[tokio::test]
+async fn latest_commit_of_a_missing_ref_is_commit_not_found_not_a_generic_api_error() {
+    install_test_crypto_provider();
+    let mut server = mockito::Server::new_async().await;
+    // GitHub answers an unknown branch with 422 and an unknown repository with
+    // 404; both mean "nothing to deploy at that ref".
+    for (status, git_ref) in [(422, "no-such-branch"), (404, "v9.9.9")] {
+        let mock = server
+            .mock(
+                "GET",
+                format!("/repos/temps/example/commits/{git_ref}").as_str(),
+            )
+            .with_status(status)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":"No commit found"}"#)
+            .create_async()
+            .await;
+
+        let error = provider(server.url())
+            .get_latest_commit("test-token", "temps", "example", git_ref)
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(
+                &error,
+                GitProviderError::CommitNotFound { commit_sha, .. } if commit_sha == git_ref
+            ),
+            "{status}: {error:?}"
+        );
+        mock.assert_async().await;
+    }
+}

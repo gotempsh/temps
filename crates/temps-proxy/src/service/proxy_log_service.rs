@@ -181,16 +181,20 @@ pub fn shield_reasons_to_json(reasons: &[String]) -> Option<serde_json::Value> {
 /// String>`) but are stringified rather than dropped, so a surprise is visible
 /// instead of silently missing.
 fn headers_from_json(value: Option<serde_json::Value>) -> Option<BTreeMap<String, String>> {
-    let object = value?.as_object()?.clone();
-    Some(
-        object
-            .into_iter()
-            .map(|(name, value)| match value {
-                serde_json::Value::String(text) => (name, text),
-                other => (name, other.to_string()),
-            })
-            .collect(),
-    )
+    let serde_json::Value::Object(object) = value? else {
+        return None;
+    };
+    let mut headers = object
+        .into_iter()
+        .map(|(name, value)| match value {
+            serde_json::Value::String(text) => (name, text),
+            other => (name, other.to_string()),
+        })
+        .collect();
+    // Older rows can predate ingestion redaction. Apply the current policy
+    // after conversion so non-string values also pass through it.
+    crate::redaction::redact_headers(&mut headers);
+    Some(headers)
 }
 
 impl From<proxy_logs::Model> for ProxyLogResponse {
@@ -1080,7 +1084,7 @@ impl ProxyLogService {
             None,
             filters,
             page.unwrap_or(1),
-            std::cmp::min(page_size.unwrap_or(20), 100),
+            temps_core::pagination::clamp_page_size(page_size),
         )
         .await
     }
@@ -4276,6 +4280,44 @@ mod tests {
         assert!(
             breakdown.iter().all(|r| r.status_class != "other"),
             "no row should fall into the 'other' catch-all: {breakdown:?}"
+        );
+    }
+
+    #[test]
+    fn log_responses_apply_current_header_redaction_to_legacy_rows() {
+        use crate::redaction::REDACTED;
+
+        let mut model = sample_proxy_log_model("request-legacy");
+        model.request_headers = Some(serde_json::json!({
+            "Authorization": "private",
+            "X-Api-Key": ["old", "format"],
+            "cookie": REDACTED,
+            "Accept": "text/html",
+        }));
+        model.response_headers = Some(serde_json::json!({
+            "Set-Cookie": "private",
+            "Location": "/callback?code=private&page=2",
+            "Content-Type": "text/plain",
+        }));
+        let response = ProxyLogResponse::from(model);
+        let request = response.request_headers.expect("captured request");
+        assert_eq!(request["Authorization"], REDACTED);
+        assert_eq!(request["X-Api-Key"], REDACTED);
+        assert_eq!(request["cookie"], REDACTED);
+        assert_eq!(request["Accept"], "text/html");
+        let reply = response.response_headers.expect("captured response");
+        assert_eq!(reply["Set-Cookie"], REDACTED);
+        assert_eq!(reply["Location"], "/callback?code=[REDACTED]&page=2");
+        assert_eq!(reply["Content-Type"], "text/plain");
+    }
+
+    #[test]
+    fn stored_header_conversion_preserves_absent_and_empty_maps() {
+        assert_eq!(headers_from_json(None), None);
+        assert_eq!(headers_from_json(Some(serde_json::json!([]))), None);
+        assert_eq!(
+            headers_from_json(Some(serde_json::json!({}))),
+            Some(BTreeMap::new())
         );
     }
 

@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   CONTROL_PLANE_PLACEMENT,
+  clusterPlacementAvailable,
   placementFieldView,
   placementNodeId,
   standalonePlacement,
@@ -119,5 +120,21 @@ describe('placementFieldView', () => {
     expect(placementFieldView(withControlPlane(null, [3]), 1, 'loaded')).toBe(
       'picker'
     )
+  })
+})
+
+describe('clusterPlacementAvailable', () => {
+  test('rechecks every selected worker after a node refresh', () => {
+    const chosen = [null, 4, 7]
+    expect(clusterPlacementAvailable(chosen, [4, 7], true)).toBe(true)
+    expect(clusterPlacementAvailable(chosen, [4], true)).toBe(false)
+    expect(clusterPlacementAvailable(chosen, [], true)).toBe(false)
+    expect(clusterPlacementAvailable([null, 4], [4], true)).toBe(true)
+  })
+
+  test('respects the control plane capability and requires workers', () => {
+    expect(clusterPlacementAvailable([null], [], true)).toBe(false)
+    expect(clusterPlacementAvailable([null, 4], [4], false)).toBe(false)
+    expect(clusterPlacementAvailable([4, 7], [4, 7], false)).toBe(true)
   })
 })

@@ -167,7 +167,7 @@ async function dnsStatusAction(options: { json?: boolean }): Promise<void> {
     newline()
     console.log(colors.muted('  Last errors:'))
     for (const node of withErrors) {
-      console.log(`  ${colors.bold(node.node_name)}: ${colors.error(node.dns_resolver_last_error ?? '')}`)
+      keyValue(node.node_name, node.dns_resolver_last_error)
     }
   }
 

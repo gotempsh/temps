@@ -9,20 +9,17 @@ import { AlertCircle, Loader2 } from 'lucide-react'
 
 interface RepositoryPresetLogosProps {
   repository: RepositoryResponse
-  automaticDetectionEnabled: boolean
 }
 
 export function RepositoryPresetLogos({
   repository,
-  automaticDetectionEnabled,
 }: RepositoryPresetLogosProps) {
   const presetQuery = useQuery({
     ...getRepositoryPresetLiveOptions({
       path: { repository_id: repository.id },
     }),
-    enabled: automaticDetectionEnabled,
-    retry: false,
-    staleTime: 5 * 60 * 1000,
+    // Subscribe to explicit scans without requesting one for every list row.
+    enabled: false,
   })
   // Repository sync and previous live scans persist detections on the row.
   // Render that cache immediately; only replace it after this repository has
@@ -68,8 +65,6 @@ export function RepositoryPresetLogos({
         <span className="text-muted-foreground" title="No presets detected">
           —
         </span>
-      ) : automaticDetectionEnabled ? (
-        <Loader2 className="size-4 shrink-0 animate-spin stroke-muted-foreground" />
       ) : null}
     </div>
   )

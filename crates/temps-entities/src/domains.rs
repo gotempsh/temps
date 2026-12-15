@@ -25,15 +25,35 @@ pub const CERT_SERVING_STATUSES: [&str; 2] = [STATUS_ACTIVE, STATUS_ACTIVE_RENEW
 /// exactly `host`: `app.example.com` is covered by `*.example.com`, and by
 /// no wildcard further up. `None` for a single label.
 ///
-/// The one rule for "which stored certificate is served for this name",
-/// shared by the proxy's certificate loader, its HTTPS-redirect cache, the
-/// certificate service and reachability, so they cannot disagree.
+/// Together with [`base_name_wildcard`], the one rule for "which stored
+/// certificate is served for this name", shared by the proxy's certificate
+/// loader, its HTTPS-redirect cache, the edge's certificate store, the
+/// certificate service and reachability, so they cannot disagree. The order
+/// is: the row named exactly `host`, then this row, then the
+/// [`base_name_wildcard`] row when its certificate lists `host`.
 pub fn wildcard_covering(host: &str) -> Option<String> {
     let (_, parent) = host.split_once('.')?;
     if parent.is_empty() {
         None
     } else {
         Some(format!("*.{parent}"))
+    }
+}
+
+/// The wildcard row named after `host` itself: `example.com` →
+/// `*.example.com`. Temps orders a wildcard certificate with its base name
+/// as a second name, so this row can serve `host` too, but only when its
+/// certificate lists `host`: an imported wildcard certificate may not.
+/// Check with `temps_core::certificate_names` before serving or counting it.
+/// `None` for a single label, which no certificate authority issues a
+/// wildcard under.
+pub fn base_name_wildcard(host: &str) -> Option<String> {
+    let host = host.trim_end_matches('.');
+    let (label, parent) = host.split_once('.')?;
+    if label.is_empty() || parent.is_empty() || label == "*" {
+        None
+    } else {
+        Some(format!("*.{host}"))
     }
 }
 
@@ -158,6 +178,26 @@ mod tests {
         assert_eq!(wildcard_covering("example.com").as_deref(), Some("*.com"));
         assert_eq!(wildcard_covering("localhost"), None);
         assert_eq!(wildcard_covering("trailing."), None);
+    }
+
+    #[test]
+    fn the_base_name_wildcard_is_named_after_the_host() {
+        assert_eq!(
+            base_name_wildcard("example.com").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(
+            base_name_wildcard("app.example.com").as_deref(),
+            Some("*.app.example.com")
+        );
+        assert_eq!(
+            base_name_wildcard("example.com.").as_deref(),
+            Some("*.example.com")
+        );
+        assert_eq!(base_name_wildcard("localhost"), None);
+        assert_eq!(base_name_wildcard("trailing."), None);
+        assert_eq!(base_name_wildcard(".example.com"), None);
+        assert_eq!(base_name_wildcard("*.example.com"), None);
     }
 
     #[test]

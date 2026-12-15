@@ -4,6 +4,8 @@
 //! Builds that serve BuildKit secret mounts, for `RUN --mount=type=secret`.
 
 use super::build_dns::BuildDnsWatch;
+use super::build_history::SecretHistoryCleanup;
+use super::build_output::BuildOutput;
 use super::image_builder::{docker_build_args, image_labels};
 use super::DockerRuntime;
 use crate::build_timings::BuildStepTimer;
@@ -96,10 +98,11 @@ fn secret_mount_frontend_options(
     request: &BuildRequest,
     default_platform: &str,
     secrets: &[(String, PathBuf)],
+    host_gateway: Option<std::net::IpAddr>,
 ) -> bollard::grpc::build::ImageBuildFrontendOptions {
     use bollard::grpc::build::{
-        moby::buildkit::v1::CacheOptionsEntry, ImageBuildFrontendOptions, ImageBuildPlatform,
-        SecretSource,
+        moby::buildkit::v1::CacheOptionsEntry, ImageBuildFrontendOptions, ImageBuildHostIp,
+        ImageBuildPlatform, SecretSource,
     };
     let dockerfile = request
         .dockerfile_path
@@ -136,7 +139,69 @@ fn secret_mount_frontend_options(
     for (id, path) in secrets {
         options = options.set_secret(id, &SecretSource::File(path.clone()));
     }
+    if let Some(ip) = host_gateway {
+        options = options.extrahost(&ImageBuildHostIp {
+            host: BUILD_GATEWAY_HOST.to_string(),
+            ip,
+        });
+    }
     options.build()
+}
+
+/// The name a build reaches Temps on, as in every other build.
+const BUILD_GATEWAY_HOST: &str = "host.docker.internal";
+
+/// The address [`BUILD_GATEWAY_HOST`] maps to in a secret-mount build.
+///
+/// Every other build asks dockerd for `host-gateway`, which it resolves
+/// itself; the solve this build goes through takes only an address. On Linux
+/// that is the default bridge's gateway, dockerd's own `host-gateway` unless
+/// its configuration overrides it. Docker Desktop resolves the name on its
+/// own, so it is not mapped there. Without a default bridge nothing is
+/// mapped, as in every other build.
+async fn build_host_gateway(
+    docker: &bollard::Docker,
+    image_name: &str,
+) -> Option<std::net::IpAddr> {
+    let desktop = docker
+        .info()
+        .await
+        .ok()
+        .and_then(|info| info.operating_system)
+        .is_some_and(|system| system.contains("Docker Desktop"));
+    if desktop {
+        return None;
+    }
+    let gateway = match docker
+        .inspect_network(
+            "bridge",
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+    {
+        Ok(network) => network
+            .ipam
+            .and_then(|ipam| ipam.config)
+            .into_iter()
+            .flatten()
+            .filter_map(|config| config.gateway)
+            .filter_map(|gateway| gateway.parse::<std::net::IpAddr>().ok())
+            .find(std::net::IpAddr::is_ipv4),
+        Err(error) => {
+            debug!(image = %image_name, error = %error, "Could not inspect Docker's default bridge network");
+            None
+        }
+    };
+    if gateway.is_none() {
+        warn!(
+            image = %image_name,
+            "Docker's default bridge network has no IPv4 gateway on this host, so \
+             host.docker.internal is not mapped in the build: a build step that calls the Temps \
+             API on that name will not reach it. Set an external URL builds can reach, or enable \
+             Docker's default bridge network"
+        );
+    }
+    gateway
 }
 
 /// The daemon's message, without the stack trace and metadata the gRPC status
@@ -150,11 +215,11 @@ fn grpc_build_error_text(error: &bollard::grpc::error::GrpcError) -> String {
 
 /// Write one BuildKit progress update to the build log: step names as they
 /// start and finish, which shows cached layers and progress even when a step
-/// prints nothing, then the steps' own output.
+/// prints nothing, then the steps' own output. Everything is masked: BuildKit
+/// puts build arguments into `RUN` step names.
 pub(super) async fn emit_buildkit_status(
     status: &BuildKitStatus,
-    log_file: &mut tokio::fs::File,
-    log_callback: &Option<crate::LogCallback>,
+    output: &mut BuildOutput,
     dns_watch: &mut BuildDnsWatch,
 ) {
     // Scan before the first await: a drain deadline can cancel log delivery,
@@ -181,20 +246,11 @@ pub(super) async fn emit_buildkit_status(
         } else {
             "ERROR"
         };
-        let line = format!("[{}] {}\n", state, vertex.name);
-        let _ = log_file.write_all(line.as_bytes()).await;
-        debug!("BuildKit vertex: {}", line.trim());
-        if let Some(callback) = log_callback {
-            callback(line).await;
-        }
+        output.line(&format!("[{}] {}\n", state, vertex.name)).await;
     }
     for log in &status.logs {
-        let _ = log_file.write_all(&log.msg[..]).await;
         let text = String::from_utf8_lossy(&log.msg[..]);
-        debug!("BuildKit: {}", text);
-        if let Some(callback) = log_callback {
-            callback(text.into_owned()).await;
-        }
+        output.chunk((log.vertex.clone(), log.stream), &text).await;
     }
 }
 
@@ -209,24 +265,22 @@ async fn record_build_status_event(
     event: BuildStatusEvent,
     step_timer: &mut BuildStepTimer,
     dns_watch: &mut BuildDnsWatch,
-    log_file: &mut tokio::fs::File,
-    log_callback: &Option<crate::LogCallback>,
+    output: &mut BuildOutput,
 ) {
     match event {
         BuildStatusEvent::Status(status) => {
             step_timer.observe_vertices(&status.vertexes);
-            emit_buildkit_status(&status, log_file, log_callback, dns_watch).await;
+            emit_buildkit_status(&status, output, dns_watch).await;
         }
         BuildStatusEvent::Unavailable(reason) => {
+            let reason = output.redact(&reason).into_owned();
             warn!("Live build output is unavailable: {}", reason);
-            let line = format!(
-                "Live build output is unavailable ({reason}). The build continues, and its result \
-                 and any error are still reported.\n"
-            );
-            let _ = log_file.write_all(line.as_bytes()).await;
-            if let Some(callback) = log_callback {
-                callback(line).await;
-            }
+            output
+                .line(&format!(
+                    "Live build output is unavailable ({reason}). The build continues, and its \
+                     result and any error are still reported.\n"
+                ))
+                .await;
         }
     }
 }
@@ -238,7 +292,7 @@ async fn record_build_status_event(
     reason = "bootstrap: the same `DOCKER_HOST` bollard's default connection reads, so this opens \
               a second connection to the daemon that connection reached; not Temps configuration"
 )]
-fn docker_unix_socket() -> Option<PathBuf> {
+pub(super) fn docker_unix_socket() -> Option<PathBuf> {
     docker_unix_socket_from(std::env::var("DOCKER_HOST").ok().as_deref())
 }
 
@@ -252,7 +306,7 @@ fn docker_unix_socket_from(docker_host: Option<&str>) -> Option<PathBuf> {
 /// Open a connection to the daemon's BuildKit control API: `POST /grpc`,
 /// upgraded to HTTP/2. bollard opens the same one for the solve but does not
 /// expose it, and with it the only way to read a solve's progress.
-async fn connect_buildkit_control(
+pub(super) async fn connect_buildkit_control(
     socket: PathBuf,
 ) -> Result<tonic::transport::Channel, tonic::transport::Error> {
     tonic::transport::Endpoint::from_static("http://[::]:50051")
@@ -457,6 +511,7 @@ impl DockerRuntime {
         &self,
         request: BuildRequest,
         log_callback: Option<crate::LogCallback>,
+        output_secrets: crate::BuildOutputSecrets,
         start_time: Instant,
     ) -> Result<BuildResult, BuilderError> {
         if !self.use_buildkit {
@@ -468,7 +523,14 @@ impl DockerRuntime {
         }
         let (secret_dir, secret_sources) = write_build_secret_files(&request.build_secrets)?;
         let default_platform = self.detect_native_platform();
-        let options = secret_mount_frontend_options(&request, &default_platform, &secret_sources);
+        let docker = self.require_docker_for_build()?;
+        let host_gateway = build_host_gateway(&docker, &request.image_name).await;
+        let options = secret_mount_frontend_options(
+            &request,
+            &default_platform,
+            &secret_sources,
+            host_gateway,
+        );
         let context = self
             .create_gzipped_context(
                 request.context_path.clone(),
@@ -484,14 +546,13 @@ impl DockerRuntime {
             configured_caps.is_some(),
             &request.image_name,
         );
-        let mut log_file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&request.log_path)
-            .await
-            .map_err(BuilderError::IoError)?;
+        let mut output = BuildOutput::open(
+            &request.log_path,
+            log_callback,
+            output_secrets.redactor.clone(),
+        )
+        .await?;
 
-        let docker = self.require_docker_for_build()?;
         let build_start = self.sample_build_start();
         let build_ref = bollard::grpc::BuildRef::random();
         let (status_sender, mut status_receiver) = tokio::sync::mpsc::channel(256);
@@ -501,6 +562,7 @@ impl DockerRuntime {
             status_sender,
         );
 
+        let history_cleanup = SecretHistoryCleanup::new(&request, &output_secrets);
         // Dropping `_cancel_on_drop` (this future being dropped) ends the solve.
         let (_cancel_on_drop, solve) = spawn_solve(
             docker.clone(),
@@ -511,12 +573,12 @@ impl DockerRuntime {
         );
         tokio::pin!(solve);
 
-        let mut step_timer = BuildStepTimer::new();
+        let mut step_timer = BuildStepTimer::redacting(output_secrets.redactor.clone());
         let mut dns_watch = BuildDnsWatch::default();
         let outcome = loop {
             tokio::select! {
                 Some(event) = status_receiver.recv() => {
-                    record_build_status_event(event, &mut step_timer, &mut dns_watch, &mut log_file, &log_callback)
+                    record_build_status_event(event, &mut step_timer, &mut dns_watch, &mut output)
                         .await;
                 }
                 outcome = &mut solve => break outcome,
@@ -525,14 +587,8 @@ impl DockerRuntime {
         // The solve can end just before its last events are delivered.
         let drain = async {
             while let Some(event) = status_receiver.recv().await {
-                record_build_status_event(
-                    event,
-                    &mut step_timer,
-                    &mut dns_watch,
-                    &mut log_file,
-                    &log_callback,
-                )
-                .await;
+                record_build_status_event(event, &mut step_timer, &mut dns_watch, &mut output)
+                    .await;
             }
         };
         let _ = tokio::time::timeout(STATUS_DRAIN_TIMEOUT, drain).await;
@@ -542,22 +598,19 @@ impl DockerRuntime {
         let outcome = outcome
             .map_err(|error| format!("the build task stopped: {error}"))
             .and_then(|outcome| outcome);
+        output.finish().await;
         if let Some(summary) = step_timer.summary(start_time.elapsed()) {
+            let summary = output.redact(&summary).into_owned();
             info!(image = %request.image_name, "Build step timings\n{}", summary.trim_end());
-            let _ = log_file.write_all(summary.as_bytes()).await;
-            if let Some(ref callback) = log_callback {
-                for line in summary.lines() {
-                    callback(format!("{line}\n")).await;
-                }
-            }
+            output.lines(&summary).await;
         }
+        history_cleanup.report(&mut output).await;
         if let Err(error_text) = outcome {
+            let error_text = output.redact(&error_text).into_owned();
             error!("Build failed: {}", error_text);
-            let error_line = format!("ERROR: Build failed: {}\n", error_text);
-            let _ = log_file.write_all(error_line.as_bytes()).await;
-            if let Some(ref callback) = log_callback {
-                callback(error_line).await;
-            }
+            output
+                .line(&format!("ERROR: Build failed: {}\n", error_text))
+                .await;
             let (error, log_notes) = self.classify_build_failure(
                 error_text,
                 &build_start,
@@ -565,15 +618,12 @@ impl DockerRuntime {
                 &dns_watch,
             );
             if let Some(line) = log_notes {
-                let _ = log_file.write_all(line.as_bytes()).await;
-                if let Some(ref callback) = log_callback {
-                    callback(line).await;
-                }
+                output.line(&line).await;
             }
-            let _ = log_file.flush().await;
+            output.finish().await;
             return Err(error);
         }
-        let _ = log_file.flush().await;
+        output.finish().await;
 
         let images = docker
             .list_images(Some(bollard::query_parameters::ListImagesOptions {

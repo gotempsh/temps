@@ -23,6 +23,9 @@ temps-entities = { path = "../temps-entities" }
 temps-file-store = { path = "../temps-file-store" }
 temps-geo = { path = "../temps-geo" }
 temps-routes = { path = "../temps-routes" }
+# Public-access rules: the owner-declared ports and paths that need no
+# credential, validated by the API and matched here per request.
+temps-workload = { path = "../temps-workload" }
 temps-workload-ingress = { path = "../temps-workload-ingress" }
 temps-workload-activator = { path = "../temps-workload-activator" }
 temps-edge-rules = { path = "../temps-edge-rules" }

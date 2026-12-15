@@ -1472,6 +1472,12 @@ impl GitProviderService for GitLabProvider {
             .send_with_retry(|| client.get(&url).headers(headers.clone()))
             .await?;
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(GitProviderError::CommitNotFound {
+                repository: format!("{}/{}", owner, repo),
+                commit_sha: branch.to_string(),
+            });
+        }
         if !response.status().is_success() {
             return Err(GitProviderError::ApiError(format!(
                 "Failed to get latest commit: {}",
@@ -2470,6 +2476,39 @@ mod repository_file_tree_tests {
         .expect_err("the next directory-only page must share the raw response budget");
 
         assert!(error.to_string().contains("whole-operation safety limit"));
+    }
+
+    #[tokio::test]
+    async fn latest_commit_of_a_missing_ref_is_commit_not_found() {
+        let mut server = mockito::Server::new_async().await;
+        let missing = server
+            .mock(
+                "GET",
+                "/api/v4/projects/example%2Fapp/repository/commits/no-such-branch",
+            )
+            .with_status(404)
+            .with_body(r#"{"message":"404 Commit Not Found"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let provider = GitLabProvider::new(
+            Some(server.url()),
+            AuthMethod::PersonalAccessToken {
+                token: "test-token".to_string(),
+            },
+        );
+
+        let error = provider
+            .get_latest_commit("test-token", "example", "app", "no-such-branch")
+            .await
+            .expect_err("a missing ref has no latest commit");
+
+        assert!(
+            matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                if repository == "example/app" && commit_sha == "no-such-branch"),
+            "{error:?}"
+        );
+        missing.assert_async().await;
     }
 
     #[tokio::test]

@@ -71,6 +71,15 @@ impl SecretBuildFixture {
 
     /// Build, returning the result and every line the log callback saw.
     async fn build(&self, request: BuildRequest) -> (Result<BuildResult, BuilderError>, String) {
+        self.build_with(request, Default::default()).await
+    }
+
+    /// [`Self::build`], keeping `output_secrets` out of the build's output.
+    async fn build_with(
+        &self,
+        request: BuildRequest,
+        output_secrets: crate::BuildOutputSecrets,
+    ) -> (Result<BuildResult, BuilderError>, String) {
         let lines = Arc::new(std::sync::Mutex::new(String::new()));
         let collected = lines.clone();
         let log_callback: crate::LogCallback = Arc::new(move |line: String| {
@@ -86,6 +95,7 @@ impl SecretBuildFixture {
             .build_image_with_callback(crate::BuildRequestWithCallback {
                 request,
                 log_callback: Some(log_callback),
+                output_secrets,
             })
             .await;
         let logged = lines.lock().map(|lines| lines.clone()).unwrap_or_default();
@@ -112,6 +122,63 @@ impl SecretBuildFixture {
         saved
             .windows(needle.len())
             .any(|window| window == needle.as_bytes())
+    }
+
+    /// The refs of BuildKit history records of this fixture's image that
+    /// still hold `secret` as the value of `name`.
+    async fn history_records_with(&self, name: &str, secret: &str) -> Vec<String> {
+        use bollard::grpc::build::moby::buildkit::v1::{
+            control_client::ControlClient, BuildHistoryRequest,
+        };
+        let socket = docker_unix_socket().expect("the test daemon is on a Unix socket");
+        let channel = connect_buildkit_control(socket)
+            .await
+            .expect("connect to BuildKit's control API");
+        let mut events = ControlClient::new(channel)
+            .listen_build_history(BuildHistoryRequest {
+                early_exit: true,
+                ..Default::default()
+            })
+            .await
+            .expect("list BuildKit's history")
+            .into_inner();
+        let wanted = [(name.to_string(), secret.to_string())];
+        let mut refs = Vec::new();
+        while let Some(event) = events.message().await.expect("read BuildKit's history") {
+            if let Some(record) = event.record {
+                if crate::docker::build_history::is_this_builds_record(
+                    &record,
+                    &self.image,
+                    &wanted,
+                ) {
+                    refs.push(record.r#ref);
+                }
+            }
+        }
+        refs
+    }
+
+    /// Delete `refs` from BuildKit's history (a test's own records).
+    async fn remove_history(&self, refs: &[String]) {
+        use bollard::grpc::build::moby::buildkit::v1::{
+            control_client::ControlClient, UpdateBuildHistoryRequest,
+        };
+        let Some(socket) = docker_unix_socket() else {
+            return;
+        };
+        let Ok(channel) = connect_buildkit_control(socket).await else {
+            return;
+        };
+        let mut control = ControlClient::new(channel);
+        for reference in refs {
+            let _ = control
+                .update_build_history(UpdateBuildHistoryRequest {
+                    r#ref: reference.clone(),
+                    delete: true,
+                    ..Default::default()
+                })
+                .await;
+        }
     }
 
     async fn cleanup(&self) {
@@ -284,6 +351,40 @@ async fn secret_mount_serves_the_value_and_leaves_no_trace() {
     fixture.cleanup().await;
 }
 
+/// A build step of a secret-mount build resolves `host.docker.internal`, as
+/// one of every other build does, so a generated build that calls Temps on
+/// that name still reaches it once it is served secrets (#2408 review).
+#[tokio::test]
+async fn secret_mount_build_resolves_the_host_gateway_name() {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let dockerfile = format!(
+        "FROM alpine:3.20\nRUN echo {unique}\n\
+         RUN --mount=type=secret,id=API_KEY,env=API_KEY \
+         grep -q host.docker.internal /etc/hosts && echo gateway-name-mapped\n"
+    );
+    let Some(fixture) = SecretBuildFixture::new(&dockerfile).await else {
+        return;
+    };
+    // Docker Desktop resolves the name itself rather than through the hosts file.
+    let desktop = fixture
+        .docker
+        .info()
+        .await
+        .ok()
+        .and_then(|info| info.operating_system)
+        .is_some_and(|system| system.contains("Docker Desktop"));
+    if desktop {
+        fixture.cleanup().await;
+        return;
+    }
+    let (result, logged) = fixture
+        .build(fixture.request(&[], &[("API_KEY", "gateway-test")], Vec::new()))
+        .await;
+    result.unwrap_or_else(|error| panic!("{error:?}\n{logged}"));
+    assert!(logged.contains("gateway-name-mapped"), "{logged}");
+    fixture.cleanup().await;
+}
+
 /// Every way of naming a secret, with the mount required so that a name read
 /// differently from BuildKit fails the build. What is served is exactly what
 /// the Dockerfile parser found, as a real deployment does.
@@ -443,7 +544,7 @@ fn frontend_options_keep_the_dockerfile_path_arguments_and_platform() {
             variant: Some("v8".to_string()),
         })
         .build();
-    let actual = secret_mount_frontend_options(&request, "linux/amd64", &[]);
+    let actual = secret_mount_frontend_options(&request, "linux/amd64", &[], None);
     // Argument order comes from a HashMap, so compare with a canonical form.
     let canonical = |options: &bollard::grpc::build::ImageBuildFrontendOptions| {
         let mut rendered: Vec<char> = format!("{options:?}").chars().collect();
@@ -474,7 +575,7 @@ fn secret_mount_builds_carry_the_ownership_labels() {
     };
     let rendered = format!(
         "{:?}",
-        secret_mount_frontend_options(&request, "linux/amd64", &[])
+        secret_mount_frontend_options(&request, "linux/amd64", &[], None)
     );
     assert!(
         rendered.contains(r#""sh.temps.image.project_id": "7""#),
@@ -482,6 +583,36 @@ fn secret_mount_builds_carry_the_ownership_labels() {
     );
     assert!(rendered.contains(r#""built-by": "temps""#), "{rendered}");
     assert!(!rendered.contains("someone-else"), "{rendered}");
+}
+
+/// A secret-mount build maps `host.docker.internal` like every other build,
+/// to the host gateway's address, which is all this solve accepts.
+#[test]
+fn secret_mount_builds_map_the_host_gateway() {
+    let request = BuildRequest {
+        labels: HashMap::new(),
+        build_secrets: Default::default(),
+        cache_from: Vec::new(),
+        image_name: "app:latest".into(),
+        context_path: PathBuf::from("/tmp/context"),
+        dockerfile_path: None,
+        build_args: HashMap::new(),
+        build_args_buildkit: HashMap::new(),
+        platform: None,
+        log_path: PathBuf::new(),
+    };
+    let gateway: std::net::IpAddr = "172.17.0.1".parse().expect("an address");
+    let mapped = format!(
+        "{:?}",
+        secret_mount_frontend_options(&request, "linux/amd64", &[], Some(gateway))
+    );
+    assert!(mapped.contains("host.docker.internal"), "{mapped}");
+    assert!(mapped.contains("172.17.0.1"), "{mapped}");
+    let unmapped = format!(
+        "{:?}",
+        secret_mount_frontend_options(&request, "linux/amd64", &[], None)
+    );
+    assert!(!unmapped.contains("host.docker.internal"), "{unmapped}");
 }
 
 #[test]
@@ -681,4 +812,204 @@ async fn finished_builds_leave_no_session_task_behind() {
         "tasks alive after each build: {alive:?}"
     );
     fixture.cleanup().await;
+}
+
+/// Issue #2469: a secret declared with `ARG` only in an earlier stage is
+/// passed as a build argument. BuildKit then writes it into the `RUN` step
+/// names, a step may print it, and the build's history record lists it. None
+/// of that may reach the deployment log or the build's log file, and the
+/// history record is removed.
+async fn assert_secret_build_arg_leaves_no_trace(mounted: bool) {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let value = format!("earlier-stage-secret-{unique}");
+    let token = format!("mounted-token-{unique}");
+    let mount_step = if mounted {
+        "RUN --mount=type=secret,id=TOKEN,env=TOKEN echo \"mounted: $TOKEN\"\n"
+    } else {
+        ""
+    };
+    // The step prints the value, split by `printf` into two writes.
+    let dockerfile = format!(
+        "FROM alpine:3.20 AS build\nARG API_KEY\n\
+         RUN printf 'first half %.10s' \"$API_KEY\" && printf '%s second half\\n' \"${{API_KEY#??????????}}\"\n\
+         {mount_step}\
+         RUN echo \"$API_KEY\" | wc -c > /length\n\
+         FROM alpine:3.20\nCOPY --from=build /length /length\n"
+    );
+    let Some(fixture) = SecretBuildFixture::new(&dockerfile).await else {
+        return;
+    };
+    let secrets: &[(&str, &str)] = if mounted { &[("TOKEN", &token)] } else { &[] };
+    let output_secrets = crate::BuildOutputSecrets {
+        redactor: crate::build_log_redaction::BuildLogRedactor::new([
+            value.as_str(),
+            token.as_str(),
+        ]),
+        history_secret_args: vec!["API_KEY".to_string()],
+    };
+    let (result, logged) = fixture
+        .build_with(
+            fixture.request(&[("API_KEY", &value)], secrets, Vec::new()),
+            output_secrets,
+        )
+        .await;
+    let left = fixture.history_records_with("API_KEY", &value).await;
+    fixture.remove_history(&left).await;
+    let log_file =
+        std::fs::read_to_string(fixture.context.path().join("build.log")).unwrap_or_default();
+    fixture.cleanup().await;
+
+    assert!(result.is_ok(), "{result:?}\n{logged}");
+    for (sink, text) in [("deployment log", &logged), ("build log file", &log_file)] {
+        assert!(!text.contains(&value), "{sink} holds the value:\n{text}");
+        assert!(
+            !text.contains(&token),
+            "{sink} holds the mounted token:\n{text}"
+        );
+        assert!(
+            text.contains("***"),
+            "{sink} shows where it was masked:\n{text}"
+        );
+    }
+    assert!(
+        logged.contains("first half *** second half")
+            || logged.contains("first half ***")
+            || logged.contains("*** second half"),
+        "the printed value is masked in place:\n{logged}"
+    );
+    if mounted {
+        assert!(logged.contains("mounted: ***"), "{logged}");
+    }
+    assert!(
+        logged.contains("Removed this build's BuildKit history record"),
+        "the build log says the record was removed:\n{logged}"
+    );
+    assert!(
+        left.is_empty(),
+        "BuildKit still has a history record listing the value: {left:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_stage_secret_reaches_no_log_and_no_build_history() {
+    assert_secret_build_arg_leaves_no_trace(false).await;
+}
+
+#[tokio::test]
+async fn a_secret_mount_build_with_an_earlier_stage_secret_reaches_no_log_and_no_build_history() {
+    assert_secret_build_arg_leaves_no_trace(true).await;
+}
+
+/// Cancelling a deployment drops the build future, so nothing after the build
+/// runs: the history record has to be removed all the same.
+async fn assert_cancelled_build_leaves_no_history(mounted: bool) {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let value = format!("cancelled-build-secret-{unique}");
+    let mount = if mounted {
+        "--mount=type=secret,id=TOKEN "
+    } else {
+        ""
+    };
+    let dockerfile = format!(
+        "FROM alpine:3.20 AS build\nARG API_KEY\n\
+         RUN {mount}sh -c 'echo step-started && sleep 120'\n\
+         FROM alpine:3.20\nCOPY --from=build /etc/hostname /copied\n"
+    );
+    let Some(fixture) = SecretBuildFixture::new(&dockerfile).await else {
+        return;
+    };
+    let secrets: &[(&str, &str)] = if mounted {
+        &[("TOKEN", "mounted-token-2469")]
+    } else {
+        &[]
+    };
+    let output_secrets = crate::BuildOutputSecrets {
+        redactor: crate::build_log_redaction::BuildLogRedactor::new([value.as_str()]),
+        history_secret_args: vec!["API_KEY".to_string()],
+    };
+    let log_file = fixture.context.path().join("build.log");
+    let build = fixture.build_with(
+        fixture.request(&[("API_KEY", &value)], secrets, Vec::new()),
+        output_secrets,
+    );
+    let step_started = async {
+        while !std::fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.ends_with("step-started"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        (result, logged) = build => panic!("the build should still run: {result:?}\n{logged}"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(60), step_started) => {
+            started.expect("the long step should start");
+        }
+    }
+
+    // The record appears when BuildKit has stopped the step, and then goes: it
+    // is gone for good once none is left well after that.
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        seen = fixture.history_records_with("API_KEY", &value).await;
+    }
+    fixture.remove_history(&seen).await;
+    fixture.cleanup().await;
+    assert!(
+        seen.is_empty(),
+        "BuildKit still lists the cancelled build's secret: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_build_leaves_no_secret_in_the_build_history() {
+    assert_cancelled_build_leaves_no_history(false).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_secret_mount_build_leaves_no_secret_in_the_build_history() {
+    assert_cancelled_build_leaves_no_history(true).await;
+}
+
+/// BuildKit can report a step finished before its last output arrives, so a
+/// secret split there must still be recognised.
+#[tokio::test]
+async fn a_secret_split_around_its_steps_completion_is_masked() {
+    use bollard::grpc::build::moby::buildkit::v1::{Vertex, VertexLog};
+    const SECRET: &str = "very-secret-build-value-42";
+    let log = |text: &str| VertexLog {
+        vertex: "sha256:step".to_string(),
+        stream: 1,
+        msg: text.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let completed = BuildKitStatus {
+        vertexes: vec![Vertex {
+            digest: "sha256:step".to_string(),
+            name: "RUN print".to_string(),
+            completed: Some(Default::default()),
+            ..Default::default()
+        }],
+        logs: vec![log(&format!("printed {}", &SECRET[..8]))],
+        ..Default::default()
+    };
+    let late = BuildKitStatus {
+        logs: vec![log(&format!("{}\n", &SECRET[8..]))],
+        ..Default::default()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("build.log");
+    let redactor = crate::build_log_redaction::BuildLogRedactor::new([SECRET]);
+    let mut output = BuildOutput::open(&log_path, None, redactor).await.unwrap();
+    let mut dns_watch = BuildDnsWatch::default();
+    emit_buildkit_status(&completed, &mut output, &mut dns_watch).await;
+    emit_buildkit_status(&late, &mut output, &mut dns_watch).await;
+    output.finish().await;
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "[DONE] RUN print\nprinted ***\n"
+    );
 }

@@ -1097,6 +1097,34 @@ impl DomainService {
         }
     }
 
+    /// Issue `domain_name`'s certificate over HTTP-01, whatever challenge
+    /// its record was created or configured with: the caller has made the
+    /// name reach this ingress on port 80 and asked for HTTP-01, so a DNS-01
+    /// policy on an existing record must not turn it into a DNS order nobody
+    /// publishes. A certificate the CA issues outright (it still held a valid
+    /// authorization) is already stored; only a pending challenge is
+    /// finalized.
+    pub async fn issue_over_http01(
+        &self,
+        domain_name: &str,
+        user_email: &str,
+    ) -> Result<(), DomainServiceError> {
+        let challenge = self
+            .request_challenge_with(
+                DomainLookup::Name(domain_name),
+                user_email,
+                true,
+                Some(ChallengeType::Http01),
+                None,
+            )
+            .await?;
+        if challenge.status == "completed" {
+            return Ok(());
+        }
+        self.complete_challenge(domain_name, user_email).await?;
+        Ok(())
+    }
+
     /// [`Self::request_challenge`] for the row with id `domain_id`.
     ///
     /// For callers that own a specific row: a hostname can be deleted and
@@ -2046,13 +2074,17 @@ impl DomainService {
     }
 
     /// Of `hostnames`, return those a serving certificate already covers: a
-    /// `domains` row for the host itself, or for its one-level wildcard parent
-    /// (`app.example.com` -> `*.example.com`), holding both certificate and key.
+    /// `domains` row for the host itself, for its one-level wildcard parent
+    /// (`app.example.com` -> `*.example.com`), or for the wildcard named after
+    /// the host when that certificate lists the host (`example.com` ->
+    /// `*.example.com`, which Temps orders with its base name), holding both
+    /// certificate and key.
     ///
     /// This is the same rule the proxy's certificate loader applies at handshake
-    /// time (exact match first, then the wildcard), so "covered" here means
-    /// exactly "the handshake would be served". One query regardless of how many
-    /// hostnames are passed.
+    /// time (exact match first, then the wildcard, then the base-name wildcard),
+    /// so "covered" here means exactly "the handshake would be served". One
+    /// query per chunk of hostnames, plus one that reads the certificates of
+    /// the base-name wildcards only for the hosts nothing else covers.
     pub async fn find_covered_hostnames(
         &self,
         hostnames: &[String],
@@ -2066,12 +2098,11 @@ impl DomainService {
 
         // Chunked so a large route table never builds an unbounded IN list.
         for chunk in hostnames.chunks(500) {
-            let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 2);
+            let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 3);
             for host in chunk {
                 candidates.push(host.clone());
-                if let Some(wildcard) = wildcard_parent(host) {
-                    candidates.push(wildcard);
-                }
+                candidates.extend(wildcard_parent(host));
+                candidates.extend(domains::base_name_wildcard(host));
             }
             candidates.sort();
             candidates.dedup();
@@ -2088,9 +2119,49 @@ impl DomainService {
                 .into_iter()
                 .collect();
 
+            // Hosts only a base-name wildcard could cover, by that wildcard.
+            let mut by_base_name: Vec<(&String, String)> = Vec::new();
             for host in chunk {
                 let by_wildcard = wildcard_parent(host).is_some_and(|w| served.contains(&w));
                 if served.contains(host) || by_wildcard {
+                    covered.insert(host.clone());
+                } else if let Some(wildcard) =
+                    domains::base_name_wildcard(host).filter(|w| served.contains(w))
+                {
+                    by_base_name.push((host, wildcard));
+                }
+            }
+            if by_base_name.is_empty() {
+                continue;
+            }
+
+            let mut wildcards: Vec<String> = by_base_name.iter().map(|(_, w)| w.clone()).collect();
+            wildcards.sort();
+            wildcards.dedup();
+            // Only an unexpired certificate covers the base name: an expired
+            // (or undated) one must not stop the apex getting its own order,
+            // which is what happened before the base-name rule existed.
+            let now = Utc::now();
+            let certificates: std::collections::HashMap<String, String> = domains::Entity::find()
+                .select_only()
+                .column(domains::Column::Domain)
+                .column(domains::Column::Certificate)
+                .column(domains::Column::ExpirationTime)
+                .filter(domains::Column::Domain.is_in(wildcards))
+                .filter(domains::Column::Certificate.is_not_null())
+                .filter(domains::Column::PrivateKey.is_not_null())
+                .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .filter(|(_, _, expires)| expires.is_some_and(|at| at > now))
+                .map(|(domain, pem, _)| (domain, pem))
+                .collect();
+            for (host, wildcard) in by_base_name {
+                let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
+                    temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+                });
+                if lists_host {
                     covered.insert(host.clone());
                 }
             }
@@ -2332,6 +2403,7 @@ impl DomainService {
     /// `error_category` for the audit row plus an optional rate-limit
     /// `Retry-After` deadline. Categories: `rate_limited`, `dns_failure`,
     /// `acme_order_expired`, `unreachable`, `challenge_mismatch`, `timeout`,
+    /// `invalid_contact` (the CA refused the saved ACME contact email),
     /// `internal`.
     fn categorize_on_demand_error(err: &DomainServiceError) -> (String, Option<DateTime<Utc>>) {
         if let DomainServiceError::OnDemandRateLimited { retry_after, .. } = err {
@@ -2342,6 +2414,13 @@ impl DomainService {
         }
 
         let chain = error_chain_string(err);
+        // A refused contact email is fixed by changing the saved contact, not
+        // by retrying; name it instead of filing it as `internal`. The CA's
+        // problem types are consulted first inside, so a challenge failure
+        // that merely quotes "invalid contact" keeps its challenge category.
+        if crate::failure_cause::is_contact_rejection(&chain) {
+            return ("invalid_contact".to_string(), None);
+        }
         // The CA's problem type, when the error carries one, is exact. The
         // keyword fallback below misread HTTP-01 failures: their text always
         // contains `/.well-known/acme-challenge/`, and a hostname may contain
@@ -3982,6 +4061,134 @@ mod tests {
             .is_empty());
     }
 
+    /// Seed a served row whose certificate lists `names`, valid for 60 days.
+    async fn insert_served_cert_listing(db: &DatabaseConnection, domain: &str, names: &[&str]) {
+        insert_served_cert_listing_expiring(
+            db,
+            domain,
+            names,
+            Some(Utc::now() + Duration::days(60)),
+        )
+        .await;
+    }
+
+    /// Seed a served row whose certificate lists `names` and expires at `expires`.
+    async fn insert_served_cert_listing_expiring(
+        db: &DatabaseConnection,
+        domain: &str,
+        names: &[&str],
+        expires: Option<DateTime<Utc>>,
+    ) {
+        let issued = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("generate a test certificate");
+        let now = Utc::now();
+        domains::ActiveModel {
+            domain: Set(domain.to_string()),
+            certificate: Set(Some(issued.cert.pem())),
+            private_key: Set(Some("KEY".to_string())),
+            status: Set("active".to_string()),
+            is_wildcard: Set(domain.starts_with("*.")),
+            verification_method: Set("dns-01".to_string()),
+            expiration_time: Set(expires),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed domains row");
+    }
+
+    /// #2407: an apex counts as covered by the wildcard certificate that
+    /// lists it, so on-demand TLS does not order a second certificate for it,
+    /// and only by one that lists it.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_counts_the_base_name_a_wildcard_lists() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert_listing(
+            db.as_ref(),
+            "*.example.com",
+            &["*.example.com", "example.com"],
+        )
+        .await;
+        // Imported without its base name.
+        insert_served_cert_listing(db.as_ref(), "*.example.net", &["*.example.net"]).await;
+
+        let hosts: Vec<String> = [
+            "example.com",
+            "example.net",
+            "example.org",
+            "web.example.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+
+        assert!(covered.contains("example.com"));
+        assert!(covered.contains("web.example.com"));
+        assert!(!covered.contains("example.net"));
+        assert!(!covered.contains("example.org"));
+    }
+
+    /// An expired (or undated) wildcard certificate that lists the base name
+    /// does not cover it, so on-demand TLS still orders the apex its own
+    /// certificate, as it did before the base-name rule.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_ignores_an_expired_base_name_listing() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert_listing_expiring(
+            db.as_ref(),
+            "*.example.com",
+            &["*.example.com", "example.com"],
+            Some(Utc::now() - Duration::days(1)),
+        )
+        .await;
+        insert_served_cert_listing_expiring(
+            db.as_ref(),
+            "*.example.net",
+            &["*.example.net", "example.net"],
+            None,
+        )
+        .await;
+        insert_served_cert_listing(
+            db.as_ref(),
+            "*.example.org",
+            &["*.example.org", "example.org"],
+        )
+        .await;
+
+        let hosts: Vec<String> = ["example.com", "example.net", "example.org"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+
+        assert!(!covered.contains("example.com"), "expired listing");
+        assert!(!covered.contains("example.net"), "undated listing");
+        assert!(
+            covered.contains("example.org"),
+            "valid listing still covers"
+        );
+    }
+
     #[tokio::test]
     async fn test_provision_on_demand_skips_wildcard_covered_host() {
         // Fail mode: any attempt to reach the provider would surface as an error.
@@ -4193,6 +4400,8 @@ mod tests {
         provisions: std::sync::atomic::AtomicUsize,
         completions: std::sync::atomic::AtomicUsize,
         mode: std::sync::Mutex<CompletionMode>,
+        /// The challenge each `provision` asked for, in order.
+        challenges: std::sync::Mutex<Vec<ChallengeType>>,
     }
 
     impl ScriptedProvider {
@@ -4203,6 +4412,7 @@ mod tests {
                 provisions: std::sync::atomic::AtomicUsize::new(0),
                 completions: std::sync::atomic::AtomicUsize::new(0),
                 mode: std::sync::Mutex::new(mode),
+                challenges: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -4223,6 +4433,7 @@ mod tests {
             challenge: ChallengeType,
             _email: &str,
         ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            self.challenges.lock().unwrap().push(challenge.clone());
             if self
                 .fail_provision
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -4591,6 +4802,49 @@ mod tests {
         assert_eq!(kept.order_url, url);
         assert_eq!(kept.status, "valid");
         assert_eq!(cleanup_receipt_of(&kept), Some(receipt));
+    }
+
+    /// A record created for DNS-01 is still ordered over HTTP-01 when the
+    /// caller asks for it, and finalized once.
+    #[tokio::test]
+    async fn issue_over_http01_orders_http01_whatever_the_record_says() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "renewed.example.com";
+        service.create_domain(name, "dns-01").await.unwrap();
+        service
+            .issue_over_http01(name, "ops@example.com")
+            .await
+            .expect("issued over HTTP-01");
+        assert_eq!(
+            *provider.challenges.lock().unwrap(),
+            vec![ChallengeType::Http01]
+        );
+        assert_eq!(provider.completions(), 1);
+    }
+
+    /// A certificate the CA issues outright is not finalized again, which
+    /// would fail for want of a pending order.
+    #[tokio::test]
+    async fn issue_over_http01_accepts_a_certificate_issued_outright() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "cached-http.example.com";
+        service.create_domain(name, "http-01").await.unwrap();
+        provider
+            .immediate_certificate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        service
+            .issue_over_http01(name, "ops@example.com")
+            .await
+            .expect("a certificate issued outright is success");
+        assert_eq!(provider.completions(), 0);
     }
 
     #[tokio::test]
@@ -4994,6 +5248,29 @@ mod tests {
             let (category, _) = DomainService::categorize_on_demand_error(&err);
             assert_eq!(category, expected, "message: {msg}");
         }
+    }
+
+    /// Regression: a CA refusing the contact email was filed as `internal`, so
+    /// the installer could only say "Reason: internal".
+    #[test]
+    fn a_rejected_contact_email_gets_its_own_category() {
+        let err = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "API error: Error validating contact(s) :: contact email has forbidden domain \"example.com\""
+                .to_string(),
+        ));
+        let (category, backoff) = DomainService::categorize_on_demand_error(&err);
+        assert_eq!(category, "invalid_contact");
+        assert!(backoff.is_none());
+    }
+
+    #[test]
+    fn a_challenge_failure_quoting_invalid_contact_keeps_its_category() {
+        let err = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"invalid contact\""
+                .to_string(),
+        ));
+        let (category, _) = DomainService::categorize_on_demand_error(&err);
+        assert_eq!(category, "challenge_mismatch");
     }
 
     /// The audit row's category agrees with the stored cause: the CA refusing

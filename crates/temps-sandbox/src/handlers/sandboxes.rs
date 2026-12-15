@@ -23,7 +23,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
     },
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Extension, Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -237,6 +237,12 @@ impl From<SandboxError> for Problem {
             SandboxError::FileOp { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Sandbox FS Operation Failed")
                 .with_detail(error.to_string()),
+            SandboxError::PublicAccessRuleNotFound { .. } => {
+                problemdetails::new(StatusCode::NOT_FOUND)
+                    .with_type("https://temps.sh/probs/sandbox-public-access-rule-not-found")
+                    .with_title("Public Access Rule Not Found")
+                    .with_detail(error.to_string())
+            }
             SandboxError::CpuLimit { .. } | SandboxError::Validation { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Validation Error")
@@ -1634,7 +1640,7 @@ pub async fn list_sandboxes(
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let page = q.page.unwrap_or(1);
-    let page_size = q.page_size.or(q.limit).unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(q.page_size.or(q.limit));
     let lifecycle = q
         .lifecycle
         .as_deref()
@@ -3589,6 +3595,16 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
             put(super::preview_access::update_preview_access),
         )
         .route(
+            "/v1/sandboxes/{id}/public-access",
+            get(super::public_access::get_public_access)
+                .put(super::public_access::replace_public_access)
+                .post(super::public_access::set_public_port_rule),
+        )
+        .route(
+            "/v1/sandboxes/{id}/public-access/{port}",
+            delete(super::public_access::remove_public_port_rule),
+        )
+        .route(
             "/v1/sandboxes/{id}/project",
             put(super::project_attach::attach_sandbox_project),
         )
@@ -4332,6 +4348,7 @@ mod tests {
             preview_password_hint: None,
             preview_access: Default::default(),
             preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
             egress_policy: Default::default(),
             egress_recording: false,
             lifecycle: "ephemeral".to_string(),
@@ -4440,6 +4457,7 @@ mod tests {
             preview_password_hint: Some("abcd".to_string()),
             preview_access: Default::default(),
             preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
             egress_policy: Default::default(),
             egress_recording: false,
             lifecycle: "workspace".to_string(),

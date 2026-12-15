@@ -32,6 +32,7 @@ on:
       - "scripts/*advisory_ignores.py"
       - "deny.toml"
       - ".github/workflows/dependency-scan.yml"
+      - ".github/scripts/*published_image_digest.py"
   schedule:
     # Every Monday at 06:00 UTC.
     - cron: "0 6 * * 1"
@@ -202,7 +203,7 @@ jobs:
       # dependency graph, which can fail independently of this repository's
       # Cargo.lock (for example, when an upstream build-only crate is broken).
       - name: Install cargo-audit
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-audit@0.22.2
           fallback: none
@@ -251,7 +252,7 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -374,7 +375,7 @@ jobs:
           OWNER: ${{ github.repository_owner }}
         run: |
           image="ghcr.io/${OWNER}/temps:${CHANNEL}"
-          digest="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r '.digest // empty')"
+          digest="$(python3 -I .github/scripts/published_image_digest.py "$image")"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "Could not resolve a valid digest for $image" >&2
             exit 1

@@ -27,7 +27,7 @@ impl MockJobQueue {
         }
     }
 
-    async fn get_jobs(&self) -> Vec<Job> {
+    pub(super) async fn get_jobs(&self) -> Vec<Job> {
         self.jobs.lock().unwrap().clone()
     }
 }
@@ -4576,7 +4576,7 @@ async fn preflight_guard_reserved_slug_ignores_an_unreserved_slug() {
         .expect("an unreserved slug is not a sensitive action for anyone");
 }
 
-fn create_request(name: &str) -> CreateProjectRequest {
+pub(super) fn create_request(name: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
@@ -4608,7 +4608,7 @@ fn create_request(name: &str) -> CreateProjectRequest {
     }
 }
 
-fn project_for_hosting_lock_test(slug: &str) -> projects::Model {
+pub(super) fn project_for_hosting_lock_test(slug: &str) -> projects::Model {
     serde_json::from_value(serde_json::json!({
         "id": 10, "name": "My project", "slug": slug,
         "repo_name": "repo", "repo_owner": "owner", "directory": "/",

@@ -213,13 +213,45 @@ pub(crate) fn build_inlined_variables<'a>(names: impl IntoIterator<Item = &'a st
     inlined
 }
 
+/// Build arguments Docker reads without an `ARG` line in the Dockerfile.
+/// They stay build arguments even when the Dockerfile does not declare them.
+const PREDEFINED_BUILD_ARGS: [&str; 11] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "FTP_PROXY",
+    "ftp_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "SOURCE_DATE_EPOCH",
+];
+
+/// Where every build argument ends up, whatever stage declares it (#2469).
+const BUILD_ARG_HISTORY_NOTE: &str =
+    "Any build argument, even one declared only in an earlier stage, is recorded with its value \
+     in BuildKit's build history on the build host.";
+const BUILD_ARG_HISTORY_NOTE_LOWER: &str =
+    "any build argument is recorded with its value in BuildKit's build history on the build host.";
+
 /// What a local build of a user's own Dockerfile does with its variables.
 #[derive(Default)]
 struct CustomDockerfileBuildArgs {
     /// Not passed: Docker would keep the value in the final image's metadata.
     withheld: Vec<String>,
+    /// Not passed: the Dockerfile declares no `ARG` for it (at most it reads
+    /// it through a secret mount), so the build cannot use it as a build
+    /// argument, and BuildKit would still record its value in the build
+    /// history on the host (#2408).
+    not_declared: Vec<String>,
     /// Passed anyway, because `.temps.yaml` `build.secret_build_args` says so.
     opted_in: Vec<String>,
+    /// Passed, because only stages that do not reach the final image declare
+    /// them (or Docker predefines them, like `HTTP_PROXY`). They stay out of
+    /// the image but are recorded in BuildKit's build history (#2469).
+    earlier_stage: Vec<String>,
     /// The Dockerfile could not be analysed, so everything non-public counted.
     unreadable: bool,
     /// Served to the Dockerfile's `RUN --mount=type=secret` steps.
@@ -230,11 +262,98 @@ struct CustomDockerfileBuildArgs {
 
 /// Decide what a user's own Dockerfile receives on a local build.
 ///
-/// A value is at risk when the planner did not record it as public (so linked
-/// service credentials and platform tokens count, as they do for worker
-/// builds) and the Dockerfile declares it in the final stage or a stage that
-/// stage is built `FROM`. Framework-public variables end up in the client
-/// bundle anyway, and `BUILDKIT_*` arguments are settings rather than values.
+/// A value is sensitive when the planner did not record it as public (so
+/// linked service credentials and platform tokens count, as they do for
+/// worker builds). Framework-public variables end up in the client bundle
+/// anyway, and `BUILDKIT_*` arguments are settings rather than values.
+///
+/// A sensitive value is passed as a build argument only when the Dockerfile
+/// declares an `ARG` for it outside the final image (or `.temps.yaml` opts it
+/// in): one declared in the final stage, or a stage that stage is built
+/// `FROM`, would be kept in the image's metadata, and one not declared at
+/// all would only be recorded in BuildKit's build history. A value the
+/// Dockerfile reads with `RUN --mount=type=secret` is served as that mount.
+/// Whether a build variable is a secret: the planner did not record it as
+/// public (so linked service credentials and platform tokens count, as they
+/// do for worker builds), it is not a `BUILDKIT_*` setting, and it is not a
+/// framework-public variable, which ends up in the client bundle anyway.
+fn is_secret_build_arg(name: &str, public_names: &BTreeSet<String>) -> bool {
+    !public_names.contains(name)
+        && !name.to_ascii_uppercase().starts_with("BUILDKIT_")
+        && build_inlined_variables([name]).is_empty()
+}
+
+/// What a control-plane build of a generated Dockerfile does with its
+/// secrets: none is a build argument; the ones the Dockerfile mounts are
+/// served as BuildKit secrets (#2408).
+#[derive(Default)]
+struct GeneratedDockerfileSecrets {
+    /// The build arguments to pass: every value but the secrets.
+    build_args: Vec<(String, String)>,
+    /// Served to the `RUN` steps that mount them.
+    secrets: temps_deployer::BuildSecrets,
+    /// Names of the secrets served.
+    served: Vec<String>,
+    /// Secrets the generated Dockerfile reads nowhere, so not sent at all.
+    unread: Vec<String>,
+}
+
+/// Split `build_args` for a generated Dockerfile whose generator was given
+/// `secret_names` as secrets and whose `RUN` steps mount `mounted`.
+fn plan_generated_dockerfile_secrets(
+    build_args: Vec<(String, String)>,
+    secret_names: &[String],
+    mounted: &[String],
+) -> GeneratedDockerfileSecrets {
+    let mut plan = GeneratedDockerfileSecrets::default();
+    let mut served = std::collections::BTreeMap::new();
+    for (name, value) in build_args {
+        if !secret_names.contains(&name) {
+            plan.build_args.push((name, value));
+        } else if mounted.contains(&name) {
+            if !value.is_empty() {
+                served.insert(name, value);
+            }
+        } else {
+            plan.unread.push(name);
+        }
+    }
+    plan.served = served.keys().cloned().collect();
+    plan.unread.sort();
+    plan.secrets = temps_deployer::BuildSecrets::new(served);
+    plan
+}
+
+/// What a build must keep out of its output: every secret variable's value
+/// is masked in the build log, the build's log file and the server log, and
+/// the secret build arguments actually passed (`passed`) make the builder
+/// remove the build's BuildKit history record, which lists their values.
+fn build_output_secrets(
+    build_args: &[(String, String)],
+    build_args_buildkit: &[(String, String)],
+    passed: &[(String, String)],
+    public_names: &BTreeSet<String>,
+) -> temps_deployer::BuildOutputSecrets {
+    let redactor = temps_deployer::build_log_redaction::BuildLogRedactor::new(
+        build_args
+            .iter()
+            .chain(build_args_buildkit)
+            .filter(|(name, _)| is_secret_build_arg(name, public_names))
+            .map(|(_, value)| value.as_str()),
+    );
+    let mut history_secret_args: Vec<String> = passed
+        .iter()
+        .filter(|(name, value)| !value.is_empty() && is_secret_build_arg(name, public_names))
+        .map(|(name, _)| name.clone())
+        .collect();
+    history_secret_args.sort();
+    history_secret_args.dedup();
+    temps_deployer::BuildOutputSecrets {
+        redactor,
+        history_secret_args,
+    }
+}
+
 fn plan_custom_dockerfile_build_args(
     dockerfile: &str,
     build_args: &[(String, String)],
@@ -242,31 +361,45 @@ fn plan_custom_dockerfile_build_args(
     opted_in: &[String],
 ) -> CustomDockerfileBuildArgs {
     use temps_deployer::build_protocol::{
-        dockerfile_final_image_arg_names, dockerfile_secret_mount_ids,
+        dockerfile_declared_arg_names, dockerfile_final_image_arg_names,
+        dockerfile_secret_mount_ids,
     };
     let is_setting = |name: &str| name.to_ascii_uppercase().starts_with("BUILDKIT_");
     let in_final_image = dockerfile_final_image_arg_names(dockerfile);
+    // Heredoc bodies are data: `ARG API_KEY` copied into a file declares
+    // nothing, and counting it would pass the secret anyway.
+    let declared = dockerfile_declared_arg_names(dockerfile);
     let mut plan = CustomDockerfileBuildArgs {
         unreadable: in_final_image.is_none(),
         ..Default::default()
     };
     for (name, _) in build_args {
-        let at_risk = !public_names.contains(name)
-            && !is_setting(name)
-            && build_inlined_variables([name.as_str()]).is_empty()
-            && in_final_image
+        if !is_secret_build_arg(name, public_names) {
+            continue;
+        }
+        let at_risk = in_final_image
+            .as_ref()
+            .is_none_or(|declared| declared.contains(name));
+        let undeclared = !PREDEFINED_BUILD_ARGS.contains(&name.as_str())
+            && declared
                 .as_ref()
-                .is_none_or(|declared| declared.contains(name));
+                .is_some_and(|declared| !declared.contains(name));
         if at_risk {
             if opted_in.contains(name) {
                 plan.opted_in.push(name.clone());
             } else {
                 plan.withheld.push(name.clone());
             }
+        } else if undeclared {
+            plan.not_declared.push(name.clone());
+        } else {
+            plan.earlier_stage.push(name.clone());
         }
     }
     plan.withheld.sort();
     plan.opted_in.sort();
+    plan.not_declared.sort();
+    plan.earlier_stage.sort();
 
     let mut secrets = std::collections::BTreeMap::new();
     for id in dockerfile_secret_mount_ids(dockerfile) {
@@ -1070,6 +1203,11 @@ struct GeneratedDockerfile {
     generated: bool,
     /// The preset it was generated from, when `generated`.
     preset_slug: Option<String>,
+    /// The variables the generator was given as secrets, to read only
+    /// through secret mounts (control-plane builds of a generated file).
+    secret_names: Vec<String>,
+    /// Those of them its `RUN` steps mount.
+    mounted_secrets: Vec<String>,
 }
 
 /// A worker build's build arguments, split by whether their values may leave
@@ -1489,6 +1627,52 @@ impl BuildImageJob {
         Ok(())
     }
 
+    /// Masks every secret variable's value in build output.
+    fn output_redactor(&self) -> temps_deployer::build_log_redaction::BuildLogRedactor {
+        build_output_secrets(
+            &self.build_config.build_args,
+            &self.build_config.build_args_buildkit,
+            &[],
+            &self.worker_build_arg_keys,
+        )
+        .redactor
+    }
+
+    /// Say which secret values this build receives that are too short to be
+    /// masked in its output. Names only.
+    async fn log_unmasked_secrets(
+        &self,
+        context: &WorkflowContext,
+        given: &[(String, String)],
+        build_secrets: &temps_deployer::BuildSecrets,
+    ) -> Result<(), WorkflowError> {
+        use temps_deployer::build_log_redaction::{unmasked_secret_names, MIN_MASKED_SECRET_LEN};
+        let names = unmasked_secret_names(
+            given
+                .iter()
+                .filter(|(name, _)| is_secret_build_arg(name, &self.worker_build_arg_keys))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .chain(
+                    build_secrets
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                ),
+        );
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.log_with_level(
+            context,
+            LogLevel::Warning,
+            format!(
+                "Secret values shorter than {MIN_MASKED_SECRET_LEN} characters are not masked in \
+                 the build output, so anything this build prints of them is logged as is: {}.",
+                name_list(&names),
+            ),
+        )
+        .await
+    }
+
     /// Split this build's arguments for a worker build. A value is sent only
     /// when the planner recorded its name as not secret, and it is a name a
     /// worker accepts (`BUILDKIT_*` arguments other than the cache namespace,
@@ -1582,6 +1766,8 @@ impl BuildImageJob {
                 build_root: build_context_dir.clone(),
                 generated: false,
                 preset_slug: None,
+                secret_names: Vec::new(),
+                mounted_secrets: Vec::new(),
             });
         }
 
@@ -1691,6 +1877,10 @@ impl BuildImageJob {
             .iter()
             .map(|(key, _)| key.clone())
             .collect();
+        // On the control plane a secret is never a build argument of a
+        // generated Dockerfile: the generator serves it through secret
+        // mounts instead (#2408).
+        let mut secret_names: Vec<String> = Vec::new();
 
         // A worker build receives the values of the variables that are not
         // secret; the generated Dockerfile declares exactly those, so it
@@ -1702,6 +1892,10 @@ impl BuildImageJob {
             let split = self.worker_build_args();
             build_vars = split.variable_names();
             self.log_worker_build_args(context, node_id, &split).await?;
+        } else {
+            (secret_names, build_vars) = build_vars
+                .into_iter()
+                .partition(|name| is_secret_build_arg(name, &self.worker_build_arg_keys));
         }
 
         // Get repository output to extract repo name for project slug
@@ -1762,18 +1956,21 @@ impl BuildImageJob {
 
         // Generate Dockerfile content with build args and .temps.yaml overrides
         // Workspace installs need the root lockfile and sibling packages.
-        let mut dockerfile_with_args = preset
-            .dockerfile(temps_presets::DockerfileConfig {
+        let mut dockerfile_with_args = temps_presets::generate_dockerfile(
+            preset.as_ref(),
+            temps_presets::DockerfileConfig {
                 root_local_path: &preset_root,
                 local_path: build_context_dir,
                 install_command: install_cmd_owned.as_deref(),
                 build_command: build_cmd_owned.as_deref(),
                 output_dir: output_dir_owned.as_deref(),
                 build_vars: Some(&build_vars), // ARG directives for env vars
+                build_secrets: Some(&secret_names),
                 project_slug: &project_slug,
                 use_buildkit: true, // Enable BuildKit for faster builds and caching
-            })
-            .await;
+            },
+        )
+        .await;
 
         // Non-fatal planning findings (e.g. nixpacks.toml settings autopack
         // could not translate) belong in the deployment log, not only in the
@@ -1841,6 +2038,8 @@ impl BuildImageJob {
             build_root: preset_root,
             generated: true,
             preset_slug: Some(preset_slug.to_string()),
+            secret_names,
+            mounted_secrets: dockerfile_with_args.served_secrets,
         })
     }
 
@@ -1960,6 +2159,41 @@ impl BuildImageJob {
 
     /// Say in the build log what a local build of a user's own Dockerfile did
     /// with its secrets. Names only, never values.
+    /// Say which secrets a generated Dockerfile reads through secret mounts,
+    /// and which it reads nowhere. Names only.
+    async fn log_generated_dockerfile_secrets(
+        &self,
+        context: &WorkflowContext,
+        plan: &GeneratedDockerfileSecrets,
+    ) -> Result<(), WorkflowError> {
+        if !plan.served.is_empty() {
+            self.log(
+                context,
+                format!(
+                    "Serving {} secret value(s) to the generated Dockerfile's build steps as \
+                     BuildKit secret mounts, not build arguments, so they are not kept in the \
+                     image or the build history: {}",
+                    plan.served.len(),
+                    name_list(&plan.served),
+                ),
+            )
+            .await?;
+        }
+        if !plan.unread.is_empty() {
+            self.log(
+                context,
+                format!(
+                    "Not passing {} secret value(s) to the build: the generated Dockerfile reads \
+                     no build variable for them. They still reach the running container: {}",
+                    plan.unread.len(),
+                    name_list(&plan.unread),
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn log_custom_dockerfile_build_args(
         &self,
         context: &WorkflowContext,
@@ -1987,11 +2221,43 @@ impl BuildImageJob {
                 LogLevel::Warning,
                 format!(
                     "Secret build arguments not passed: {}. {reason}, so they are empty in this \
-                     build. To use a value while building: mount it with RUN \
-                     --mount=type=secret,id=NAME,env=NAME; or use it only in an earlier stage and \
-                     COPY --from the result; or read it when the container runs; or, to keep it \
-                     in the image knowingly, list it under build.secret_build_args in .temps.yaml.",
+                     build. To use a value while building, mount it with RUN \
+                     --mount=type=secret,id=NAME,env=NAME, which leaves it in no image, log or \
+                     build record; or read it when the container runs. {BUILD_ARG_HISTORY_NOTE} \
+                     To keep it in the image knowingly, list it under build.secret_build_args in \
+                     .temps.yaml.",
                     name_list(&plan.withheld),
+                ),
+            )
+            .await?;
+        }
+        if !plan.not_declared.is_empty() {
+            self.log(
+                context,
+                format!(
+                    "Not passing {} secret value(s) as build arguments, because '{shown}' \
+                     declares no ARG for them, so the build could not use them that way, and \
+                     BuildKit would keep them in its build history: {}. A value the Dockerfile \
+                     mounts with RUN --mount=type=secret is still served as that mount; to use \
+                     one while building, mount it that way.",
+                    plan.not_declared.len(),
+                    name_list(&plan.not_declared),
+                ),
+            )
+            .await?;
+        }
+        if !plan.earlier_stage.is_empty() {
+            self.log_with_level(
+                context,
+                LogLevel::Warning,
+                format!(
+                    "Passing secret build arguments that '{shown}' declares only in stages that \
+                     do not reach the final image: {}. The image stays clean, but \
+                     {BUILD_ARG_HISTORY_NOTE_LOWER} Temps masks their values in this log and \
+                     removes this build's history record when it ends. To keep them out of the \
+                     build entirely, read them with RUN --mount=type=secret,id=NAME,env=NAME \
+                     instead of ARG.",
+                    name_list(&plan.earlier_stage),
                 ),
             )
             .await?;
@@ -2309,7 +2575,17 @@ impl BuildImageJob {
             }
             None => {
                 let mut build_args = self.build_config.build_args.clone();
-                if !dockerfile.generated {
+                if dockerfile.generated {
+                    let plan = plan_generated_dockerfile_secrets(
+                        build_args,
+                        &dockerfile.secret_names,
+                        &dockerfile.mounted_secrets,
+                    );
+                    self.log_generated_dockerfile_secrets(context, &plan)
+                        .await?;
+                    build_args = plan.build_args;
+                    build_secrets = plan.secrets;
+                } else {
                     let contents =
                         fs::read_to_string(&dockerfile_path).map_err(WorkflowError::IoError)?;
                     let opted_in = self
@@ -2325,12 +2601,28 @@ impl BuildImageJob {
                     );
                     self.log_custom_dockerfile_build_args(context, &plan)
                         .await?;
-                    build_args.retain(|(name, _)| !plan.withheld.contains(name));
+                    build_args.retain(|(name, _)| {
+                        !plan.withheld.contains(name) && !plan.not_declared.contains(name)
+                    });
                     build_secrets = plan.secrets;
                 }
                 (build_args, self.build_config.build_args_buildkit.clone())
             }
         };
+
+        // Secret values to mask in the build's output, and the secret build
+        // arguments passed, whose BuildKit history record the builder removes.
+        // Computed before preset defaults are merged in: those are not secrets.
+        let passed: Vec<(String, String)> =
+            build_args.iter().chain(&buildkit_args).cloned().collect();
+        let output_secrets = build_output_secrets(
+            &self.build_config.build_args,
+            &self.build_config.build_args_buildkit,
+            &passed,
+            &self.worker_build_arg_keys,
+        );
+        self.log_unmasked_secrets(context, &passed, &build_secrets)
+            .await?;
 
         // Merge preset build args with user-provided build args. User-provided
         // args take precedence, including one a worker does not receive: a
@@ -2470,6 +2762,7 @@ impl BuildImageJob {
             let build_request_with_callback = temps_deployer::BuildRequestWithCallback {
                 request: build_request,
                 log_callback: log_callback.clone(),
+                output_secrets: output_secrets.clone(),
             };
 
             let build_result = match self
@@ -2494,8 +2787,14 @@ impl BuildImageJob {
                     // daemon-native build or omit that advice for a real
                     // cross-build.
                     let build_host_platform = self.image_builder.get_native_platform();
-                    let message =
-                        Self::describe_build_failure(platform.as_deref(), &build_host_platform, &e);
+                    let message = output_secrets
+                        .redactor
+                        .redact(&Self::describe_build_failure(
+                            platform.as_deref(),
+                            &build_host_platform,
+                            &e,
+                        ))
+                        .into_owned();
 
                     // Only the primary build is fatal. A secondary platform
                     // failing — most often because QEMU isn't installed for it
@@ -2848,17 +3147,25 @@ impl BuildImageJob {
                 )),
             },
             log_callback: self.prefixed_log_callback(platform),
+            // A worker receives no secret value; its output is masked anyway.
+            output_secrets: temps_deployer::BuildOutputSecrets {
+                redactor: self.output_redactor(),
+                history_secret_args: Vec::new(),
+            },
         };
         let built = target
             .builder
             .build_image_with_callback(request)
             .await
             .map_err(|error| {
-                let reason = Self::describe_build_failure(
-                    Some(platform),
-                    &target.builder.get_native_platform(),
-                    &error,
-                );
+                let reason = self
+                    .output_redactor()
+                    .redact(&Self::describe_build_failure(
+                        Some(platform),
+                        &target.builder.get_native_platform(),
+                        &error,
+                    ))
+                    .into_owned();
                 WorkflowError::JobExecutionFailed(format!(
                     "{reason} (built on worker '{}', id={})",
                     target.node_name, target.node_id
@@ -4698,6 +5005,8 @@ mod tests {
     struct RecordingImageBuilder {
         builds: std::sync::Mutex<Vec<(String, Option<String>)>>,
         requests: std::sync::Mutex<Vec<BuildRequest>>,
+        /// What each build was asked to keep out of its output.
+        output_secrets: std::sync::Mutex<Vec<temps_deployer::BuildOutputSecrets>>,
         /// Platforms whose build should fail, with this error text.
         fail_platform: Option<(String, String)>,
         /// When set, every build is refused with this "no free slot" reason,
@@ -4743,6 +5052,10 @@ mod tests {
             &self,
             request: BuildRequestWithCallback,
         ) -> Result<BuildResult, BuilderError> {
+            self.output_secrets
+                .lock()
+                .unwrap()
+                .push(request.output_secrets.clone());
             self.build_image(request.request).await
         }
 
@@ -5024,6 +5337,8 @@ mod tests {
             &[],
         );
         assert!(plan.withheld.is_empty());
+        // DATABASE_URL is not declared anywhere, so it is not passed either.
+        assert_eq!(plan.not_declared, vec!["DATABASE_URL"]);
     }
 
     #[test]
@@ -5052,6 +5367,156 @@ mod tests {
         let plan = custom_dockerfile_plan("FROM alpine\nARG $DYNAMIC\n", &["PUBLIC_URL_BASE"], &[]);
         assert!(plan.unreadable);
         assert_eq!(plan.withheld, vec!["API_KEY", "DATABASE_URL"]);
+        assert!(plan.not_declared.is_empty());
+    }
+
+    /// Issue #2408: a secret the Dockerfile never declares is not passed as a
+    /// build argument, while public values and `BUILDKIT_*` settings are.
+    #[test]
+    fn custom_dockerfile_undeclared_secret_is_not_passed() {
+        let plan = custom_dockerfile_plan("FROM alpine\nRUN build\n", &["PUBLIC_URL_BASE"], &[]);
+        assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
+        assert!(plan.withheld.is_empty());
+        assert!(plan.opted_in.is_empty());
+        assert!(!plan.unreadable);
+    }
+
+    /// Issue #2408: a control-plane build of a generated Dockerfile passes no
+    /// secret as a build argument. The secrets its steps mount are served as
+    /// BuildKit secrets; one it reads nowhere is not sent at all.
+    #[test]
+    fn generated_dockerfile_secrets_are_mounts_never_build_args() {
+        let build_args = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let plan = plan_generated_dockerfile_secrets(
+            build_args(&[
+                ("VITE_API_URL", "https://api.example.com"),
+                ("DATABASE_URL", "postgres://example"),
+                ("API_KEY", "key-value"),
+                ("EMPTY_SECRET", ""),
+            ]),
+            &[
+                "DATABASE_URL".to_string(),
+                "API_KEY".to_string(),
+                "EMPTY_SECRET".to_string(),
+            ],
+            &["DATABASE_URL".to_string(), "EMPTY_SECRET".to_string()],
+        );
+        assert_eq!(
+            plan.build_args,
+            build_args(&[("VITE_API_URL", "https://api.example.com")])
+        );
+        let served: Vec<(&String, &String)> = plan.secrets.iter().collect();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].0, "DATABASE_URL");
+        assert_eq!(served[0].1, "postgres://example");
+        assert_eq!(plan.served, vec!["DATABASE_URL"]);
+        assert_eq!(plan.unread, vec!["API_KEY"]);
+    }
+
+    /// Issue #2408 end to end for the default preset and a framework preset:
+    /// which variables are secret is decided here, the generator mounts them,
+    /// and the build arguments that result hold no secret.
+    #[tokio::test]
+    async fn generated_dockerfiles_receive_secrets_only_as_mounts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (path, contents) in [
+            (
+                "package.json",
+                r#"{"scripts":{"build":"node build.js","start":"node server.js"},"dependencies":{"next":"15.0.0"}}"#,
+            ),
+            ("package-lock.json", "{}"),
+        ] {
+            std::fs::write(dir.path().join(path), contents).expect("fixture");
+        }
+        let public: BTreeSet<String> = ["PUBLIC_SITE_NAME".to_string()].into();
+        let values = vec![
+            ("PUBLIC_SITE_NAME".to_string(), "Example".to_string()),
+            (
+                "NEXT_PUBLIC_API".to_string(),
+                "https://api.example.com".to_string(),
+            ),
+            ("DATABASE_URL".to_string(), "postgres://example".to_string()),
+        ];
+        let (secret_names, build_vars): (Vec<String>, Vec<String>) = values
+            .iter()
+            .map(|(name, _)| name.clone())
+            .partition(|name| is_secret_build_arg(name, &public));
+        assert_eq!(secret_names, vec!["DATABASE_URL"]);
+        for slug in ["autopack", "nextjs"] {
+            let preset = temps_presets::get_preset_by_slug(slug).expect("preset");
+            let rendered = temps_presets::generate_dockerfile(
+                preset.as_ref(),
+                temps_presets::DockerfileConfig::new(dir.path(), dir.path(), "app")
+                    .with_buildkit(true)
+                    .with_build_vars(&build_vars)
+                    .with_build_secrets(&secret_names),
+            )
+            .await;
+            assert!(
+                rendered
+                    .content
+                    .contains("--mount=type=secret,id=DATABASE_URL,env=DATABASE_URL"),
+                "{slug}: {}",
+                rendered.content
+            );
+            let plan = plan_generated_dockerfile_secrets(
+                values.clone(),
+                &secret_names,
+                &rendered.served_secrets,
+            );
+            assert!(
+                plan.build_args
+                    .iter()
+                    .all(|(name, _)| name != "DATABASE_URL"),
+                "{slug}"
+            );
+            assert_eq!(plan.served, vec!["DATABASE_URL"], "{slug}");
+        }
+    }
+
+    /// Issue #2408: an `ARG` line inside a heredoc body is copied text, not a
+    /// declaration, so the secret is still not passed.
+    #[test]
+    fn custom_dockerfile_heredoc_text_is_not_a_declaration() {
+        let plan = custom_dockerfile_plan(
+            "# syntax=docker/dockerfile:1\nFROM scratch\nCOPY <<EOF /example.txt\nARG API_KEY\nEOF\n",
+            &[],
+            &[],
+        );
+        assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
+        assert!(plan.withheld.is_empty());
+        assert!(!plan.unreadable);
+    }
+
+    /// Issue #2408: a global `ARG` before the first `FROM` is a declaration.
+    #[test]
+    fn custom_dockerfile_global_arg_counts_as_declared() {
+        let plan = custom_dockerfile_plan("ARG API_KEY\nFROM alpine\nRUN build\n", &[], &[]);
+        assert!(plan.withheld.is_empty());
+        assert_eq!(plan.not_declared, vec!["DATABASE_URL"]);
+    }
+
+    /// Issue #2408: Docker's predefined arguments need no `ARG` line, so they
+    /// are passed even when the Dockerfile does not declare them.
+    #[test]
+    fn custom_dockerfile_predefined_args_are_passed_undeclared() {
+        let build_args: Vec<(String, String)> = ["HTTP_PROXY", "no_proxy", "API_KEY"]
+            .iter()
+            .map(|name| (name.to_string(), format!("value-of-{name}")))
+            .collect();
+        let plan = plan_custom_dockerfile_build_args(
+            "FROM alpine\nRUN build\n",
+            &build_args,
+            &Default::default(),
+            &[],
+        );
+        assert_eq!(plan.not_declared, vec!["API_KEY"]);
+        assert!(plan.withheld.is_empty());
     }
 
     #[test]
@@ -5072,6 +5537,9 @@ mod tests {
             vec!["BUILDKIT_INLINE_CACHE", "MISSING"]
         );
         assert!(plan.withheld.is_empty());
+        // Issue #2408: the mounted secret is served as the mount only, never
+        // also as a build argument BuildKit records in its history.
+        assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
     }
 
     #[test]
@@ -5515,8 +5983,10 @@ mod tests {
     /// Issue #1344: the generated Vite Dockerfile for a worker build declares
     /// the variables the worker receives -- the platform's public Sentry DSN
     /// and tunnel among them -- and none whose value stays on the control
-    /// plane, while a local build keeps declaring every variable. A secret
-    /// inlined variable does not refuse the build: the log names it.
+    /// plane. A local build declares the public variables and the secret
+    /// ones inlined into the bundle, and mounts every other secret instead
+    /// of declaring it (#2408). A secret inlined variable does not refuse
+    /// the build: the log names it.
     #[tokio::test]
     async fn generated_vite_dockerfile_on_worker_declares_the_values_it_receives() {
         let (args, public) = planned_build_args(StoredPreset::Vite);
@@ -5551,9 +6021,16 @@ mod tests {
             ] {
                 assert!(declared.contains(name), "{name} undeclared:\n{rendered}");
             }
-            for name in ["VITE_PRIVATE_TOKEN", "DATABASE_URL", "TEMPS_API_TOKEN"] {
+            assert_eq!(
+                declared.contains("VITE_PRIVATE_TOKEN"),
+                worker.is_none(),
+                "VITE_PRIVATE_TOKEN (worker: {worker:?}):\n{rendered}"
+            );
+            let mounted = temps_presets::mounted_secret_ids(&rendered);
+            for name in ["DATABASE_URL", "TEMPS_API_TOKEN"] {
+                assert!(!declared.contains(name), "{name} declared:\n{rendered}");
                 assert_eq!(
-                    declared.contains(name),
+                    mounted.iter().any(|id| id == name),
                     worker.is_none(),
                     "{name} (worker: {worker:?}):\n{rendered}"
                 );
@@ -5938,6 +6415,15 @@ mod tests {
     /// Run the real job for a local build of `files`, with `API_KEY` secret and
     /// `API_URL` public, and return what reached the builder.
     async fn local_custom_dockerfile_build(files: &[(&str, &str)]) -> (BuildRequest, String) {
+        let (request, log, _) = local_custom_dockerfile_build_with_secrets(files).await;
+        (request, log)
+    }
+
+    /// [`local_custom_dockerfile_build`], with what the builder was asked to
+    /// keep out of the build's output.
+    async fn local_custom_dockerfile_build_with_secrets(
+        files: &[(&str, &str)],
+    ) -> (BuildRequest, String, temps_deployer::BuildOutputSecrets) {
         let (_dir, repo, context, logs) = worker_checkout(files);
         let builder = Arc::new(RecordingImageBuilder::default());
         let job = BuildImageJobBuilder::new()
@@ -5954,9 +6440,10 @@ mod tests {
             .unwrap();
         job.build_image(&repo, &context).await.unwrap();
         let request = builder.requests.lock().unwrap()[0].clone();
+        let output_secrets = builder.output_secrets.lock().unwrap()[0].clone();
         let log = logs.lines.lock().unwrap().join("\n");
         assert!(!log.contains("synthetic-secret-1725"), "{log}");
-        (request, log)
+        (request, log, output_secrets)
     }
 
     /// Issue #1725: the value of a secret declared where Docker keeps it in the
@@ -5976,7 +6463,39 @@ mod tests {
         );
         assert!(log.contains("build.secret_build_args"), "{log}");
         assert!(log.contains("type=secret"), "{log}");
-        assert!(log.contains("COPY --from"), "{log}");
+        // #2469: an earlier-stage ARG is no safe place for a secret either.
+        assert!(!log.contains("COPY --from"), "{log}");
+        assert!(
+            log.contains(
+                "even one declared only in an earlier stage, is recorded with its value \
+                          in BuildKit's build history"
+            ),
+            "{log}"
+        );
+    }
+
+    /// BuildKit records the arguments only it gets too, so a secret among them
+    /// has to have the build's history record removed.
+    #[tokio::test]
+    async fn a_secret_passed_only_to_buildkit_is_tracked_for_history_removal() {
+        let (_dir, repo, context, _logs) =
+            worker_checkout(&[("Dockerfile", "FROM alpine\nRUN build\n")]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args_buildkit(vec![
+                ("LATE_KEY".into(), "synthetic-secret-2469".into()),
+                ("LATE_URL".into(), "https://api.example.test".into()),
+            ])
+            .worker_build_arg_keys(BTreeSet::from(["LATE_URL".to_string()]))
+            .build(builder.clone())
+            .unwrap();
+        job.build_image(&repo, &context).await.unwrap();
+        let secrets = builder.output_secrets.lock().unwrap()[0].clone();
+        assert_eq!(secrets.history_secret_args, ["LATE_KEY"]);
     }
 
     /// Docker reads `API_KEY` as the argument of `ARG` here, past a continuation
@@ -5995,15 +6514,148 @@ mod tests {
         );
     }
 
+    /// #2469: an earlier-stage secret is still passed, so existing Dockerfiles
+    /// keep building, but the log says where the value is recorded, and the
+    /// builder is told to mask it and remove the build's history record.
     #[tokio::test]
     async fn local_build_keeps_passing_a_secret_used_only_in_an_earlier_stage() {
-        let (request, log) = local_custom_dockerfile_build(&[(
+        let (request, log, output_secrets) = local_custom_dockerfile_build_with_secrets(&[(
             "Dockerfile",
-            "FROM node AS build\nARG API_KEY\nRUN build\nFROM nginx\nCOPY --from=build /a /b\n",
+            "FROM node AS build\nARG API_KEY\nARG API_URL\nRUN build\nFROM nginx\nCOPY --from=build /a /b\n",
         )])
         .await;
         assert_eq!(request.build_args["API_KEY"], "synthetic-secret-1725");
         assert!(!log.contains("not passed"), "{log}");
+        assert!(
+            log.contains(
+                "Passing secret build arguments that 'Dockerfile' declares only in stages that \
+                 do not reach the final image: API_KEY."
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains("recorded with its value in BuildKit's build history"),
+            "{log}"
+        );
+        assert!(
+            log.contains("RUN --mount=type=secret,id=NAME,env=NAME"),
+            "{log}"
+        );
+        assert_eq!(
+            output_secrets.history_secret_args,
+            vec!["API_KEY".to_string()]
+        );
+        assert_eq!(
+            output_secrets
+                .redactor
+                .redact("RUN |2 API_KEY=synthetic-secret-1725 API_URL=https://api.example.test"),
+            "RUN |2 API_KEY=*** API_URL=https://api.example.test",
+            "only the secret value is masked"
+        );
+    }
+
+    /// A secret that is not passed as a build argument never makes the builder
+    /// remove a history record, but its value is still masked: a step may
+    /// print a mounted secret.
+    #[tokio::test]
+    async fn a_mounted_secret_is_masked_without_removing_build_history() {
+        let (request, log, output_secrets) = local_custom_dockerfile_build_with_secrets(&[(
+            "Dockerfile",
+            "FROM alpine\nRUN --mount=type=secret,id=API_KEY,env=API_KEY build\n",
+        )])
+        .await;
+        assert!(!request.build_args.contains_key("API_KEY"));
+        assert!(output_secrets.history_secret_args.is_empty());
+        assert_eq!(
+            output_secrets.redactor.redact("key synthetic-secret-1725"),
+            "key ***"
+        );
+        assert!(!log.contains("declares only in stages"), "{log}");
+    }
+
+    /// A secret value too short to mask is named in the build log, so nobody
+    /// assumes it is hidden.
+    #[tokio::test]
+    async fn a_passed_secret_too_short_to_mask_is_named_in_the_log() {
+        let (_dir, repo, context, logs) = worker_checkout(&[(
+            "Dockerfile",
+            "FROM node AS build\nARG PIN\nRUN build\nFROM nginx\nCOPY --from=build /a /b\n",
+        )]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args(vec![("PIN".into(), "4821".into())])
+            .build(builder.clone())
+            .unwrap();
+        job.build_image(&repo, &context).await.unwrap();
+        let log = logs.lines.lock().unwrap().join("\n");
+        assert!(
+            log.contains(
+                "Secret values shorter than 8 characters are not masked in the build output"
+            ),
+            "{log}"
+        );
+        assert!(log.contains(": PIN."), "{log}");
+        assert!(!log.contains("4821"), "{log}");
+    }
+
+    /// The Dockerfile docs say what the build log says: no earlier-stage
+    /// `ARG` as a way to use a secret, any build argument is in the build
+    /// history, and the masking minimum is the one the code applies.
+    #[test]
+    fn docs_recommend_a_secret_mount_not_an_earlier_stage_build_arg() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/deploy/docker-containers/page.mdx");
+        let text = std::fs::read_to_string(&page)
+            .unwrap_or_else(|e| panic!("read {}: {e}", page.display()));
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !text.contains("Use the value only in an earlier stage"),
+            "the docs still recommend an earlier-stage ARG for a secret"
+        );
+        assert!(text.contains(
+            "Any build argument, whatever stage declares it, is recorded with its value in \
+             BuildKit's build history"
+        ));
+        assert!(text.contains("A secret mount (`RUN --mount=type=secret`) or a runtime variable"));
+        assert!(text.contains(&format!(
+            "Values shorter than {} characters aren't masked",
+            temps_deployer::build_log_redaction::MIN_MASKED_SECRET_LEN
+        )));
+    }
+
+    #[test]
+    fn output_secrets_mask_every_secret_and_track_only_passed_ones() {
+        let public = BTreeSet::from(["API_URL".to_string()]);
+        let all = vec![
+            ("API_KEY".to_string(), "secret-value-one".to_string()),
+            ("DB_PASSWORD".to_string(), "secret-value-two".to_string()),
+            ("SHORT".to_string(), "abc".to_string()),
+            (
+                "API_URL".to_string(),
+                "https://api.example.test".to_string(),
+            ),
+        ];
+        let buildkit = vec![("NPM_TOKEN".to_string(), "npm-token-value".to_string())];
+        let passed = vec![
+            ("API_KEY".to_string(), "secret-value-one".to_string()),
+            (
+                "API_URL".to_string(),
+                "https://api.example.test".to_string(),
+            ),
+            ("EMPTY".to_string(), String::new()),
+        ];
+        let secrets = build_output_secrets(&all, &buildkit, &passed, &public);
+        assert_eq!(secrets.history_secret_args, vec!["API_KEY".to_string()]);
+        assert_eq!(
+            secrets.redactor.redact(
+                "secret-value-one secret-value-two npm-token-value abc https://api.example.test"
+            ),
+            "*** *** *** abc https://api.example.test"
+        );
     }
 
     #[tokio::test]
@@ -6061,10 +6713,10 @@ mod tests {
         assert!(log.contains("Serving 1 build secret"), "{log}");
     }
 
-    /// Generated Dockerfiles declare these only in a build stage, so they keep
-    /// receiving every value.
+    /// A generated Dockerfile receives a secret only as a BuildKit secret
+    /// mount on its build steps, never as a build argument.
     #[tokio::test]
-    async fn local_build_of_a_generated_dockerfile_is_unchanged() {
+    async fn local_build_of_a_generated_dockerfile_serves_secrets_as_mounts() {
         let (args, public) = planned_build_args(StoredPreset::Vite);
         let secret = args
             .iter()
@@ -6084,9 +6736,16 @@ mod tests {
             .unwrap();
         job.build_image(&repo, &context).await.unwrap();
         let request = builder.requests.lock().unwrap()[0].clone();
-        assert_eq!(request.build_args[&secret.0], secret.1);
-        assert!(request.build_secrets.is_empty());
-        assert!(!logs.lines.lock().unwrap().join("\n").contains("not passed"));
+        assert!(!request.build_args.contains_key(&secret.0));
+        let served: Vec<_> = request.build_secrets.iter().collect();
+        assert!(served.contains(&(&secret.0, &secret.1)), "{served:?}");
+        for (name, _) in &served {
+            assert!(!request.build_args.contains_key(*name), "{name}");
+        }
+        let log = logs.lines.lock().unwrap().join("\n");
+        assert!(log.contains("as BuildKit secret mounts"), "{log}");
+        assert!(log.contains(&secret.0), "{log}");
+        assert!(!log.contains(&secret.1), "{log}");
     }
 
     #[tokio::test]
@@ -6350,6 +7009,7 @@ mod tests {
         let builder = Arc::new(RecordingImageBuilder {
             builds: Default::default(),
             requests: Default::default(),
+            output_secrets: Default::default(),
             fail_platform: Some(("linux/arm64".to_string(), "exec format error".to_string())),
             busy: None,
         });
@@ -6389,6 +7049,7 @@ mod tests {
         let builder = Arc::new(RecordingImageBuilder {
             builds: Default::default(),
             requests: Default::default(),
+            output_secrets: Default::default(),
             fail_platform: Some((
                 "linux/arm64".into(),
                 "CI runner result verification rejected".into(),
@@ -6419,6 +7080,7 @@ mod tests {
         let builder = Arc::new(RecordingImageBuilder {
             builds: Default::default(),
             requests: Default::default(),
+            output_secrets: Default::default(),
             fail_platform: Some(("linux/amd64".to_string(), "boom".to_string())),
             busy: None,
         });

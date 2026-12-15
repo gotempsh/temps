@@ -468,7 +468,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--repo <repository>` | Repository in owner/name format (nested groups supported: group/subgroup/name) | - | No |
 | `--branch <branch>` | Git branch | - | No |
 | `--directory <directory>` | Root directory (relative to repo) | - | No |
-| `--preset <preset>` | Build preset (e.g., nextjs, nodejs, static, docker) | - | No |
+| `--preset <preset>` | Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile) | - | No |
 | `--connection <id>` | Git connection ID | - | No |
 | `--manual` | Create a manual (non-git) service - deploy via Docker image or static files | - | No |
 | `--source-type <type>` | Manual deployment method: manual (flexible), docker_image, or static_files | - | No |
@@ -481,6 +481,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
 | `--custom-domain <value>` | Custom domain to attach to the production environment | - | No |
 | `--expected-slug <value>` | Fail unless the project gets exactly this URL slug | - | No |
+| `--git-url <value>` | Clone URL of a public repository (default: `https://github.com/<owner>/<name>.git`; needs --is-public-repo) | - | No |
 | `--is-on-demand` | Start containers on the first request and stop them when idle | - | No |
 | `--no-is-on-demand` | Set is_on_demand to false | - | No |
 | `--is-public-repo` | The repository is public (cloned without a git connection) | - | No |
@@ -611,7 +612,7 @@ Update git repository settings
 | `--repo <repo>` | Repository name | - | No |
 | `--branch <branch>` | Main branch | - | No |
 | `--directory <directory>` | App directory path | - | No |
-| `--preset <preset>` | Build preset (auto, nextjs, nodejs, static, docker, rust, go, python) | - | No |
+| `--preset <preset>` | Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile) | - | No |
 | `--connection <id>` | Git connection ID (links the project to an actual clone-access connection; omit to leave the existing connection unchanged) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts, use provided/existing values (for automation) | - | No |
@@ -20698,6 +20699,7 @@ Manage standalone sandboxes (/v1/sandbox API)
 - `recording` - Show or set whether the sandbox records its outbound connections (destination, outcome, bytes; never headers or bodies)
 - `outbound` - List the outbound connections a recording sandbox made, newest first
 - `attach-project` - Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
+- `public-access` - Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
 - `fs` - Filesystem operations inside a sandbox
 - `snapshots` - Manage sandbox snapshots (ADR-037)
 - `snapshot` - Take a snapshot of a sandbox
@@ -21102,6 +21104,22 @@ Attach a project to a sandbox created without one, so it gets the project's data
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project to attach (default: the linked project) | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox public-access`
+
+Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
+
+**Usage:** `sandbox public-access <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--port <n>` | Make this port public: the whole port, or only the --path entries | - | No |
+| `--path <path>` | Only this path on --port is public: exact ('/api/hook') or a prefix ('/api/events/*'). Repeatable; replaces the port's paths | - | No |
+| `--remove <n>` | Remove this port's rule; its paths follow preview access again | - | No |
+| `--clear` | Remove every rule; every path follows preview access again | - | No |
 | `--json` | Output as JSON | - | No |
 
 ### `sandbox fs`

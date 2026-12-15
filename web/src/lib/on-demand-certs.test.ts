@@ -34,6 +34,12 @@ test('the other categories keep their messages', () => {
   expect(errorCategoryLabel('something_new')).toBe('something_new')
 })
 
+test('a rejected contact email names the contact, not an internal error', () => {
+  const label = errorCategoryLabel('invalid_contact')
+  expect(label).toContain('contact email')
+  expect(label).not.toContain('Internal')
+})
+
 test('a CA that cannot connect is told apart from a wrong answer on port 80', () => {
   expect(errorCategoryLabel('unreachable')).toBe(
     "Let's Encrypt could not connect to port 80 — is it open and reachable from the internet?"

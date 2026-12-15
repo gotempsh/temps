@@ -51,8 +51,8 @@ const PROJECT: i32 = 10;
 const ENVIRONMENT: i32 = 20;
 const OTHER_ENVIRONMENT: i32 = 21;
 
-struct Fixture {
-    lb: LoadBalancer,
+pub(super) struct Fixture {
+    pub(super) lb: LoadBalancer,
     routes: Arc<CachedPeerTable>,
 }
 
@@ -76,7 +76,11 @@ fn fixture_with(config: ProxyConfig) -> Fixture {
 }
 
 fn fixture_with_settings(config: ProxyConfig, app_settings: temps_config::AppSettings) -> Fixture {
-    let db = mock_db(app_settings);
+    fixture_with_db(config, mock_db(app_settings))
+}
+
+/// The fixture over a database the caller scripted.
+pub(super) fn fixture_with_db(config: ProxyConfig, db: Arc<DatabaseConnection>) -> Fixture {
     let server_config = temps_config::ServerConfig::new(
         "127.0.0.1:3000".to_string(),
         "postgresql://test@localhost/test".to_string(),
@@ -508,17 +512,17 @@ fn all_wake_slots(manager: &OnDemandManager) -> Vec<tokio::sync::OwnedSemaphoreP
     std::iter::from_fn(|| manager.try_acquire_wake_slot()).collect()
 }
 
-struct Reply {
-    answered: bool,
-    head: String,
-    body: String,
+pub(super) struct Reply {
+    pub(super) answered: bool,
+    pub(super) head: String,
+    pub(super) body: String,
     ctx: ProxyContext,
     /// The request as it would go upstream.
     request: RequestHeader,
 }
 
 impl Reply {
-    fn status(&self) -> &str {
+    pub(super) fn status(&self) -> &str {
         self.ctx.routing_status.as_str()
     }
 
@@ -553,7 +557,7 @@ impl Reply {
 /// Runs the request hooks over an in-memory session, for a client at `ip`:
 /// the stream has no peer address, so it is set where
 /// `early_request_filter` would have found it.
-async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
+pub(super) async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
     let (mut client, server) = tokio::io::duplex(1024 * 1024);
     client
         .write_all(raw_request.as_bytes())
@@ -597,7 +601,7 @@ async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
     }
 }
 
-fn get_on(host: &str, path: &str) -> String {
+pub(super) fn get_on(host: &str, path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/html\r\n\r\n")
 }
 

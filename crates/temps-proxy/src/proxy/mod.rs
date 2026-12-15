@@ -65,7 +65,7 @@ use pingora_core::{
 use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{FailToProxy, ProxyHttp, Session as PingoraSession};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use temps_config::deployment_config::EnvironmentDeploymentConfigExt;
@@ -387,6 +387,87 @@ fn legacy_deployment_asset_scope(
         .then_some((origin.environment_id, origin.deployment_id))
 }
 
+/// How long the stored `external_tls` read for the console override is reused.
+///
+/// This is a deliberate staleness window: `external_tls` is written by the
+/// separate `temps setup` process, so the proxy cannot be told when it
+/// changes and cannot invalidate the value on write. After a setup rerun that
+/// switches it, a console request may be decided on the old value for up to
+/// this long. The shorter the window, the more database reads on the (rare)
+/// plain-HTTP console path; 30 s keeps that to a couple per minute. The check
+/// runs for every plain-HTTP console request under `console_force_https =
+/// true`, with or without the operator's `--disable-https-redirect` switch.
+const EXTERNAL_TLS_RECHECK_MS: u64 = 30_000;
+
+/// After a failed read, how long before the next attempt: an outage costs one
+/// query per interval, and requests in between get the 503 straight away.
+const EXTERNAL_TLS_RETRY_MS: u64 = 2_000;
+
+/// How long one read of the stored `external_tls` may take before it counts
+/// as failed (and the failure backoff applies).
+const EXTERNAL_TLS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Await one `external_tls` read, treating a read that does not answer within
+/// `limit` as failed.
+async fn read_within<F, E>(read: F, limit: std::time::Duration) -> Option<bool>
+where
+    F: std::future::Future<Output = Result<bool, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(limit, read).await {
+        Ok(Ok(enabled)) => Some(enabled),
+        Ok(Err(error)) => {
+            warn!(error = %error, "Failed to read external TLS setting for the console HTTPS override");
+            None
+        }
+        Err(_) => {
+            warn!(
+                timeout_ms = limit.as_millis() as u64,
+                "Timed out reading external TLS setting for the console HTTPS override"
+            );
+            None
+        }
+    }
+}
+
+/// Whether a stored-`external_tls` read from `checked_ms` (0 = never) can
+/// still be reused at `now_ms`.
+fn external_tls_cache_fresh(checked_ms: u64, now_ms: u64) -> bool {
+    checked_ms != 0 && now_ms.saturating_sub(checked_ms) < EXTERNAL_TLS_RECHECK_MS
+}
+
+/// Whether the global HTTPS-redirect kill switch applies to this request.
+///
+/// `--disable-https-redirect` is the operator's blanket "do not redirect", and
+/// it normally outranks everything. The one exception is the console: an
+/// operator who set `console_force_https = true` on the settings row asked for
+/// plain-HTTP console requests (login included) to be redirected, which is a
+/// more specific and more recent instruction than a service-unit flag, so it
+/// wins. It never wins when TLS ends in front of this proxy (`external_tls`):
+/// the redirect would loop there.
+fn https_redirect_globally_disabled(
+    disable_https_redirect: bool,
+    external_tls: bool,
+    console_force_https: Option<bool>,
+) -> bool {
+    // TLS ending in front always wins, with or without the operator's switch:
+    // a redirect there loops.
+    external_tls || (disable_https_redirect && console_force_https != Some(true))
+}
+
+/// Whether the console's `console_force_https = true` rests on the startup
+/// `external_tls` value, so that value must be confirmed against the stored
+/// setting first: `temps setup` can switch it on while this proxy runs, and a
+/// redirect behind a TLS terminator loops. Independent of the operator's
+/// `--disable-https-redirect` switch. When the startup value already says TLS
+/// ends in front, nothing redirects, so there is nothing to confirm.
+fn console_override_needs_live_tls_check(
+    startup_external_tls: bool,
+    console_force_https: Option<bool>,
+) -> bool {
+    !startup_external_tls && console_force_https == Some(true)
+}
+
 fn inherited_https_policy(production_https: bool, host_has_cert: bool) -> bool {
     production_https || host_has_cert
 }
@@ -641,6 +722,22 @@ pub struct LoadBalancer {
     /// Refreshed every 30 s by `CertHostCache::run_refresh_loop`. See WS3.
     cert_host_cache: Arc<CertHostCache>,
     disable_https_redirect: bool,
+    /// TLS ends in front of this proxy (`external_tls` in the settings row).
+    /// Unlike the operator's `--disable-https-redirect` switch, an explicit
+    /// `console_force_https` never overrides it.
+    external_tls: bool,
+    /// The stored `external_tls`, as last read for the console override, and
+    /// when, as one word so a reader never pairs a value with another read's
+    /// time: `(milliseconds since external_tls_epoch) << 1 | value`, 0 = never. Refreshed at
+    /// most every `EXTERNAL_TLS_RECHECK_MS`, so the request path reads atomics.
+    external_tls_observed: AtomicU64,
+    /// When the last read failed (same clock, 0 = never): failures are rate
+    /// limited like successes, so an outage is one query per
+    /// `EXTERNAL_TLS_RETRY_MS`, not one per request.
+    external_tls_failed_ms: AtomicU64,
+    /// One reload at a time; the others wait and reuse its result.
+    external_tls_reload: tokio::sync::Mutex<()>,
+    external_tls_epoch: Instant,
     trust_loopback_forwarded_ip: Arc<AtomicBool>,
     expose_platform_identity: Arc<AtomicBool>,
     /// The header a trusted loopback proxy sends the visitor's JA4 in
@@ -822,6 +919,12 @@ fn preview_next_from_query(query: Option<&str>) -> String {
     sanitize_next(&next)
 }
 
+/// `Retry-After` on the 503 for a public address of a sandbox that is not
+/// running. Short, because resuming a sandbox takes seconds, and a sender
+/// that honours it then delivers without a human noticing. A sender that
+/// ignores it still has its own retry schedule to fall back on.
+const PREVIEW_NOT_RUNNING_RETRY_AFTER: &str = "5";
+
 /// When a request Shield would challenge but that cannot show the page (an
 /// API call, a POST) may retry (ADR 066, D7): by then the visitor may have
 /// loaded a page and earned a clearance.
@@ -959,6 +1062,11 @@ impl LoadBalancer {
             edge_geo: None,
             cert_host_cache,
             disable_https_redirect,
+            external_tls: false,
+            external_tls_observed: AtomicU64::new(0),
+            external_tls_failed_ms: AtomicU64::new(0),
+            external_tls_reload: tokio::sync::Mutex::new(()),
+            external_tls_epoch: Instant::now(),
             trust_loopback_forwarded_ip: Arc::new(AtomicBool::new(false)),
             expose_platform_identity: Arc::new(AtomicBool::new(false)),
             loopback_ja4_header: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -978,6 +1086,65 @@ impl LoadBalancer {
             gate: None,
             private_ingress: None,
         }
+    }
+
+    /// The stored `external_tls`, for the console override only. Cached for
+    /// `EXTERNAL_TLS_RECHECK_MS`; `None` when it cannot be read and no value is
+    /// fresh enough, so the caller can refuse rather than guess.
+    async fn live_external_tls(&self) -> Option<bool> {
+        let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let cached = |now_ms: u64| {
+            let observed = self.external_tls_observed.load(Ordering::Relaxed);
+            external_tls_cache_fresh(observed >> 1, now_ms).then_some(observed & 1 == 1)
+        };
+        if let Some(enabled) = cached(now_ms) {
+            return Some(enabled);
+        }
+        // One reload at a time. The waiters find the result (or the recorded
+        // failure) when they get the lock, instead of each querying.
+        let _reload = self.external_tls_reload.lock().await;
+        let now_ms = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if let Some(enabled) = cached(now_ms) {
+            return Some(enabled);
+        }
+        let failed = self.external_tls_failed_ms.load(Ordering::Relaxed);
+        if failed != 0 && now_ms.saturating_sub(failed) < EXTERNAL_TLS_RETRY_MS {
+            return None;
+        }
+        match read_within(
+            self.config_service.external_tls_enabled(),
+            EXTERNAL_TLS_READ_TIMEOUT,
+        )
+        .await
+        {
+            Some(enabled) => {
+                self.external_tls_observed
+                    .store((now_ms << 1) | u64::from(enabled), Ordering::Relaxed);
+                Some(enabled)
+            }
+            None => {
+                // From the clock after the read settled, not before it: a read
+                // that ran into its timeout would otherwise start the backoff
+                // already spent, and the next waiter would read again.
+                let failed_at = u64::try_from(self.external_tls_epoch.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                self.external_tls_failed_ms
+                    .store(failed_at, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Record that TLS is terminated in front of this proxy, so the console is
+    /// never redirected to HTTPS by `console_force_https`.
+    pub fn with_external_tls(mut self, external_tls: bool) -> Self {
+        self.external_tls = external_tls;
+        self
     }
 
     /// Enforce the signed-in gate (ADR 065 D8) for hosts the route table
@@ -2844,6 +3011,7 @@ impl LoadBalancer {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let request = PreviewRequest {
+            path: &ctx.path,
             client_ip,
             cookie_header: cookie_header.as_deref(),
             grants: crate::ingress::GrantFacts {
@@ -2903,14 +3071,15 @@ impl LoadBalancer {
                 // that happen to be present.
                 let _ = session.req_header_mut().remove_header("authorization");
 
-                // The Temps-login session grant is a credential for this
-                // preview: the sandbox never needs it, so it never sees it.
-                if let Some(stripped) = cookie_header.as_deref().and_then(|header| {
-                    crate::preview_auth::cookie_header_without(
-                        header,
-                        crate::ingress::PREVIEW_LOGIN_COOKIE_NAME,
-                    )
-                }) {
+                // The Temps-login session grant and the preview-password
+                // cookies are credentials for previews: the sandbox never
+                // needs them, so it never sees them. That includes another
+                // sandbox's password cookie, which a browser sends here on
+                // plain HTTP and a public rule would otherwise forward.
+                if let Some(stripped) = cookie_header
+                    .as_deref()
+                    .and_then(crate::preview_auth::cookie_header_without_preview_credentials)
+                {
                     let _ = session.req_header_mut().remove_header("cookie");
                     if !stripped.is_empty() {
                         session.req_header_mut().insert_header("cookie", stripped)?;
@@ -2995,6 +3164,42 @@ impl LoadBalancer {
             PreviewAuthOutcome::NotFound { host } => {
                 debug!(target = %host.label(), "preview-auth: sandbox not found");
                 write_preview_not_found(session, ctx).await
+            }
+            // A public rule admits the request, but the sandbox cannot
+            // serve it. The caller is, by construction, one that holds no
+            // cookie and cannot sign in, so it gets the one answer it can
+            // act on: a retryable 503 naming the state. Never a 200 the
+            // sandbox never saw.
+            PreviewAuthOutcome::NotRunning { host, status } => {
+                info!(
+                    target = %host.label(),
+                    port = host.port,
+                    status = %status,
+                    "preview-auth: a public rule admits this request, but the sandbox \
+                     is not running"
+                );
+                let body = format!(
+                    "This address is public, but sandbox sbx_{} is {} and cannot serve \
+                     the request. Resume it and retry.\n",
+                    host.hex, status
+                );
+                let mut response = ResponseHeader::build(StatusCode::SERVICE_UNAVAILABLE, None)?;
+                response.insert_header("Retry-After", PREVIEW_NOT_RUNNING_RETRY_AFTER)?;
+                response.insert_header("Cache-Control", "no-store")?;
+                response.insert_header("X-Request-ID", &ctx.request_id)?;
+                response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+                response.insert_header("Content-Length", body.len().to_string())?;
+                let head_only = ctx.method == "HEAD";
+                session
+                    .write_response_header(Box::new(response), head_only)
+                    .await?;
+                if !head_only {
+                    session
+                        .write_response_body(Some(Bytes::from(body)), true)
+                        .await?;
+                }
+                ctx.routing_status = "preview_public_not_running".to_string();
+                Ok(true)
             }
             PreviewAuthOutcome::IpDenied { host, client_ip } => {
                 info!(

@@ -678,7 +678,7 @@ impl MetricAlertService {
         page_size: Option<u64>,
     ) -> Result<(Vec<Model>, u64), OtelError> {
         let page = page.unwrap_or(1).max(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
         let paginator = Entity::find()
             .filter(Column::ProjectId.eq(project_id))
             .order_by_desc(Column::CreatedAt)
@@ -1619,6 +1619,20 @@ mod tests {
         let (items, total) = result.unwrap();
         assert_eq!(total, 2);
         assert_eq!(items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_list_serves_a_zero_page_size_without_panicking() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<Model>::new()])
+            .into_connection();
+        let service = MetricAlertService::new(Arc::new(db));
+        let (items, total) = service
+            .list(7, Some(0), Some(0))
+            .await
+            .expect("a zero page and page size are served");
+        assert_eq!((items.len(), total), (0, 0));
     }
 
     #[tokio::test]
