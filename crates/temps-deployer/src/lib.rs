@@ -540,29 +540,60 @@ pub fn strip_url_scheme(url: &str) -> &str {
 /// The host (with its port) a registry URL names, lowercased, as Docker keys
 /// registry credentials; Docker Hub under its own fixed key.
 fn registry_auth_key(registry_url: &str) -> Option<String> {
-    let trimmed = registry_url.trim();
-    let without_scheme = strip_url_scheme(trimmed);
-    // A registry URL never holds an `@`: one means `user:password@` userinfo,
-    // whose password may itself hold the `/` the host is cut at, so the URL
-    // is refused as a whole rather than read up to the first `/`.
-    if without_scheme.contains('@') {
-        return None;
-    }
+    let without_scheme = strip_url_scheme(registry_url.trim());
     // The authority ends at the path, the query or the fragment.
-    let host = without_scheme
+    let authority = without_scheme
         .split(['/', '?', '#'])
         .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if host.is_empty() || host.contains('@') || host.chars().any(char::is_whitespace) {
+        .unwrap_or_default();
+    // `user:password@` userinfo is refused, never used as the key.
+    if authority.contains('@') || !is_registry_host(authority) {
         return None;
     }
+    // A password may hold the `/`, `?` or `#` the authority is cut at
+    // (`user:pa/ss@host`), leaving `user:pa`, which `is_registry_host`
+    // refuses unless the password's start is all digits and reads as a
+    // port. An `@` after an authority with a port is therefore refused
+    // rather than guessed at; one after a bare host (`host?contact=a@b`) is
+    // a query or path, not userinfo.
+    if authority.contains(':') && without_scheme[authority.len()..].contains('@') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
     match host.as_str() {
         "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
             Some(DOCKER_HUB_AUTH_KEY.to_string())
         }
         _ => Some(host),
     }
+}
+
+/// Whether `authority` is a registry host with an optional numeric port: a
+/// DNS name or IPv4 address (`registry.example.com:5000`) or a bracketed
+/// IPv6 address (`[::1]:5000`).
+fn is_registry_host(authority: &str) -> bool {
+    fn is_port(port: &str) -> bool {
+        !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let address_ok = !address.is_empty()
+            && address
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        return address_ok && (after.is_empty() || after.strip_prefix(':').is_some_and(is_port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && port.is_none_or(is_port)
 }
 
 /// Values for BuildKit secret mounts, by secret id.
@@ -1783,6 +1814,16 @@ mod tests {
                 "https://registry.example.com/v2?next=https://other.example.com",
                 "registry.example.com",
             ),
+            // An `@` in the query or path is not userinfo.
+            (
+                "registry.example.com?contact=ops@example.com",
+                "registry.example.com",
+            ),
+            (
+                "https://registry.example.com/v2?contact=ops@example.com",
+                "registry.example.com",
+            ),
+            ("https://[::1]:5000/v2", "[::1]:5000"),
             ("docker.io", DOCKER_HUB_AUTH_KEY),
             ("https://index.docker.io/v1/", DOCKER_HUB_AUTH_KEY),
             ("registry-1.docker.io", DOCKER_HUB_AUTH_KEY),
@@ -1803,8 +1844,15 @@ mod tests {
             "https://",
             "user@registry.example.com",
             "https://user:secret@registry.example.com/v2",
-            // The password holds the `/` the host is otherwise cut at.
+            // The password holds the `/`, `?` or `#` the host is otherwise
+            // cut at.
             "user:pass/word@registry.example.com",
+            "https://user:pa?ss@registry.example.com",
+            "https://user:pa#ss@registry.example.com/v2",
+            // ... and its digits would read as a port.
+            "user:1234/word@registry.example.com",
+            "registry example.com",
+            "registry.example.com:port",
         ] {
             assert!(
                 BuildRegistryCredentials::for_registry(url, registry_login("pw")).is_none(),
