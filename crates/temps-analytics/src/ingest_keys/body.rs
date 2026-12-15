@@ -78,8 +78,8 @@ where
             let bytes = Bytes::from_request(request, state)
                 .await
                 .map_err(IntoResponse::into_response)?;
-            if let Some(field) = json_body_guard::nul_field(&bytes) {
-                return Err(json_body_guard::nul_problem(&field));
+            if json_body_guard::has_nul_escape(&bytes) {
+                return Err(nul_rejection::<T>(&bytes));
             }
             let Json(value) = Json::<T>::from_bytes(&bytes).map_err(IntoResponse::into_response)?;
             return Ok(Self(value));
@@ -95,6 +95,22 @@ where
             }
             Err(rejection) => Err(rejection.into_response()),
         }
+    }
+}
+
+/// The answer for a body holding a `\u0000` escape: a 400 naming the field
+/// when the body reads as a JSON value. When it does not, the body is either
+/// malformed (the parser's own 400 says where) or nested deeper than the 128
+/// levels serde_json reads into a value; the typed parse skips an unknown
+/// field of any depth, so such a body could still bring its NUL into a known
+/// field, and it is refused without a field name.
+fn nul_rejection<T: DeserializeOwned>(bytes: &Bytes) -> Response {
+    if let Some(field) = json_body_guard::nul_field(bytes) {
+        return json_body_guard::nul_problem(&field);
+    }
+    match Json::<T>::from_bytes(bytes) {
+        Err(rejection) => rejection.into_response(),
+        Ok(_) => json_body_guard::nul_problem("(request body)"),
     }
 }
 
@@ -323,6 +339,64 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, "a\\u0000b");
+    }
+
+    /// `{"event_name":<name>,"junk":[[…]]}` with `depth` levels of arrays,
+    /// past the 128 serde_json reads into a value, posted to a route whose
+    /// body limit lets it in.
+    async fn send_deep(name: &str, depth: usize) -> (StatusCode, String) {
+        let body = format!(
+            r#"{{"event_name":{name},"junk":{}{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let app = Router::new().route(
+            "/ingest",
+            post(|IngestJson(payload): IngestJson<Payload>| async move { payload.event_name }),
+        );
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/ingest")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The typed parse skips an unknown field of any depth, so a deep one
+    /// must not hide the NUL in a field it does read.
+    #[tokio::test]
+    async fn a_nul_beside_a_field_too_deep_to_scan_is_still_a_400() {
+        let (status, body) = send_deep(r#""a\u0000b""#, 200).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body = problem(&body);
+        assert_eq!(body["field"], "(request body)");
+        assert_eq!(
+            body["type"],
+            temps_core::api_problems::INVALID_REQUEST_PROBLEM_TYPE
+        );
+
+        let (status, body) = send_deep(r#""page_view""#, 200).await;
+        assert_eq!(status, StatusCode::OK, "a deep body without a NUL is read");
+        assert_eq!(body, "page_view");
+    }
+
+    #[tokio::test]
+    async fn malformed_json_with_a_nul_gets_the_parser_answer() {
+        let (status, body) = send(
+            "/ingest",
+            Some("application/json"),
+            r#"{"event_name":"a\u0000b""#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            !body.contains("NUL character"),
+            "a body that is not JSON is not blamed on its NUL: {body}"
+        );
     }
 
     #[tokio::test]

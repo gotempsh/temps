@@ -131,7 +131,7 @@ pub fn nul_field(bytes: &[u8]) -> Option<String> {
 /// odd run of backslashes (`\\u0000` is the six characters `\u0000`, not a
 /// NUL). JSON cannot carry a raw 0x00 inside a string, so the escape is the
 /// only way a NUL arrives.
-fn has_nul_escape(bytes: &[u8]) -> bool {
+pub fn has_nul_escape(bytes: &[u8]) -> bool {
     const ESCAPE: &[u8] = b"\\u0000";
     let mut start = 0;
     while let Some(offset) = bytes[start..]
