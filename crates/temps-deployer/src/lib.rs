@@ -531,8 +531,9 @@ fn registry_auth_key(registry_url: &str) -> Option<String> {
     if without_scheme.contains('@') {
         return None;
     }
+    // The authority ends at the path, the query or the fragment.
     let host = without_scheme
-        .split('/')
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -1747,6 +1748,15 @@ mod tests {
             ("https://Registry.Example.com/v2/", "registry.example.com"),
             ("http://localhost:5000", "localhost:5000"),
             ("localhost:5000/base", "localhost:5000"),
+            (
+                "https://registry.example.com:5000?x=1",
+                "registry.example.com:5000",
+            ),
+            (
+                "https://registry.example.com:5000#v2",
+                "registry.example.com:5000",
+            ),
+            ("registry.example.com?x=1#frag", "registry.example.com"),
             ("docker.io", DOCKER_HUB_AUTH_KEY),
             ("https://index.docker.io/v1/", DOCKER_HUB_AUTH_KEY),
             ("registry-1.docker.io", DOCKER_HUB_AUTH_KEY),
