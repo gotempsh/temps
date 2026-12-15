@@ -445,8 +445,14 @@ pub struct BuildRequest {
 }
 
 /// The key Docker stores Docker Hub's credentials under, and the one the
-/// daemon and BuildKit look Docker Hub up by.
+/// daemon's legacy builder looks Docker Hub up by in `X-Registry-Config`.
 const DOCKER_HUB_AUTH_KEY: &str = "https://index.docker.io/v1/";
+
+/// The key bollard's BuildKit session looks Docker Hub's credentials up by:
+/// its auth provider maps [`DOCKER_HUB_AUTH_KEY`] to this host before the
+/// lookup, so credentials held only under [`DOCKER_HUB_AUTH_KEY`] are never
+/// found by a BuildKit build.
+const DOCKER_HUB_BUILDKIT_AUTH_KEY: &str = "registry-1.docker.io";
 
 /// Registry credentials for a build's base-image pulls, by registry host.
 ///
@@ -485,23 +491,26 @@ impl BuildRegistryCredentials {
         if self.0.is_empty() {
             return None;
         }
-        Some(
-            self.0
-                .iter()
-                .map(|(registry, credentials)| {
-                    (
-                        registry.clone(),
-                        bollard::auth::DockerCredentials {
-                            username: credentials.username.clone(),
-                            password: credentials.password.clone(),
-                            identitytoken: credentials.identity_token.clone(),
-                            serveraddress: Some(registry.clone()),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect(),
-        )
+        let mut sent = HashMap::with_capacity(self.0.len() + 1);
+        for (registry, credentials) in &self.0 {
+            let docker_credentials = bollard::auth::DockerCredentials {
+                username: credentials.username.clone(),
+                password: credentials.password.clone(),
+                identitytoken: credentials.identity_token.clone(),
+                serveraddress: Some(registry.clone()),
+                ..Default::default()
+            };
+            // Docker Hub goes under both the legacy builder's key and the
+            // one BuildKit looks it up by.
+            if registry == DOCKER_HUB_AUTH_KEY {
+                sent.insert(
+                    DOCKER_HUB_BUILDKIT_AUTH_KEY.to_string(),
+                    docker_credentials.clone(),
+                );
+            }
+            sent.insert(registry.clone(), docker_credentials);
+        }
+        Some(sent)
     }
 }
 
@@ -1755,6 +1764,48 @@ mod tests {
         assert!(BuildRegistryCredentials::default()
             .docker_credentials()
             .is_none());
+    }
+
+    /// A BuildKit build looks Docker Hub's credentials up under
+    /// `registry-1.docker.io` (bollard's auth provider rewrites the
+    /// `https://index.docker.io/v1/` key to it before the lookup), and the
+    /// legacy builder under `https://index.docker.io/v1/`: a private Docker Hub
+    /// `FROM` image is pulled with credentials by either builder.
+    #[test]
+    fn docker_hub_credentials_are_sent_under_the_keys_both_builders_look_up() {
+        for url in [
+            "docker.io",
+            "https://index.docker.io/v1/",
+            "registry-1.docker.io",
+        ] {
+            let sent = BuildRegistryCredentials::for_registry(url, registry_login("hub-pw"))
+                .and_then(|credentials| credentials.docker_credentials())
+                .unwrap_or_else(|| panic!("{url} sends credentials"));
+            let mut keys = sent.keys().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["https://index.docker.io/v1/", "registry-1.docker.io"],
+                "{url}"
+            );
+            for key in keys {
+                assert_eq!(
+                    sent[key].username.as_deref(),
+                    Some("builder"),
+                    "{url} {key}"
+                );
+                assert_eq!(sent[key].password.as_deref(), Some("hub-pw"), "{url} {key}");
+            }
+        }
+        // Another registry is sent under its own host only.
+        let sent =
+            BuildRegistryCredentials::for_registry("registry.example.com", registry_login("pw"))
+                .and_then(|credentials| credentials.docker_credentials())
+                .expect("credentials are sent");
+        assert_eq!(
+            sent.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["registry.example.com"]
+        );
     }
 
     /// A logged build request names the registry, never its password.
