@@ -797,7 +797,8 @@ fn a_stop_in_an_earlier_rule_keeps_mail_from_temps_rule() {
     assert_eq!(
         reach(vec![temps.clone()]),
         RuleReach::Stored {
-            rule: temps.name.clone()
+            rule: temps.name.clone(),
+            stopped: vec![]
         }
     );
     // Every recipient, the domain itself, or a parent-domain entry: blocked.
@@ -814,22 +815,42 @@ fn a_stop_in_an_earlier_rule_keeps_mail_from_temps_rule() {
     // Temps' rule: the mail still reaches Temps.
     let mut disabled = stop("off", &[]);
     disabled.enabled = false;
-    for before in [
-        stop("other", &["mail.example.org"]),
-        stop("one-address", &["boss@in.example.com"]),
-        disabled,
-    ] {
+    for before in [stop("other", &["mail.example.org"]), disabled] {
         assert_eq!(
             reach(vec![before, temps.clone()]),
             RuleReach::Stored {
-                rule: temps.name.clone()
+                rule: temps.name.clone(),
+                stopped: vec![]
             }
         );
     }
+    // A rule stopping single addresses: the domain is stored, those
+    // addresses are not, and each is named once with the first rule.
+    assert_eq!(
+        reach(vec![
+            stop("one-address", &["Boss@IN.example.com", "x@other.org"]),
+            stop("again", &["boss@in.example.com", "cfo@in.example.com"]),
+            temps.clone()
+        ]),
+        RuleReach::Stored {
+            rule: temps.name.clone(),
+            stopped: vec![
+                StoppedAddress {
+                    address: "boss@in.example.com".into(),
+                    rule: "one-address".into()
+                },
+                StoppedAddress {
+                    address: "cfo@in.example.com".into(),
+                    rule: "again".into()
+                },
+            ]
+        }
+    );
     assert_eq!(
         reach(vec![temps.clone(), stop("after", &[])]),
         RuleReach::Stored {
-            rule: temps.name.clone()
+            rule: temps.name.clone(),
+            stopped: vec![]
         }
     );
     assert_eq!(reach(vec![stop("other", &["x.org"])]), RuleReach::Missing);
@@ -1128,6 +1149,7 @@ fn a_recorded_set_is_temps_only_with_a_known_matching_creation_time() {
         name: TEMPS_RULE_SET.into(),
         aws_created_at,
         confirmed_at: Some(at),
+        claim_token: uuid::Uuid::nil(),
         created_at: at,
     };
     let set = |created_at| ActiveRuleSet {
@@ -1319,7 +1341,8 @@ async fn an_earlier_stop_rule_keeps_temps_rule_from_being_reported_active() {
         .unwrap();
     assert_eq!(outcome.domain.status, status::RULE_BLOCKED);
     assert!(outcome.domain.rule_set_owned_by_temps);
-    let reason = outcome.domain.last_error.clone().unwrap();
+    assert_eq!(outcome.domain.last_error, None);
+    let reason = outcome.domain.rule_problem.clone().unwrap();
     assert!(reason.contains("'drop-all'"), "{reason}");
     assert!(reason.contains("set-receipt-rule-position"), "{reason}");
     assert!(outcome.manual_rule.is_none());
@@ -1369,9 +1392,48 @@ async fn a_blocked_rule_in_the_users_set_gets_a_fix_not_a_create_command() {
     assert_eq!(blocked.domain.status, status::RULE_BLOCKED);
     assert!(blocked.manual_rule.is_none());
     assert!(SetupService::manual_rule_for(&setup.get(blocked.domain.id).await.unwrap()).is_none());
-    let reason = blocked.domain.last_error.unwrap();
+    let reason = blocked.domain.rule_problem.clone().unwrap();
     assert!(reason.contains("'quarantine'"), "{reason}");
     assert!(reason.contains("company-mail"), "{reason}");
+
+    // The plan says the same: the rule is there, and what stops it.
+    let plan = setup.plan(fx.email_domain.id, WEBHOOK).await.unwrap();
+    assert!(
+        matches!(
+            plan.rule_set,
+            RuleSetPlan::UserOwned {
+                rule_present: true,
+                ..
+            }
+        ),
+        "{:?}",
+        plan.rule_set
+    );
+    assert!(
+        plan.warnings.iter().any(|w| w.contains("'quarantine'")),
+        "{:?}",
+        plan.warnings
+    );
+
+    // A later step failing keeps the rule problem next to the error.
+    aws.state.lock().unwrap().deny = Some("sns:Subscribe");
+    setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap_err();
+    aws.state.lock().unwrap().deny = None;
+    let failed = setup.get(blocked.domain.id).await.unwrap();
+    assert_eq!(failed.status, status::RULE_BLOCKED);
+    assert_eq!(failed.rule_problem.as_deref(), Some(reason.as_str()));
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("sns:Subscribe"),
+        "{:?}",
+        failed.last_error
+    );
 
     // Fixed by the user: active.
     aws.state
@@ -1387,6 +1449,7 @@ async fn a_blocked_rule_in_the_users_set_gets_a_fix_not_a_create_command() {
         .unwrap();
     assert_eq!(fixed.domain.status, status::ACTIVE);
     assert_eq!(fixed.domain.last_error, None);
+    assert_eq!(fixed.domain.rule_problem, None);
 }
 
 #[tokio::test]
@@ -1533,4 +1596,275 @@ async fn a_late_s3_write_is_undone_by_writing_the_kept_value_again() {
         None
     );
     assert_eq!(setup.reconcile_retention().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn addresses_an_earlier_rule_stops_are_named_while_the_domain_receives() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::with_user_rule_set("company-mail");
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let first = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    let domain = first.domain.domain.clone();
+    let added = ReceiptRuleSummary {
+        name: first.domain.rule_name.clone(),
+        recipients: vec![domain.clone()],
+        ..rule(
+            &["S3"],
+            first.domain.bucket.as_deref().unwrap(),
+            first.domain.topic_arn.as_deref().unwrap(),
+        )
+    };
+    {
+        let mut state = aws.state.lock().unwrap();
+        let rules = state.rule_sets.get_mut("company-mail").unwrap();
+        rules.push(ReceiptRuleSummary {
+            recipients: vec![format!("legal@{domain}")],
+            ..catch_all_stop("legal-hold")
+        });
+        rules.push(added);
+    }
+
+    let outcome = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert_eq!(outcome.domain.status, status::ACTIVE);
+    assert!(outcome.manual_rule.is_none());
+    let note = outcome.domain.rule_problem.clone().unwrap();
+    assert!(note.contains(&format!("legal@{domain}")), "{note}");
+    assert!(note.contains("'legal-hold'"), "{note}");
+
+    aws.state
+        .lock()
+        .unwrap()
+        .rule_sets
+        .get_mut("company-mail")
+        .unwrap()
+        .retain(|r| r.name != "legal-hold");
+    let clear = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert_eq!(clear.domain.status, status::ACTIVE);
+    assert_eq!(clear.domain.rule_problem, None);
+}
+
+#[tokio::test]
+async fn a_rule_holding_temps_name_gets_a_replace_command_not_a_create() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::with_user_rule_set("company-mail");
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let first = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert!(first.manual_rule.is_some());
+    // The user added the rule but left it disabled: creating another rule
+    // with that name would fail in SES.
+    let mut added = ReceiptRuleSummary {
+        name: first.domain.rule_name.clone(),
+        recipients: vec![first.domain.domain.clone()],
+        ..rule(
+            &["S3"],
+            first.domain.bucket.as_deref().unwrap(),
+            first.domain.topic_arn.as_deref().unwrap(),
+        )
+    };
+    added.enabled = false;
+    aws.state
+        .lock()
+        .unwrap()
+        .rule_sets
+        .get_mut("company-mail")
+        .unwrap()
+        .push(added);
+
+    let outcome = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert_eq!(outcome.domain.status, status::AWAITING_RULE);
+    assert!(outcome.manual_rule.is_none());
+    assert!(SetupService::manual_rule_for(&outcome.domain).is_none());
+    let fix = outcome.domain.rule_problem.clone().unwrap();
+    assert!(fix.contains("update-receipt-rule"), "{fix}");
+    assert!(fix.contains(&first.domain.rule_name), "{fix}");
+    assert!(!fix.contains("create-receipt-rule"), "{fix}");
+
+    let plan = setup.plan(fx.email_domain.id, WEBHOOK).await.unwrap();
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.contains("update-receipt-rule")),
+        "{:?}",
+        plan.warnings
+    );
+}
+
+#[tokio::test]
+async fn setup_run_again_keeps_a_retention_changed_after_it_started() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let row = setup
+        .apply(fx.email_domain.id, Some(30), WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    let bucket = row.bucket.clone().unwrap();
+    // A retention update commits after setup (run again, no value) read
+    // the row.
+    aws.state.lock().unwrap().on_client_built = Some((
+        db.clone(),
+        format!(
+            "UPDATE email_inbound_domains SET retention_days = 7 WHERE id = {}",
+            row.id
+        ),
+    ));
+
+    let again = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+
+    assert_eq!(again.domain.retention_days, 7);
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(7));
+}
+
+#[tokio::test]
+async fn a_late_write_to_a_bucket_the_row_did_not_record_yet_is_still_reconciled() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let row = setup
+        .apply(fx.email_domain.id, Some(30), WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    let bucket = row.bucket.clone().unwrap();
+    // As after a run that stopped before recording the bucket.
+    db.execute(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        format!(
+            "UPDATE email_inbound_domains SET bucket = NULL WHERE id = {}",
+            row.id
+        ),
+    ))
+    .await
+    .unwrap();
+
+    aws.state.lock().unwrap().land_late = Some("s3:PutLifecycleConfiguration");
+    setup
+        .apply(fx.email_domain.id, Some(7), WEBHOOK)
+        .await
+        .unwrap_err();
+    let marked = setup.get(row.id).await.unwrap();
+    assert_eq!(marked.retention_days, 30);
+    assert_eq!(marked.bucket.as_deref(), Some(bucket.as_str()));
+    assert!(marked.retention_reconcile_at.is_some());
+
+    aws.land_late_writes();
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(7));
+    db.execute(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        format!(
+            "UPDATE email_inbound_domains SET retention_reconcile_at = now() - interval '1 \
+             second' WHERE id = {}",
+            row.id
+        ),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(setup.reconcile_retention().await.unwrap(), 1);
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(30));
+}
+
+#[tokio::test]
+async fn a_setup_running_right_now_keeps_its_claim_and_this_run_is_refused() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    interrupted_claim(&db, 5).await;
+    let before = email_inbound_rule_sets::Entity::find()
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let error = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("Another setup"), "{error}");
+    assert!(!aws.calls().iter().any(|c| c == "ses:CreateReceiptRuleSet"));
+    let after = email_inbound_rule_sets::Entity::find()
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.claim_token, before.claim_token);
+    assert_eq!(after.confirmed_at, None);
+
+    // Once that claim is older than any run could be, setup takes over.
+    db.execute(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE email_inbound_rule_sets SET created_at = now() - interval '1 hour'".to_string(),
+    ))
+    .await
+    .unwrap();
+    let outcome = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert_eq!(outcome.domain.status, status::ACTIVE);
+    assert!(outcome.domain.rule_set_owned_by_temps);
 }

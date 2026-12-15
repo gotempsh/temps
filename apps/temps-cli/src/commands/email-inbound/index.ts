@@ -359,7 +359,8 @@ function printDomain(domain: InboundDomainResponse): void {
     'MX record',
     `${domain.mx_record.name} ${domain.mx_record.record_type} ${domain.mx_record.priority} ${domain.mx_record.value}`,
   )
-  if (domain.last_error) failure(domain.last_error)
+  if (domain.rule_problem) warning(sanitizeTerminalText(domain.rule_problem))
+  if (domain.last_error) failure(sanitizeTerminalText(domain.last_error))
   if (domain.manual_rule) {
     header('Add this rule to your rule set')
     console.log(`  ${domain.manual_rule.cli_command}`)

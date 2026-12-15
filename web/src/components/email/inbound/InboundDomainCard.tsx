@@ -61,6 +61,13 @@ interface InboundDomainCardProps {
   onCreateAddress: (inboundDomainId: number, localPart: string) => void
 }
 
+function ruleProblemTitle(status: string): string {
+  if (status === 'rule_blocked')
+    return 'Another rule stops this mail before it reaches Temps'
+  if (status === 'active') return 'Some addresses do not receive mail'
+  return 'Your rule set needs a change'
+}
+
 export function InboundDomainCard({
   domain,
   onOpenHealth,
@@ -157,14 +164,20 @@ export function InboundDomainCard({
         </div>
       </header>
 
+      {domain.rule_problem && (
+        <Alert variant="warning">
+          <AlertCircle className="h-4 w-4" />
+          <AlertTitle>{ruleProblemTitle(domain.status)}</AlertTitle>
+          <AlertDescription className="[overflow-wrap:anywhere]">
+            {domain.rule_problem}
+          </AlertDescription>
+        </Alert>
+      )}
+
       {domain.last_error && (
         <Alert variant="destructive">
           <AlertCircle className="h-4 w-4" />
-          <AlertTitle>
-            {domain.status === 'rule_blocked'
-              ? 'Another rule stops this mail before it reaches Temps'
-              : 'Last setup step failed'}
-          </AlertTitle>
+          <AlertTitle>Last setup step failed</AlertTitle>
           <AlertDescription className="[overflow-wrap:anywhere]">
             {domain.last_error}
           </AlertDescription>

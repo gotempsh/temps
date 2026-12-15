@@ -255,12 +255,16 @@ pub struct InboundDomainResponse {
     pub region: String,
     /// `pending`, `awaiting_rule` (add the rule to your rule set),
     /// `rule_blocked` (the rule exists but an earlier rule stops evaluation
-    /// before it; `last_error` says which rule and how to fix it) or
+    /// before it; `rule_problem` says which rule and how to fix it) or
     /// `active`.
     pub status: String,
-    /// Why the last setup step failed, or, while `rule_blocked`, which rule
-    /// keeps mail from Temps' rule and how to fix it.
+    /// Why the last setup step failed.
     pub last_error: Option<String>,
+    /// What in the active rule set keeps mail from Temps' rule and how to fix
+    /// it: the rule that stops evaluation (`rule_blocked`), the rule already
+    /// holding Temps' rule name (`awaiting_rule`), or, while `active`, the
+    /// addresses an earlier rule stops. Kept when a later setup step fails.
+    pub rule_problem: Option<String>,
     pub rule_set_name: Option<String>,
     pub rule_name: String,
     pub rule_set_owned_by_temps: bool,
@@ -294,6 +298,7 @@ impl From<email_inbound_domains::Model> for InboundDomainResponse {
             region: d.region,
             status: d.status,
             last_error: d.last_error,
+            rule_problem: d.rule_problem,
             rule_set_name: d.rule_set_name,
             rule_name: d.rule_name,
             rule_set_owned_by_temps: d.rule_set_owned_by_temps,

@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS email_inbound_domains (
     region TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     last_error TEXT,
+    -- What the user must change in their rule set (a rule that stops mail
+    -- first, a rule name already taken), kept until setup reads the rules
+    -- again; separate from last_error, which a later failed step replaces.
+    rule_problem TEXT,
     rule_set_name TEXT,
     rule_name TEXT NOT NULL,
     rule_set_owned_by_temps BOOLEAN NOT NULL DEFAULT false,
@@ -174,6 +178,8 @@ CREATE TABLE IF NOT EXISTS email_inbound_rule_sets (
     name TEXT NOT NULL,
     aws_created_at TIMESTAMPTZ,
     confirmed_at TIMESTAMPTZ,
+    -- The setup run holding the claim: only it confirms or drops it.
+    claim_token UUID NOT NULL DEFAULT gen_random_uuid(),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_rule_sets_account_region_name_key

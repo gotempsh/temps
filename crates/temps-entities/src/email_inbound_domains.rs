@@ -24,10 +24,15 @@ pub struct Model {
     /// `pending` (setup not run or failed), `awaiting_rule` (an active rule
     /// set the user owns needs Temps' rule added by hand), `rule_blocked`
     /// (the rule exists but an earlier rule stops evaluation before it;
-    /// `last_error` says which) or `active`.
+    /// `rule_problem` says which) or `active`.
     pub status: String,
     /// Why the last setup step failed, with the step's name.
     pub last_error: Option<String>,
+    /// What the user must change in their rule set: the rule that stops
+    /// mail before Temps' rule, a rule name already taken, or addresses a
+    /// rule stops. Kept until setup reads the rules again, unlike
+    /// `last_error`.
+    pub rule_problem: Option<String>,
     /// Rule set holding Temps' rule. `None` until setup reaches that step.
     pub rule_set_name: Option<String>,
     pub rule_name: String,

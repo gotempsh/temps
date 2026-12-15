@@ -48683,7 +48683,7 @@
             "type": "integer"
           },
           "last_error": {
-            "description": "Why the last setup step failed, or, while `rule_blocked`, which rule\nkeeps mail from Temps' rule and how to fix it.",
+            "description": "Why the last setup step failed.",
             "type": [
               "string",
               "null"
@@ -48725,6 +48725,13 @@
           "rule_name": {
             "type": "string"
           },
+          "rule_problem": {
+            "description": "What in the active rule set keeps mail from Temps' rule and how to fix\nit: the rule that stops evaluation (`rule_blocked`), the rule already\nholding Temps' rule name (`awaiting_rule`), or, while `active`, the\naddresses an earlier rule stops. Kept when a later setup step fails.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "rule_set_name": {
             "type": [
               "string",
@@ -48735,7 +48742,7 @@
             "type": "boolean"
           },
           "status": {
-            "description": "`pending`, `awaiting_rule` (add the rule to your rule set),\n`rule_blocked` (the rule exists but an earlier rule stops evaluation\nbefore it; `last_error` says which rule and how to fix it) or\n`active`.",
+            "description": "`pending`, `awaiting_rule` (add the rule to your rule set),\n`rule_blocked` (the rule exists but an earlier rule stops evaluation\nbefore it; `rule_problem` says which rule and how to fix it) or\n`active`.",
             "type": "string"
           },
           "subscription_confirmed_at": {

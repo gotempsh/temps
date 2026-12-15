@@ -409,12 +409,34 @@ async fn rule_check(aws: &dyn InboundAws, domain: &email_inbound_domains::Model)
         )
         .fix("Run setup again; it creates and activates Temps' rule set when none is active"),
         Ok(Some(set)) => match rule_reach(&set.rules, &domain.domain, bucket, topic) {
-            RuleReach::Stored { rule } => HealthCheck::new(
+            RuleReach::Stored { rule, stopped } if stopped.is_empty() => HealthCheck::new(
                 KEY,
                 TITLE,
                 CheckStatus::Pass,
                 format!("Rule {rule} is enabled in the active set '{}'", set.name),
             ),
+            RuleReach::Stored { rule, stopped } => {
+                let list = stopped
+                    .iter()
+                    .map(|s| format!("{} (rule '{}')", s.address, s.rule))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                HealthCheck::new(
+                    KEY,
+                    TITLE,
+                    CheckStatus::Warn,
+                    format!(
+                        "Rule {rule} in the active set '{}' stores mail for {}, but mail to \
+                         {list} stops at an earlier rule and never reaches Temps",
+                        set.name, domain.domain
+                    ),
+                )
+                .fix(format!(
+                    "Move {rule} above those rules in '{}', or remove their Stop action if \
+                     those addresses should reach Temps",
+                    set.name
+                ))
+            }
             RuleReach::StoppedBy { rule } => HealthCheck::new(
                 KEY,
                 TITLE,
@@ -616,6 +638,30 @@ mod tests {
             .domain;
         let check = rule_check(&aws, &domain).await;
         assert_eq!(check.status, CheckStatus::Pass, "{}", check.reason);
+
+        // A rule that stops one address: the domain still receives, that
+        // inbox does not.
+        aws.state
+            .lock()
+            .unwrap()
+            .rule_sets
+            .get_mut(super::super::TEMPS_RULE_SET)
+            .unwrap()
+            .insert(
+                0,
+                ReceiptRuleSummary {
+                    name: "drop-boss".into(),
+                    enabled: true,
+                    recipients: vec![format!("Boss@{}", domain.domain)],
+                    s3_actions: vec![],
+                    action_kinds: vec!["Stop".into()],
+                },
+            );
+        let check = rule_check(&aws, &domain).await;
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.reason);
+        let text = format!("{} {}", check.reason, check.fix.clone().unwrap_or_default());
+        assert!(text.contains(&format!("boss@{}", domain.domain)), "{text}");
+        assert!(text.contains("drop-boss"), "{text}");
 
         // A catch-all rule that stops evaluation, ahead of Temps' rule.
         aws.state

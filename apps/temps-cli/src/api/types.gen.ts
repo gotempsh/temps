@@ -23059,8 +23059,7 @@ export type InboundDomainResponse = {
     email_domain_id: number;
     id: number;
     /**
-     * Why the last setup step failed, or, while `rule_blocked`, which rule
-     * keeps mail from Temps' rule and how to fix it.
+     * Why the last setup step failed.
      */
     last_error?: string | null;
     last_received_at?: string | null;
@@ -23073,12 +23072,19 @@ export type InboundDomainResponse = {
     region: string;
     retention_days: number;
     rule_name: string;
+    /**
+     * What in the active rule set keeps mail from Temps' rule and how to fix
+     * it: the rule that stops evaluation (`rule_blocked`), the rule already
+     * holding Temps' rule name (`awaiting_rule`), or, while `active`, the
+     * addresses an earlier rule stops. Kept when a later setup step fails.
+     */
+    rule_problem?: string | null;
     rule_set_name?: string | null;
     rule_set_owned_by_temps: boolean;
     /**
      * `pending`, `awaiting_rule` (add the rule to your rule set),
      * `rule_blocked` (the rule exists but an earlier rule stops evaluation
-     * before it; `last_error` says which rule and how to fix it) or
+     * before it; `rule_problem` says which rule and how to fix it) or
      * `active`.
      */
     status: string;

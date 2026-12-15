@@ -41,6 +41,7 @@ function receivingDomain(overrides: Record<string, unknown> = {}) {
     region: 'us-east-1',
     status: 'active',
     last_error: null,
+    rule_problem: null,
     rule_set_name: 'temps-inbound',
     rule_name: 'temps-inbound-7',
     rule_set_owned_by_temps: true,
@@ -228,7 +229,8 @@ test('a domain whose rule is blocked shows which rule and no create command', as
             status: 'rule_blocked',
             rule_set_name: 'my-rules',
             rule_set_owned_by_temps: false,
-            last_error:
+            last_error: null,
+            rule_problem:
               "Rule 'quarantine' in rule set 'my-rules' stops rule evaluation for in.example.com before rule 'temps-inbound-7' stores the mail",
             manual_rule: null,
           }),
@@ -241,4 +243,24 @@ test('a domain whose rule is blocked shows which rule and no create command', as
   ).toBeTruthy()
   expect(view.getByText(/'quarantine'/)).toBeTruthy()
   expect(view.queryByText(/aws ses create-receipt-rule/)).toBeNull()
+})
+
+test('an active domain names the addresses an earlier rule stops', async () => {
+  const { view } = renderInbound({
+    'GET /email-inbound/domains': () =>
+      jsonResponse({
+        data: [
+          receivingDomain({
+            status: 'active',
+            rule_problem:
+              "Mail to legal@in.example.com (rule 'legal-hold') stops at that rule in rule set 'my-rules' before Temps' rule",
+          }),
+        ],
+      }),
+  })
+  await waitFor(() =>
+    expect(view.getByText('Some addresses do not receive mail')).toBeTruthy()
+  )
+  expect(view.getByText(/legal@in\.example\.com/)).toBeTruthy()
+  expect(view.queryByText('Last setup step failed')).toBeNull()
 })

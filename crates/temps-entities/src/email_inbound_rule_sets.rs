@@ -26,6 +26,8 @@ pub struct Model {
     /// When the creation was recorded; `None` while Temps is creating the
     /// set (or was interrupted doing so).
     pub confirmed_at: Option<DBDateTime>,
+    /// The setup run that holds the claim; only it confirms or drops it.
+    pub claim_token: Uuid,
     /// When Temps started creating the set.
     pub created_at: DBDateTime,
 }
