@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::http::{Extensions, StatusCode};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait};
-use temps_auth::AuthContext;
+use temps_auth::{AuthContext, Permission};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::scoped_route_guard::{ScopedResource, ScopedRouteGuard};
 use temps_entities::projects;
@@ -55,8 +55,14 @@ impl ScopedRouteGuard for ScopedResourceGuard {
                 }
                 project_exists(self.db.as_ref(), project_id).await
             }
-            // Node routes are left to their handlers for now.
-            ScopedResource::Node(_) => return None,
+            ScopedResource::Node(node_id) => {
+                // Node routes are instance settings: a deployment token, or a
+                // caller who may not read settings, gets the handler's 403.
+                if auth.is_deployment_token() || !auth.has_permission(&Permission::SettingsRead) {
+                    return None;
+                }
+                temps_providers::node_lookup::node_exists(self.db.as_ref(), node_id).await
+            }
         };
         match exists {
             Ok(true) => None,
@@ -215,6 +221,21 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn a_missing_node_is_a_404_and_the_control_plane_always_exists() {
+        let guard = ScopedResourceGuard::new(db_answering([0]));
+        let problem = guard
+            .check(ScopedResource::Node(MISSING), &signed_in(admin()))
+            .await
+            .expect("a missing node must be refused");
+        let body = serde_json::to_value(&problem.body).unwrap();
+        assert_eq!(body["detail"], "Node 999999 not found");
+        assert!(guard
+            .check(ScopedResource::Node(0), &signed_in(admin()))
+            .await
+            .is_none());
+    }
+
     /// Every `(method, path)` the API documents under `/projects/{..}` or
     /// `/nodes/{..}`, from the committed OpenAPI spec every route is
     /// regenerated into.
@@ -230,7 +251,7 @@ mod tests {
             let mut segments = path.trim_start_matches('/').split('/');
             let collection = segments.next().unwrap_or_default();
             let id = segments.next().unwrap_or_default();
-            if collection != "projects" || !id.starts_with('{') {
+            if !matches!(collection, "projects" | "nodes") || !id.starts_with('{') {
                 continue;
             }
             for method in item.as_object().unwrap().keys() {
@@ -269,10 +290,15 @@ mod tests {
             .iter()
             .filter(|(_, p)| p.starts_with("/projects/"))
             .count();
+        let node_routes = routes
+            .iter()
+            .filter(|(_, p)| p.starts_with("/nodes/"))
+            .count();
         assert!(
             project_routes > 400,
             "walked only {project_routes} project routes"
         );
+        assert!(node_routes >= 9, "walked only {node_routes} node routes");
 
         let guard: Arc<dyn ScopedRouteGuard> =
             Arc::new(ScopedResourceGuard::new(db_answering(vec![

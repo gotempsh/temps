@@ -16,11 +16,8 @@
 
 use std::sync::Arc;
 
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
-};
-use temps_entities::{monitoring_alert_rules, nodes};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use temps_entities::monitoring_alert_rules;
 
 /// Synthetic node ID of the control plane. It has no `nodes` row.
 pub(crate) const CONTROL_PLANE_NODE_ID: i32 = 0;
@@ -158,14 +155,11 @@ impl NodeAlertRuleService {
         validate(node_id, &rule)?;
         let db_err = |source| NodeAlertRuleError::Database { node_id, source };
 
-        if node_id != CONTROL_PLANE_NODE_ID {
-            let exists = nodes::Entity::find_by_id(node_id)
-                .count(self.db.as_ref())
-                .await
-                .map_err(db_err)?;
-            if exists == 0 {
-                return Err(NodeAlertRuleError::NodeNotFound { node_id });
-            }
+        if !crate::node_lookup::node_exists(self.db.as_ref(), node_id)
+            .await
+            .map_err(db_err)?
+        {
+            return Err(NodeAlertRuleError::NodeNotFound { node_id });
         }
 
         if let Some(existing) = monitoring_alert_rules::Entity::find()
