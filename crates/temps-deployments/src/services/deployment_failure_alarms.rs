@@ -875,21 +875,33 @@ mod tests {
         );
     }
 
-    /// Against the real schema: the stored preferences are read, the alarm
-    /// row is written and the notification is sent.
-    #[tokio::test]
-    async fn a_failed_deployment_raises_a_stored_alarm_and_a_notification() {
-        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+    /// A migrated test database, or `None` (with the reason printed) when no
+    /// container runtime is available. Any other setup failure fails the test.
+    async fn database_or_skip() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker unavailable; skipping: {error}");
+                None
+            }
+            Err(error) => panic!("failed to prepare test database: {error}"),
+        }
+    }
+
+    /// A project, its production environment and a deployment of it that
+    /// failed pulling its image, with build-error notifications turned off.
+    async fn failed_deployment_in(
+        db: &Arc<DatabaseConnection>,
+    ) -> (
+        projects::Model,
+        temps_entities::environments::Model,
+        deployments::Model,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
         use temps_entities::{environments, preset::Preset, upstream_config::UpstreamList};
 
-        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(e) => {
-                println!("Postgres not available, skipping: {e}");
-                return;
-            }
-        };
-        let db = test_db.connection_arc();
         let now = chrono::Utc::now();
         let project = projects::ActiveModel {
             name: Set("Shop".to_string()),
@@ -942,6 +954,20 @@ mod tests {
             })
             .await
             .expect("preferences");
+        (project, environment, deployment)
+    }
+
+    /// Against the real schema: the stored preferences are read, the alarm
+    /// row is written and the notification is sent.
+    #[tokio::test]
+    async fn a_failed_deployment_raises_a_stored_alarm_and_a_notification() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, deployment) = failed_deployment_in(&db).await;
 
         let notifications = Arc::new(RecordingNotifications::default());
         let outcome = listener(
