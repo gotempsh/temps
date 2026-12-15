@@ -9,6 +9,7 @@ import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { parseEnvFile } from '../../lib/env-file.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   getEnvironments,
   createEnvironment,
@@ -210,8 +211,8 @@ export function registerEnvironmentsCommands(program: Command): void {
     .command('container-exec <environment>')
     .description('View, allow or refuse running commands and terminals in an environment\'s containers')
     .option('-p, --project <project>', 'Project slug or ID')
-    .option('--enable', 'Allow the container exec and terminal API (needs the containers:exec permission)')
-    .option('--disable', 'Refuse exec and terminal sessions in this environment (the default)')
+    .option('--enable', 'Allow the container exec and terminal API (needs environments:write and containers:exec)')
+    .option('--disable', 'Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec)')
     .option('--json', 'Output in JSON format')
     .action(containerExecCmd)
 
@@ -1825,11 +1826,9 @@ async function containerExecCmd(environment: string, options: ContainerExecOptio
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
-  const projectId = await getProjectId(resolved.slug)
+  // `--project 4` is the project with ID 4, not a slug lookup for "4".
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
 
   const envs = await withSpinner('Fetching environments...', async () => {
     const { data, error } = await getEnvironments({

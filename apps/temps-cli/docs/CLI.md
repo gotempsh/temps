@@ -1285,8 +1285,8 @@ View, allow or refuse running commands and terminals in an environment's contain
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--enable` | Allow the container exec and terminal API (needs the containers:exec permission) | - | No |
-| `--disable` | Refuse exec and terminal sessions in this environment (the default) | - | No |
+| `--enable` | Allow the container exec and terminal API (needs environments:write and containers:exec) | - | No |
+| `--disable` | Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments scale`

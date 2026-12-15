@@ -671,6 +671,35 @@ describe('environments container-exec', () => {
     expect(sent?.body).toEqual({ container_exec_enabled: false })
   })
 
+  // The server takes both permissions whenever the field is sent, turning it
+  // off included, so --disable documents them as --enable does.
+  test('--enable and --disable both name the permissions they need', () => {
+    const program = new Command()
+    registerEnvironmentsCommands(program)
+    const command = program.commands
+      .find(c => c.name() === 'environments')
+      ?.commands.find(c => c.name() === 'container-exec')
+    for (const flag of ['--enable', '--disable']) {
+      const description = command?.options.find(o => o.long === flag)?.description ?? ''
+      expect(description).toContain('environments:write')
+      expect(description).toContain('containers:exec')
+    }
+  })
+
+  test('a numeric --project is the project ID, not a slug to look up', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'container-exec', 'production', '--project', '4', '--enable', '--json'],
+      {
+        'GET /projects/4/environments': [environment(false)],
+        'PUT /projects/4/environments/7/settings': environment(true),
+      })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(run.requests.some(r => r.startsWith('GET /projects/by-slug/'))).toBe(false)
+    const sent = run.bodies.find(b => b.request === 'PUT /projects/4/environments/7/settings')
+    expect(sent?.body).toEqual({ container_exec_enabled: true })
+  })
+
   test('without a flag it only reads the setting', async () => {
     const run = await runWithApi(registerEnvironmentsCommands,
       ['environments', 'container-exec', 'production', '-p', 'app', '--json'],
