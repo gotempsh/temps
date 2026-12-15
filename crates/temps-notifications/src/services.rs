@@ -478,25 +478,25 @@ pub enum EmailDeliveryError {
     },
 }
 
-/// Per-recipient outcome of one SMTP send.
+/// Outcomes are returned to provider operators, who may not be able to
+/// list users. Never retain addresses or SMTP replies that may quote them.
 #[derive(Debug, Default)]
 struct EmailDeliveryReport {
-    accepted: Vec<String>,
-    /// `(recipient, reason)` for every address the SMTP server did not accept.
-    failed: Vec<(String, String)>,
+    accepted: usize,
+    invalid: usize,
+    refused: usize,
 }
 
 impl EmailDeliveryReport {
     fn attempted(&self) -> usize {
-        self.accepted.len() + self.failed.len()
+        self.accepted + self.invalid + self.refused
     }
 
     fn describe_failures(&self) -> String {
-        self.failed
-            .iter()
-            .map(|(addr, reason)| format!("{addr} ({reason})"))
-            .collect::<Vec<_>>()
-            .join("; ")
+        format!(
+            "{} invalid address(es), {} SMTP delivery failure(s)",
+            self.invalid, self.refused
+        )
     }
 }
 
@@ -1474,28 +1474,17 @@ impl EmailProvider {
                         .subject(format!("{}{}", priority_prefix, notification.title))
                         .header(ContentType::TEXT_HTML)
                         .body(email_body.clone())
-                        .map_err(|e| NotificationError::EmailBuild {
-                            recipient: addr.clone(),
-                            reason: e.to_string(),
+                        .map_err(|_| NotificationError::EmailBuild {
+                            recipient: "a notification recipient".into(),
+                            reason: "could not construct the notification message".into(),
                         })?;
 
                     match mailer.send(email_msg).await {
-                        Ok(_) => report.accepted.push(addr.clone()),
-                        Err(e) => {
-                            error!(
-                                "Failed to send email to {} via SMTP server {}:{}: {}",
-                                addr, self.smtp_host, self.smtp_port, e
-                            );
-                            report.failed.push((addr.clone(), e.to_string()));
-                        }
+                        Ok(_) => report.accepted += 1,
+                        Err(_) => report.refused += 1,
                     }
                 }
-                Err(e) => {
-                    error!("Invalid email address {}: {}", addr, e);
-                    report
-                        .failed
-                        .push((addr.clone(), format!("invalid address: {e}")));
-                }
+                Err(_) => report.invalid += 1,
             }
         }
 
@@ -1516,7 +1505,7 @@ impl EmailProvider {
                 smtp_port: self.smtp_port,
             });
         }
-        if report.accepted.is_empty() {
+        if report.accepted == 0 {
             return Err(EmailDeliveryError::AllRecipientsFailed {
                 smtp_host: self.smtp_host.clone(),
                 smtp_port: self.smtp_port,
@@ -1525,11 +1514,11 @@ impl EmailProvider {
                 failures: report.describe_failures(),
             });
         }
-        if !report.failed.is_empty() {
+        if report.accepted < report.attempted() {
             let partial = EmailDeliveryError::PartialDelivery {
                 smtp_host: self.smtp_host.clone(),
                 smtp_port: self.smtp_port,
-                accepted: report.accepted.len(),
+                accepted: report.accepted,
                 attempted: report.attempted(),
                 failures: report.describe_failures(),
             };
@@ -1562,12 +1551,9 @@ impl NotificationProvider for EmailProvider {
         // SMTP acceptance is all Temps can observe; the receiving mail server
         // may still bounce or spam-filter the message afterwards.
         Ok(format!(
-            "SMTP server {}:{} accepted the test message for {} recipient(s): {}. \
+            "SMTP server {}:{} accepted the test message for {} recipient(s). \
              Check the inbox (and spam folder) to confirm final delivery.",
-            self.smtp_host,
-            self.smtp_port,
-            report.accepted.len(),
-            report.accepted.join(", ")
+            self.smtp_host, self.smtp_port, report.accepted
         ))
     }
 
@@ -4757,6 +4743,7 @@ mod tests {
 
         provider.send(&notification).await.unwrap();
         let message = provider.send_test(&notification).await.unwrap();
+        assert!(!message.contains("ops@example.com"));
         assert!(
             message.contains(&format!("127.0.0.1:{port}"))
                 && message.contains("1 recipient(s)")
@@ -4783,10 +4770,11 @@ mod tests {
         assert!(
             message.contains(&format!("127.0.0.1:{port}"))
                 && message.contains("TLS mode: none")
-                && message.contains("ops@example.com"),
-            "error should name endpoint, TLS mode and recipient: {message}"
+                && !message.contains("ops@example.com"),
+            "error should identify the endpoint and TLS mode only: {message}"
         );
-        assert!(provider.send_test(&notification).await.is_err());
+        let test_error = provider.send_test(&notification).await.unwrap_err();
+        assert!(!test_error.to_string().contains("ops@example.com"));
     }
 
     #[tokio::test]
@@ -4798,7 +4786,7 @@ mod tests {
         // A real alert that reached some recipients is delivered (no resend).
         provider.send(&notification).await.unwrap();
 
-        // A provider test must surface the refused recipient.
+        // Report partial delivery without identifying individual recipients.
         let error = provider.send_test(&notification).await.unwrap_err();
         assert!(matches!(
             &error,
@@ -4808,7 +4796,8 @@ mod tests {
                 ..
             })
         ));
-        assert!(error.to_string().contains("reject@example.com"));
+        assert!(!error.to_string().contains("reject@example.com"));
+        assert!(!error.to_string().contains("ops@example.com"));
     }
 
     #[tokio::test]
