@@ -10,10 +10,12 @@
 //! string answered with a 500 carrying the database error. Rejecting it once,
 //! before any handler runs, turns all of them into a 400 naming the field.
 //!
-//! Control plane only: the middleware is layered on the admin router, never
-//! on the proxy or the public ingest routes. A body without the escape costs
-//! one byte scan; only a body that contains `\u0000` is parsed again to name
-//! the field.
+//! The middleware is layered on the admin router, never on the proxy or the
+//! public ingest routes. Those routes already buffer their body in their own
+//! extractor, so they call [`nul_field`] and [`nul_problem`] on it directly
+//! instead of buffering it a second time. A body without the escape costs one
+//! byte scan; only a body that contains `\u0000` is parsed again to name the
+//! field.
 
 use axum::{
     body::{Body, Bytes},
@@ -57,8 +59,13 @@ pub async fn reject_nul_in_json_body(request: Request, next: Next) -> Response {
 }
 
 fn is_json_request(request: &Request) -> bool {
-    request
-        .headers()
+    is_json_content_type(request.headers())
+}
+
+/// Whether the `Content-Type` is JSON: `application/json` or any `+json`
+/// type, with or without parameters, in any case.
+pub fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
@@ -108,9 +115,10 @@ async fn buffer_bounded(body: Body, limit: usize) -> Buffered {
     Buffered::Complete(Bytes::from(buffered))
 }
 
-/// The path of the first string holding a NUL, or `None` when the body has
-/// none (or is not valid JSON, which the handler's extractor reports).
-fn nul_field(bytes: &[u8]) -> Option<String> {
+/// The path of the first string (or object key) holding a NUL, or `None`
+/// when the body has none (or is not valid JSON, which the handler's
+/// extractor reports). Allocation-free unless the body has a `\u0000`.
+pub fn nul_field(bytes: &[u8]) -> Option<String> {
     if !has_nul_escape(bytes) {
         return None;
     }
@@ -180,7 +188,8 @@ fn display_path(path: &str) -> String {
     }
 }
 
-fn nul_problem(field: &str) -> Response {
+/// The 400 Problem Details answer for a NUL in `field`.
+pub fn nul_problem(field: &str) -> Response {
     problemdetails::new(StatusCode::BAD_REQUEST)
         .with_type(INVALID_REQUEST_PROBLEM_TYPE)
         .with_title("Invalid Request")

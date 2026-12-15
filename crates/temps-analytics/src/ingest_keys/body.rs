@@ -18,6 +18,17 @@
 //! the same `400`/`413`/`422` answers and the same schema. Only the
 //! content-type gate differs.
 //!
+//! # NUL characters
+//!
+//! `"a\u0000b"` is valid JSON that PostgreSQL cannot store, in `text` or in
+//! `jsonb`, so an event or speed sample carrying one used to fail at the
+//! insert with a 500 (gotempsh/temps#2492). Every body is checked for the
+//! escape between reading and parsing, and one that has it is a 400 Problem
+//! Details naming the field, the answer the management API gives through
+//! [`temps_core::json_body_guard`]. The check reuses the bytes this extractor
+//! already holds: one scan, no extra allocation, and a second parse only for
+//! a body that does contain the escape.
+//!
 //! # Why keyed requests only
 //!
 //! A `text/plain` POST is a "simple" request: any page on the internet can make
@@ -40,6 +51,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::de::DeserializeOwned;
 use temps_core::error_builder::ErrorBuilder;
+use temps_core::json_body_guard;
 
 use super::request::analytics_key;
 
@@ -58,14 +70,22 @@ where
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         let keyed = analytics_key(request.headers(), request.uri().query()).is_some();
 
-        if keyed && is_text_plain(request.headers()) {
+        if (keyed && is_text_plain(request.headers()))
+            || json_body_guard::is_json_content_type(request.headers())
+        {
+            // What `Json` does for a JSON content type, with the NUL check
+            // between reading the body and parsing it.
             let bytes = Bytes::from_request(request, state)
                 .await
                 .map_err(IntoResponse::into_response)?;
+            if let Some(field) = json_body_guard::nul_field(&bytes) {
+                return Err(json_body_guard::nul_problem(&field));
+            }
             let Json(value) = Json::<T>::from_bytes(&bytes).map_err(IntoResponse::into_response)?;
             return Ok(Self(value));
         }
 
+        // Not a JSON content type: `Json`'s own rejection.
         match Json::<T>::from_request(request, state).await {
             Ok(Json(value)) => Ok(Self(value)),
             // The keyed path accepts a second type, so its 415 has to say so.
@@ -111,6 +131,12 @@ mod tests {
     #[derive(Debug, Deserialize)]
     struct Payload {
         event_name: String,
+        #[serde(default)]
+        #[allow(
+            dead_code,
+            reason = "only parsed, to carry nested JSON in the NUL tests"
+        )]
+        event_data: Option<serde_json::Value>,
     }
 
     const KEYED_URI: &str = "/ingest?temps_key=pa_test";
@@ -237,5 +263,76 @@ mod tests {
         // Same limit, same answer, as the JSON path.
         let (status, _) = send(KEYED_URI, Some("application/json"), &oversized).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    fn problem(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).expect("Problem Details JSON")
+    }
+
+    /// gotempsh/temps#2492: PostgreSQL cannot store a NUL, so the body is
+    /// refused before the handler runs, naming the field, not a 500 later.
+    #[tokio::test]
+    async fn a_nul_in_a_field_is_a_400_naming_it() {
+        let (status, body) = send(
+            "/ingest",
+            Some("application/json"),
+            r#"{"event_name":"a\u0000b"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body = problem(&body);
+        assert_eq!(body["field"], "event_name");
+        assert_eq!(
+            body["type"],
+            temps_core::api_problems::INVALID_REQUEST_PROBLEM_TYPE
+        );
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_nested_event_data_names_its_path() {
+        let (status, body) = send(
+            "/ingest",
+            Some("application/json"),
+            r#"{"event_name":"x","event_data":{"k":"v\u0000w"}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(problem(&body)["field"], "event_data.k");
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_a_keyed_text_plain_body_is_a_400() {
+        let (status, body) = send(
+            KEYED_URI,
+            Some("text/plain"),
+            r#"{"event_name":"a\u0000b"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(problem(&body)["field"], "event_name");
+    }
+
+    #[tokio::test]
+    async fn an_escaped_backslash_before_u0000_is_not_a_nul() {
+        // The JSON string `a\\u0000b` is the seven characters a\u0000b.
+        let (status, body) = send(
+            "/ingest",
+            Some("application/json"),
+            r#"{"event_name":"a\\u0000b"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "a\\u0000b");
+    }
+
+    #[tokio::test]
+    async fn a_json_suffix_type_is_parsed_and_checked() {
+        let (status, _) = send(
+            "/ingest",
+            Some("application/vnd.example+json"),
+            r#"{"event_name":"a\u0000b"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
