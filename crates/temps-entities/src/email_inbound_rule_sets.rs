@@ -23,12 +23,15 @@ pub struct Model {
     /// The set's creation time as AWS reports it: with the name, what
     /// identifies the set Temps created.
     pub aws_created_at: Option<DBDateTime>,
-    /// When the creation was recorded; `None` while Temps is creating the
-    /// set (or was interrupted doing so).
+    /// When that creation was recorded; `None` until a creation is.
     pub confirmed_at: Option<DBDateTime>,
-    /// The setup run that holds the claim; only it confirms or drops it.
-    pub claim_token: Uuid,
-    /// When Temps started creating the set.
+    /// The setup run creating the set right now (or interrupted doing so);
+    /// only it confirms or drops its claim. Taking a claim leaves the
+    /// confirmed identity above as it is.
+    pub claim_token: Option<Uuid>,
+    /// When that run started creating the set.
+    pub claimed_at: Option<DBDateTime>,
+    /// When the record was first written.
     pub created_at: DBDateTime,
 }
 

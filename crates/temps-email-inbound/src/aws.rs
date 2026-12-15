@@ -422,10 +422,21 @@ impl InboundAws for SdkInboundAws {
     }
 
     async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
+        // One attempt only: a retry after a first attempt that reached SES
+        // but whose answer was lost would get "already exists" for the set
+        // this call created, and setup would take Temps' own set for
+        // someone else's. With one attempt, "already exists" means the set
+        // was there before the call, and a lost answer is a timeout with no
+        // error code, which keeps setup's claim on the set.
         match self
             .ses
             .create_receipt_rule_set()
             .rule_set_name(name)
+            .customize()
+            .config_override(
+                aws_sdk_ses::config::Builder::default()
+                    .retry_config(aws_sdk_ses::config::retry::RetryConfig::disabled()),
+            )
             .send()
             .await
         {
@@ -775,6 +786,88 @@ impl InboundAws for SdkInboundAws {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answer every HTTP request with a retryable SES error, counting them.
+    async fn failing_endpoint() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // Read headers and the form body (Content-Length).
+                    loop {
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let length = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= length {
+                                break;
+                            }
+                        }
+                    }
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = "<ErrorResponse><Error><Type>Receiver</Type>\
+                                <Code>ServiceUnavailable</Code><Message>try again</Message>\
+                                </Error><RequestId>r</RequestId></ErrorResponse>";
+                    let response = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/xml\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{address}"), count)
+    }
+
+    #[tokio::test]
+    async fn creating_a_rule_set_is_never_retried() {
+        let (endpoint, requests) = failing_endpoint().await;
+        let aws = SdkInboundAws::new(
+            &SesCredentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                endpoint_url: Some(endpoint),
+            },
+            "us-east-1",
+        )
+        .await;
+
+        // The same answer to a call that is retried: the SDK tries again.
+        aws.activate_rule_set("temps-inbound").await.unwrap_err();
+        let retried = requests.swap(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            retried > 1,
+            "the endpoint does not provoke retries: {retried}"
+        );
+
+        let error = aws.create_rule_set("temps-inbound").await.unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("ServiceUnavailable"), "{error}");
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn access_denied_is_recognised_by_code_and_message() {

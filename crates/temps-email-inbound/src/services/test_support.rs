@@ -58,6 +58,9 @@ pub struct FakeState {
     pub replace_after_put_rule: Option<String>,
     /// Someone creates this set right before the next create call.
     pub created_by_someone_on_create: Option<String>,
+    /// Lookups miss this existing set until the next create call, which
+    /// then finds it (a lookup that was already stale).
+    pub hidden_until_create: Option<String>,
     /// Report no creation time for rule sets (some SES-compatible endpoints).
     pub omit_created_at: bool,
     /// Run this SQL when the next client is built: something that happens
@@ -89,6 +92,9 @@ impl FakeState {
     }
 
     fn rule_set(&self, name: &str) -> Option<ActiveRuleSet> {
+        if self.hidden_until_create.as_deref() == Some(name) {
+            return None;
+        }
         self.rule_sets.get(name).map(|rules| ActiveRuleSet {
             name: name.to_string(),
             created_at: if self.omit_created_at {
@@ -197,13 +203,18 @@ impl InboundAws for FakeAws {
         if let Some(error) = &state.active_error {
             return Err(error.clone());
         }
-        Ok(state.active.as_ref().map(|name| {
-            state.rule_set(name).unwrap_or_else(|| ActiveRuleSet {
-                name: name.clone(),
-                created_at: None,
-                rules: Vec::new(),
-            })
-        }))
+        let hidden = state.hidden_until_create.as_deref();
+        Ok(state
+            .active
+            .as_ref()
+            .filter(|name| hidden != Some(name.as_str()))
+            .map(|name| {
+                state.rule_set(name).unwrap_or_else(|| ActiveRuleSet {
+                    name: name.clone(),
+                    created_at: None,
+                    rules: Vec::new(),
+                })
+            }))
     }
 
     async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
@@ -212,6 +223,9 @@ impl InboundAws for FakeAws {
         if state.created_by_someone_on_create.as_deref() == Some(name) {
             state.created_by_someone_on_create = None;
             state.make_rule_set(name);
+        }
+        if state.hidden_until_create.as_deref() == Some(name) {
+            state.hidden_until_create = None;
         }
         if state.rule_sets.contains_key(name) {
             return Ok(false);

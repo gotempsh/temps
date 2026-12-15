@@ -846,6 +846,31 @@ fn a_stop_in_an_earlier_rule_keeps_mail_from_temps_rule() {
             ]
         }
     );
+    // An address an earlier rule already stored in Temps' bucket receives,
+    // whatever stops it afterwards; one stored elsewhere does not count.
+    let store_one = |name: &str, to: &str, in_bucket: &str| ReceiptRuleSummary {
+        name: name.into(),
+        recipients: vec![to.into()],
+        ..rule(&["S3"], in_bucket, topic)
+    };
+    assert_eq!(
+        reach(vec![
+            store_one("legal-copy", "legal@in.example.com", bucket),
+            store_one("cfo-elsewhere", "cfo@in.example.com", "archive"),
+            stop(
+                "legal-hold",
+                &["legal@in.example.com", "cfo@in.example.com"]
+            ),
+            temps.clone()
+        ]),
+        RuleReach::Stored {
+            rule: temps.name.clone(),
+            stopped: vec![StoppedAddress {
+                address: "cfo@in.example.com".into(),
+                rule: "legal-hold".into()
+            }]
+        }
+    );
     assert_eq!(
         reach(vec![temps.clone(), stop("after", &[])]),
         RuleReach::Stored {
@@ -953,9 +978,9 @@ async fn interrupted_claim(db: &DatabaseConnection, claimed_ago: i64) {
     db.execute(sea_orm::Statement::from_string(
         sea_orm::DbBackend::Postgres,
         format!(
-            "INSERT INTO email_inbound_rule_sets (account_id, region, name, created_at) \
-             VALUES ('123456789012', 'us-east-1', '{TEMPS_RULE_SET}', \
-             now() - interval '{claimed_ago} seconds')"
+            "INSERT INTO email_inbound_rule_sets (account_id, region, name, claim_token, \
+             claimed_at) VALUES ('123456789012', 'us-east-1', '{TEMPS_RULE_SET}', \
+             gen_random_uuid(), now() - interval '{claimed_ago} seconds')"
         ),
     ))
     .await
@@ -1149,7 +1174,8 @@ fn a_recorded_set_is_temps_only_with_a_known_matching_creation_time() {
         name: TEMPS_RULE_SET.into(),
         aws_created_at,
         confirmed_at: Some(at),
-        claim_token: uuid::Uuid::nil(),
+        claim_token: None,
+        claimed_at: None,
         created_at: at,
     };
     let set = |created_at| ActiveRuleSet {
@@ -1720,6 +1746,14 @@ async fn a_rule_holding_temps_name_gets_a_replace_command_not_a_create() {
         "{:?}",
         plan.warnings
     );
+    assert!(
+        !plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("shows the rule to add")),
+        "{:?}",
+        plan.warnings
+    );
 }
 
 #[tokio::test]
@@ -1857,7 +1891,7 @@ async fn a_setup_running_right_now_keeps_its_claim_and_this_run_is_refused() {
     // Once that claim is older than any run could be, setup takes over.
     db.execute(sea_orm::Statement::from_string(
         sea_orm::DbBackend::Postgres,
-        "UPDATE email_inbound_rule_sets SET created_at = now() - interval '1 hour'".to_string(),
+        "UPDATE email_inbound_rule_sets SET claimed_at = now() - interval '1 hour'".to_string(),
     ))
     .await
     .unwrap();
@@ -1867,4 +1901,115 @@ async fn a_setup_running_right_now_keeps_its_claim_and_this_run_is_refused() {
         .unwrap();
     assert_eq!(outcome.domain.status, status::ACTIVE);
     assert!(outcome.domain.rule_set_owned_by_temps);
+}
+
+#[tokio::test]
+async fn a_claim_never_erases_the_recorded_identity_of_temps_set() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    let recorded = email_inbound_rule_sets::Entity::find()
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recorded.confirmed_at.is_some());
+    assert_eq!(recorded.claim_token, None);
+
+    // This run's lookup misses the set another setup created and recorded;
+    // its create then finds the name taken.
+    aws.state.lock().unwrap().hidden_until_create = Some(TEMPS_RULE_SET.into());
+    let outcome = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.domain.status, status::ACTIVE);
+    assert!(outcome.domain.rule_set_owned_by_temps);
+    let after = email_inbound_rule_sets::Entity::find()
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.aws_created_at, recorded.aws_created_at);
+    assert_eq!(after.confirmed_at, recorded.confirmed_at);
+    assert_eq!(after.claim_token, None);
+    assert_eq!(after.claimed_at, None);
+}
+
+#[tokio::test]
+async fn a_failed_database_write_puts_the_bucket_expiration_back_on_one_connection() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let row = setup
+        .apply(fx.email_domain.id, Some(30), WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    let bucket = row.bucket.clone().unwrap();
+    // The database refuses the new value after S3 accepted it.
+    for sql in [
+        "CREATE FUNCTION refuse_seven_days() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse_seven_days BEFORE UPDATE ON email_inbound_domains \
+         FOR EACH ROW WHEN (NEW.retention_days = 7) EXECUTE FUNCTION refuse_seven_days()",
+    ] {
+        db.execute(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            sql.to_string(),
+        ))
+        .await
+        .unwrap();
+    }
+
+    // With one pooled connection (a supported setting), the put-back only
+    // gets a connection once the failed write's transaction has ended.
+    let single = Arc::new(
+        sea_orm::Database::connect(
+            sea_orm::ConnectOptions::new(test_db.database_url.clone())
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(3))
+                .to_owned(),
+        )
+        .await
+        .unwrap(),
+    );
+    let on_one_connection = service(
+        &single,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+
+    on_one_connection
+        .set_retention(row.id, 7)
+        .await
+        .unwrap_err();
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(30));
+    let kept = setup.get(row.id).await.unwrap();
+    assert_eq!(kept.retention_days, 30);
+    assert!(kept.retention_reconcile_at.is_some());
 }

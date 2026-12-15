@@ -169,8 +169,11 @@ CREATE INDEX IF NOT EXISTS email_inbound_probes_domain_idx
 -- Temps' to change only when it matches the record here by name and by the
 -- creation time AWS reports (aws_created_at): a set with the same name that
 -- Temps did not create, or that replaced Temps' set, belongs to the user.
--- created_at is when Temps started creating the set; confirmed_at stays NULL
--- until the creation is recorded, so an interrupted attempt can be finished.
+-- aws_created_at and confirmed_at are the confirmed identity, set together
+-- when a creation is recorded. claim_token and claimed_at are the setup run
+-- creating the set right now (or interrupted doing so): only that run
+-- confirms or drops its claim, and taking a claim never touches the
+-- confirmed identity, which only a confirmed creation replaces.
 CREATE TABLE IF NOT EXISTS email_inbound_rule_sets (
     id SERIAL PRIMARY KEY,
     account_id TEXT NOT NULL,
@@ -178,8 +181,8 @@ CREATE TABLE IF NOT EXISTS email_inbound_rule_sets (
     name TEXT NOT NULL,
     aws_created_at TIMESTAMPTZ,
     confirmed_at TIMESTAMPTZ,
-    -- The setup run holding the claim: only it confirms or drops it.
-    claim_token UUID NOT NULL DEFAULT gen_random_uuid(),
+    claim_token UUID,
+    claimed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_rule_sets_account_region_name_key

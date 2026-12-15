@@ -343,9 +343,14 @@ impl SetupService {
                 changes.push(rule_change(&names.rule, &ctx.domain, name));
             }
             RuleSetPlan::UserOwned {
-                name, rule_present, ..
+                name,
+                rules,
+                rule_present,
             } => {
-                if !rule_present {
+                // A rule already holding Temps' rule name is replaced, not
+                // added: its warning (from `rule_set_plan`) says how.
+                let name_taken = rules.iter().any(|rule| rule.name == names.rule);
+                if !rule_present && !name_taken {
                     warnings.push(format!(
                         "The active rule set '{name}' belongs to you, so Temps will not change \
                          it. Setup creates the bucket and topic, then shows the rule to add to \
@@ -893,7 +898,13 @@ impl SetupService {
         }
         let written = match active.update(&txn).await {
             Ok(updated) => txn.commit().await.map(|()| updated),
-            Err(error) => Err(error),
+            Err(error) => {
+                // End it now: the put-back below needs a pooled
+                // connection, and with a pool of one this transaction
+                // holds it until it is dropped.
+                drop(txn);
+                Err(error)
+            }
         };
         match written {
             Ok(updated) => Ok(updated),
@@ -1093,11 +1104,10 @@ impl SetupService {
         match set_ownership(record.as_ref(), set) {
             SetOwnership::Recorded => Ok(true),
             SetOwnership::Interrupted => {
-                let Some(record) = record else {
+                let Some(claim) = record.and_then(|record| record.claim_token) else {
                     return Ok(false);
                 };
-                self.confirm_rule_set(account, region, set, record.claim_token)
-                    .await?;
+                self.confirm_rule_set(account, region, set, claim).await?;
                 info!(
                     account,
                     region,
@@ -1175,11 +1185,21 @@ impl SetupService {
             }
         };
         if !created {
-            // Someone created a set with this name since the lookup: not
-            // Temps', whatever it holds. Only one setup holds a live claim,
-            // so this is not another setup's set.
+            // A set with this name appeared since the lookup (the call is
+            // never retried, so not by this run). It may be the one another
+            // setup created and recorded meanwhile: it is Temps' only when
+            // it matches that record. Never adopted from a claim here: a
+            // live claim is another run's to confirm.
             self.drop_claim(claim).await?;
-            return Ok(false);
+            let Some(set) = aws
+                .describe_rule_set(TEMPS_RULE_SET)
+                .await
+                .map_err(describe)?
+            else {
+                return Ok(false);
+            };
+            let record = self.rule_set_record(account, region, &set.name).await?;
+            return Ok(set_ownership(record.as_ref(), &set) == SetOwnership::Recorded);
         }
         let set = aws
             .describe_rule_set(TEMPS_RULE_SET)
@@ -1214,22 +1234,37 @@ impl SetupService {
     }
 
     /// Forget this run's claim, whose creation attempt is known to have
-    /// created nothing, unless it was confirmed meanwhile.
+    /// created nothing. A confirmed identity on the same record stays; a
+    /// record with none is removed.
     async fn drop_claim(&self, claim: uuid::Uuid) -> Result<(), InboundError> {
+        use sea_orm::sea_query::Expr;
         email_inbound_rule_sets::Entity::delete_many()
             .filter(email_inbound_rule_sets::Column::ClaimToken.eq(claim))
             .filter(email_inbound_rule_sets::Column::ConfirmedAt.is_null())
+            .exec(self.db.as_ref())
+            .await?;
+        email_inbound_rule_sets::Entity::update_many()
+            .col_expr(
+                email_inbound_rule_sets::Column::ClaimToken,
+                Expr::value(Option::<uuid::Uuid>::None),
+            )
+            .col_expr(
+                email_inbound_rule_sets::Column::ClaimedAt,
+                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .filter(email_inbound_rule_sets::Column::ClaimToken.eq(claim))
             .exec(self.db.as_ref())
             .await?;
         Ok(())
     }
 
     /// Record that this run is about to create `name`, and return the
-    /// claim's token. Called only when no set with that name exists, so a
-    /// confirmed record is for a set that is gone and is replaced; so is a
-    /// claim older than [`CLAIM_WINDOW_SECS`], whose run ended without a set.
-    /// A younger claim belongs to a setup running right now: only one run
-    /// creates the set, and this one is refused.
+    /// claim's token. Only one run holds a live claim: a claim younger than
+    /// [`CLAIM_WINDOW_SECS`] belongs to a setup running right now and this
+    /// one is refused; an older one ended without a set and is replaced.
+    /// The confirmed identity is left as it is: the lookup that found no set
+    /// may already be stale, and only a confirmed creation on this claim
+    /// replaces it.
     async fn claim_rule_set(
         &self,
         account: &str,
@@ -1244,12 +1279,12 @@ impl SetupService {
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO email_inbound_rule_sets (account_id, region, name, claim_token, \
-                 created_at) VALUES ($1, $2, $3, $4, now()) \
+                 claimed_at) VALUES ($1, $2, $3, $4, now()) \
                  ON CONFLICT (account_id, region, name) DO UPDATE SET \
-                 claim_token = EXCLUDED.claim_token, created_at = now(), \
-                 aws_created_at = NULL, confirmed_at = NULL \
-                 WHERE email_inbound_rule_sets.confirmed_at IS NOT NULL \
-                 OR email_inbound_rule_sets.created_at < now() - make_interval(secs => $5)",
+                 claim_token = EXCLUDED.claim_token, claimed_at = now() \
+                 WHERE email_inbound_rule_sets.claim_token IS NULL \
+                 OR email_inbound_rule_sets.claimed_at IS NULL \
+                 OR email_inbound_rule_sets.claimed_at < now() - make_interval(secs => $5)",
                 [
                     account.into(),
                     region.into(),
@@ -1290,6 +1325,14 @@ impl SetupService {
                 email_inbound_rule_sets::Column::ConfirmedAt,
                 Expr::value(Some(chrono::Utc::now())),
             )
+            .col_expr(
+                email_inbound_rule_sets::Column::ClaimToken,
+                Expr::value(Option::<uuid::Uuid>::None),
+            )
+            .col_expr(
+                email_inbound_rule_sets::Column::ClaimedAt,
+                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
             .filter(email_inbound_rule_sets::Column::AccountId.eq(account))
             .filter(email_inbound_rule_sets::Column::Region.eq(region))
             .filter(email_inbound_rule_sets::Column::Name.eq(&set.name))
@@ -1297,6 +1340,12 @@ impl SetupService {
             .exec(self.db.as_ref())
             .await?;
         if result.rows_affected == 0 {
+            // Another run that found this set first may have recorded it
+            // on this run's claim: then it is recorded as this very set.
+            let record = self.rule_set_record(account, region, &set.name).await?;
+            if set_ownership(record.as_ref(), set) == SetOwnership::Recorded {
+                return Ok(());
+            }
             return Err(InboundError::Precondition {
                 domain: set.name.clone(),
                 reason: format!(
@@ -1378,18 +1427,19 @@ fn set_ownership(
     let Some(record) = record else {
         return SetOwnership::NotTemps;
     };
-    if record.confirmed_at.is_some() {
-        // Both creation times must be known: two sets that report none
-        // cannot be told apart.
-        return match (record.aws_created_at, set.created_at) {
-            (Some(recorded), Some(current)) if recorded == current => SetOwnership::Recorded,
-            _ => SetOwnership::NotTemps,
-        };
-    }
+    // Both creation times must be known: two sets that report none cannot
+    // be told apart.
     let Some(created) = set.created_at else {
         return SetOwnership::NotTemps;
     };
-    let claimed = record.created_at;
+    if record.confirmed_at.is_some() && record.aws_created_at == Some(created) {
+        return SetOwnership::Recorded;
+    }
+    // Otherwise only a claim whose creation was never recorded can vouch
+    // for the set.
+    let (Some(_), Some(claimed)) = (record.claim_token, record.claimed_at) else {
+        return SetOwnership::NotTemps;
+    };
     let in_window = created >= claimed - chrono::Duration::seconds(CLAIM_SKEW_SECS)
         && created <= claimed + chrono::Duration::seconds(CLAIM_WINDOW_SECS);
     let only_temps_rules = set
@@ -1445,6 +1495,9 @@ pub(crate) fn rule_reach(
     topic_arn: &str,
 ) -> RuleReach {
     let mut stopped = Vec::new();
+    // Addresses an earlier rule already stored in Temps' bucket: a Stop
+    // after that does not undo the delivery.
+    let mut stored: Vec<String> = Vec::new();
     for rule in rules {
         if rule_matches(rule, domain, bucket, topic_arn) {
             return RuleReach::Stored {
@@ -1452,10 +1505,14 @@ pub(crate) fn rule_reach(
                 stopped,
             };
         }
-        if !rule.enabled
-            || !rule.action_kinds.iter().any(|kind| kind == "Stop")
-            || stores_before_stop(rule, bucket, topic_arn)
-        {
+        if !rule.enabled {
+            continue;
+        }
+        if stores_before_stop(rule, bucket, topic_arn) {
+            stored.extend(addresses_in_domain(rule, domain));
+            continue;
+        }
+        if !rule.action_kinds.iter().any(|kind| kind == "Stop") {
             continue;
         }
         if covers_domain(rule, domain) {
@@ -1464,9 +1521,10 @@ pub(crate) fn rule_reach(
             };
         }
         for address in addresses_in_domain(rule, domain) {
-            if !stopped
-                .iter()
-                .any(|s: &StoppedAddress| s.address == address)
+            if !stored.contains(&address)
+                && !stopped
+                    .iter()
+                    .any(|s: &StoppedAddress| s.address == address)
             {
                 stopped.push(StoppedAddress {
                     address,
