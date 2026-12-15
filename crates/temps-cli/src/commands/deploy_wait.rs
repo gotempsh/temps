@@ -20,6 +20,15 @@ use super::api_url::management_api_url;
 /// How often a `--wait` loop asks the API for the deployment again.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Longest one poll may take, response body included. The client the CLI
+/// passes in sets no timeout, so without this a server that sent headers and
+/// stalled would hold the loop past its own deadline.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Attempts at reading the pre-trigger baseline before `--wait` gives up on
+/// following the deployment.
+const BASELINE_ATTEMPTS: u32 = 3;
+
 /// What a `--wait` loop does with the status the API reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeploymentOutcome {
@@ -84,14 +93,35 @@ struct DeploymentListEntry {
     id: i32,
 }
 
-/// Whether an HTTP status means "ask again later" rather than "this request
-/// will never work". A 404 on the deployment is retried briefly, because the
-/// row can appear a moment after the trigger; the deadline bounds it.
+/// Whether an HTTP status is the server being briefly unable to answer
+/// (overloaded, restarting, rate limiting), so asking again can succeed.
+fn is_transient(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 408 | 425 | 429)
+}
+
+/// Whether a status on one deployment means "ask again later" rather than
+/// "this request will never work". A 404 is retried too, because the row can
+/// appear a moment after the trigger; the deadline bounds it.
 fn is_retryable(status: reqwest::StatusCode) -> bool {
-    if status.is_server_error() {
-        return true;
-    }
-    matches!(status.as_u16(), 404 | 408 | 425 | 429)
+    is_transient(status) || status == reqwest::StatusCode::NOT_FOUND
+}
+
+/// Whether a request failed before any answer in a way a retry can fix: a
+/// timeout or a refused or dropped connection (a server restarting).
+fn is_transient_send_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect()
+}
+
+/// The body of a refused request, for the error message. Bounded by the
+/// request timeout set on the request, so it cannot stall the wait.
+async fn error_body(response: reqwest::Response) -> String {
+    response
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(400)
+        .collect()
 }
 
 /// Read one deployment. `Ok(None)` when the API answered a status worth
@@ -103,23 +133,32 @@ async fn read_deployment(
     url: &str,
     api_token: &str,
 ) -> anyhow::Result<Option<DeploymentStatusResponse>> {
-    let response = client
+    let response = match client
         .get(url)
         .header("Authorization", format!("Bearer {api_token}"))
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to get deployment status: {}", e))?;
+    {
+        Ok(response) => response,
+        Err(error) if is_transient_send_error(&error) => return Ok(None),
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "Failed to get deployment status: {}",
+                error
+            ))
+        }
+    };
 
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
         if is_retryable(status) {
             return Ok(None);
         }
         return Err(anyhow::anyhow!(
             "Reading the deployment failed with status {}: {}",
             status,
-            body.chars().take(400).collect::<String>()
+            error_body(response).await
         ));
     }
 
@@ -196,9 +235,10 @@ pub(crate) async fn wait_for_deployment(
 }
 
 /// The highest deployment id a project has now, so a deployment triggered
-/// next can be told from the one that was already there. `None` when the list
-/// could not be read: the trigger still goes ahead, but `--wait` then has no
-/// baseline and says so rather than latching onto an older deployment.
+/// next can be told from the one that was already there. A transient failure
+/// is retried a few times. `None` when the list still could not be read: the
+/// trigger goes ahead, but `--wait` then has no baseline and says so rather
+/// than latching onto an older deployment.
 pub(crate) async fn latest_deployment_id(
     client: &reqwest::Client,
     api_url: &str,
@@ -206,53 +246,77 @@ pub(crate) async fn latest_deployment_id(
     project_id: i32,
     environment_id: i32,
 ) -> Option<i32> {
-    let page = read_deployment_page(client, api_url, api_token, project_id, environment_id)
-        .await
-        .ok()?;
-    // Newest first: the API orders a project's deployments by `created_at`
-    // descending. An empty history is a baseline of 0, not "unknown".
-    Some(page.deployments.first().map(|entry| entry.id).unwrap_or(0))
+    for attempt in 1..=BASELINE_ATTEMPTS {
+        match read_deployment_page(client, api_url, api_token, project_id, environment_id).await {
+            // Newest first: the API orders a project's deployments by
+            // `created_at` descending. An empty history is a baseline of 0,
+            // not "unknown".
+            Ok(Some(page)) => {
+                return Some(page.deployments.first().map(|entry| entry.id).unwrap_or(0))
+            }
+            Ok(None) if attempt < BASELINE_ATTEMPTS => tokio::time::sleep(POLL_INTERVAL).await,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+    None
 }
 
+/// One page of an environment's deployments. `Ok(None)` when the server was
+/// briefly unable to answer (a 5xx, 429, a timeout), so the caller asks again
+/// within its own deadline; `Err` for an answer that will not change (401,
+/// 403, a 404 for the project).
 async fn read_deployment_page(
     client: &reqwest::Client,
     api_url: &str,
     api_token: &str,
     project_id: i32,
     environment_id: i32,
-) -> anyhow::Result<DeploymentListResponse> {
+) -> anyhow::Result<Option<DeploymentListResponse>> {
     let url = management_api_url(
         api_url,
         &format!("/projects/{project_id}/deployments?environment_id={environment_id}"),
     );
-    let response = client
+    let response = match client
         .get(&url)
         .header("Authorization", format!("Bearer {api_token}"))
+        .timeout(REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to list deployments: {}", e))?;
+    {
+        Ok(response) => response,
+        Err(error) if is_transient_send_error(&error) => return Ok(None),
+        Err(error) => return Err(anyhow::anyhow!("Failed to list deployments: {}", error)),
+    };
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        if is_transient(status) {
+            return Ok(None);
+        }
         return Err(anyhow::anyhow!(
             "Listing the deployments failed with status {}: {}",
             status,
-            body.chars().take(400).collect::<String>()
+            error_body(response).await
         ));
     }
     response
         .json()
         .await
+        .map(Some)
         .map_err(|e| anyhow::anyhow!("Failed to parse deployments response: {}", e))
 }
 
-/// Wait for the deployment a pipeline trigger created — the first one with an
-/// id above `after_id` — then wait for it to finish.
+/// Wait for the deployment a pipeline trigger created, then wait for it to
+/// finish.
 ///
 /// `trigger-pipeline` only enqueues the work and answers no deployment id, so
-/// the new deployment has to be found. Requiring an id above the pre-trigger
-/// baseline is what keeps the wait off the previous, already completed
-/// deployment, which would otherwise report instant success.
+/// the new deployment has to be found: the newest one with an id above the
+/// pre-trigger baseline `after_id`. Requiring an id above the baseline keeps
+/// the wait off the previous, already completed deployment, which would
+/// otherwise report instant success. Taking the newest rather than the first
+/// follows the deployment that will serve: a manual deploy started after this
+/// one supersedes it and stops it. Without a deployment id from the trigger,
+/// a deploy someone else starts in the same environment during the wait is
+/// indistinguishable from this one.
 pub(crate) async fn wait_for_triggered_deployment(
     client: &reqwest::Client,
     api_url: &str,
@@ -266,15 +330,16 @@ pub(crate) async fn wait_for_triggered_deployment(
     let timeout = Duration::from_secs(timeout_secs);
 
     let deployment_id = loop {
-        let page =
-            read_deployment_page(client, api_url, api_token, project_id, environment_id).await?;
-        if let Some(id) = page
-            .deployments
-            .iter()
-            .map(|entry| entry.id)
-            .filter(|id| *id > after_id)
-            .max()
-        {
+        let newest = read_deployment_page(client, api_url, api_token, project_id, environment_id)
+            .await?
+            .and_then(|page| {
+                page.deployments
+                    .iter()
+                    .map(|entry| entry.id)
+                    .filter(|id| *id > after_id)
+                    .max()
+            });
+        if let Some(id) = newest {
             break id;
         }
         if start.elapsed() + POLL_INTERVAL > timeout {
@@ -522,5 +587,48 @@ mod tests {
                 .await;
 
         assert!(result.is_ok(), "expected success, got {result:?}");
+    }
+
+    /// A server that answers the deployment list with a 503 once (restarting,
+    /// overloaded) neither loses the baseline nor ends the wait: both ask
+    /// again within their deadline.
+    #[tokio::test]
+    async fn a_transient_list_failure_is_retried_for_the_baseline_and_the_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let router = deployment_route("completed", None).route(
+            "/api/projects/2/deployments",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    // Every other call fails: 1st (baseline) 503, 2nd ok,
+                    // 3rd (first poll after the trigger) 503, 4th ok.
+                    if counter.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+                        return axum::response::IntoResponse::into_response((
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "restarting",
+                        ));
+                    }
+                    axum::response::IntoResponse::into_response(axum::Json(serde_json::json!({
+                        "deployments": [{"id": 7, "status": "completed"}],
+                        "total": 1,
+                        "page": 1,
+                        "per_page": 20,
+                    })))
+                }
+            }),
+        );
+        let api = serve(router).await;
+        let client = reqwest::Client::new();
+
+        let baseline = latest_deployment_id(&client, &api, "tk_test", 2, 3).await;
+        assert_eq!(baseline, Some(7), "the baseline survives one 503");
+
+        let result = wait_for_triggered_deployment(&client, &api, "tk_test", 2, 3, 6, 20).await;
+        assert!(result.is_ok(), "expected success, got {result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

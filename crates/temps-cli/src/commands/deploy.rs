@@ -758,9 +758,15 @@ impl DeployCommand {
 
                 let Some(after_id) = baseline_deployment_id else {
                     return Err(anyhow::anyhow!(
-                        "The pipeline was triggered, but the deployments of project {} could not be read, so --wait cannot tell the new deployment from the previous one. Follow it with: temps deployments list -p {}",
+                        "The pipeline was triggered, but the deployments of project {} could not be read, so --wait cannot tell the new deployment from the previous one. Follow it in the console's Deployments page, or with GET {}",
                         project.id,
-                        project.id
+                        management_api_url(
+                            &args.api_url,
+                            &format!(
+                                "/projects/{}/deployments?environment_id={}",
+                                project.id, environment.id
+                            )
+                        )
                     ));
                 };
 
