@@ -129,6 +129,17 @@ pub async fn send_email(
             .build());
     }
 
+    if let Err(crate::errors::EmailError::Validation(msg)) =
+        crate::services::validate_email_recipients(
+            &request.to,
+            request.cc.as_deref(),
+            request.bcc.as_deref(),
+            request.reply_to.as_deref(),
+        )
+    {
+        return Err(bad_request().detail(msg).build());
+    }
+
     let send_request = SendEmailRequest {
         from: request.from.clone(),
         from_name: request.from_name.clone(),
@@ -1333,5 +1344,177 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(visible.status(), StatusCode::OK);
+    }
+
+    fn build_mock_db_state(audit_service: Arc<dyn AuditLogger>) -> Arc<AppState> {
+        let db = Arc::new(sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let encryption_service = create_test_encryption_service();
+        let provider_service = Arc::new(crate::services::ProviderService::new(
+            db.clone(),
+            encryption_service,
+        ));
+        let domain_service = Arc::new(crate::services::DomainService::new(
+            db.clone(),
+            provider_service.clone(),
+        ));
+        let server_config = Arc::new(temps_config::ServerConfig {
+            address: "0.0.0.0:3000".to_string(),
+            database_url: "postgres://localhost/test".to_string(),
+            tls_address: None,
+            console_address: "0.0.0.0:3001".to_string(),
+            console_admin_address: None,
+            console_ingress_address: None,
+            admin_allowed_ips: Vec::new(),
+            admin_allowed_hosts: Vec::new(),
+            admin_trust_forwarded_for: false,
+            data_dir: std::path::PathBuf::from("/tmp/temps-test"),
+            auth_secret: "test-secret".to_string(),
+            encryption_key: "test-encryption-key-32bytes!!!!!".to_string(),
+            api_base_url: "http://localhost:3000".to_string(),
+            postgres_max_connections: None,
+            postgres_min_connections: None,
+            postgres_connect_timeout_secs: None,
+            postgres_acquire_timeout_secs: None,
+            postgres_idle_timeout_secs: None,
+            postgres_max_lifetime_secs: None,
+            clickhouse_url: None,
+            clickhouse_database: None,
+            clickhouse_user: None,
+            clickhouse_password: None,
+            docker_extra_networks: Vec::new(),
+        });
+        let config_service = Arc::new(temps_config::ConfigService::new(server_config, db.clone()));
+        let tracking_setup_service = Arc::new(crate::services::TrackingSetupService::new(
+            provider_service.clone(),
+            db.clone(),
+        ));
+        let tracking_service = Arc::new(crate::services::TrackingService::with_base_url(
+            db.clone(),
+            config_service.clone(),
+            "http://localhost:3000".to_string(),
+        ));
+        let suppression_service = Arc::new(crate::services::SuppressionService::new(db.clone()));
+        let email_service = Arc::new(crate::services::EmailService::new(
+            db,
+            provider_service.clone(),
+            domain_service.clone(),
+            tracking_service.clone(),
+            suppression_service,
+        ));
+        let validation_service = Arc::new(crate::services::ValidationService::new(
+            crate::services::ValidationConfig::default(),
+        ));
+
+        Arc::new(AppState {
+            provider_service,
+            domain_service,
+            email_service,
+            validation_service,
+            tracking_service,
+            audit_service,
+            project_access_checker: None,
+            dns_provider_service: None,
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            tracking_setup_service,
+            config_service,
+        })
+    }
+
+    #[tokio::test]
+    async fn send_email_rejects_malformed_recipients_with_400_before_audit_or_delivery() {
+        // FailingAuditLogger ensures malformed requests are rejected with 400
+        // before any audit write, DB storage, or provider delivery attempt.
+        let state = build_mock_db_state(Arc::new(FailingAuditLogger));
+        let app = build_session_app_as(state, Role::Admin);
+
+        let cases = [
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": ["nope"],
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "nope",
+            ),
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": ["valid@example.net", "@@"],
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "@@",
+            ),
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": [""],
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "to",
+            ),
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": ["valid@example.net"],
+                    "cc": ["bad-cc"],
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "bad-cc",
+            ),
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": ["valid@example.net"],
+                    "bcc": ["bad-bcc@"],
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "bad-bcc@",
+            ),
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": ["valid@example.net"],
+                    "reply_to": "not-an-email",
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "not-an-email",
+            ),
+            (
+                serde_json::json!({
+                    "from": "hi@mail.example.com",
+                    "to": [" valid@example.net\n"],
+                    "subject": "s",
+                    "text": "t"
+                }),
+                "to",
+            ),
+        ];
+
+        for (payload, expected_needle) in cases {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/emails")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for payload {payload}"
+            );
+            let body = json_body(response).await;
+            let detail = body["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains(expected_needle),
+                "expected problem detail to mention '{expected_needle}', got: {body}"
+            );
+        }
     }
 }

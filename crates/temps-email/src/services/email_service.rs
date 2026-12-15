@@ -287,6 +287,51 @@ fn validate_custom_headers(
     Ok(())
 }
 
+/// Strict bare email syntax check: rejects leading/trailing whitespace and
+/// delegates to the shared validator behind `/api/emails/validate`.
+fn is_valid_strict_email_address(address: &str) -> bool {
+    !address.is_empty()
+        && address == address.trim()
+        && crate::services::validation::is_valid_email_syntax(address)
+}
+
+/// Validate every recipient (`to`, `cc`, `bcc`) and optional `reply_to` address
+/// before writing audit records, storing the email, or attempting delivery.
+pub(crate) fn validate_email_recipients(
+    to: &[String],
+    cc: Option<&[String]>,
+    bcc: Option<&[String]>,
+    reply_to: Option<&str>,
+) -> Result<(), EmailError> {
+    if to.is_empty() {
+        return Err(EmailError::Validation(
+            "At least one recipient is required".to_string(),
+        ));
+    }
+
+    for (field, addresses) in [("to", Some(to)), ("cc", cc), ("bcc", bcc)] {
+        if let Some(addresses) = addresses {
+            for address in addresses {
+                if !is_valid_strict_email_address(address) {
+                    return Err(EmailError::Validation(format!(
+                        "Invalid {field} recipient address '{address}'"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(reply_to) = reply_to {
+        if !is_valid_strict_email_address(reply_to) {
+            return Err(EmailError::Validation(format!(
+                "Invalid reply_to address '{reply_to}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 impl EmailService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -782,13 +827,20 @@ impl EmailService {
         debug!("Sending email from {} to {:?}", request.from, request.to);
 
         validate_custom_headers(request.headers.as_ref())?;
+        validate_email_recipients(
+            &request.to,
+            request.cc.as_deref(),
+            request.bcc.as_deref(),
+            request.reply_to.as_deref(),
+        )?;
 
         // Extract domain from 'from' address
-        let from_domain = request
-            .from
-            .split('@')
-            .nth(1)
-            .ok_or_else(|| EmailError::Validation("Invalid from address".to_string()))?;
+        let from_domain = if is_valid_strict_email_address(&request.from) {
+            request.from.rsplit_once('@').map(|(_, domain)| domain)
+        } else {
+            None
+        }
+        .ok_or_else(|| EmailError::Validation("Invalid from address".to_string()))?;
 
         // Look up domain by extracted domain name
         let domain = self.domain_service.find_by_domain_name(from_domain).await?;
