@@ -20,10 +20,11 @@ use crate::onboarding::ip_name_service;
 /// `203-0-113-7.sslip.io` is `app.203-0-113-7.sslip.io`, and the reverse.
 ///
 /// `None` for everything else: a host already spelled like the zone, a zone
-/// that spells no address, another address, and a dotted name whose last
-/// label before the address is itself a number. The services read the
-/// leftmost address, so `app-1.203.0.113.7.sslip.io` is `1.203.0.113`, some
-/// other machine.
+/// that spells no address, another address, and a name whose last label
+/// before the address ends in a number from 0 to 255, in either direction.
+/// The services read the leftmost address, so the dotted spelling
+/// `app-1.203.0.113.7.sslip.io` is `1.203.0.113`, some other machine: it is
+/// neither taken for this server's name nor given as one.
 pub fn respelled_in_zone(zone: &str, host: &str) -> Option<String> {
     let host = host.trim().trim_end_matches('.');
     // Almost every host ends here, so nothing is allocated before it.
@@ -63,11 +64,11 @@ pub fn respelled_in_zone(zone: &str, host: &str) -> Option<String> {
     if app.is_empty() {
         return None;
     }
-    let read_into_the_address = dashed
-        && parent_and_app
-            .rsplit(['.', '-'])
-            .next()
-            .is_some_and(|last| last.parse::<u8>().is_ok());
+    // Whichever of the two is the dotted one would be read into the address.
+    let read_into_the_address = parent_and_app
+        .rsplit(['.', '-'])
+        .next()
+        .is_some_and(|last| last.parse::<u8>().is_ok());
     (!read_into_the_address).then(|| format!("{app}.{zone}"))
 }
 
@@ -191,7 +192,8 @@ mod tests {
     }
 
     /// `app-1.203.0.113.7.sslip.io` is the address 1.203.0.113, so no order may be
-    /// sent for it and no visitor of this server asked for it.
+    /// sent for it, no visitor of this server asked for it, and no visitor is
+    /// sent there.
     #[test]
     fn a_number_before_a_dotted_address_belongs_to_the_address() {
         for host in [
@@ -206,10 +208,15 @@ mod tests {
             respelled_in_zone(DASHED, "app-2024.203.0.113.7.sslip.io").as_deref(),
             Some("app-2024.203-0-113-7.sslip.io")
         );
-        // The dashed spelling keeps the number out of the address.
+        // Under a dotted zone the dashed name is this server's, but its dotted
+        // spelling is not, so it is not given.
         assert_eq!(
-            respelled_in_zone(DOTTED, "app-1.203-0-113-7.sslip.io").as_deref(),
-            Some("app-1.203.0.113.7.sslip.io")
+            respelled_in_zone(DOTTED, "app-1.203-0-113-7.sslip.io"),
+            None
+        );
+        assert_eq!(
+            respelled_in_zone(DOTTED, "app-256.203-0-113-7.sslip.io").as_deref(),
+            Some("app-256.203.0.113.7.sslip.io")
         );
     }
 }
