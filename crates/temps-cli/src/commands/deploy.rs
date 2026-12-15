@@ -13,6 +13,9 @@ use std::path::PathBuf;
 use tracing::info;
 
 use super::api_url::management_api_url;
+use super::deploy_wait::{
+    latest_deployment_id, wait_for_deployment, wait_for_triggered_deployment,
+};
 
 #[derive(Args)]
 pub struct DeployCommand {
@@ -324,63 +327,15 @@ impl DeployCommand {
                     .bright_white()
                 );
 
-                let deployment_url =
-                    management_api_url(&args.api_url, &format!("/deployments/{}", deployment.id));
-
-                let start = std::time::Instant::now();
-                let timeout = std::time::Duration::from_secs(args.timeout);
-
-                loop {
-                    if start.elapsed() > timeout {
-                        return Err(anyhow::anyhow!(
-                            "Deployment timed out after {}s",
-                            args.timeout
-                        ));
-                    }
-
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-                    let status_response = client
-                        .get(&deployment_url)
-                        .header("Authorization", format!("Bearer {}", args.api_token))
-                        .send()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to get deployment status: {}", e))?;
-
-                    if !status_response.status().is_success() {
-                        continue; // Retry on error
-                    }
-
-                    let status: DeploymentResponse = status_response
-                        .json()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to parse status response: {}", e))?;
-
-                    print!(
-                        "\r  {} Current state: {}     ",
-                        "⏳".bright_yellow(),
-                        status.state
-                    );
-
-                    match status.state.as_str() {
-                        "running" => {
-                            println!();
-                            println!(
-                                "  {} Deployment completed successfully!",
-                                "✅".bright_green()
-                            );
-                            break;
-                        }
-                        "failed" | "cancelled" => {
-                            println!();
-                            return Err(anyhow::anyhow!(
-                                "Deployment failed with state: {}",
-                                status.state
-                            ));
-                        }
-                        _ => continue,
-                    }
-                }
+                wait_for_deployment(
+                    &client,
+                    &args.api_url,
+                    &args.api_token,
+                    project.id,
+                    deployment.id,
+                    args.timeout,
+                )
+                .await?;
             }
 
             println!();
@@ -610,63 +565,15 @@ impl DeployCommand {
                     .bright_white()
                 );
 
-                let deployment_url =
-                    management_api_url(&args.api_url, &format!("/deployments/{}", deployment.id));
-
-                let start = std::time::Instant::now();
-                let timeout = std::time::Duration::from_secs(args.timeout);
-
-                loop {
-                    if start.elapsed() > timeout {
-                        return Err(anyhow::anyhow!(
-                            "Deployment timed out after {}s",
-                            args.timeout
-                        ));
-                    }
-
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-                    let status_response = client
-                        .get(&deployment_url)
-                        .header("Authorization", format!("Bearer {}", args.api_token))
-                        .send()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to get deployment status: {}", e))?;
-
-                    if !status_response.status().is_success() {
-                        continue;
-                    }
-
-                    let status: DeploymentResponse = status_response
-                        .json()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to parse status response: {}", e))?;
-
-                    print!(
-                        "\r  {} Current state: {}     ",
-                        "⏳".bright_yellow(),
-                        status.state
-                    );
-
-                    match status.state.as_str() {
-                        "running" => {
-                            println!();
-                            println!(
-                                "  {} Deployment completed successfully!",
-                                "✅".bright_green()
-                            );
-                            break;
-                        }
-                        "failed" | "cancelled" => {
-                            println!();
-                            return Err(anyhow::anyhow!(
-                                "Deployment failed with state: {}",
-                                status.state
-                            ));
-                        }
-                        _ => continue,
-                    }
-                }
+                wait_for_deployment(
+                    &client,
+                    &args.api_url,
+                    &args.api_token,
+                    project.id,
+                    deployment.id,
+                    args.timeout,
+                )
+                .await?;
             }
 
             println!();
@@ -766,6 +673,23 @@ impl DeployCommand {
                 environment.id
             );
 
+            // The highest deployment id before the trigger, so `--wait` can
+            // tell the deployment this run created from the one that was
+            // already there. Read before triggering, or the new row may be in
+            // the list by the time the baseline is taken.
+            let baseline_deployment_id = if args.wait {
+                latest_deployment_id(
+                    &client,
+                    &args.api_url,
+                    &args.api_token,
+                    project.id,
+                    environment.id,
+                )
+                .await
+            } else {
+                None
+            };
+
             // Trigger pipeline
             println!("{}", "Triggering pipeline...".bright_white());
             let trigger_url = management_api_url(
@@ -832,77 +756,24 @@ impl DeployCommand {
                     .bright_white()
                 );
 
-                // Poll the last deployment for this project/environment
-                let deployments_url = management_api_url(
+                let Some(after_id) = baseline_deployment_id else {
+                    return Err(anyhow::anyhow!(
+                        "The pipeline was triggered, but the deployments of project {} could not be read, so --wait cannot tell the new deployment from the previous one. Follow it with: temps deployments list -p {}",
+                        project.id,
+                        project.id
+                    ));
+                };
+
+                wait_for_triggered_deployment(
+                    &client,
                     &args.api_url,
-                    &format!(
-                        "/projects/{}/deployments?environment_id={}",
-                        project.id, environment.id
-                    ),
-                );
-
-                let start = std::time::Instant::now();
-                let timeout = std::time::Duration::from_secs(args.timeout);
-
-                // First, wait a moment for the deployment to be created
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-                loop {
-                    if start.elapsed() > timeout {
-                        return Err(anyhow::anyhow!(
-                            "Deployment timed out after {}s",
-                            args.timeout
-                        ));
-                    }
-
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-                    let status_response = client
-                        .get(&deployments_url)
-                        .header("Authorization", format!("Bearer {}", args.api_token))
-                        .send()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to get deployment status: {}", e))?;
-
-                    if !status_response.status().is_success() {
-                        continue;
-                    }
-
-                    // Parse the paginated response to get the latest deployment
-                    let body: serde_json::Value = status_response.json().await.map_err(|e| {
-                        anyhow::anyhow!("Failed to parse deployments response: {}", e)
-                    })?;
-
-                    // Try to get the first deployment from the response
-                    let deployment = body
-                        .get("data")
-                        .and_then(|d| d.as_array())
-                        .and_then(|arr| arr.first())
-                        .or_else(|| body.as_array().and_then(|arr| arr.first()));
-
-                    let state = deployment
-                        .and_then(|d| d.get("state").or_else(|| d.get("status")))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("unknown");
-
-                    print!("\r  {} Current state: {}     ", "⏳".bright_yellow(), state);
-
-                    match state {
-                        "running" => {
-                            println!();
-                            println!(
-                                "  {} Deployment completed successfully!",
-                                "✅".bright_green()
-                            );
-                            break;
-                        }
-                        "failed" | "cancelled" => {
-                            println!();
-                            return Err(anyhow::anyhow!("Deployment failed with state: {}", state));
-                        }
-                        _ => continue,
-                    }
-                }
+                    &args.api_token,
+                    project.id,
+                    environment.id,
+                    after_id,
+                    args.timeout,
+                )
+                .await?;
             }
 
             println!();
