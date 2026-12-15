@@ -250,3 +250,217 @@ async fn an_occurrence_waiting_for_a_slot_is_not_skipped_and_runs_once() {
 
     drop(runs);
 }
+
+/// Sweep once at `now` with `cron` held by a run that is still going (its
+/// dispatch of an earlier occurrence), the cron's own row being due.
+async fn sweep_while_a_dispatch_is_going(
+    db: &Arc<DatabaseConnection>,
+    cron: &crons::Model,
+) -> Option<UtcDateTime> {
+    let earlier = Utc::now() - chrono::Duration::minutes(5);
+    set_next_run(
+        db.as_ref(),
+        cron.id,
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    let due = next_run_of(db.as_ref(), cron.id).await;
+    let mut runs = CronRuns::new(1);
+    let dispatch = runs.tasks.spawn(std::future::pending::<()>());
+    runs.hold(dispatch.id(), cron.id, Some(earlier));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::new(cron_service(db)).run_due_crons(&mut runs, Utc::now()),
+    )
+    .await
+    .expect("the scheduler must not wait for a dispatch");
+    due
+}
+
+/// A `job` cron that allows runs to overlap (or replaces the running one)
+/// is not skipped as `ConcurrencyForbidden` when its next occurrence comes
+/// due during a dispatch: the occurrence stays due, for the dispatcher to
+/// apply the policy once the dispatch has finished.
+#[tokio::test]
+async fn an_overlapping_occurrence_is_left_to_the_policy_unless_it_forbids_overlap() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Allow).await;
+    let with_policy = |policy: &'static str| {
+        let db = db.clone();
+        async move {
+            crons::Entity::update_many()
+                .col_expr(crons::Column::ConcurrencyPolicy, Expr::value(policy))
+                .filter(crons::Column::Id.eq(cron.id))
+                .exec(db.as_ref())
+                .await
+                .expect("policy update");
+            crons::Entity::find_by_id(cron.id)
+                .one(db.as_ref())
+                .await
+                .expect("cron lookup")
+                .expect("cron row")
+        }
+    };
+    for policy in ["allow", "replace"] {
+        let cron = with_policy(policy).await;
+        let due = sweep_while_a_dispatch_is_going(&db, &cron).await;
+        let history = executions_of(db.as_ref(), cron.id).await;
+        assert!(history.is_empty(), "{policy}: nothing skipped: {history:?}");
+        assert_eq!(
+            next_run_of(db.as_ref(), cron.id).await,
+            due,
+            "{policy}: the occurrence stays due"
+        );
+    }
+
+    let cron = with_policy("forbid").await;
+    let due = sweep_while_a_dispatch_is_going(&db, &cron).await;
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [skipped] = history.as_slice() else {
+        panic!("forbid: the occurrence is skipped and recorded: {history:?}");
+    };
+    assert_eq!(
+        skipped.state.as_deref(),
+        Some(cron_executions::STATE_SKIPPED)
+    );
+    assert!(
+        next_run_of(db.as_ref(), cron.id).await > due,
+        "forbid: the due time moves on"
+    );
+}
+
+/// A cron removed while its run waits for a slot is not run once the slot
+/// frees up: the run reads the cron again first.
+#[tokio::test]
+async fn a_cron_removed_while_waiting_for_a_slot_does_not_run() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (project, environment, queued) = cron_fixture_on_port(&db, endpoint.port).await;
+    set_next_run(
+        db.as_ref(),
+        queued.id,
+        Utc::now() + chrono::Duration::hours(1),
+    )
+    .await;
+    // Every minute, and due now: it takes the only slot and holds it.
+    crons::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(environment.id),
+        path: Set("/slow".to_string()),
+        schedule: Set("* * * * *".to_string()),
+        next_run: Set(Some(Utc::now() - chrono::Duration::minutes(1))),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("slow cron insert");
+
+    let service = Arc::new(cron_service(&db));
+    let mut runs = CronRuns::new(1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        service.run_due_crons(&mut runs, Utc::now()),
+    )
+    .await
+    .expect("the scheduler must not wait for a cron's endpoint to answer");
+    endpoint.slow_called().await;
+    set_next_run(
+        db.as_ref(),
+        queued.id,
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        service.run_due_crons(&mut runs, Utc::now()),
+    )
+    .await
+    .expect("the scheduler must not wait for a slot");
+    assert!(runs.in_flight.contains_key(&queued.id), "queued is waiting");
+
+    // Removed (a redeploy without it) while it waits.
+    crons::Entity::update_many()
+        .col_expr(crons::Column::DeletedAt, Expr::value(Utc::now()))
+        .filter(crons::Column::Id.eq(queued.id))
+        .exec(db.as_ref())
+        .await
+        .expect("cron removal");
+    endpoint.gate.add_permits(1);
+    wait_until_reaped(&mut runs, queued.id).await;
+
+    let history = executions_of(db.as_ref(), queued.id).await;
+    assert!(history.is_empty(), "nothing ran: {history:?}");
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 0);
+    drop(runs);
+}
+
+/// Recording a skipped occurrence and moving the due time past it commit
+/// together: when the record cannot be written, the due time is not moved
+/// either, so the next sweep tries again instead of losing the occurrence
+/// from the history.
+#[tokio::test]
+async fn a_skip_that_cannot_be_recorded_does_not_move_the_due_time() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase, MockExecResult};
+    let due = Utc::now() - chrono::Duration::minutes(1);
+    let cron = crons::Model {
+        id: 9,
+        project_id: 1,
+        environment_id: 2,
+        path: "/api/cron/finalize".to_string(),
+        schedule: "* * * * *".to_string(),
+        created_at: due,
+        updated_at: due,
+        next_run: Some(due),
+        deleted_at: None,
+        mode: crons::MODE_HTTP.to_string(),
+        command: None,
+        concurrency_policy: "forbid".to_string(),
+        starting_deadline_seconds: None,
+        retry_limit: 0,
+        timeout_seconds: None,
+        ttl_seconds_after_finished: None,
+        workflow_name: None,
+        workflow_input: None,
+    };
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_errors([DbErr::Custom("execution insert refused".to_string())])
+            .into_connection(),
+    );
+
+    let result = cron_service(&db).skip_in_flight(&cron, Utc::now()).await;
+    assert!(result.is_err(), "the failed record is reported");
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    // Both writes ran in one transaction, which was rolled back.
+    let [transaction] = log.as_slice() else {
+        panic!("one transaction holding every statement: {log:?}");
+    };
+    let statements: Vec<String> = transaction
+        .statements()
+        .iter()
+        .map(|statement| statement.sql.clone())
+        .collect();
+    let kinds: Vec<&str> = statements
+        .iter()
+        .map(|sql| sql.split_whitespace().next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["BEGIN", "UPDATE", "INSERT", "ROLLBACK"],
+        "{statements:?}"
+    );
+}

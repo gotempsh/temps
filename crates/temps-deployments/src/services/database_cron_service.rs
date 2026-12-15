@@ -11,7 +11,7 @@ use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Select, Set,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -837,6 +837,18 @@ impl DatabaseCronConfigService {
                     );
                     continue;
                 }
+                Admission::Overlaps if !Self::overlap_is_skipped(&cron) => {
+                    // Its policy allows runs to overlap, or replaces the
+                    // running one: that is the dispatcher's decision, not
+                    // this one. The occurrence stays due and is dispatched
+                    // by the first sweep after this dispatch has finished.
+                    debug!(
+                        cron_id = cron.id,
+                        concurrency_policy = %cron.concurrency_policy,
+                        "Cron's next occurrence waits for its previous dispatch to finish"
+                    );
+                    continue;
+                }
                 Admission::Overlaps => {
                     if let Err(e) = self.skip_in_flight(&cron, now).await {
                         error!(
@@ -859,6 +871,31 @@ impl DatabaseCronConfigService {
                 let Ok(_permit) = permits.acquire_owned().await else {
                     return;
                 };
+                // The wait for a slot can be long: run what the cron is now,
+                // and nothing if it was removed meanwhile.
+                let cron = match crons::Entity::find_by_id(cron.id)
+                    .one(service.db.as_ref())
+                    .await
+                {
+                    Ok(Some(current)) if current.deleted_at.is_none() => current,
+                    Ok(_) => {
+                        debug!(
+                            cron_id = cron.id,
+                            "Cron was removed while its run waited for a slot; not running it"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        error!(
+                            cron_id = cron.id,
+                            project_id = cron.project_id,
+                            "Failed to read cron {} again once a slot was free; the next \
+                             sweep retries it: {e}",
+                            cron.id
+                        );
+                        return;
+                    }
+                };
                 if let Err(e) = service.process_cron(&cron, now).await {
                     error!(
                         cron_id = cron.id,
@@ -872,9 +909,23 @@ impl DatabaseCronConfigService {
         }
     }
 
+    /// Whether an occurrence of `cron` that comes due while its previous run
+    /// is still going is skipped: always for an `http` cron (stored with the
+    /// `forbid` policy), and for a `job` or `workflow` cron whose policy is
+    /// `forbid`. Under `allow` or `replace` the dispatcher decides.
+    fn overlap_is_skipped(cron: &crons::Model) -> bool {
+        cron.mode == crons::MODE_HTTP
+            || CronConcurrencyPolicy::from_stored(&cron.concurrency_policy)
+                == CronConcurrencyPolicy::Forbid
+    }
+
     /// `cron` came due while its previous run is still in progress: advance
     /// its due time past `now` and record this occurrence as skipped, with
     /// why, so the gap is visible in its history instead of silent.
+    ///
+    /// Both writes commit together, and the due time moves on only from the
+    /// occurrence that was read: if recording the skip fails, the occurrence
+    /// stays due and the next sweep tries again.
     async fn skip_in_flight(
         &self,
         cron: &crons::Model,
@@ -890,9 +941,42 @@ impl DatabaseCronConfigService {
                 schedule: cron.schedule.clone(),
                 message: e.to_string(),
             })?;
-        match schedule.upcoming(Utc).next() {
-            Some(upcoming) => self.persist_next_run(cron.id, upcoming).await?,
-            None => self.retire_cron(cron).await?,
+        let upcoming = schedule.upcoming(Utc).next();
+        let message = format!(
+            "ConcurrencyForbidden: the run due at {} was skipped because the previous run \
+             of cron {} has not finished (an HTTP cron waits up to {}s for its endpoint \
+             to answer)",
+            due_at.to_rfc3339(),
+            cron.id,
+            CRON_REQUEST_TIMEOUT.as_secs()
+        );
+
+        let txn = self.db.begin().await?;
+        let advanced = crons::Entity::update_many()
+            .col_expr(
+                crons::Column::NextRun,
+                Expr::value(upcoming.unwrap_or_else(Self::retired_sentinel)),
+            )
+            .filter(crons::Column::Id.eq(cron.id))
+            .filter(crons::Column::NextRun.eq(due_at))
+            .exec(&txn)
+            .await?;
+        if advanced.rows_affected == 0 {
+            // The row changed since it was read (a redeploy rescheduled it):
+            // this occurrence is no longer the one due.
+            return Ok(());
+        }
+        Self::job_outcome(cron, now, cron_executions::STATE_SKIPPED, message)
+            .insert(&txn)
+            .await?;
+        txn.commit().await?;
+
+        if upcoming.is_none() {
+            info!(
+                cron_id = cron.id,
+                schedule = %cron.schedule,
+                "Cron schedule has no further occurrences; retiring it (redeploy with a live schedule to resume)"
+            );
         }
         warn!(
             cron_id = cron.id,
@@ -901,20 +985,7 @@ impl DatabaseCronConfigService {
             due_at = %due_at.to_rfc3339(),
             "Cron occurrence skipped: its previous run is still in progress"
         );
-        self.record_job_outcome(
-            cron,
-            now,
-            cron_executions::STATE_SKIPPED,
-            format!(
-                "ConcurrencyForbidden: the run due at {} was skipped because the previous run \
-                 of cron {} has not finished (an HTTP cron waits up to {}s for its endpoint \
-                 to answer)",
-                due_at.to_rfc3339(),
-                cron.id,
-                CRON_REQUEST_TIMEOUT.as_secs()
-            ),
-        )
-        .await
+        Ok(())
     }
 
     async fn process_cron(
@@ -1351,6 +1422,20 @@ impl DatabaseCronConfigService {
         state: &'static str,
         message: String,
     ) -> Result<(), CronServiceError> {
+        Self::job_outcome(cron, now, state, message)
+            .insert(self.db.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// The execution row recording a run that did not call anything: skipped,
+    /// or failed before it could start.
+    fn job_outcome(
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+        state: &'static str,
+        message: String,
+    ) -> cron_executions::ActiveModel {
         let status_code = if state == cron_executions::STATE_SKIPPED {
             0
         } else {
@@ -1368,9 +1453,6 @@ impl DatabaseCronConfigService {
             finished_at: Set(Some(now)),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
-        .await?;
-        Ok(())
     }
 
     /// Status code stored for a failed invocation: the endpoint's own status
