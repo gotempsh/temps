@@ -3416,8 +3416,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_http_cron_does_not_delay_the_other_due_crons() {
         use std::sync::atomic::Ordering;
-        let Ok(test_db) = TestDatabase::with_migrations().await else {
-            println!("Docker not available, skipping");
+        let Some(test_db) = database_or_skip().await else {
             return;
         };
         let db = test_db.connection_arc();
