@@ -820,8 +820,8 @@ pub struct CustomDomainRequest {
     /// Redirect every request to this URL instead of serving the environment.
     /// `http://` or `https://`; a bare host gets `https://`.
     pub redirect_to: Option<String>,
-    /// Status of the redirect: 301, 302, 303, 307 or 308. Requires
-    /// `redirect_to`.
+    /// Status of the redirect: 301, 302, 303, 307 or 308. Left out, the
+    /// redirect answers 301. Requires `redirect_to`.
     pub status_code: Option<i32>,
     pub branch: Option<String>,
     pub environment_id: i32,
@@ -850,7 +850,10 @@ pub struct CustomDomainResponse {
     pub domain: String,
     pub domain_id: Option<i32>,
     pub environment: Option<DomainEnvironmentResponse>,
+    /// Every request to the domain is redirected to this URL.
     pub redirect_to: Option<String>,
+    /// Status set for the redirect. `null` with a `redirect_to` means the
+    /// default: the redirect answers 301.
     pub status_code: Option<i32>,
     pub branch: Option<String>,
     pub status: String,
@@ -1341,7 +1344,8 @@ pub struct UpdateCustomDomainRequest {
     /// `status_code` with it.
     pub redirect_to: Option<String>,
     /// Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears
-    /// it. Only valid while the domain has a `redirect_to`.
+    /// it, and the redirect then answers 301, the default. Only valid while
+    /// the domain has a `redirect_to`.
     #[serde(default, deserialize_with = "temps_core::nullable::deserialize")]
     #[schema(value_type = Option<i32>, nullable)]
     pub status_code: Option<Option<i32>>,

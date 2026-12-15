@@ -44,8 +44,8 @@ use crate::service::proxy_log_batch_writer::{
 use crate::service::proxy_log_service::CreateProxyLogRequest;
 use crate::static_file_serving::{
     bounded_cas_etag, bounded_log_value, canonical_redirect_location, cap_static_chunk,
-    if_none_match_matches, metadata_etag, object_etag, open_static_file, opened_cas_size_matches,
-    read_static_chunk, resolve_static_object_request, static_mount_prefix,
+    etags_match_weakly, if_none_match_matches, metadata_etag, object_etag, open_static_file,
+    opened_cas_size_matches, read_static_chunk, resolve_static_object_request, static_mount_prefix,
     static_not_found_contract, static_object_key, unavailable_outcome, StaticFileMatch,
     StaticFileServeOutcome, STATIC_NOT_FOUND_BODY,
 };
@@ -207,6 +207,8 @@ fn enable_http1_pipelining(session: &mut PingoraSession) {
     }
 }
 
+#[cfg(test)]
+mod static_compression_tests;
 #[cfg(test)]
 mod tests;
 
