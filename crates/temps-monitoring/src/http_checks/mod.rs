@@ -370,7 +370,7 @@ impl HttpChecksService {
         page: u64,
         page_size: u64,
     ) -> Result<HttpCheckList, HttpChecksError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         self.require_project(project_id).await?;
         let query = http_checks::Entity::find()

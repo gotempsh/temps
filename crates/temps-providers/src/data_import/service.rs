@@ -377,7 +377,7 @@ impl DataImportService {
         page_size: Option<u64>,
     ) -> Result<(Vec<DataImportRun>, u64), DataImportError> {
         self.load_service(service_id).await?;
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let paginator = service_data_imports::Entity::find()
             .find_also_related(users::Entity)

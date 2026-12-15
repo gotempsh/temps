@@ -1263,7 +1263,7 @@ impl FlagService {
 /// compute `total_pages`, a request for `page_size=1000` would be served 100
 /// rows while being told the pages were 1000 wide.
 pub fn normalize_pagination(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
-    let page = page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(page);
     let page_size = page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);

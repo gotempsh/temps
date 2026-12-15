@@ -1790,7 +1790,7 @@ pub struct ListDomainsParams {
 
 impl ListDomainsParams {
     pub fn normalize(&self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(self.page);
         let page_size = self.page_size.unwrap_or(20).clamp(1, 100);
         (page, page_size)
     }
@@ -2096,7 +2096,7 @@ pub struct ListRenewalAttemptsParams {
 
 impl ListRenewalAttemptsParams {
     pub fn normalize(&self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(self.page);
         let page_size = self.page_size.unwrap_or(20).clamp(1, 100);
         (page, page_size)
     }
@@ -3831,7 +3831,7 @@ pub struct ListOnDemandCertsParams {
 
 impl ListOnDemandCertsParams {
     pub fn normalize(&self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(self.page);
         let page_size = self.page_size.unwrap_or(20).clamp(1, 100);
         (page, page_size)
     }

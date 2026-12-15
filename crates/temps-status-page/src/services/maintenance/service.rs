@@ -290,7 +290,7 @@ impl StatusPageMaintenanceService {
         page: u64,
         page_size: u64,
     ) -> Result<MaintenanceListResponse, MaintenanceError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         Self::ensure_page(self.db.as_ref(), status_page_id, false).await?;
         let paginator = status_page_maintenances::Entity::find()

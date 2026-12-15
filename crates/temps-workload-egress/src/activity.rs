@@ -198,7 +198,7 @@ impl EgressRecordingService {
         outcome: Option<EgressOutcomeFilter>,
     ) -> Result<EgressActivityPage, EgressRecordingError> {
         let adapter = self.adapter(workload.workload.kind)?;
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let per_page = per_page.unwrap_or(DEFAULT_PER_PAGE).clamp(1, MAX_PER_PAGE);
         let Some(store) = &self.store else {
             return Err(EgressRecordingError::OtelUnavailable {

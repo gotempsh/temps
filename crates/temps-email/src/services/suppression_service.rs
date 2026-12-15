@@ -154,7 +154,7 @@ impl SuppressionService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<suppressed_recipients::Model>, u64), EmailError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = std::cmp::min(page_size, 100).max(1);
 
         let paginator = suppressed_recipients::Entity::find()

@@ -1601,7 +1601,7 @@ impl InstantiationEngine {
     ) -> Result<(Vec<template_instantiations::Model>, u64), ProjectGroupError> {
         use sea_orm::PaginatorTrait;
         let per_page = per_page.clamp(1, 100);
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let mut base = template_instantiations::Entity::find()
             .order_by_desc(template_instantiations::Column::CreatedAt);
         if let Some(user_id) = user_id {
