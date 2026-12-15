@@ -152,6 +152,78 @@ impl DeploymentService {
             .await)
     }
 
+    /// The metadata of a rollback to deployment `target_id`, whose metadata
+    /// is `target`.
+    ///
+    /// The rollback runs the target's artifact, so it records the same
+    /// lineage: the image reference and its identity, or the static or
+    /// source bundle, and the source type. Redeploying it, moving it off a
+    /// drained node and rolling back to it again all read that lineage from
+    /// the deployment's own metadata, and refuse a deployment that records
+    /// none. Facts about the target's own run (its build and deploy timings,
+    /// the push that triggered it) are not carried over.
+    fn rollback_metadata(
+        target: Option<&temps_entities::deployments::DeploymentMetadata>,
+        target_id: i32,
+    ) -> temps_entities::deployments::DeploymentMetadata {
+        use temps_entities::deployments::DeploymentMetadata;
+
+        // Destructured in full, so a new metadata field cannot be added
+        // without deciding whether a rollback keeps it.
+        let DeploymentMetadata {
+            git_push_event: _,
+            build_duration_ms: _,
+            deployment_duration_ms: _,
+            is_rollback: _,
+            rolled_back_from_id: _,
+            labels: _,
+            image_size_bytes,
+            file_count,
+            builder,
+            dockerfile_path,
+            external_image_ref,
+            external_image_id,
+            static_bundle_id,
+            static_bundle_path,
+            static_bundle_content_type,
+            source_bundle_id,
+            source_bundle_path,
+            source_bundle_content_type,
+            deployment_source_type,
+            image_uploaded_locally,
+            uploaded_image_id,
+            pulled_image_id,
+            health_check_path,
+            runtime_overrides,
+            command,
+        } = target.cloned().unwrap_or_default();
+
+        DeploymentMetadata {
+            is_rollback: true,
+            rolled_back_from_id: Some(target_id),
+            image_size_bytes,
+            file_count,
+            builder,
+            dockerfile_path,
+            external_image_ref,
+            external_image_id,
+            static_bundle_id,
+            static_bundle_path,
+            static_bundle_content_type,
+            source_bundle_id,
+            source_bundle_path,
+            source_bundle_content_type,
+            deployment_source_type,
+            image_uploaded_locally,
+            uploaded_image_id,
+            pulled_image_id,
+            health_check_path,
+            runtime_overrides,
+            command,
+            ..Default::default()
+        }
+    }
+
     pub async fn rollback_to_deployment(
         &self,
         project_id: i32,
@@ -353,21 +425,8 @@ impl DeploymentService {
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.health_check_path.clone());
-        let rollback_command = target_deployment
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.command.clone());
-        let rollback_metadata = temps_entities::deployments::DeploymentMetadata {
-            is_rollback: true,
-            rolled_back_from_id: Some(deployment_id),
-            health_check_path: rollback_health_check_path.clone(),
-            command: rollback_command.clone(),
-            runtime_overrides: target_deployment
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.runtime_overrides.clone()),
-            ..Default::default()
-        };
+        let rollback_metadata =
+            Self::rollback_metadata(target_deployment.metadata.as_ref(), deployment_id);
 
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,

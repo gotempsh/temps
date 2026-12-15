@@ -3817,6 +3817,76 @@ async fn test_rollback_reuses_stored_image_for_git_projects(
     Ok(())
 }
 
+/// A rollback of an image deployment records the image it runs, so the
+/// rollback itself can be redeployed or moved to another node.
+#[tokio::test]
+async fn a_rollback_of_an_image_deployment_keeps_its_image_lineage(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, target_deployment) = setup_test_data(&db).await?;
+
+    let mut active_project: projects::ActiveModel = project.into();
+    active_project.source_type = Set(temps_entities::source_type::SourceType::DockerImage);
+    let project = active_project.update(db.as_ref()).await?;
+
+    let image_ref = "registry.example/app:v1".to_string();
+    let mut active_target: deployments::ActiveModel = target_deployment.into();
+    active_target.image_name = Set(Some(image_ref.clone()));
+    active_target.metadata = Set(Some(temps_entities::deployments::DeploymentMetadata {
+        external_image_ref: Some(image_ref.clone()),
+        deployment_source_type: Some(temps_entities::source_type::SourceType::DockerImage),
+        pulled_image_id: Some("sha256:0123456789abcdef".to_string()),
+        health_check_path: Some("/healthz".to_string()),
+        build_duration_ms: Some(1_200),
+        ..Default::default()
+    }));
+    let target_deployment = active_target.update(db.as_ref()).await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+
+    let rollback = service
+        .rollback_to_deployment(project.id, target_deployment.id)
+        .await?;
+    assert_ne!(rollback.id, target_deployment.id);
+
+    let metadata = deployments::Entity::find_by_id(rollback.id)
+        .one(db.as_ref())
+        .await?
+        .and_then(|deployment| deployment.metadata)
+        .ok_or("rollback metadata was not persisted")?;
+    assert!(metadata.is_rollback);
+    assert_eq!(metadata.rolled_back_from_id, Some(target_deployment.id));
+    assert_eq!(
+        metadata.external_image_ref.as_deref(),
+        Some(image_ref.as_str())
+    );
+    assert_eq!(
+        metadata.deployment_source_type,
+        Some(temps_entities::source_type::SourceType::DockerImage)
+    );
+    assert_eq!(
+        metadata.pulled_image_id.as_deref(),
+        Some("sha256:0123456789abcdef")
+    );
+    assert_eq!(metadata.health_check_path.as_deref(), Some("/healthz"));
+    // The target's own build timing is not the rollback's.
+    assert_eq!(metadata.build_duration_ms, None);
+
+    // What a node drain or a failover asks before moving the rollback.
+    let mut plans = service
+        .plan_redeploys(&[(project.id, environment.id, rollback.id)])
+        .await?;
+    match plans.pop().ok_or("no redeploy plan")?? {
+        RedeploySource::Image {
+            image_ref: planned, ..
+        } => assert_eq!(planned, image_ref),
+        other => panic!("expected the rollback to redeploy from its image, got {other:?}"),
+    }
+    Ok(())
+}
+
 /// Rollback and promotion reuse an existing image, so they hand the deploy
 /// job its tag directly — which must not make every such image look
 /// registry-sourced. The source is classified from the deployment that
