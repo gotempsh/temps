@@ -202,10 +202,12 @@ impl RestoreReport {
                     ),
                     self.services_without_data.join(", ")
                 ),
-                "  They are in the restored control plane, but this backup holds none of their data."
-                    .to_string(),
-                "  Restore each from a backup of its own with `temps backup restore-service`, if one exists."
-                    .to_string(),
+                if self.services_without_data.len() == 1 {
+                    "  It is in the restored control plane, but this backup holds none of its data. Restore it from a backup of its own with `temps backup restore-service`, if one exists."
+                } else {
+                    "  They are in the restored control plane, but this backup holds none of their data. Restore each from a backup of its own with `temps backup restore-service`, if one exists."
+                }
+                .to_string(),
             ]);
         }
 
@@ -727,6 +729,12 @@ mod tests {
         assert!(text.contains("docs / production (static site"), "{text}");
         assert!(
             text.contains("  3. Restore the data of 1 managed service: orders-db (postgres)."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "It is in the restored control plane, but this backup holds none of its data."
+            ),
             "{text}"
         );
         assert!(
