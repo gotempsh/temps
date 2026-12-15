@@ -217382,10 +217382,13 @@
             "description": "User updated successfully"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an email that is not a valid address"
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "description": "Another account already uses that email address"
           },
           "500": {
             "description": "Internal server error"
@@ -217707,7 +217710,7 @@
             "description": "User updated successfully"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an email that is not a valid address"
           },
           "401": {
             "description": "Unauthorized"
@@ -217717,6 +217720,9 @@
           },
           "404": {
             "description": "User not found"
+          },
+          "409": {
+            "description": "Another account already uses that email address"
           },
           "500": {
             "description": "Internal server error"
