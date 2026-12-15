@@ -101,6 +101,7 @@ pub use access_scope::{
 pub use error::BackupError;
 pub use internal_archive::{InternalArchiveReconcile, NO_ARCHIVE_DESTINATION_COMMAND};
 pub use recovery_set::RecoverySetPublication;
+pub(crate) use retention::MAX_SCHEDULE_RETENTION_DAYS;
 use retention::{retention_cutoff, retention_expiry, validate_retention_period};
 pub use retention::{
     RetentionCleanupFailure, RetentionCleanupReport, MAX_RETENTION_DAYS_FOR_SQL_ARITHMETIC,

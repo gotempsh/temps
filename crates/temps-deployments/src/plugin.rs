@@ -482,6 +482,7 @@ impl TempsPlugin for DeploymentsPlugin {
                     db.clone(),
                     queue_service.clone(),
                     deployment_token_service.clone(),
+                    encryption_service.clone(),
                 )
                 .map_err(|error| PluginError::PluginRegistrationFailed {
                     plugin_name: "deployments".to_string(),

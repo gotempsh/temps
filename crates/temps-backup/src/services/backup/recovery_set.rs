@@ -8,12 +8,22 @@ use super::*;
 /// Result of attempting to publish a native whole-instance recovery set for a
 /// terminal backup event.
 ///
-/// Only fully successful scheduled runs that include a control-plane backup
-/// are published. This prevents `temps backup restore` from presenting a
-/// partial fan-out run as a recoverable instance snapshot.
+/// Fully successful scheduled runs that include a control-plane backup are
+/// published, so `temps backup restore` never presents a partial fan-out run
+/// as a recoverable instance snapshot. A completed manual control-plane backup
+/// ("Run backup") is published on its own: it restores the control plane and
+/// carries no managed-service data, which the restore reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoverySetPublication {
+    /// Neither part of a schedule run nor a completed manual control-plane
+    /// backup: nothing to publish.
     NotScheduled,
+    ManualPublished {
+        backup_id: String,
+    },
+    ManualAlreadyPublished {
+        backup_id: String,
+    },
     Pending {
         schedule_run_id: i64,
     },
@@ -32,7 +42,16 @@ pub enum RecoverySetPublication {
         schedule_run_id: i64,
         backup_id: String,
     },
+    /// The control-plane backup was deleted while it was being published:
+    /// nothing was left in the index or beside its artifact.
+    Withdrawn {
+        backup_id: String,
+    },
 }
+
+/// How long after it was taken a manual control-plane backup whose
+/// completion event was lost is still published by reconciliation.
+const MANUAL_RECOVERY_SET_RECONCILE_DAYS: i32 = 7;
 
 impl BackupService {
     async fn sha256_s3_object(
@@ -116,7 +135,9 @@ impl BackupService {
             })?;
 
         let Some(schedule_run_id) = terminal_backup.schedule_run_id else {
-            return Ok(RecoverySetPublication::NotScheduled);
+            return self
+                .publish_manual_control_plane_backup(&terminal_backup)
+                .await;
         };
 
         let run_backups = temps_entities::backups::Entity::find()
@@ -277,6 +298,84 @@ impl BackupService {
             }));
         }
 
+        if !self
+            .publish_control_plane_manifest(
+                control_plane,
+                control_plane_metadata,
+                Some(schedule_run_id),
+                external_service_backups,
+            )
+            .await?
+        {
+            return Ok(RecoverySetPublication::Withdrawn {
+                backup_id: control_plane.backup_id.clone(),
+            });
+        }
+
+        Ok(RecoverySetPublication::Published {
+            schedule_run_id,
+            backup_id: control_plane.backup_id.clone(),
+        })
+    }
+
+    /// Publish a completed manual control-plane backup as a recovery set of
+    /// its own, so `temps backup list` and `temps backup restore` find it
+    /// like a scheduled one. Anything else without a schedule run (a manual
+    /// managed-service backup, a failed or unfinished backup, a legacy row)
+    /// is left alone.
+    async fn publish_manual_control_plane_backup(
+        &self,
+        backup: &Backup,
+    ) -> Result<RecoverySetPublication, BackupError> {
+        if backup.state != "completed" || backup.schedule_id.is_some() {
+            return Ok(RecoverySetPublication::NotScheduled);
+        }
+        let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&backup.metadata) else {
+            return Ok(RecoverySetPublication::NotScheduled);
+        };
+        if metadata.get("engine").and_then(serde_json::Value::as_str) != Some("control_plane") {
+            return Ok(RecoverySetPublication::NotScheduled);
+        }
+        if metadata
+            .get("recovery_set_published")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Ok(RecoverySetPublication::ManualAlreadyPublished {
+                backup_id: backup.backup_id.clone(),
+            });
+        }
+        if !self
+            .publish_control_plane_manifest(backup, &metadata, None, Vec::new())
+            .await?
+        {
+            return Ok(RecoverySetPublication::Withdrawn {
+                backup_id: backup.backup_id.clone(),
+            });
+        }
+        Ok(RecoverySetPublication::ManualPublished {
+            backup_id: backup.backup_id.clone(),
+        })
+    }
+
+    /// Write the authenticated v2 manifest beside `control_plane`'s artifact,
+    /// add the backup to the source's `index.json`, then mark the row
+    /// published. The marker is written last, so a failure at any step leaves
+    /// the backup to be published again by the next event or reconciliation.
+    ///
+    /// `Ok(false)` when the backup was deleted meanwhile. Deletion commits
+    /// its `deleting` tombstone before it touches S3, so the row is read
+    /// again after the index write: if it is still completed, any deletion
+    /// started later and removes the entry itself; otherwise the manifest
+    /// and entry written here are withdrawn. Either way a deleted backup is
+    /// never left in the index.
+    async fn publish_control_plane_manifest(
+        &self,
+        control_plane: &Backup,
+        control_plane_metadata: &serde_json::Value,
+        schedule_run_id: Option<i64>,
+        external_service_backups: Vec<serde_json::Value>,
+    ) -> Result<bool, BackupError> {
         let s3_source = temps_entities::s3_sources::Entity::find_by_id(control_plane.s3_source_id)
             .one(self.db.as_ref())
             .await?
@@ -367,6 +466,9 @@ impl BackupService {
         metadata["manifest_authentication"] = json!(manifest_authentication);
         let metadata_key =
             crate::engines::v2_common::derive_metadata_key(&control_plane.s3_location);
+        if !self.backup_is_still_completed(control_plane.id).await? {
+            return Ok(false);
+        }
         s3_client
             .put_object()
             .bucket(&s3_source.bucket_name)
@@ -383,6 +485,11 @@ impl BackupService {
             })?;
         self.update_backup_index(&s3_client, &s3_source, control_plane)
             .await?;
+        if !self.backup_is_still_completed(control_plane.id).await? {
+            self.withdraw_published_backup(&s3_client, &s3_source, control_plane, &metadata_key)
+                .await?;
+            return Ok(false);
+        }
 
         let mut updated_metadata =
             control_plane_metadata.as_object().cloned().ok_or_else(|| {
@@ -402,41 +509,89 @@ impl BackupService {
         let mut active = (*control_plane).clone().into_active_model();
         active.metadata = Set(serde_json::Value::Object(updated_metadata).to_string());
         active.update(self.db.as_ref()).await?;
+        Ok(true)
+    }
 
-        Ok(RecoverySetPublication::Published {
-            schedule_run_id,
-            backup_id: control_plane.backup_id.clone(),
-        })
+    /// Whether backup `id` still exists and is completed, as opposed to
+    /// deleted or being deleted.
+    async fn backup_is_still_completed(&self, id: i32) -> Result<bool, BackupError> {
+        Ok(temps_entities::backups::Entity::find_by_id(id)
+            .one(self.db.as_ref())
+            .await?
+            .is_some_and(|row| row.state == "completed"))
+    }
+
+    /// Undo a publication whose backup was deleted while it ran: remove its
+    /// index entry and the manifest written beside the (deleted) artifact.
+    async fn withdraw_published_backup(
+        &self,
+        s3_client: &S3Client,
+        s3_source: &temps_entities::s3_sources::Model,
+        control_plane: &Backup,
+        metadata_key: &str,
+    ) -> Result<(), BackupError> {
+        warn!(
+            backup_id = %control_plane.backup_id,
+            "Control-plane backup was deleted while it was being published; withdrawing it from the recovery index"
+        );
+        self.remove_backup_from_index(s3_client, s3_source, &control_plane.backup_id)
+            .await?;
+        if let Err(error) = s3_client
+            .delete_object()
+            .bucket(&s3_source.bucket_name)
+            .key(metadata_key)
+            .send()
+            .await
+        {
+            warn!(
+                backup_id = %control_plane.backup_id,
+                metadata_key,
+                error = %crate::engines::v2_common::describe_sdk_error("delete recovery metadata", &error),
+                "Could not remove the manifest of a deleted control-plane backup"
+            );
+        }
+        Ok(())
     }
 
     /// Heal terminal events lost to process restarts or broadcast lag. The
     /// marker on the control-plane row keeps this bounded to unpublished
     /// successful runs; each invocation processes at most 100 candidates.
+    ///
+    /// Manual control-plane backups are picked up only within
+    /// [`MANUAL_RECOVERY_SET_RECONCILE_DAYS`] of being taken. A manifest
+    /// carries the server configuration current when it is published, so an
+    /// old manual backup is not published long after the fact with
+    /// configuration it was never taken with.
     pub async fn reconcile_completed_recovery_sets(&self) -> Result<(), BackupError> {
         #[derive(FromQueryResult)]
         struct Candidate {
             id: i32,
         }
 
-        let candidates = Candidate::find_by_statement(Statement::from_string(
+        let candidates = Candidate::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"
 SELECT cp.id
   FROM backups cp
- WHERE cp.schedule_run_id IS NOT NULL
-   AND cp.state = 'completed'
+ WHERE cp.state = 'completed'
    AND cp.metadata::jsonb ->> 'engine' = 'control_plane'
    AND COALESCE((cp.metadata::jsonb ->> 'recovery_set_published')::boolean, false) = false
-   AND NOT EXISTS (
-       SELECT 1
-         FROM backups sibling
-        WHERE sibling.schedule_run_id = cp.schedule_run_id
-          AND sibling.state <> 'completed'
+   AND (
+       (cp.schedule_run_id IS NOT NULL
+        AND NOT EXISTS (
+            SELECT 1
+              FROM backups sibling
+             WHERE sibling.schedule_run_id = cp.schedule_run_id
+               AND sibling.state <> 'completed'
+        ))
+       OR (cp.schedule_run_id IS NULL
+           AND cp.schedule_id IS NULL
+           AND cp.started_at > NOW() - make_interval(days => $1))
    )
  ORDER BY cp.id DESC
  LIMIT 100
-            "#
-            .to_string(),
+            "#,
+            [MANUAL_RECOVERY_SET_RECONCILE_DAYS.into()],
         ))
         .all(self.db.as_ref())
         .await?;
@@ -449,6 +604,10 @@ SELECT cp.id
                 }) => info!(
                     schedule_run_id,
                     backup_id, "Published recovered native recovery-set manifest"
+                ),
+                Ok(RecoverySetPublication::ManualPublished { backup_id }) => info!(
+                    backup_id,
+                    "Published recovered manifest for a manual control-plane backup"
                 ),
                 Ok(_) => {}
                 Err(error) => warn!(
@@ -669,5 +828,601 @@ mod tests {
                 backup_id: "uuid-130".to_string(),
             }
         );
+    }
+
+    // ── Manual control-plane backups (#2484) ────────────────────────────
+
+    fn manual_backup(id: i32, state: &str, metadata: serde_json::Value) -> Backup {
+        let mut backup = make_test_backup_model(id);
+        backup.state = state.to_string();
+        backup.metadata = metadata.to_string();
+        backup
+    }
+
+    async fn publish_with_single_row(backup: Backup) -> RecoverySetPublication {
+        let id = backup.id;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![backup]])
+                .into_connection(),
+        );
+        make_scope_test_service(db)
+            .publish_recovery_set_if_complete(id)
+            .await
+            .expect("a manual backup yields a typed outcome")
+    }
+
+    /// Only a completed manual control-plane backup is published; nothing is
+    /// read beyond the backup row for the others (the mock holds one result).
+    #[tokio::test]
+    async fn manual_backups_that_are_not_restorable_control_planes_are_left_alone() {
+        let cases = [
+            manual_backup(
+                200,
+                "failed",
+                serde_json::json!({"engine": "control_plane"}),
+            ),
+            manual_backup(
+                201,
+                "running",
+                serde_json::json!({"engine": "control_plane"}),
+            ),
+            manual_backup(
+                202,
+                "completed",
+                serde_json::json!({"engine": "redis", "external_service_id": 3}),
+            ),
+            {
+                let mut legacy = manual_backup(
+                    203,
+                    "completed",
+                    serde_json::json!({"engine": "control_plane"}),
+                );
+                legacy.schedule_id = Some(4);
+                legacy
+            },
+            {
+                let mut unreadable = make_test_backup_model(204);
+                unreadable.metadata = "not json".to_string();
+                unreadable
+            },
+        ];
+        for backup in cases {
+            let id = backup.id;
+            assert_eq!(
+                publish_with_single_row(backup).await,
+                RecoverySetPublication::NotScheduled,
+                "backup {id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn published_manual_backup_is_not_published_again() {
+        let backup = manual_backup(
+            210,
+            "completed",
+            serde_json::json!({"engine": "control_plane", "recovery_set_published": true}),
+        );
+        assert_eq!(
+            publish_with_single_row(backup).await,
+            RecoverySetPublication::ManualAlreadyPublished {
+                backup_id: "uuid-210".to_string()
+            }
+        );
+    }
+
+    struct RustfsFixture {
+        _container: testcontainers::ContainerAsync<testcontainers::GenericImage>,
+        test_db: temps_test_utils::TestDatabase,
+        service: BackupService,
+        client: S3Client,
+        source: temps_entities::s3_sources::Model,
+    }
+
+    /// A RustFS bucket, a migrated database with an S3 source pointing at it,
+    /// and a service over both. `None` when Docker is unavailable.
+    async fn rustfs_fixture(bucket: &str) -> Option<RustfsFixture> {
+        use temps_core::secret_string::SecretString;
+        use testcontainers::runners::AsyncRunner;
+
+        let docker = bollard::Docker::connect_with_local_defaults().ok()?;
+        if let Err(error) = docker.ping().await {
+            println!("Docker daemon not reachable, skipping test: {error}");
+            return None;
+        }
+        let container = crate::test_rustfs::rustfs_container_request()
+            .start()
+            .await
+            .expect("start RustFS");
+        let port = container
+            .get_host_port_ipv4(crate::test_rustfs::RUSTFS_S3_PORT)
+            .await
+            .expect("RustFS port");
+        crate::test_rustfs::wait_for_rustfs_ready(port)
+            .await
+            .expect("RustFS healthy");
+        let endpoint = format!("http://localhost:{port}");
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                crate::test_rustfs::RUSTFS_ACCESS_KEY,
+                crate::test_rustfs::RUSTFS_SECRET_KEY,
+                None,
+                None,
+                "test",
+            ))
+            .endpoint_url(&endpoint)
+            .force_path_style(true)
+            .http_client(crate::engines::v2_common::bundled_roots_http_client())
+            .build();
+        let client = S3Client::from_conf(config);
+        client
+            .create_bucket()
+            .bucket(bucket)
+            .send()
+            .await
+            .expect("create bucket");
+
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            test_db.database_url.clone(),
+            None,
+            None,
+        )
+        .expect("server config");
+        let service = BackupService::new(
+            test_db.db.clone(),
+            create_mock_external_service_manager(test_db.db.clone()),
+            create_mock_alarm_service(),
+            Arc::new(temps_config::ConfigService::new(
+                Arc::new(server_config),
+                test_db.db.clone(),
+            )),
+            Arc::new(
+                temps_core::EncryptionService::new("test_encryption_key_1234567890ab")
+                    .expect("encryption service"),
+            ),
+            Arc::new(NoopJobQueue),
+        );
+        let source = service
+            .create_s3_source(CreateS3SourceRequest {
+                name: "recovery-index-source".to_string(),
+                bucket_name: bucket.to_string(),
+                bucket_path: "/instance".to_string(),
+                access_key_id: SecretString::new(crate::test_rustfs::RUSTFS_ACCESS_KEY),
+                secret_key: crate::test_rustfs::RUSTFS_SECRET_KEY.into(),
+                region: "us-east-1".to_string(),
+                endpoint: Some(endpoint),
+                force_path_style: Some(true),
+                is_default: None,
+                backing_service_id: None,
+                worker_credentials: None,
+                use_tls: None,
+            })
+            .await
+            .expect("create S3 source");
+        Some(RustfsFixture {
+            _container: container,
+            test_db,
+            service,
+            client,
+            source,
+        })
+    }
+
+    async fn read_index(fixture: &RustfsFixture) -> serde_json::Value {
+        let body = fixture
+            .client
+            .get_object()
+            .bucket(&fixture.source.bucket_name)
+            .key("instance/backups/index.json")
+            .send()
+            .await
+            .expect("index.json exists")
+            .body
+            .collect()
+            .await
+            .expect("read index body")
+            .into_bytes();
+        serde_json::from_slice(&body).expect("index.json is valid JSON")
+    }
+
+    fn index_backup_ids(index: &serde_json::Value) -> BTreeSet<String> {
+        index["backups"]
+            .as_array()
+            .expect("backups array")
+            .iter()
+            .map(|entry| entry["backup_id"].as_str().expect("backup_id").to_string())
+            .collect()
+    }
+
+    /// "Run backup" on the control plane leaves a completed row with no
+    /// schedule run. Its completion event must publish the same manifest and
+    /// index entry a scheduled run gets, so `temps backup restore` finds it.
+    #[tokio::test]
+    async fn integration_manual_control_plane_backup_is_published_to_the_index() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+
+        let Some(fixture) = rustfs_fixture("manual-recovery-set").await else {
+            return;
+        };
+        let db = fixture.test_db.db.clone();
+        let user = temps_entities::users::ActiveModel {
+            name: Set("Manual backup operator".into()),
+            email: Set(format!("manual-backup-{}@example.invalid", Uuid::new_v4())),
+            password_hash: Set(None),
+            email_verified: Set(true),
+            must_change_password: Set(false),
+            mfa_enabled: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert user");
+
+        let backup_uuid = Uuid::new_v4().to_string();
+        let artifact_key = format!("instance/backups/2026/01/02/{backup_uuid}/backup.sql.gz");
+        let artifact = b"-- control plane dump\n".to_vec();
+        fixture
+            .client
+            .put_object()
+            .bucket(&fixture.source.bucket_name)
+            .key(&artifact_key)
+            .body(artifact.clone().into())
+            .send()
+            .await
+            .expect("upload artifact");
+
+        let mut row = make_test_backup_model(0);
+        row.backup_id = backup_uuid.clone();
+        row.name = "Manual backup".to_string();
+        row.s3_source_id = fixture.source.id;
+        row.s3_location = artifact_key.clone();
+        row.created_by = user.id;
+        row.size_bytes = None;
+        row.metadata =
+            serde_json::json!({"engine": "control_plane", "async_runner": true}).to_string();
+        let mut active = row.into_active_model();
+        active.id = sea_orm::ActiveValue::NotSet;
+        let row = active.insert(db.as_ref()).await.expect("insert backup row");
+
+        let outcome = fixture
+            .service
+            .publish_recovery_set_if_complete(row.id)
+            .await
+            .expect("publish manual backup");
+        assert_eq!(
+            outcome,
+            RecoverySetPublication::ManualPublished {
+                backup_id: backup_uuid.clone()
+            }
+        );
+
+        let index = read_index(&fixture).await;
+        let entry = index["backups"]
+            .as_array()
+            .expect("backups array")
+            .iter()
+            .find(|entry| entry["backup_id"] == backup_uuid.as_str())
+            .expect("the manual backup is in index.json");
+        assert_eq!(entry["location"], artifact_key.as_str());
+        // A missing size is written as 0: the CLI parses it as a number.
+        assert_eq!(entry["size_bytes"], 0);
+
+        let metadata_key = format!("instance/backups/2026/01/02/{backup_uuid}/metadata.json");
+        assert_eq!(entry["metadata_location"], metadata_key.as_str());
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fixture
+                .client
+                .get_object()
+                .bucket(&fixture.source.bucket_name)
+                .key(&metadata_key)
+                .send()
+                .await
+                .expect("manifest exists")
+                .body
+                .collect()
+                .await
+                .expect("read manifest")
+                .into_bytes(),
+        )
+        .expect("manifest is JSON");
+        assert_eq!(manifest["recovery_set_version"], 2);
+        assert_eq!(manifest["complete"], true);
+        assert_eq!(manifest["backup_id"], backup_uuid.as_str());
+        assert!(manifest["schedule_run_id"].is_null());
+        assert_eq!(manifest["external_service_backups"], serde_json::json!([]));
+        assert!(manifest["server_config_encrypted"].is_string());
+        assert!(manifest["manifest_authentication"].is_string());
+        {
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                manifest["artifact_sha256"],
+                hex::encode(Sha256::digest(&artifact)).as_str()
+            );
+        }
+
+        let stored = temps_entities::backups::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("read row")
+            .expect("row exists");
+        let stored_metadata: serde_json::Value =
+            serde_json::from_str(&stored.metadata).expect("metadata JSON");
+        assert_eq!(stored_metadata["recovery_set_published"], true);
+        assert_eq!(stored_metadata["engine"], "control_plane");
+
+        // A second event for the same backup changes nothing.
+        assert_eq!(
+            fixture
+                .service
+                .publish_recovery_set_if_complete(row.id)
+                .await
+                .expect("republish"),
+            RecoverySetPublication::ManualAlreadyPublished {
+                backup_id: backup_uuid
+            }
+        );
+    }
+
+    /// Writers that update the index at the same moment (a scheduled run
+    /// finishing while a manual backup does, or a deletion) must all land:
+    /// no entry is lost and the index stays valid JSON.
+    #[tokio::test]
+    async fn integration_concurrent_index_updates_keep_every_entry() {
+        let Some(fixture) = rustfs_fixture("concurrent-index").await else {
+            return;
+        };
+        // Start from an existing index so every writer uses If-Match.
+        let seed = make_test_backup_model(1);
+        fixture
+            .service
+            .update_backup_index(&fixture.client, &fixture.source, &seed)
+            .await
+            .expect("seed index");
+
+        const WRITERS: i32 = 12;
+        let backups: Vec<Backup> = (100..100 + WRITERS)
+            .map(|id| {
+                let mut backup = make_test_backup_model(id);
+                backup.backup_id = format!("concurrent-{id}");
+                backup.s3_location = format!("instance/backups/{id}/backup.sql.gz");
+                backup
+            })
+            .collect();
+        let results = futures::future::join_all(backups.iter().map(|backup| {
+            fixture
+                .service
+                .update_backup_index(&fixture.client, &fixture.source, backup)
+        }))
+        .await;
+        for (backup, result) in backups.iter().zip(&results) {
+            assert!(
+                result.is_ok(),
+                "writer for {} failed: {:?}",
+                backup.backup_id,
+                result
+            );
+        }
+
+        let ids = index_backup_ids(&read_index(&fixture).await);
+        let mut expected: BTreeSet<String> = backups
+            .iter()
+            .map(|backup| backup.backup_id.clone())
+            .collect();
+        expected.insert(seed.backup_id.clone());
+        assert_eq!(ids, expected);
+
+        // Concurrent removals and additions interleave the same way.
+        let removals = backups.iter().take(4).map(|backup| {
+            fixture.service.remove_backup_from_index(
+                &fixture.client,
+                &fixture.source,
+                &backup.backup_id,
+            )
+        });
+        let additions: Vec<Backup> = (200..204)
+            .map(|id| {
+                let mut backup = make_test_backup_model(id);
+                backup.backup_id = format!("concurrent-{id}");
+                backup
+            })
+            .collect();
+        let (removed, added) = tokio::join!(
+            futures::future::join_all(removals),
+            futures::future::join_all(additions.iter().map(|backup| {
+                fixture
+                    .service
+                    .update_backup_index(&fixture.client, &fixture.source, backup)
+            }))
+        );
+        assert!(removed.iter().chain(added.iter()).all(Result::is_ok));
+        let ids = index_backup_ids(&read_index(&fixture).await);
+        for backup in backups.iter().take(4) {
+            expected.remove(&backup.backup_id);
+        }
+        for backup in &additions {
+            expected.insert(backup.backup_id.clone());
+        }
+        assert_eq!(ids, expected);
+    }
+
+    /// A completed manual control-plane backup row with its artifact in the
+    /// fixture's bucket.
+    async fn insert_manual_control_plane_backup(fixture: &RustfsFixture) -> Backup {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+
+        let db = fixture.test_db.db.clone();
+        let user = temps_entities::users::ActiveModel {
+            name: Set("Manual backup operator".into()),
+            email: Set(format!("manual-backup-{}@example.invalid", Uuid::new_v4())),
+            password_hash: Set(None),
+            email_verified: Set(true),
+            must_change_password: Set(false),
+            mfa_enabled: Set(false),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert user");
+        let backup_uuid = Uuid::new_v4().to_string();
+        let artifact_key = format!("instance/backups/2026/01/02/{backup_uuid}/backup.sql.gz");
+        fixture
+            .client
+            .put_object()
+            .bucket(&fixture.source.bucket_name)
+            .key(&artifact_key)
+            .body(b"-- control plane dump\n".to_vec().into())
+            .send()
+            .await
+            .expect("upload artifact");
+        let mut row = make_test_backup_model(0);
+        row.backup_id = backup_uuid;
+        row.name = "Manual backup".to_string();
+        row.s3_source_id = fixture.source.id;
+        row.s3_location = artifact_key;
+        row.created_by = user.id;
+        row.metadata = serde_json::json!({"engine": "control_plane"}).to_string();
+        let mut active = row.into_active_model();
+        active.id = sea_orm::ActiveValue::NotSet;
+        active.insert(db.as_ref()).await.expect("insert backup row")
+    }
+
+    async fn object_exists(fixture: &RustfsFixture, key: &str) -> bool {
+        fixture
+            .client
+            .head_object()
+            .bucket(&fixture.source.bucket_name)
+            .key(key)
+            .send()
+            .await
+            .is_ok()
+    }
+
+    /// A backup deleted while it is being published is never left in the
+    /// index: publication checks the row before writing, and withdraws what
+    /// it wrote when the row is gone or deleting afterwards.
+    #[tokio::test]
+    async fn integration_backup_deleted_during_publication_is_not_left_in_the_index() {
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+
+        let Some(fixture) = rustfs_fixture("deleted-during-publication").await else {
+            return;
+        };
+        let db = fixture.test_db.db.clone();
+
+        // Deletion tombstoned the row after publication read it.
+        let deleting = insert_manual_control_plane_backup(&fixture).await;
+        let mut tombstone = deleting.clone().into_active_model();
+        tombstone.state = Set("deleting".to_string());
+        tombstone.update(db.as_ref()).await.expect("tombstone");
+        let metadata: serde_json::Value =
+            serde_json::from_str(&deleting.metadata).expect("metadata JSON");
+        let published = fixture
+            .service
+            .publish_control_plane_manifest(&deleting, &metadata, None, Vec::new())
+            .await
+            .expect("publication of a deleting backup");
+        assert!(!published, "a deleting backup is not published");
+        let deleting_manifest =
+            crate::engines::v2_common::derive_metadata_key(&deleting.s3_location);
+        assert!(!object_exists(&fixture, &deleting_manifest).await);
+        assert!(
+            !object_exists(&fixture, "instance/backups/index.json").await,
+            "no index entry was written"
+        );
+
+        // Deletion finished after publication wrote the index: the entry and
+        // manifest are withdrawn, and other backups stay listed.
+        let deleted = insert_manual_control_plane_backup(&fixture).await;
+        let kept = insert_manual_control_plane_backup(&fixture).await;
+        for backup in [&deleted, &kept] {
+            assert_eq!(
+                fixture
+                    .service
+                    .publish_recovery_set_if_complete(backup.id)
+                    .await
+                    .expect("publish"),
+                RecoverySetPublication::ManualPublished {
+                    backup_id: backup.backup_id.clone()
+                }
+            );
+        }
+        let deleted_manifest = crate::engines::v2_common::derive_metadata_key(&deleted.s3_location);
+        assert!(object_exists(&fixture, &deleted_manifest).await);
+        fixture
+            .service
+            .withdraw_published_backup(
+                &fixture.client,
+                &fixture.source,
+                &deleted,
+                &deleted_manifest,
+            )
+            .await
+            .expect("withdraw");
+        assert_eq!(
+            index_backup_ids(&read_index(&fixture).await),
+            BTreeSet::from([kept.backup_id.clone()])
+        );
+        assert!(!object_exists(&fixture, &deleted_manifest).await);
+        assert!(
+            object_exists(
+                &fixture,
+                &crate::engines::v2_common::derive_metadata_key(&kept.s3_location)
+            )
+            .await
+        );
+    }
+
+    /// An index that exists but is not JSON is reported, never replaced:
+    /// replacing it would drop every backup it lists.
+    #[tokio::test]
+    async fn integration_unreadable_index_is_left_unchanged() {
+        let Some(fixture) = rustfs_fixture("unreadable-index").await else {
+            return;
+        };
+        fixture
+            .client
+            .put_object()
+            .bucket(&fixture.source.bucket_name)
+            .key("instance/backups/index.json")
+            .body(b"{\"backups\": [".to_vec().into())
+            .send()
+            .await
+            .expect("write truncated index");
+        let error = fixture
+            .service
+            .update_backup_index(&fixture.client, &fixture.source, &make_test_backup_model(9))
+            .await
+            .expect_err("a truncated index must not be overwritten");
+        assert!(
+            error
+                .to_string()
+                .contains("s3://unreadable-index/instance/backups/index.json is not valid JSON"),
+            "{error}"
+        );
+        let body = fixture
+            .client
+            .get_object()
+            .bucket(&fixture.source.bucket_name)
+            .key("instance/backups/index.json")
+            .send()
+            .await
+            .expect("index still exists")
+            .body
+            .collect()
+            .await
+            .expect("read index")
+            .into_bytes();
+        assert_eq!(&body[..], b"{\"backups\": [");
     }
 }
