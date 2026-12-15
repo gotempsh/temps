@@ -1155,7 +1155,9 @@ impl JobProcessorService {
     ///
     /// A job the restart killed did not finish its work, so it closes as
     /// `Failure`: nothing reading job status may take it for a completed step.
-    async fn reconcile_interrupted_workflows(db: &DbConnection) -> Result<(), JobProcessorError> {
+    pub(crate) async fn reconcile_interrupted_workflows(
+        db: &DbConnection,
+    ) -> Result<(), JobProcessorError> {
         let result = db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,

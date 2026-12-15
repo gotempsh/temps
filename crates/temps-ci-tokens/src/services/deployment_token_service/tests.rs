@@ -1045,6 +1045,260 @@ async fn test_get_or_create_reuses_permanent_token() {
     );
 }
 
+#[test]
+fn first_free_token_name_skips_taken_suffixes() {
+    let taken = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+    assert_eq!(first_free_token_name("Auto", &taken(&[])), "Auto");
+    assert_eq!(first_free_token_name("Auto", &taken(&["Auto"])), "Auto (2)");
+    assert_eq!(
+        first_free_token_name("Auto", &taken(&["Auto", "Auto (2)", "Auto (4)"])),
+        "Auto (3)"
+    );
+}
+
+/// The skipped restricted token may be the auto-generated one, holding the
+/// default name. Names are unique per project, so the replacement must take
+/// another name instead of failing the deployment's token injection.
+#[tokio::test]
+async fn test_get_or_create_replaces_a_restricted_default_named_token() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let original = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    let auto = DeploymentTokenEntity::find()
+        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .expect("auto-generated token exists");
+    let mut restricted: DeploymentTokenActiveModel = auto.clone().into();
+    restricted.permissions = Set(Some(serde_json::json!(["analytics:read"])));
+    restricted.update(service.db.as_ref()).await.unwrap();
+
+    let replacement = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .expect("a replacement token is created despite the name clash");
+    assert_ne!(replacement, original);
+
+    let tokens = DeploymentTokenEntity::find()
+        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
+        .all(service.db.as_ref())
+        .await
+        .unwrap();
+    let names: std::collections::BTreeSet<_> = tokens.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(
+        names,
+        std::collections::BTreeSet::from([
+            "Auto-generated project token".to_string(),
+            "Auto-generated project token (2)".to_string(),
+        ])
+    );
+    let kept = tokens.iter().find(|t| t.id == auto.id).unwrap();
+    assert_eq!(
+        kept.permissions,
+        Some(serde_json::json!(["analytics:read"]))
+    );
+}
+
+/// The deployment's OTel exporter authenticates with this token and ingest
+/// requires `events:write`, so a permanent token restricted to other grants
+/// must not be handed to the container. It is skipped, not widened.
+#[tokio::test]
+async fn test_get_or_create_skips_tokens_without_events_write() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let restricted = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "read-only analytics".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["analytics:read".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let returned = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        returned, restricted.token,
+        "a token without events:write was handed to the deployment"
+    );
+
+    let (_, _, granted) = service.validate_token(&returned).await.unwrap();
+    assert!(granted
+        .iter()
+        .any(|p| p.grants(&DeploymentTokenPermission::EventsWrite)));
+
+    let stored = DeploymentTokenEntity::find_by_id(restricted.id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .expect("restricted token must survive");
+    assert_eq!(
+        stored.permissions,
+        Some(serde_json::json!(["analytics:read"])),
+        "the restricted token's grants must be left unchanged"
+    );
+
+    // An events:write token is reused on the next call.
+    let again = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(again, returned);
+}
+
+/// Restricted tokens that sort ahead of an eligible one must not fill the
+/// candidate limit and hide it: eligibility is filtered before the limit.
+#[tokio::test]
+async fn test_get_or_create_finds_eligible_token_behind_many_restricted_ones() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let eligible = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "telemetry writer".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["events:write".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    // Newer, so they are ordered first, and more than the candidate limit.
+    for i in 0..=MAX_REUSABLE_TOKEN_CANDIDATES {
+        service
+            .create_token(
+                project.id,
+                Some(1),
+                CreateDeploymentTokenRequest {
+                    name: format!("read-only {i}"),
+                    environment_id: None,
+                    deployment_id: None,
+                    permissions: Some(vec!["analytics:read".to_string()]),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let returned = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        returned,
+        eligible.token,
+        "the eligible token behind {} restricted ones must be reused, not a new one minted",
+        MAX_REUSABLE_TOKEN_CANDIDATES + 1
+    );
+    let returned_again = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        returned_again, eligible.token,
+        "a second deployment must get the same token, not a newly minted one"
+    );
+}
+
+/// A permanent token stored with the long `full_access` name grants
+/// `events:write` like `*`, so it is reused rather than a new token minted.
+#[tokio::test]
+async fn test_get_or_create_reuses_a_full_access_token() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let full_access = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "long-form full access".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["full_access".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let returned = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        returned, full_access.token,
+        "a full_access token must be reused, not replaced by a new one"
+    );
+}
+
+/// Every name the SQL filter lists grants `events:write`, and the names it
+/// leaves out do not, so the filter and the row check agree.
+#[test]
+fn events_write_grant_names_match_the_permission_model() {
+    for name in EVENTS_WRITE_GRANT_NAMES {
+        assert!(
+            token_grants_events_write(Some(&serde_json::json!([name]))),
+            "{name} is listed but does not grant events:write"
+        );
+    }
+    for permission in DeploymentTokenPermission::all() {
+        let grants = permission.grants(&DeploymentTokenPermission::EventsWrite);
+        assert_eq!(
+            EVENTS_WRITE_GRANT_NAMES.contains(&permission.as_str()),
+            grants,
+            "{} must be listed exactly when it grants events:write",
+            permission.as_str()
+        );
+    }
+}
+
+/// Concurrent deployments of a project with no token race to create the
+/// default one under the same unique name. Every caller must still get a
+/// usable token: the losers retry and reuse the winner's.
+#[tokio::test]
+async fn test_concurrent_get_or_create_all_receive_a_token() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let call = || service.get_or_create_deployment_token(project.id, None, None);
+    let (a, b, c, d, e, f) = tokio::join!(call(), call(), call(), call(), call(), call());
+    let tokens = [a, b, c, d, e, f]
+        .into_iter()
+        .map(|result| result.expect("every concurrent deployment must receive a token"))
+        .collect::<Vec<_>>();
+
+    for token in &tokens {
+        let (_, _, granted) = service.validate_token(token).await.unwrap();
+        assert!(granted
+            .iter()
+            .any(|p| p.grants(&DeploymentTokenPermission::EventsWrite)));
+    }
+}
+
 // ── Security: run token revocation ────────────────────────────────────────
 
 /// After `revoke_token_by_id` is called, `validate_token` must reject

@@ -27646,6 +27646,7 @@ export type NodeInfoResponse = {
      * the agent never reported it (older agent, or no heartbeat yet).
      */
     overlay_status?: string | null;
+    placement_block?: NodePlacementBlockResponse | null;
     private_address: string;
     public_ingress_certificate_count?: number | null;
     /**
@@ -27781,6 +27782,20 @@ export type NodePairingResponse = {
      * registering over the mesh), `completed`, `expired` or `cancelled`.
      */
     status: string;
+};
+
+/**
+ * Why an online worker is passed over when deployments are placed.
+ */
+export type NodePlacementBlockResponse = {
+    /**
+     * `NodeDiskFull` or `NodeAddressNotPrivate`.
+     */
+    code: string;
+    /**
+     * What is wrong with the node and how to fix it.
+     */
+    message: string;
 };
 
 /**

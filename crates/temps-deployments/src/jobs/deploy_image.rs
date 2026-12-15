@@ -486,13 +486,7 @@ fn private_remote_bind_address(address: &str) -> Result<String, WorkflowError> {
             "Worker private address '{address}' is not a valid IP address: {error}"
         ))
     })?;
-    let is_private = match ip {
-        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        std::net::IpAddr::V6(ip) => {
-            ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
-        }
-    };
-    if !is_private {
+    if !temps_core::node_placement::is_publishable_worker_ip(ip) {
         return Err(WorkflowError::JobExecutionFailed(format!(
             "Worker address '{address}' is public; refusing to publish an app container outside the Temps proxy"
         )));
@@ -1119,7 +1113,7 @@ impl std::fmt::Debug for DeployImageJob {
 
 /// Restarts after which a container that has not yet passed its readiness
 /// check is treated as crash-looping. Deployments run with
-/// `RestartPolicy::Always`, and Docker reports a restarting container as
+/// `RestartPolicy::UnlessStopped`, and Docker reports a restarting container as
 /// running, so without this an app that exits immediately would be retried
 /// until the whole readiness budget ran out and fail as a generic timeout.
 /// Docker backs restarts off exponentially (100 ms doubling), so five
@@ -3739,6 +3733,11 @@ impl DeployImageJob {
                     // Degrading to Local would either start an image the
                     // control plane cannot run or ignore a label selector.
                     | crate::services::node_service::NodeError::DedicatedNodesNotPinned {
+                        ..
+                    }
+                    // Every worker that could take it has a full disk or an
+                    // address app ports are never published on.
+                    | crate::services::node_service::NodeError::WorkersBlocked {
                         ..
                     }
                     | crate::services::node_service::NodeError::Validation {

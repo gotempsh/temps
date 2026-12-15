@@ -86,6 +86,24 @@ describe('nodeOverviewAlerts', () => {
     ).toEqual([])
   })
 
+  test('a worker the scheduler skips says why', () => {
+    const message =
+      "'worker-a' has almost no free disk (1.0 GiB free of 100.0 GiB; deployments need at least 2.0 GiB): free some space on it and it is used again after its next heartbeat"
+    const alerts = nodeOverviewAlerts({
+      node: node({ placement_block: { code: 'NodeDiskFull', message } }),
+      now: NOW,
+    })
+
+    expect(alerts).toEqual([
+      {
+        key: 'placement-block',
+        tone: 'warn',
+        title: 'Takes no deployments',
+        description: message,
+      },
+    ])
+  })
+
   test('problems come most severe first, each pointing at its fix', () => {
     const alerts = nodeOverviewAlerts({
       node: node({
