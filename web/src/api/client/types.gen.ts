@@ -118784,13 +118784,17 @@ export type UpdateSelfData = {
 
 export type UpdateSelfErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an email that is not a valid address
      */
     400: unknown;
     /**
      * Unauthorized
      */
     401: unknown;
+    /**
+     * Another account already uses that email address
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -119056,7 +119060,7 @@ export type UpdateUserData = {
 
 export type UpdateUserErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an email that is not a valid address
      */
     400: unknown;
     /**
@@ -119071,6 +119075,10 @@ export type UpdateUserErrors = {
      * User not found
      */
     404: unknown;
+    /**
+     * Another account already uses that email address
+     */
+    409: unknown;
     /**
      * Internal server error
      */
