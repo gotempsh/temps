@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-13
+> Generated on: 2026-12-15
 
 ## Installation
 
@@ -1888,7 +1888,7 @@ Create a backup schedule
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-n, --name <name>` | Schedule name | - | No |
-| `-t, --type <type>` | Backup type (full, incremental) | - | No |
+| `-t, --type <type>` | Backup type: only "full", the default | - | No |
 | `-s, --schedule <cron>` | Schedule expression: six-field cron with seconds first, e.g. "0 0 2 * * *" | - | No |
 | `-r, --retention <days>` | Retention period in days | - | No |
 | `-d, --description <desc>` | Description | - | No |

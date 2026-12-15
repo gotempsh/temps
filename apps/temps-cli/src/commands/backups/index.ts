@@ -27,7 +27,7 @@ import {
 import type { BackupScheduleResponse, BackupResponse, S3SourceResponse, SourceBackupEntry } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
-import { promptConfirm, promptText, promptSelect } from '../../ui/prompts.js'
+import { promptConfirm, promptText } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
@@ -143,7 +143,7 @@ interface RunServiceBackupOptions {
 }
 
 type ScheduleAutomationInput = {
-  type: string
+  type?: string
   retention: string
   s3SourceId: string
 }
@@ -152,11 +152,27 @@ type ScheduleAutomationResult =
   | { ok: true; backupType: string; retentionDays: number; s3SourceId: number }
   | { ok: false; error: string }
 
-export function validateCreateScheduleAutomation(options: ScheduleAutomationInput): ScheduleAutomationResult {
-  const backupType = options.type
-  if (backupType !== 'full' && backupType !== 'incremental') {
-    return { ok: false, error: `Invalid backup type: ${backupType}. Supported: full, incremental` }
+/**
+ * The backup type a new schedule is created with. Every scheduled run takes a
+ * full backup and the server refuses any other type, so `--type` may be left
+ * out and only `full` is accepted.
+ */
+export function scheduleBackupType(type: string | undefined): { ok: true; backupType: 'full' } | { ok: false; error: string } {
+  if (type === undefined || type === 'full') {
+    return { ok: true, backupType: 'full' }
   }
+  return {
+    ok: false,
+    error: `Invalid backup type: ${type}. Schedules take full backups only: omit --type or pass --type full`,
+  }
+}
+
+export function validateCreateScheduleAutomation(options: ScheduleAutomationInput): ScheduleAutomationResult {
+  const type = scheduleBackupType(options.type)
+  if (!type.ok) {
+    return type
+  }
+  const backupType = type.backupType
 
   const retentionDays = parseInt(options.retention, 10)
   if (isNaN(retentionDays) || retentionDays <= 0) {
@@ -195,7 +211,7 @@ export function registerBackupsCommands(program: Command): void {
       .command('create')
       .description('Create a backup schedule')
       .option('-n, --name <name>', 'Schedule name')
-      .option('-t, --type <type>', 'Backup type (full, incremental)')
+      .option('-t, --type <type>', 'Backup type: only "full", the default')
       .option('-s, --schedule <cron>', 'Schedule expression: six-field cron with seconds first, e.g. "0 0 2 * * *"')
       .option('-r, --retention <days>', 'Retention period in days')
       .option('-d, --description <desc>', 'Description')
@@ -414,11 +430,11 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
   let s3SourceId: number
 
   // Check if automation mode (all required params provided)
-  const isAutomation = options.yes && options.name && options.type && options.schedule && options.retention && options.s3SourceId
+  const isAutomation = options.yes && options.name && options.schedule && options.retention && options.s3SourceId
 
   if (isAutomation) {
     const validated = validateCreateScheduleAutomation({
-      type: options.type!,
+      type: options.type,
       retention: options.retention!,
       s3SourceId: options.s3SourceId!,
     })
@@ -440,13 +456,12 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
       required: true,
     })
 
-    backupType = options.type || await promptSelect({
-      message: 'Backup type',
-      choices: [
-        { name: 'Full', value: 'full' },
-        { name: 'Incremental', value: 'incremental' },
-      ],
-    })
+    const type = scheduleBackupType(options.type)
+    if (!type.ok) {
+      failure(type.error)
+      return
+    }
+    backupType = type.backupType
 
     scheduleExpression = options.schedule || await promptText({
       message: 'Schedule expression (cron with seconds first, e.g., 0 0 2 * * * for daily at 2 AM)',
