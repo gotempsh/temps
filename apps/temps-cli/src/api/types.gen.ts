@@ -45756,6 +45756,14 @@ export type UpdateEnvironmentSettingsRequest = {
     branch?: string | null;
     build_location?: BuildLocation | null;
     /**
+     * Allow or refuse running commands and opening a terminal in this
+     * environment's containers (`.../containers/{container_id}/exec` and
+     * `.../terminal`). Off by default. Changing it requires the
+     * `containers:exec` permission as well as `environments:write`, and is
+     * audit-logged. Absent leaves it unchanged.
+     */
+    container_exec_enabled?: boolean | null;
+    /**
      * Maximum (limit) CPU in microcores. Send JSON `null` to clear → "no limit".
      * Absent leaves the current value unchanged.
      */
@@ -94728,6 +94736,14 @@ export type UpdateEnvironmentSettingsData = {
 };
 
 export type UpdateEnvironmentSettingsErrors = {
+    /**
+     * Missing or invalid authentication
+     */
+    401: unknown;
+    /**
+     * Missing environments:write, or containers:exec when container_exec_enabled is sent
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */

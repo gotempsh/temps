@@ -241,6 +241,7 @@ export function registerEnvironmentsEndpoints(program: Command): void {
       shield_exempt_paths: { kind: 'strings', help: "Path Shield never challenges, e.g. /api/* (repeatable; replaces the list)" },
       performance_metrics_enabled: { kind: 'bool', help: "Collect web performance metrics" },
       session_recording_enabled: { kind: 'bool', help: "Record visitor sessions" },
+      container_exec_enabled: { kind: 'bool', help: "Allow commands and terminals in the containers (needs containers:exec)" },
     },
   })
 
