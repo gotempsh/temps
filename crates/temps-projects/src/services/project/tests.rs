@@ -9864,3 +9864,51 @@ async fn environment_live_status_reads_current_deployments_from_the_database() {
         Some("paused")
     );
 }
+
+/// A key a container cannot take (#2457) is refused before the project row
+/// exists, and a valid key surrounded by spaces is stored trimmed.
+#[tokio::test]
+async fn project_creation_refuses_environment_variable_keys_a_container_cannot_use() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    for (index, key) in ["", "A B", "A=B", "1ABC", "export API_URL"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("Bad Key {index}");
+        let mut request = create_request(&name);
+        request.environment_variables = Some(vec![CreateProjectEnvVar::plain(key, "v")]);
+        match project_service.create_project(request).await {
+            Err(ProjectError::InvalidInput(message)) => {
+                assert!(message.contains("key"), "{key:?}: {message}");
+            }
+            Err(other) => panic!("{key:?} should be refused as invalid input, got {other}"),
+            Ok(project) => panic!("{key:?} should be refused, created project {}", project.id),
+        }
+        let stored = projects::Entity::find()
+            .filter(projects::Column::Name.eq(name.as_str()))
+            .count(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "{key:?} left a project behind");
+    }
+
+    let mut request = create_request("Trimmed Key");
+    request.environment_variables = Some(vec![CreateProjectEnvVar::plain(" API_URL ", "v")]);
+    let project = project_service.create_project(request).await.unwrap();
+    let keys: Vec<String> = env_vars::Entity::find()
+        .filter(env_vars::Column::ProjectId.eq(project.id))
+        .all(db.as_ref())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|variable| variable.key)
+        .collect();
+    assert_eq!(keys, vec!["API_URL".to_string()]);
+}

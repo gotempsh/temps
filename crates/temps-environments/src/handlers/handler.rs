@@ -53,6 +53,11 @@ impl From<crate::services::env_var_service::EnvVarError> for Problem {
             EnvVarError::InvalidInput(msg) => {
                 temps_core::error_builder::bad_request().detail(msg).build()
             }
+            EnvVarError::InvalidKey { ref source, .. } => temps_core::error_builder::bad_request()
+                .title("Invalid environment variable name")
+                .detail(source.to_string())
+                .value("field", source.field())
+                .build(),
             EnvVarError::DatabaseConnectionError(msg) => {
                 temps_core::error_builder::internal_server_error()
                     .detail(msg)
