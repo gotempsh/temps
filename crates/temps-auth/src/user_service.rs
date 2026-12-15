@@ -82,9 +82,10 @@ fn deleted_user_email(deleted_at_unix: i64, email: &str) -> String {
 /// Exactly one `deleted_<digits>_` layer is removed: the one the delete
 /// added. A stored value without that layer was not rewritten by the delete
 /// (an administrator may have set a new address on the deleted account), so
-/// it is kept when it is a usable address. Anything else is `None`: the
-/// original cannot be told apart, and guessing could hand the account an
-/// address that is not its own.
+/// it is kept when it is a usable address, normalized as every address
+/// written now is (an older release stored `Alice@example.test` as given).
+/// Anything else is `None`: the original cannot be told apart, and guessing
+/// could hand the account an address that is not its own.
 fn original_email_of_deleted_user(stored: &str) -> Option<String> {
     if let Some(rest) = stored.strip_prefix(DELETED_EMAIL_PREFIX) {
         if let Some((timestamp, original)) = rest.split_once('_') {
@@ -96,7 +97,7 @@ fn original_email_of_deleted_user(stored: &str) -> Option<String> {
             }
         }
     }
-    normalize_user_email(stored).filter(|normalized| normalized == stored)
+    normalize_user_email(stored)
 }
 
 /// Result of [`clear_mfa_enrollment`].
@@ -2772,6 +2773,12 @@ mod tests {
         assert_eq!(
             original_email_of_deleted_user("deleted_dan@example.test").as_deref(),
             Some("deleted_dan@example.test")
+        );
+        // One an older release stored as given comes back the way every
+        // address is written now.
+        assert_eq!(
+            original_email_of_deleted_user("Erin@Example.test").as_deref(),
+            Some("erin@example.test")
         );
 
         // Neither the delete's shape nor a usable address: nothing to recover.
