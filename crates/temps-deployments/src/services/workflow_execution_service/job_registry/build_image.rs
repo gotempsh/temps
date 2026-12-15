@@ -75,12 +75,29 @@ fn build_registry_credentials(
         }
         None => {
             warn!(
-                registry_url,
-                "The configured Docker registry URL names no host; builds pull base images anonymously"
+                registry_host = %registry_host_for_log(registry_url),
+                "The configured Docker registry URL names no usable host; builds pull base images anonymously"
             );
             Default::default()
         }
     }
+}
+
+/// The host a registry URL names, for a log line: the scheme, any
+/// `user:password@` userinfo and the path are dropped, so a URL that embeds
+/// credentials never puts them in the logs.
+fn registry_host_for_log(registry_url: &str) -> &str {
+    let trimmed = registry_url.trim();
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    // Everything up to the last `@` is userinfo, even when the password
+    // itself holds an `@` or a `/`.
+    let without_userinfo = without_scheme
+        .rsplit_once('@')
+        .map_or(without_scheme, |(_, host)| host);
+    without_userinfo
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
 }
 
 #[async_trait]
@@ -789,6 +806,86 @@ mod tests {
                 "{:?}",
                 settings.registry_url
             );
+        }
+    }
+
+    /// Collects what a `fmt` subscriber writes, so a test can assert a log line.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A registry URL holding `user:password@` is rejected, and the warning
+    /// that says so names the host only: the password never reaches the logs.
+    #[test]
+    fn a_rejected_registry_url_with_credentials_is_logged_without_them() {
+        // Keep a second dispatcher registered so the scoped capture is never
+        // the lone one (see `failure_report_service` tests for why).
+        static SECOND_DISPATCHER: std::sync::OnceLock<tracing::Dispatch> =
+            std::sync::OnceLock::new();
+        SECOND_DISPATCHER
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+        let password = "url-password-91c4";
+        for url in [
+            format!("https://builder:{password}@registry.example.com/v2"),
+            format!("builder:{password}@registry.example.com"),
+            format!("builder:p/{password}@registry.example.com"),
+            format!("builder:p@{password}@registry.example.com:5000"),
+        ] {
+            let logs = CapturedLogs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish();
+            let credentials = tracing::subscriber::with_default(subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
+                build_registry_credentials(&registry(true, Some(&url), Some("pw")))
+            });
+            assert!(credentials.is_empty(), "{url} is rejected");
+
+            let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert!(logged.contains("WARN"), "{logged}");
+            assert!(logged.contains("registry.example.com"), "{logged}");
+            assert!(!logged.contains(password), "{logged}");
+            assert!(!logged.contains("builder"), "{logged}");
+        }
+    }
+
+    #[test]
+    fn registry_host_for_log_keeps_only_the_host() {
+        for (url, host) in [
+            ("registry.example.com", "registry.example.com"),
+            (
+                "https://registry.example.com:5000/v2/",
+                "registry.example.com:5000",
+            ),
+            (
+                "https://user:secret@registry.example.com/v2",
+                "registry.example.com",
+            ),
+            (
+                "user:s/e@c#ret@registry.example.com",
+                "registry.example.com",
+            ),
+            ("https://", ""),
+        ] {
+            assert_eq!(registry_host_for_log(url), host, "{url}");
         }
     }
 
