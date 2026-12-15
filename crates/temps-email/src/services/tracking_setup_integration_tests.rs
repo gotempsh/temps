@@ -15,6 +15,7 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::providers::ses_test_endpoint;
     use std::sync::Arc;
 
     use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
@@ -86,7 +87,7 @@ mod tests {
         };
         let provider_service = ProviderService::new(db.db.clone(), encryption_service());
 
-        let provider = create_ses_provider(&provider_service, None).await;
+        let provider = create_ses_provider(&provider_service, Some(ses_test_endpoint())).await;
         let topic_arn = "arn:aws:sns:us-east-1:123456789012:temps-events";
         provider_service
             .update_with_sns_topic(
@@ -158,7 +159,7 @@ mod tests {
         let provider_service = Arc::new(ProviderService::new(db.db.clone(), encryption_service()));
         let setup_service = TrackingSetupService::new(provider_service.clone(), db.db.clone());
 
-        let provider = create_ses_provider(&provider_service, None).await;
+        let provider = create_ses_provider(&provider_service, Some(ses_test_endpoint())).await;
 
         // No domains yet → no events.
         assert!(setup_service

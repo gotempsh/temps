@@ -171,6 +171,58 @@ fn require_ses_message_id(message_id: Option<&str>) -> Result<String, EmailError
     })
 }
 
+/// A loopback stand-in for the AWS SES API, shared by the whole test binary.
+///
+/// `ProviderService::create`/`update` verify credentials against the real SES
+/// API before persisting them, so tests that build a provider would otherwise
+/// depend on reaching AWS over the network: offline they fail with
+/// `ProviderUnreachable`, and online AWS answers the documentation's example
+/// key with `UnrecognizedClientException`. Pointing `endpoint_url` -- the hook
+/// that already exists for LocalStack -- at this stand-in makes them hermetic.
+///
+/// It answers every request with `200 {}`, which is all `GetAccount` needs.
+/// Deliberately a plain OS thread rather than a `tokio::spawn`: each
+/// `#[tokio::test]` owns its runtime, so a task started by the first test to
+/// ask for the endpoint would be cancelled when that runtime is dropped and
+/// every later test would meet a closed port.
+#[cfg(test)]
+pub(crate) fn ses_test_endpoint() -> String {
+    use std::io::{Read, Write};
+
+    static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    ENDPOINT
+        .get_or_init(|| {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind the SES stand-in");
+            let port = listener
+                .local_addr()
+                .expect("SES stand-in local address")
+                .port();
+
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    std::thread::spawn(move || {
+                        let mut discard = [0_u8; 8192];
+                        let _ = stream.read(&mut discard);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\n\
+                              content-type: application/json\r\n\
+                              x-amzn-requestid: 00000000-0000-0000-0000-000000000000\r\n\
+                              content-length: 2\r\n\
+                              connection: close\r\n\r\n{}",
+                        );
+                        let _ = stream.flush();
+                    });
+                }
+            });
+
+            format!("http://127.0.0.1:{port}")
+        })
+        .clone()
+}
+
 /// AWS SES credentials configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SesCredentials {

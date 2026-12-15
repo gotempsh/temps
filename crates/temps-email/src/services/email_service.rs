@@ -2019,6 +2019,7 @@ fn filter_suppressed_recipients(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
 
     #[test]
     fn ambiguous_provider_transport_error_is_never_retryable() {
@@ -2236,7 +2237,7 @@ mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()

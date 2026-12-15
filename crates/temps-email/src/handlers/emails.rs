@@ -660,6 +660,7 @@ fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
     use temps_authz::Role;
 
     #[test]
@@ -921,7 +922,7 @@ pub(super) mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()
