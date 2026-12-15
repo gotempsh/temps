@@ -198,7 +198,12 @@ function PlanDetails({ plan }: { plan: InboundSetupPlanResponse }) {
           IAM permissions the provider needs
         </summary>
         <div className="mt-2 flex items-start gap-2">
-          <pre className="max-h-64 min-w-0 flex-1 overflow-auto rounded bg-muted p-2 text-xs">
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="IAM policy"
+            className="max-h-64 min-w-0 flex-1 overflow-auto rounded bg-muted p-2 text-xs"
+          >
             {plan.iam_policy}
           </pre>
           <CopyButton value={plan.iam_policy} label="Copy IAM policy" />

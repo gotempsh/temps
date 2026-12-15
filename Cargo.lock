@@ -14071,7 +14071,6 @@ dependencies = [
  "axum",
  "bytes",
  "chrono",
- "hickory-resolver",
  "http-body-util",
  "mail-parser",
  "sea-orm 1.1.20",

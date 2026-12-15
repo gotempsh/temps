@@ -233,7 +233,12 @@ function ManualRuleStep({
           notifies Temps.
         </p>
         <div className="flex items-start gap-2">
-          <pre className="max-h-48 min-w-0 flex-1 overflow-auto rounded bg-muted p-2 text-xs">
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="Rule command"
+            className="max-h-48 min-w-0 flex-1 overflow-auto rounded bg-muted p-2 text-xs"
+          >
             {rule.cli_command}
           </pre>
           <CopyButton value={rule.cli_command} label="Copy AWS CLI command" />

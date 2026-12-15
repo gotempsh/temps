@@ -44,7 +44,6 @@ aws-sdk-sns = { workspace = true }
 aws-sdk-sts = { workspace = true }
 
 mail-parser = { workspace = true }
-hickory-resolver = { workspace = true }
 
 [dev-dependencies]
 temps-test-containers = { path = "../temps-test-containers" }

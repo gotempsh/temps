@@ -311,7 +311,12 @@ function MessageBody({ message }: { message: InboundMessageResponse }) {
           />
         </TabsContent>
         <TabsContent value="text">
-          <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-md border p-3 text-xs [overflow-wrap:anywhere]">
+          <pre
+            tabIndex={0}
+            role="region"
+            aria-label="Message text"
+            className="max-h-[50vh] overflow-auto whitespace-pre-wrap rounded-md border p-3 text-xs [overflow-wrap:anywhere]"
+          >
             {message.text_body}
           </pre>
         </TabsContent>
