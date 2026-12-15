@@ -400,6 +400,7 @@ impl DeploymentService {
                     project_id,
                     environment_id,
                     PipelineTriggerOptions {
+                        caller: temps_core::docker_socket_grant::DeployCaller::Platform,
                         branch,
                         tag,
                         commit,
