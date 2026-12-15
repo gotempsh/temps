@@ -22,6 +22,7 @@ import { useState } from 'react'
 import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
+import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
@@ -311,6 +312,16 @@ export function EnvironmentDetail({
       <OutboundActivityCard
         key={`egress-activity:${environment.id}`}
         workload={environmentEgress(project.id, environment.id)}
+      />
+
+      <EnvironmentContainerExecCard
+        key={`container-exec:${environment.id}`}
+        projectId={project.id}
+        environment={environment}
+        onUpdate={() => {
+          queryClient.invalidateQueries({ queryKey: ['environment'] })
+          queryClient.invalidateQueries({ queryKey: ['environments'] })
+        }}
       />
 
       <EnvironmentVolumesCard

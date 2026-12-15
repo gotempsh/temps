@@ -13,6 +13,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`environments resources`](#environments-resources)
 - [`environments timeouts`](#environments-timeouts)
 - [`environments force-https`](#environments-force-https)
+- [`environments container-exec`](#environments-container-exec)
 - [`environments scale`](#environments-scale)
 - [`environments placement`](#environments-placement)
 - [`environments isolation`](#environments-isolation)
@@ -41,6 +42,7 @@ Manage environments and environment variables
 - `resources` - View or set CPU/memory resources for an environment
 - `timeouts` - View or set upstream request/idle timeouts for an environment
 - `force-https` - View or set the HTTP to HTTPS redirect override for an environment
+- `container-exec` - View, allow or refuse running commands and terminals in an environment's containers
 - `scale` - View or set the number of replicas for an environment
 - `placement` - Where the scheduler would run an environment's replicas, and why
 - `isolation` - How an environment's replicas are isolated: a container (process) or a Firecracker microVM (micro_vm). Honoured only for environments whose deployments run on the workload plane
@@ -247,6 +249,21 @@ View or set the HTTP to HTTPS redirect override for an environment
 | `--enable` | Always redirect plain HTTP to HTTPS, even without a local certificate | - | No |
 | `--disable` | Never redirect: keep serving this environment over plain HTTP | - | No |
 | `--inherit` | Clear the override and follow the proxy default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments container-exec`
+
+View, allow or refuse running commands and terminals in an environment's containers
+
+**Usage:** `environments container-exec <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--enable` | Allow the container exec and terminal API (needs the containers:exec permission) | - | No |
+| `--disable` | Refuse exec and terminal sessions in this environment (the default) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments scale`
@@ -986,6 +1003,8 @@ Change any setting of one environment (by its numeric ID); flags left out keep t
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
 | `--session-recording-enabled` | Record visitor sessions | - | No |
 | `--no-session-recording-enabled` | Set session_recording_enabled to false | - | No |
+| `--container-exec-enabled` | Allow commands and terminals in the containers (needs containers:exec) | - | No |
+| `--no-container-exec-enabled` | Set container_exec_enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

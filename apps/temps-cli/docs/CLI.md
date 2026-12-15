@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-13
+> Generated on: 2026-12-15
 
 ## Installation
 
@@ -1095,6 +1095,7 @@ Manage environments and environment variables
 - `resources` - View or set CPU/memory resources for an environment
 - `timeouts` - View or set upstream request/idle timeouts for an environment
 - `force-https` - View or set the HTTP to HTTPS redirect override for an environment
+- `container-exec` - View, allow or refuse running commands and terminals in an environment's containers
 - `scale` - View or set the number of replicas for an environment
 - `placement` - Where the scheduler would run an environment's replicas, and why
 - `isolation` - How an environment's replicas are isolated: a container (process) or a Firecracker microVM (micro_vm). Honoured only for environments whose deployments run on the workload plane
@@ -1273,6 +1274,19 @@ View or set the HTTP to HTTPS redirect override for an environment
 | `--enable` | Always redirect plain HTTP to HTTPS, even without a local certificate | - | No |
 | `--disable` | Never redirect: keep serving this environment over plain HTTP | - | No |
 | `--inherit` | Clear the override and follow the proxy default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments container-exec <environment>`
+
+View, allow or refuse running commands and terminals in an environment's containers
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--enable` | Allow the container exec and terminal API (needs the containers:exec permission) | - | No |
+| `--disable` | Refuse exec and terminal sessions in this environment (the default) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments scale`

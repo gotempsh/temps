@@ -205,6 +205,16 @@ export function registerEnvironmentsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(forceHttpsCmd)
 
+  // Container exec (terminal) subcommand
+  environments
+    .command('container-exec <environment>')
+    .description('View, allow or refuse running commands and terminals in an environment\'s containers')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--enable', 'Allow the container exec and terminal API (needs the containers:exec permission)')
+    .option('--disable', 'Refuse exec and terminal sessions in this environment (the default)')
+    .option('--json', 'Output in JSON format')
+    .action(containerExecCmd)
+
   // Scale subcommand
   environments
     .command('scale')
@@ -1787,6 +1797,98 @@ async function forceHttpsCmd(environment: string, options: ForceHttpsOptions): P
     warning('Plain HTTP requests are served as-is — clients can reach this environment without TLS')
   } else {
     info('Following the proxy default: redirect only when the host has an active certificate')
+  }
+  newline()
+}
+
+// ============ Container Exec Command ============
+
+interface ContainerExecOptions {
+  project?: string
+  enable?: boolean
+  disable?: boolean
+  json?: boolean
+}
+
+export function describeContainerExec(enabled: boolean | null | undefined): string {
+  return enabled === true
+    ? colors.warning('allowed (exec and terminal sessions open a shell in the containers)')
+    : colors.muted('refused')
+}
+
+async function containerExecCmd(environment: string, options: ContainerExecOptions): Promise<void> {
+  if (options.enable && options.disable) {
+    errorOutput('Pass only one of --enable or --disable')
+    return
+  }
+
+  await requireAuth()
+  await setupClient()
+
+  const resolved = await requireProjectSlug(options.project)
+  if (resolved.source !== 'flag') {
+    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
+  }
+  const projectId = await getProjectId(resolved.slug)
+
+  const envs = await withSpinner('Fetching environments...', async () => {
+    const { data, error } = await getEnvironments({
+      client,
+      path: { project_id: projectId },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data ?? []
+  })
+
+  const targetEnv = envs.find(
+    e => e.slug === environment || e.name.toLowerCase() === environment.toLowerCase()
+  )
+  if (!targetEnv) {
+    errorOutput(`Environment "${environment}" not found`)
+    info(`Available environments: ${envs.map(e => e.slug).join(', ')}`)
+    return
+  }
+
+  if (!options.enable && !options.disable) {
+    const enabled = targetEnv.deployment_config?.containerExecEnabled ?? false
+    if (options.json) {
+      json({ environment: targetEnv.slug, container_exec_enabled: enabled })
+      return
+    }
+    newline()
+    header(`${icons.folder} Container exec for ${resolved.slug}/${targetEnv.slug}`)
+    newline()
+    keyValue('Exec and terminal', describeContainerExec(enabled))
+    newline()
+    info('Set it with --enable or --disable')
+    newline()
+    return
+  }
+
+  const nextValue = options.enable === true
+  const updatedEnv = await withSpinner('Updating container exec...', async () => {
+    const { data, error } = await updateEnvironmentSettings({
+      client,
+      path: { project_id: projectId, env_id: targetEnv.id },
+      body: { container_exec_enabled: nextValue },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+  const enabled = updatedEnv?.deployment_config?.containerExecEnabled ?? nextValue
+
+  if (options.json) {
+    json({ environment: updatedEnv?.slug ?? targetEnv.slug, container_exec_enabled: enabled })
+    return
+  }
+
+  newline()
+  success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  newline()
+  keyValue('Exec and terminal', describeContainerExec(enabled))
+  if (enabled) {
+    newline()
+    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
   }
   newline()
 }
