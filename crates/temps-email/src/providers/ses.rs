@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_sesv2::{
     config::{Credentials, Region},
+    error::ProvideErrorMetadata,
     types::{Body, Content, Destination, EmailContent, IdentityType, Message},
     Client,
 };
@@ -20,6 +21,62 @@ use super::traits::{
 };
 use crate::dns::DnsVerifier;
 use crate::errors::EmailError;
+
+/// AWS error codes that mean the credentials themselves are wrong, so no retry
+/// and no later call can ever succeed with them.
+///
+/// `UnrecognizedClientException` is the one SESv2 actually returns for an
+/// access key AWS has never seen -- the others are the forms other AWS
+/// services and signing paths use for the same condition. `AccessDenied` is
+/// deliberately absent: it proves the key reached AWS and was authenticated,
+/// it simply lacks one permission.
+const SES_CREDENTIAL_REJECTION_CODES: &[&str] = &[
+    "UnrecognizedClientException",
+    "InvalidClientTokenId",
+    "SignatureDoesNotMatch",
+    "AuthFailure",
+    "InvalidAccessKeyId",
+    "InvalidSignatureException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+];
+
+/// Whether an AWS error code means "these credentials are wrong".
+fn is_ses_credential_rejection(code: &str) -> bool {
+    SES_CREDENTIAL_REJECTION_CODES.contains(&code)
+}
+
+/// Turn an SES SDK error from a domain-management call into a typed
+/// `EmailError`.
+///
+/// `Display` on an `SdkError` prints the bare string "service error", which
+/// tells an operator nothing about what AWS refused; the AWS error code lives
+/// in the response metadata. Credentials AWS rejected become
+/// `InvalidCredentials` so the caller gets a 4xx naming the cause instead of
+/// an opaque 500.
+fn map_ses_api_error<E>(operation: &str, error: &aws_sdk_sesv2::error::SdkError<E>) -> EmailError
+where
+    E: std::fmt::Display + std::fmt::Debug + ProvideErrorMetadata,
+{
+    let code = error.code().unwrap_or_default();
+    let details = extract_ses_error_details(error);
+
+    if is_ses_credential_rejection(code) {
+        return EmailError::InvalidCredentials {
+            provider_type: "ses".to_string(),
+            reason: format!(
+                "AWS rejected the credentials ({code}) while {operation}. \
+                 Check the access key ID and secret access key: {details}"
+            ),
+        };
+    }
+
+    if code.is_empty() {
+        EmailError::AwsSes(format!("Failed while {operation}: {details}"))
+    } else {
+        EmailError::AwsSes(format!("Failed while {operation} ({code}): {details}"))
+    }
+}
 
 /// Extract detailed error information from AWS SES SDK errors
 fn extract_ses_error_details<E: std::fmt::Display + std::fmt::Debug>(
@@ -190,12 +247,8 @@ pub(crate) async fn verify_ses_credentials(
         }),
         Err(SdkError::ServiceError(service_err)) => {
             let code = service_err.err().meta().code().unwrap_or_default();
-            match code {
-                // These codes indicate the credentials themselves are wrong.
-                "InvalidClientTokenId"
-                | "SignatureDoesNotMatch"
-                | "AuthFailure"
-                | "InvalidAccessKeyId" => Err(EmailError::InvalidCredentials {
+            if is_ses_credential_rejection(code) {
+                Err(EmailError::InvalidCredentials {
                     provider_type: "ses".to_string(),
                     reason: format!(
                         "AWS rejected the credentials ({}). \
@@ -203,11 +256,12 @@ pub(crate) async fn verify_ses_credentials(
                         code,
                         service_err.err()
                     ),
-                }),
+                })
+            } else {
                 // Any other service error (AccessDenied for ses:GetAccount,
                 // TooManyRequests, etc.) means the key reached AWS and was
                 // processed — treat as valid credentials.
-                _ => Ok(()),
+                Ok(())
             }
         }
         // ResponseError or ConstructionFailure — the key reached AWS so it
@@ -307,7 +361,7 @@ impl EmailProvider for SesProvider {
             .email_identity(domain)
             .send()
             .await
-            .map_err(|e| EmailError::AwsSes(format!("Failed to create identity: {}", e)))?;
+            .map_err(|e| map_ses_api_error(&format!("creating the identity for '{domain}'"), &e))?;
 
         // Step 2: Configure Custom MAIL FROM domain (send.domain.com)
         // This enables the split architecture where bounces go to the subdomain
@@ -392,7 +446,7 @@ impl EmailProvider for SesProvider {
             .email_identity(domain)
             .send()
             .await
-            .map_err(|e| EmailError::AwsSes(format!("Failed to get identity: {}", e)))?;
+            .map_err(|e| map_ses_api_error(&format!("reading the identity for '{domain}'"), &e))?;
 
         // Check if identity is verified
         let verified = result.verified_for_sending_status();
@@ -437,7 +491,7 @@ impl EmailProvider for SesProvider {
             .email_identity(domain)
             .send()
             .await
-            .map_err(|e| EmailError::AwsSes(format!("Failed to get identity: {}", e)))?;
+            .map_err(|e| map_ses_api_error(&format!("reading the identity for '{domain}'"), &e))?;
 
         // Get the configured MAIL FROM subdomain (default to "send" if not set)
         let mail_from_subdomain = result
@@ -554,7 +608,7 @@ impl EmailProvider for SesProvider {
             .email_identity(domain)
             .send()
             .await
-            .map_err(|e| EmailError::AwsSes(format!("Failed to delete identity: {}", e)))?;
+            .map_err(|e| map_ses_api_error(&format!("deleting the identity for '{domain}'"), &e))?;
 
         Ok(())
     }
@@ -656,7 +710,7 @@ impl EmailProvider for SesProvider {
             .page_size(100)
             .send()
             .await
-            .map_err(|e| EmailError::AwsSes(format!("Failed to list email identities: {}", e)))?;
+            .map_err(|e| map_ses_api_error("listing the registered email identities", &e))?;
 
         Ok(result
             .email_identities()
@@ -702,6 +756,187 @@ fn ses_verification_status_to_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::task::JoinHandle;
+
+    /// Serve one canned AWS error response on loopback and return its base URL.
+    ///
+    /// `SesCredentials::endpoint_url` exists for LocalStack, which makes the
+    /// real SDK error-parsing path reachable in a unit test: the SDK sees a
+    /// genuine AWS error shape rather than a hand-built error value.
+    async fn serve_one_aws_error(status_line: &str, error_type: &str) -> (String, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let handle = tokio::spawn({
+            let status_line = status_line.to_string();
+            let error_type = error_type.to_string();
+            async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    // Read just enough of the request that the client is not
+                    // writing into a closed socket when we reply.
+                    let mut discard = [0_u8; 4096];
+                    let _ = stream.read(&mut discard).await;
+
+                    let body = format!(
+                        "{{\"__type\":\"{error_type}\",\"message\":\"The security token included in the request is invalid.\"}}"
+                    );
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\n\
+                         content-type: application/json\r\n\
+                         x-amzn-errortype: {error_type}\r\n\
+                         x-amzn-requestid: 00000000-0000-0000-0000-000000000000\r\n\
+                         content-length: {}\r\n\
+                         connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    /// AWS answers a bogus access key with `UnrecognizedClientException`, which
+    /// is the code the provider-test path already surfaced. Creating the
+    /// provider must refuse those credentials rather than storing them active.
+    #[tokio::test]
+    async fn unrecognized_client_exception_is_an_invalid_credential_rejection() {
+        let (endpoint, server) =
+            serve_one_aws_error("403 Forbidden", "UnrecognizedClientException").await;
+
+        let result = verify_ses_credentials(
+            &SesCredentials {
+                access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                secret_access_key: "invalid".to_string(),
+                endpoint_url: Some(endpoint),
+            },
+            "eu-west-1",
+        )
+        .await;
+
+        server.abort();
+
+        match result {
+            Err(EmailError::InvalidCredentials {
+                ref provider_type,
+                ref reason,
+            }) => {
+                assert_eq!(provider_type, "ses");
+                assert!(
+                    reason.contains("UnrecognizedClientException"),
+                    "the rejection must name the AWS error code, got {reason:?}"
+                );
+            }
+            other => {
+                panic!("a key AWS does not recognise must be refused at save time, got {other:?}")
+            }
+        }
+    }
+
+    /// Adding a domain with credentials AWS rejects must name the cause. The
+    /// bug was `Display` on an `SdkError`, which prints the bare string
+    /// "service error" -- so the operator saw "Failed to create identity:
+    /// service error" with a 500 and no hint that the key was the problem.
+    #[tokio::test]
+    async fn create_identity_names_the_aws_code_for_rejected_credentials() {
+        let (endpoint, server) =
+            serve_one_aws_error("403 Forbidden", "UnrecognizedClientException").await;
+
+        let provider = SesProvider::new(
+            &SesCredentials {
+                access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                secret_access_key: "invalid".to_string(),
+                endpoint_url: Some(endpoint),
+            },
+            "eu-west-1",
+        )
+        .await
+        .expect("building the client must not require a reachable AWS");
+
+        let result = provider.create_identity("mail.example.org").await;
+        server.abort();
+
+        match result {
+            Err(EmailError::InvalidCredentials { ref reason, .. }) => {
+                assert!(
+                    reason.contains("UnrecognizedClientException"),
+                    "the failure must name the AWS error code, got {reason:?}"
+                );
+                assert!(
+                    !reason.contains("service error"),
+                    "'service error' is the useless Display of SdkError, got {reason:?}"
+                );
+            }
+            other => panic!("expected a typed credential rejection, got {other:?}"),
+        }
+    }
+
+    /// A service error that is not about credentials still has to carry its AWS
+    /// code rather than collapsing to "service error".
+    #[tokio::test]
+    async fn create_identity_names_the_aws_code_for_other_service_errors() {
+        let (endpoint, server) =
+            serve_one_aws_error("400 Bad Request", "BadRequestException").await;
+
+        let provider = SesProvider::new(
+            &SesCredentials {
+                access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                secret_access_key: "secret".to_string(),
+                endpoint_url: Some(endpoint),
+            },
+            "eu-west-1",
+        )
+        .await
+        .expect("building the client must not require a reachable AWS");
+
+        let result = provider.create_identity("mail.example.org").await;
+        server.abort();
+
+        match result {
+            Err(EmailError::AwsSes(ref message)) => {
+                assert!(
+                    message.contains("BadRequestException"),
+                    "the failure must name the AWS error code, got {message:?}"
+                );
+                assert!(
+                    message.contains("mail.example.org"),
+                    "the failure must name what it was doing, got {message:?}"
+                );
+            }
+            other => panic!("expected a typed SES error, got {other:?}"),
+        }
+    }
+
+    /// A key that reaches AWS and is merely denied this one read-only call is
+    /// still a working key: narrowly-scoped send-only policies routinely omit
+    /// `ses:GetAccount`, so the provider must still be accepted.
+    #[tokio::test]
+    async fn access_denied_for_get_account_still_accepts_the_credentials() {
+        let (endpoint, server) =
+            serve_one_aws_error("403 Forbidden", "AccessDeniedException").await;
+
+        let result = verify_ses_credentials(
+            &SesCredentials {
+                access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                secret_access_key: "secret".to_string(),
+                endpoint_url: Some(endpoint),
+            },
+            "eu-west-1",
+        )
+        .await;
+
+        server.abort();
+
+        assert!(
+            result.is_ok(),
+            "AccessDenied on ses:GetAccount must not reject a valid key, got {result:?}"
+        );
+    }
 
     #[test]
     fn successful_response_without_message_id_is_delivery_unknown() {
