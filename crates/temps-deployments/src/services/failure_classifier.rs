@@ -1294,9 +1294,17 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
 
     // Every worker that could run it is online but blocked (a full disk, an
     // address that is not private). The message names each one and the fix;
-    // the disk wording must not read as this host's disk being full.
+    // the disk wording must not read as this host's disk being full. The
+    // second phrase is the workload plane's scheduler, which places
+    // deployments in shadow mode today.
     if matches!(phase, None | Some(JobPhase::Deploy))
-        && r.contains("no worker node can take this deployment")
+        && contains_any(
+            r,
+            &[
+                "no worker node can take this deployment",
+                "no node can take it: ",
+            ],
+        )
     {
         return make(S::Configuration, C::InvalidConfiguration);
     }
@@ -2524,6 +2532,18 @@ mod tests {
         ] {
             assert_class(&reason, S::Configuration, C::InvalidConfiguration);
         }
+
+        let unified = temps_workload_plane::scheduler::ScheduleError::WorkersBlocked {
+            excluded: "node 2 (worker-a): almost no free disk".to_string(),
+        };
+        assert_class(
+            &wrapped(
+                "deploy_container",
+                &format!("Cannot schedule this deployment: {unified}"),
+            ),
+            S::Configuration,
+            C::InvalidConfiguration,
+        );
     }
 
     /// A build whose own output happens to contain a placement refusal's

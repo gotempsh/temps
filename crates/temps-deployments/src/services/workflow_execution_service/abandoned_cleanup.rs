@@ -36,10 +36,12 @@
 //!
 //! # When
 //!
-//! Each runtime is read once after a start, then only while a deployment
-//! failed or was cancelled in the last [`LATE_CREATE_SECS`]: a worker may
-//! still finish creating a container after the server that asked for it died.
-//! A worker that is offline is not read and stays due until it is back.
+//! Each runtime is read once after a start, then while a deployment failed or
+//! was cancelled in the last [`LATE_CREATE_SECS`] (a worker may still finish
+//! creating a container after the server that asked for it died), and again
+//! every [`FULL_RESCAN_SECS`]: a runtime's listing leaves out a container it
+//! could not inspect, without saying so. A worker that is offline is not read
+//! and stays due until it is back.
 
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -63,6 +65,10 @@ pub const SETTLE_SECS: i64 = 120;
 /// How long after a deployment ended a runtime is still read for containers
 /// of it that were created late.
 pub const LATE_CREATE_SECS: i64 = 30 * 60;
+
+/// How often a runtime is read again although nothing failed since its last
+/// read, for a container its listing left out then.
+pub const FULL_RESCAN_SECS: i64 = 6 * 60 * 60;
 
 /// Allowed clock difference between a worker and the control plane when
 /// comparing a container's creation with its deployment's.
@@ -94,6 +100,8 @@ pub struct AbandonedCleanupState {
     /// How long a retained container is seen running before it is stopped,
     /// so one the user is starting is recorded as running first.
     pub(super) retained_recheck: Duration,
+    /// How long after its last read a runtime is read again regardless.
+    pub(super) full_rescan: chrono::Duration,
 }
 
 impl Default for AbandonedCleanupState {
@@ -103,6 +111,7 @@ impl Default for AbandonedCleanupState {
             reported_unproven: HashSet::new(),
             retained_cursor: 0,
             retained_recheck: Duration::from_secs(10),
+            full_rescan: chrono::Duration::seconds(FULL_RESCAN_SECS),
         }
     }
 }
@@ -193,7 +202,7 @@ struct AbandonedWorkload {
 /// a node that is not offline. Starting one from the console records it as
 /// `running`, so it no longer matches.
 const RETAINED_SQL: &str = r#"
-SELECT dc.id, dc.container_id, dc.deployment_id, dc.node_id
+SELECT dc.id, dc.container_id, dc.deployment_id, d.environment_id, dc.node_id
 FROM deployment_containers dc
 JOIN deployments d ON d.id = dc.deployment_id
 LEFT JOIN nodes n ON n.id = dc.node_id
@@ -212,6 +221,7 @@ struct RetainedContainer {
     id: i32,
     container_id: String,
     deployment_id: i32,
+    environment_id: i32,
     node_id: Option<i32>,
 }
 
@@ -272,10 +282,9 @@ impl WorkflowExecutionService {
             .await?
             .into_iter()
             .filter(|runtime| {
-                state
-                    .swept_through
-                    .get(runtime)
-                    .is_none_or(|swept| last_ended > *swept - late)
+                state.swept_through.get(runtime).is_none_or(|swept| {
+                    last_ended > *swept - late || cutoff - *swept >= state.full_rescan
+                })
             })
             .collect();
         if due.is_empty() {
@@ -721,6 +730,13 @@ impl WorkflowExecutionService {
         tokio::time::sleep(state.retained_recheck).await;
         let mut stopped = 0;
         for (row, deployer) in running {
+            // The console starts a retained container, and records it as
+            // running, under this lock: the row read here is still true when
+            // the stop lands.
+            let lifecycle_lock = crate::jobs::mark_deployment_complete::environment_lifecycle_lock(
+                row.environment_id,
+            );
+            let _lifecycle_guard = lifecycle_lock.lock().await;
             match self.retained_containers(row.id - 1).await {
                 Ok(still) if still.first().is_some_and(|now| now.id == row.id) => {}
                 Ok(_) => continue,

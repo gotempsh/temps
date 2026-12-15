@@ -8,6 +8,7 @@
 use super::*;
 use crate::services::container_ownership::{CONTAINER_INSTANCE_LABEL, CONTAINER_NAME_LABEL};
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
+use std::collections::HashSet;
 use std::sync::Mutex;
 use temps_deployer::{ContainerInfo, ContainerStatus, DeployerError};
 use temps_entities::deployment_containers;
@@ -17,6 +18,8 @@ use temps_entities::deployment_containers;
 #[derive(Default)]
 struct ScriptedRuntime {
     containers: Mutex<HashMap<String, ContainerInfo>>,
+    /// Left out of the listing, as one Docker could not inspect is.
+    unlisted: Mutex<HashSet<String>>,
     stopped: Mutex<Vec<String>>,
     removed: Mutex<Vec<String>>,
 }
@@ -130,11 +133,13 @@ impl ContainerDeployer for ScriptedRuntime {
     }
 
     async fn list_containers(&self) -> Result<Vec<ContainerInfo>, DeployerError> {
+        let unlisted = self.unlisted.lock().expect("runtime lock").clone();
         Ok(self
             .containers
             .lock()
             .expect("runtime lock")
             .values()
+            .filter(|container| !unlisted.contains(&container.container_id))
             .cloned()
             .collect())
     }
@@ -553,5 +558,109 @@ async fn test_a_container_left_by_a_server_restart_is_removed_once_settled(
     let pass = service.remove_abandoned_containers(&mut state).await;
     assert_eq!(pass.removed, 1, "{pass:?}");
     assert!(!runtime.has("interrupted"));
+    Ok(())
+}
+
+/// A listing that left a container out (Docker could not inspect it) is not
+/// the last word: the runtime is read again after a while although nothing
+/// failed since, and the container is removed then.
+#[tokio::test]
+async fn test_a_container_a_listing_left_out_is_removed_by_a_later_full_rescan(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !temps_test_utils::docker_available().await {
+        eprintln!("SKIPPED full rescan cleanup test: Docker unavailable");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let data_dir = tempfile::tempdir()?;
+    let (_, environment, _) = create_test_data(&db).await?;
+    let owner = temps_docker_housekeeping::services::image_ownership::ensure_image_owner_id(
+        db.as_ref(),
+        data_dir.path(),
+    )
+    .await?;
+    // Ended well before the late-create window, so only a rescan reads again.
+    let cancelled = deployment(&db, &environment, "cancelled", "cancelled", 3 * 60).await?;
+    let runtime = Arc::new(ScriptedRuntime::default());
+    runtime.add(replica("hidden", &cancelled, Some(&owner)));
+    runtime
+        .unlisted
+        .lock()
+        .expect("runtime lock")
+        .insert("hidden".to_string());
+
+    let service = service_on(db.clone(), runtime.clone(), data_dir.path()).await?;
+    let mut state = AbandonedCleanupState::default();
+    let first = service.remove_abandoned_containers(&mut state).await;
+    assert_eq!(first.removed, 0, "{first:?}");
+
+    // Listed again, but the runtime is not due before the rescan interval.
+    runtime.unlisted.lock().expect("runtime lock").clear();
+    let early = service.remove_abandoned_containers(&mut state).await;
+    assert_eq!(early.removed, 0, "{early:?}");
+    assert!(runtime.has("hidden"));
+
+    state.full_rescan = chrono::Duration::zero();
+    let rescan = service.remove_abandoned_containers(&mut state).await;
+    assert_eq!(rescan.removed, 1, "{rescan:?}");
+    assert_eq!(runtime.removed(), vec!["hidden".to_string()]);
+    Ok(())
+}
+
+/// The console starts a retained container, and records it as running, under
+/// the environment's lifecycle lock. A cleanup pass that saw it running waits
+/// for that lock and then reads the row again, so it never stops a container
+/// the user has just started.
+#[tokio::test]
+async fn test_a_retained_container_the_user_is_starting_is_not_stopped(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !temps_test_utils::docker_available().await {
+        eprintln!("SKIPPED retained container start race test: Docker unavailable");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let data_dir = tempfile::tempdir()?;
+    let (_, environment, _) = create_test_data(&db).await?;
+    let failed = deployment(&db, &environment, "failed", "failed", 30).await?;
+    let row = recorded(
+        failed.id,
+        "being-started",
+        "retained:stopped-after-failed-readiness",
+    )
+    .insert(db.as_ref())
+    .await?;
+    let runtime = Arc::new(ScriptedRuntime::default());
+    runtime.add(replica("being-started", &failed, None));
+    let service = service_on(db.clone(), runtime.clone(), data_dir.path()).await?;
+
+    // The console holds the lock: it has started the container and is about
+    // to record it as running.
+    let lifecycle_lock =
+        crate::jobs::mark_deployment_complete::environment_lifecycle_lock(environment.id);
+    let console = lifecycle_lock.lock().await;
+    let pass = tokio::spawn(async move {
+        let mut state = AbandonedCleanupState::default();
+        state.retained_recheck = std::time::Duration::ZERO;
+        service.remove_abandoned_containers(&mut state).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        runtime.stopped().is_empty(),
+        "the stop must wait for the console's start"
+    );
+    let mut started = row.into_active_model();
+    started.status = Set(Some("running".to_string()));
+    started.update(db.as_ref()).await?;
+    drop(console);
+
+    let pass = pass.await?;
+    assert_eq!(pass.stopped, 0, "{pass:?}");
+    assert!(runtime.stopped().is_empty());
+    assert_eq!(
+        runtime.status("being-started"),
+        Some(ContainerStatus::Running)
+    );
     Ok(())
 }
