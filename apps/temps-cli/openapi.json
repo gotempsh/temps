@@ -67821,6 +67821,7 @@
       "ProjectDSNResponse": {
         "properties": {
           "created_at": {
+            "format": "date-time",
             "type": "string"
           },
           "deployment_id": {
@@ -84658,6 +84659,7 @@
       "SessionReplayInfoDto": {
         "properties": {
           "created_at": {
+            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -84872,6 +84874,7 @@
             ]
           },
           "created_at": {
+            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -84994,6 +84997,7 @@
             ]
           },
           "visitor_first_seen": {
+            "format": "date-time",
             "type": "string"
           },
           "visitor_id": {
@@ -85004,6 +85008,7 @@
             "type": "boolean"
           },
           "visitor_last_seen": {
+            "format": "date-time",
             "type": "string"
           },
           "visitor_project_id": {
@@ -201355,7 +201360,7 @@
             "description": "The saved insight"
           },
           "400": {
-            "description": "Invalid name or definition; the detail names the field"
+            "description": "Invalid name or definition, such as a funnel step with no next step; the detail names the field"
           },
           "401": {
             "description": "Unauthorized"
@@ -201364,7 +201369,7 @@
             "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
           },
           "404": {
-            "description": "Project not found"
+            "description": "Project not found, or the funnel, deployment, flag change or alarm the definition names is not in the project"
           },
           "409": {
             "description": "The name is taken, or the project keeps the most saved insights allowed"
@@ -201553,7 +201558,7 @@
             "description": "The saved insight"
           },
           "400": {
-            "description": "Invalid name or definition; the detail names the field"
+            "description": "Invalid name or definition, such as a funnel step with no next step; the detail names the field"
           },
           "401": {
             "description": "Unauthorized"
@@ -201562,7 +201567,7 @@
             "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
           },
           "404": {
-            "description": "No saved insight with this id in the project"
+            "description": "No saved insight with this id in the project, or the funnel, deployment, flag change or alarm the definition names is not in it"
           },
           "409": {
             "description": "The new name is taken"
