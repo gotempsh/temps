@@ -1188,7 +1188,9 @@ impl EnvironmentService {
         if let Some(session_recording_enabled) = settings.session_recording_enabled {
             deployment_config.session_recording_enabled = session_recording_enabled;
         }
-        if let Some(container_exec_enabled) = settings.container_exec_enabled {
+        // `Some(None)` is an explicit `null`: authorized by the handler like a
+        // value, and a no-op here.
+        if let Some(Some(container_exec_enabled)) = settings.container_exec_enabled {
             deployment_config.container_exec_enabled = container_exec_enabled;
         }
         if let Some(mut security) = settings.security {

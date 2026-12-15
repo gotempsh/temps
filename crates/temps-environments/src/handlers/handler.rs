@@ -1653,7 +1653,9 @@ pub async fn update_environment_settings(
     // Turning container exec on opens a shell in every container of the
     // environment, so changing it takes the permission that using it takes
     // (#2463). `environments:write` alone lets a project member tune the
-    // environment, not grant themselves a shell the operator withheld.
+    // environment, not grant themselves a shell the operator withheld. The
+    // check runs whenever the field is present, an explicit `null` included,
+    // so a caller without the permission cannot send it at all.
     if settings.container_exec_enabled.is_some() {
         permission_guard!(auth, ContainersExec);
     }
@@ -1756,7 +1758,8 @@ pub async fn update_environment_settings(
         force_https: settings.force_https,
         load_balancing: settings.load_balancing,
         build_location: settings.build_location,
-        container_exec_enabled: settings.container_exec_enabled,
+        // An explicit `null` changed nothing, so it is not recorded as a change.
+        container_exec_enabled: settings.container_exec_enabled.flatten(),
     };
 
     let audit_event = EnvironmentSettingsUpdatedAudit {
@@ -4625,6 +4628,94 @@ mod tests {
                 "the refusal names the missing permission: {body}"
             );
             assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// An explicit `null` is the field being sent, so it takes
+        /// `containers:exec` like a value does. It used to deserialize as
+        /// "absent", skip the check, and save the other settings beside it.
+        #[tokio::test]
+        async fn sending_null_without_containers_exec_is_refused() {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let user = test_auth_context(temps_auth::Role::User);
+            assert!(user.has_permission(&temps_auth::Permission::EnvironmentsWrite));
+            assert!(!user.has_permission(&temps_auth::Permission::ContainersExec));
+
+            let (status, headers, body) = put_settings(
+                app(untouchable_db(), audit.clone(), None),
+                3,
+                4,
+                serde_json::json!({
+                    "container_exec_enabled": null,
+                    "session_recording_enabled": true,
+                }),
+                Some(user),
+            )
+            .await;
+
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(is_problem(&headers), "403 must be Problem Details");
+            assert!(
+                body.to_string().contains("containers:exec")
+                    || body.to_string().contains("ContainersExec"),
+                "the refusal names the missing permission: {body}"
+            );
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// With `containers:exec`, a `null` is accepted and changes nothing:
+        /// exec stays on, and the audit entry records no exec change.
+        #[tokio::test]
+        async fn sending_null_with_containers_exec_leaves_the_setting_unchanged() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            let admin = test_auth_context(temps_auth::Role::Admin);
+            assert!(admin.has_permission(&temps_auth::Permission::ContainersExec));
+            let audit = Arc::new(RecordingAuditLogger::default());
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": true }),
+                Some(admin.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(stored_exec_setting(&test_db, env_id).await);
+
+            let (status, _, body) = put_settings(
+                app(test_db.connection_arc(), audit.clone(), None),
+                project_id,
+                env_id,
+                serde_json::json!({ "container_exec_enabled": null }),
+                Some(admin),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["deployment_config"]["containerExecEnabled"], true);
+            assert!(
+                stored_exec_setting(&test_db, env_id).await,
+                "null must not turn exec off"
+            );
+
+            let operations = audit.serialized_operations.lock().unwrap().clone();
+            let recorded: Vec<serde_json::Value> = operations
+                .iter()
+                .filter(|(operation, _)| operation == "ENVIRONMENT_SETTINGS_UPDATED")
+                .map(|(_, data)| {
+                    serde_json::from_str::<serde_json::Value>(data).unwrap()["updated_settings"]
+                        ["container_exec_enabled"]
+                        .clone()
+                })
+                .collect();
+            assert_eq!(
+                recorded,
+                vec![serde_json::json!(true), serde_json::Value::Null],
+                "the null write records no exec change"
+            );
         }
 
         #[tokio::test]

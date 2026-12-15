@@ -541,9 +541,18 @@ pub struct UpdateEnvironmentSettingsRequest {
     /// `.../terminal`). Off by default. Changing it requires the
     /// `containers:exec` permission as well as `environments:write`, and is
     /// audit-logged. Absent leaves it unchanged.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(example = true)]
-    pub container_exec_enabled: Option<bool>,
+    // Presence is tracked apart from the value: `None` = absent, `Some(None)`
+    // = sent as JSON `null`, `Some(Some(b))` = set. The handler requires
+    // `containers:exec` whenever the field is present, `null` included, and
+    // the service then treats `null` as "leave it as it is". With a plain
+    // `Option<bool>` a `null` collapsed into "absent" and skipped the check.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_optional_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<bool>, example = true)]
+    pub container_exec_enabled: Option<Option<bool>>,
     /// Security configuration for this environment (overrides project-level settings)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<temps_entities::deployment_config::SecurityConfig>,
