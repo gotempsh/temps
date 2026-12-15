@@ -146,7 +146,7 @@ export function registerEmailInboundCommands(program: Command): void {
   domains
     .command('remove')
     .alias('rm')
-    .description('Stop receiving on a domain; reports anything left in AWS')
+    .description('Stop receiving on a domain and delete its addresses and received mail from Temps; reports what stays in AWS')
     .requiredOption('--id <id>', 'Receiving domain ID')
     .option('-y, --yes', 'Skip confirmation')
     .action(removeDomainAction)
@@ -437,7 +437,7 @@ async function retentionAction(options: { id: string; days: string }): Promise<v
 async function removeDomainAction(options: { id: string; yes?: boolean }): Promise<void> {
   const id = wholeId(options.id, '--id')
   await connect()
-  const message = `Stop receiving on domain ${id}? Its addresses stop accepting mail; received mail is kept.`
+  const message = `Stop receiving on domain ${id}? Its addresses and the mail they received are deleted from Temps. The raw messages stay in your S3 bucket until they expire.`
   if (!(await confirmed(options.yes, message))) return
   const result = await withSpinner('Removing the receiving setup...', async () => {
     const { data, error } = await deleteInboundDomain({ client, path: { id } })

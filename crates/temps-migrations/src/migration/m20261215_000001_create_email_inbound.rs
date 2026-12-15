@@ -154,6 +154,37 @@ CREATE TABLE IF NOT EXISTS email_inbound_probes (
 );
 CREATE INDEX IF NOT EXISTS email_inbound_probes_domain_idx
     ON email_inbound_probes (inbound_domain_id, created_at DESC);
+
+-- Receipt rule sets Temps created, per AWS account and region. A set is
+-- Temps' to change only when it is recorded here: a set with the same name
+-- that Temps did not create belongs to the user.
+CREATE TABLE IF NOT EXISTS email_inbound_rule_sets (
+    id SERIAL PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    region TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_rule_sets_account_region_name_key
+    ON email_inbound_rule_sets (account_id, region, name);
+
+-- SES receipt notifications accepted from SNS and not yet processed. The
+-- webhook answers 200 only after the row is stored; the worker deletes it
+-- once the mail is stored, so a restart never loses a receipt.
+CREATE TABLE IF NOT EXISTS email_inbound_receipts (
+    id BIGSERIAL PRIMARY KEY,
+    topic_arn TEXT NOT NULL,
+    sns_message_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_receipts_sns_message_key
+    ON email_inbound_receipts (sns_message_id);
+CREATE INDEX IF NOT EXISTS email_inbound_receipts_pending_idx
+    ON email_inbound_receipts (updated_at) WHERE attempts < 5;
 "#,
             )
             .await?;
@@ -165,6 +196,8 @@ CREATE INDEX IF NOT EXISTS email_inbound_probes_domain_idx
             .get_connection()
             .execute_unprepared(
                 r#"
+DROP TABLE IF EXISTS email_inbound_receipts;
+DROP TABLE IF EXISTS email_inbound_rule_sets;
 DROP TABLE IF EXISTS email_inbound_probes;
 DROP TABLE IF EXISTS email_inbound_unrouted;
 DROP TABLE IF EXISTS email_inbound_attachments;

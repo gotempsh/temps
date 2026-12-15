@@ -218200,7 +218200,7 @@
             "description": "Unknown topic or invalid signature"
           },
           "503": {
-            "description": "Busy; SNS retries"
+            "description": "Not stored, or the signing certificate is unavailable; SNS retries"
           }
         },
         "summary": "Receive an SES receipt notification (SNS)",

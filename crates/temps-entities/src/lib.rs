@@ -116,6 +116,8 @@ pub mod email_inbound_attachments;
 pub mod email_inbound_domains;
 pub mod email_inbound_messages;
 pub mod email_inbound_probes;
+pub mod email_inbound_receipts;
+pub mod email_inbound_rule_sets;
 pub mod email_inbound_unrouted;
 pub mod email_links;
 pub mod email_providers;

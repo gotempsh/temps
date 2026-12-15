@@ -41,6 +41,11 @@ pub struct FakeState {
     pub topics: Vec<String>,
     pub subscriptions: Vec<(String, String, bool)>,
     pub production_access: bool,
+    /// Region of every client the factory built, in order.
+    pub regions: Vec<String>,
+    /// Activate this set when a rule is next written: an operator
+    /// activating their own set while setup runs.
+    pub activate_during_put_rule: Option<String>,
 }
 
 /// In-memory [`InboundAws`] that records every call.
@@ -135,15 +140,14 @@ impl InboundAws for FakeAws {
         }))
     }
 
-    async fn create_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
+    async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
         self.record("ses:CreateReceiptRuleSet")?;
-        self.state
-            .lock()
-            .unwrap()
-            .rule_sets
-            .entry(name.to_string())
-            .or_default();
-        Ok(())
+        let mut state = self.state.lock().unwrap();
+        if state.rule_sets.contains_key(name) {
+            return Ok(false);
+        }
+        state.rule_sets.insert(name.to_string(), Vec::new());
+        Ok(true)
     }
 
     async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
@@ -170,6 +174,10 @@ impl InboundAws for FakeAws {
     async fn put_rule(&self, rule_set: &str, rule: &RuleSpec) -> Result<(), AwsCallError> {
         self.record("ses:CreateReceiptRule")?;
         let mut state = self.state.lock().unwrap();
+        if let Some(name) = state.activate_during_put_rule.take() {
+            state.rule_sets.entry(name.clone()).or_default();
+            state.active = Some(name);
+        }
         let rules = state.rule_sets.entry(rule_set.to_string()).or_default();
         rules.retain(|r| r.name != rule.name);
         rules.push(summary(rule));
@@ -352,7 +360,14 @@ impl AwsFactory for FakeFactory {
     async fn for_provider(
         &self,
         _provider: &email_providers::Model,
+        region: &str,
     ) -> Result<Arc<dyn InboundAws>, InboundError> {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .regions
+            .push(region.to_string());
         Ok(Arc::new(self.0.clone()))
     }
 }

@@ -3,19 +3,24 @@
 
 //! Turning an SES receipt notification into stored mail.
 //!
-//! The public webhook verifies the SNS signature and hands the notification
-//! to [`IngestQueue`] (bounded; full means 503 so SNS retries later). One
-//! worker reads each message from S3, parses it and stores one row per
-//! recipient address, then publishes `email.received`.
+//! The public webhook verifies the SNS signature, stores the notification as
+//! a receipt row ([`IngestQueue::accept`]) and only then answers 200: a
+//! restart never loses mail SNS considers delivered. One worker reads each
+//! message from S3, parses it, stores one row per recipient address,
+//! publishes `email.received` and deletes the receipt. A receipt that is
+//! not finished (the process stopped, the hand-off was full, processing
+//! failed) is picked up again by a sweep, up to [`MAX_RECEIPT_ATTEMPTS`].
 //!
-//! Every write is idempotent on (SES message ID, recipient), so an SNS
-//! redelivery never stores or announces a message twice.
+//! Every write is idempotent on (SES message ID, recipient), and each
+//! recipient keeps the outcome it got first (stored or unrouted), so a
+//! redelivery never stores, re-routes or announces a message twice.
 //!
-//! Load: received mail is control-plane volume. The queue holds at most
-//! [`QUEUE_CAPACITY`] notifications of a few KB each; the worker holds one
-//! message (at most 40 MB, SES' own limit) at a time.
+//! Load: received mail is control-plane volume. The hand-off holds at most
+//! [`QUEUE_CAPACITY`] receipt IDs; the worker holds one message (at most
+//! 40 MB, SES' own limit) at a time; the sweep reads at most
+//! [`SWEEP_BATCH`] receipts a minute.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,13 +28,14 @@ use std::time::Duration;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    IntoActiveModel, QueryFilter, TransactionTrait, TryInsertResult,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    TryInsertResult,
 };
 use temps_core::{EmailReceivedAttachment, EmailReceivedJob, Job, JobQueue};
 use temps_email::ProviderService;
 use temps_entities::{
     email_inbound_addresses, email_inbound_attachments, email_inbound_domains,
-    email_inbound_messages, email_inbound_probes, email_inbound_unrouted,
+    email_inbound_messages, email_inbound_probes, email_inbound_receipts, email_inbound_unrouted,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -40,8 +46,19 @@ use crate::error::InboundError;
 use crate::mime::{self, ParsedEmail, MAX_MESSAGE_BYTES};
 use crate::notification::{parse_notification, ParsedNotification, ReceivedMail};
 
-/// Notifications waiting for the worker before the webhook answers 503.
+/// Receipt IDs waiting for the worker. A full hand-off drops the ID, not
+/// the receipt: the sweep picks it up.
 pub const QUEUE_CAPACITY: usize = 128;
+/// Attempts before a receipt is left for diagnosis instead of retried.
+pub const MAX_RECEIPT_ATTEMPTS: i32 = 5;
+/// Receipts the sweep hands to the worker per pass.
+pub const SWEEP_BATCH: u64 = 50;
+/// How often unfinished receipts are looked for.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// A receipt untouched this long is not in flight and is picked up again.
+const STALE_AFTER_SECS: i64 = 120;
+/// Receipts that ran out of attempts are kept this long, then deleted.
+const DEAD_RECEIPT_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
@@ -150,15 +167,45 @@ impl IngestService {
                 .map(|a| (a.local_part.clone(), a))
                 .collect();
 
+        // A redelivered receipt keeps each recipient's first outcome: an
+        // address registered (or removed) since then must not move mail
+        // that was already logged as unrouted (or stored) elsewhere.
+        let earlier_stored: HashSet<String> = email_inbound_messages::Entity::find()
+            .select_only()
+            .column(email_inbound_messages::Column::Recipient)
+            .filter(email_inbound_messages::Column::SesMessageId.eq(mail.ses_message_id.clone()))
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect();
+        let earlier_unrouted: HashSet<String> = email_inbound_unrouted::Entity::find()
+            .select_only()
+            .column(email_inbound_unrouted::Column::Recipient)
+            .filter(email_inbound_unrouted::Column::SesMessageId.eq(mail.ses_message_id.clone()))
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect();
+
         let mut routed = Vec::new();
         let mut unrouted = Vec::new();
         let mut probes = 0;
+        let mut already_stored = 0;
         for (recipient, base, tag) in parsed_recipients {
             if let Some(nonce) = base.strip_prefix(PROBE_PREFIX) {
                 if let Ok(id) = Uuid::parse_str(nonce) {
                     probes += self.mark_probe_received(domain.id, id).await?;
                     continue;
                 }
+            }
+            if earlier_stored.contains(&recipient) {
+                already_stored += 1;
+                continue;
+            }
+            if earlier_unrouted.contains(&recipient) {
+                continue;
             }
             match addresses.get(&base) {
                 Some(address) => routed.push(Routed {
@@ -174,12 +221,16 @@ impl IngestService {
 
         let (stored, duplicates) = if routed.is_empty() {
             // Nobody keeps this mail: discard the body (decision: unrouted
-            // mail is logged, not kept). Best-effort; the bucket's
-            // expiration rule removes it otherwise.
-            self.delete_object(&domain, &mail).await;
-            (0, 0)
+            // mail is logged, not kept), unless a stored message still
+            // reads it (a redelivery after its address was removed).
+            // Best-effort; the bucket's expiration rule removes it otherwise.
+            if !self.object_referenced(&mail).await? {
+                self.delete_object(&domain, &mail).await;
+            }
+            (0, already_stored)
         } else {
-            self.store(&domain, &mail, routed).await?
+            let (stored, duplicates) = self.store(&domain, &mail, routed).await?;
+            (stored, duplicates + already_stored)
         };
 
         let mut active = domain.clone().into_active_model();
@@ -260,6 +311,17 @@ impl IngestService {
         Ok(logged)
     }
 
+    /// Whether a stored message reads `mail`'s raw object (its body and
+    /// attachments are downloaded from it).
+    async fn object_referenced(&self, mail: &ReceivedMail) -> Result<bool, InboundError> {
+        Ok(email_inbound_messages::Entity::find()
+            .filter(email_inbound_messages::Column::S3Bucket.eq(mail.bucket.clone()))
+            .filter(email_inbound_messages::Column::S3Key.eq(mail.key.clone()))
+            .count(self.db.as_ref())
+            .await?
+            > 0)
+    }
+
     async fn delete_object(&self, domain: &email_inbound_domains::Model, mail: &ReceivedMail) {
         let provider = match self.provider_service.get(domain.provider_id).await {
             Ok(provider) => provider,
@@ -268,7 +330,7 @@ impl IngestService {
                 return;
             }
         };
-        match self.aws.for_provider(&provider).await {
+        match self.aws.for_provider(&provider, &domain.region).await {
             Ok(aws) => {
                 if let Err(error) = aws.delete_object(&mail.bucket, &mail.key).await {
                     warn!(
@@ -298,7 +360,7 @@ impl IngestService {
             .map_err(|_| InboundError::ProviderNotFound {
                 provider_id: domain.provider_id,
             })?;
-        let aws = self.aws.for_provider(&provider).await?;
+        let aws = self.aws.for_provider(&provider, &domain.region).await?;
         let raw = aws
             .get_object(&mail.bucket, &mail.key, MAX_MESSAGE_BYTES)
             .await
@@ -456,6 +518,132 @@ impl IngestService {
             error!(%db_error, "Could not record an ingest failure");
         }
     }
+
+    /// Store a verified SNS notification as a receipt. A redelivery of the
+    /// same SNS message is stored once. Returns the receipt's ID, or `None`
+    /// when it was already stored and is still pending.
+    pub async fn accept(
+        &self,
+        topic_arn: &str,
+        sns_message_id: &str,
+        body: &str,
+    ) -> Result<Option<i64>, InboundError> {
+        let inserted =
+            email_inbound_receipts::Entity::insert(email_inbound_receipts::ActiveModel {
+                topic_arn: Set(topic_arn.to_string()),
+                sns_message_id: Set(sns_message_id.to_string()),
+                body: Set(body.to_string()),
+                attempts: Set(0),
+                ..Default::default()
+            })
+            .on_conflict(
+                OnConflict::column(email_inbound_receipts::Column::SnsMessageId)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .do_nothing()
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(match inserted {
+            TryInsertResult::Inserted(result) => Some(result.last_insert_id),
+            _ => None,
+        })
+    }
+
+    /// Process one stored receipt and delete it once the mail is stored. A
+    /// receipt that is gone was finished by an earlier pass.
+    pub async fn process_receipt(&self, receipt_id: i64) -> Result<(), InboundError> {
+        let Some(receipt) = email_inbound_receipts::Entity::find_by_id(receipt_id)
+            .one(self.db.as_ref())
+            .await?
+        else {
+            return Ok(());
+        };
+        if receipt.attempts >= MAX_RECEIPT_ATTEMPTS {
+            return Ok(());
+        }
+        let attempts = receipt.attempts + 1;
+        let mut active = receipt.clone().into_active_model();
+        active.attempts = Set(attempts);
+        active.update(self.db.as_ref()).await?;
+
+        let retry = temps_core::retry::RetryConfig::new(3)
+            .with_base_delay(Duration::from_secs(2))
+            .with_max_delay(Duration::from_secs(20));
+        let result = retry
+            .retry_if(
+                || self.ingest(&receipt.topic_arn, &receipt.body),
+                is_transient,
+            )
+            .await;
+        match result {
+            Ok(_) => {
+                email_inbound_receipts::Entity::delete_by_id(receipt_id)
+                    .exec(self.db.as_ref())
+                    .await?;
+                Ok(())
+            }
+            Err(error) => {
+                // A notification that cannot be processed now never will
+                // be (malformed, for an unknown topic): stop retrying it.
+                let attempts = if is_transient(&error) {
+                    attempts
+                } else {
+                    MAX_RECEIPT_ATTEMPTS
+                };
+                let mut active = receipt.into_active_model();
+                active.attempts = Set(attempts);
+                active.last_error = Set(Some(error.to_string()));
+                if let Err(db_error) = active.update(self.db.as_ref()).await {
+                    error!(receipt_id, %db_error, "Could not record a receipt failure");
+                }
+                if attempts >= MAX_RECEIPT_ATTEMPTS {
+                    error!(
+                        receipt_id,
+                        attempts,
+                        %error,
+                        "Received message could not be stored; giving up on this receipt"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Receipts that are not in flight and have attempts left, oldest
+    /// first. Also deletes receipts that ran out of attempts long ago.
+    pub async fn unfinished_receipts(&self) -> Result<Vec<i64>, InboundError> {
+        let now = chrono::Utc::now();
+        email_inbound_receipts::Entity::delete_many()
+            .filter(email_inbound_receipts::Column::Attempts.gte(MAX_RECEIPT_ATTEMPTS))
+            .filter(
+                email_inbound_receipts::Column::UpdatedAt
+                    .lt(now - chrono::Duration::days(DEAD_RECEIPT_DAYS)),
+            )
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(email_inbound_receipts::Entity::find()
+            .select_only()
+            .column(email_inbound_receipts::Column::Id)
+            .filter(email_inbound_receipts::Column::Attempts.lt(MAX_RECEIPT_ATTEMPTS))
+            .filter(
+                email_inbound_receipts::Column::UpdatedAt
+                    .lt(now - chrono::Duration::seconds(STALE_AFTER_SECS)),
+            )
+            .order_by_asc(email_inbound_receipts::Column::Id)
+            .limit(SWEEP_BATCH)
+            .into_tuple::<i64>()
+            .all(self.db.as_ref())
+            .await?)
+    }
+}
+
+/// Failures a later attempt can fix: S3, the database or the provider.
+fn is_transient(error: &InboundError) -> bool {
+    matches!(
+        error,
+        InboundError::MessageFetch { .. } | InboundError::Database(_) | InboundError::Email { .. }
+    )
 }
 
 /// Whether to publish `email.received`: never for mail that failed the virus
@@ -471,79 +659,98 @@ fn should_announce(mail: &ReceivedMail, address: &email_inbound_addresses::Model
     true
 }
 
-/// A notification waiting for the worker.
-#[derive(Debug)]
-pub struct IngestItem {
-    pub topic_arn: String,
-    pub body: String,
-}
-
-/// The queue was full; the webhook answers 503 so SNS retries later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueueRejected;
-
-/// Bounded hand-off from the webhook to the single ingest worker.
+/// Hand-off from the webhook to the single ingest worker. The receipt is
+/// durable before it gets here; the channel only carries its ID.
 pub struct IngestQueue {
-    sender: mpsc::Sender<IngestItem>,
-    rejected: AtomicU64,
+    service: Arc<IngestService>,
+    sender: mpsc::Sender<i64>,
+    deferred: AtomicU64,
     failed: AtomicU64,
 }
 
 impl IngestQueue {
-    /// Start the worker. Dropping every `Arc<IngestQueue>` closes the
-    /// channel and ends it.
+    /// Start the worker and the sweep. Dropping every `Arc<IngestQueue>`
+    /// closes the channel and ends both.
     pub fn start(service: Arc<IngestService>) -> Arc<Self> {
-        let (sender, mut receiver) = mpsc::channel::<IngestItem>(QUEUE_CAPACITY);
+        let (sender, mut receiver) = mpsc::channel::<i64>(QUEUE_CAPACITY);
         let queue = Arc::new(Self {
+            service: service.clone(),
             sender,
-            rejected: AtomicU64::new(0),
+            deferred: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&queue);
         tokio::spawn(async move {
-            let retry = temps_core::retry::RetryConfig::new(3)
-                .with_base_delay(Duration::from_secs(2))
-                .with_max_delay(Duration::from_secs(20));
-            while let Some(item) = receiver.recv().await {
-                let result = retry
-                    .retry_if(
-                        || service.ingest(&item.topic_arn, &item.body),
-                        |error: &InboundError| {
-                            matches!(
-                                error,
-                                InboundError::MessageFetch { .. }
-                                    | InboundError::Database(_)
-                                    | InboundError::Email { .. }
-                            )
-                        },
-                    )
-                    .await;
-                if let Err(error) = result {
-                    error!(topic = %item.topic_arn, %error, "Received message could not be stored");
+            while let Some(receipt_id) = receiver.recv().await {
+                if let Err(error) = service.process_receipt(receipt_id).await {
+                    error!(receipt_id, %error, "Received message could not be stored");
                     if let Some(queue) = weak.upgrade() {
                         queue.failed.fetch_add(1, Ordering::Relaxed);
                     }
-                    service.record_failure(&item.topic_arn, &error).await;
+                    if let Ok(Some(receipt)) =
+                        email_inbound_receipts::Entity::find_by_id(receipt_id)
+                            .one(service.db.as_ref())
+                            .await
+                    {
+                        service.record_failure(&receipt.topic_arn, &error).await;
+                    }
                 }
             }
             debug!("Inbound email worker stopped");
         });
+        let weak = Arc::downgrade(&queue);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
+            loop {
+                ticks.tick().await;
+                let Some(queue) = weak.upgrade() else {
+                    break;
+                };
+                match queue.service.unfinished_receipts().await {
+                    Ok(ids) => {
+                        for id in ids {
+                            if queue.sender.try_send(id).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => warn!(%error, "Could not look for unfinished email receipts"),
+                }
+            }
+            debug!("Inbound email sweep stopped");
+        });
         queue
     }
 
-    pub fn submit(&self, item: IngestItem) -> Result<(), QueueRejected> {
-        self.sender.try_send(item).map_err(|_| {
-            self.rejected.fetch_add(1, Ordering::Relaxed);
-            QueueRejected
-        })
+    /// Store a verified notification, then hand it to the worker. `Ok`
+    /// means the receipt is durable (answer 200); a full hand-off only
+    /// defers it to the sweep. `Err` means it could not be stored (answer
+    /// 503 so SNS retries).
+    pub async fn accept(
+        &self,
+        topic_arn: &str,
+        sns_message_id: &str,
+        body: &str,
+    ) -> Result<(), InboundError> {
+        let Some(receipt_id) = self.service.accept(topic_arn, sns_message_id, body).await? else {
+            return Ok(());
+        };
+        if self.sender.try_send(receipt_id).is_err() {
+            self.deferred.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                receipt_id,
+                "Ingest hand-off full; the sweep picks the receipt up"
+            );
+        }
+        Ok(())
     }
 
-    /// Notifications refused because the queue was full (SNS retried them).
-    pub fn rejected_count(&self) -> u64 {
-        self.rejected.load(Ordering::Relaxed)
+    /// Receipts the hand-off could not take at once (the sweep took them).
+    pub fn deferred_count(&self) -> u64 {
+        self.deferred.load(Ordering::Relaxed)
     }
 
-    /// Notifications that failed after retries.
+    /// Processing passes that failed after retries.
     pub fn failed_count(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
     }

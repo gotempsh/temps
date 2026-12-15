@@ -413,7 +413,7 @@ impl MailboxService {
             .map_err(|_| InboundError::ProviderNotFound {
                 provider_id: domain.provider_id,
             })?;
-        let aws = self.aws.for_provider(&provider).await?;
+        let aws = self.aws.for_provider(&provider, &domain.region).await?;
         let raw = aws
             .get_object(&message.s3_bucket, &message.s3_key, MAX_MESSAGE_BYTES)
             .await

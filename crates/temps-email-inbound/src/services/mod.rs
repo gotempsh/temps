@@ -11,7 +11,7 @@ mod retention;
 mod setup;
 
 pub use health::{CheckStatus, HealthCheck, HealthReport, HealthSection, HealthService};
-pub use ingest::{IngestItem, IngestOutcome, IngestQueue, IngestService, QueueRejected};
+pub use ingest::{IngestOutcome, IngestQueue, IngestService, MAX_RECEIPT_ATTEMPTS};
 pub use mailbox::{
     normalize_pagination, AddressFilter, AddressInput, AddressUpdate, MailboxService,
     MessageFilter, MessageSummary, MessageWithAttachments,
@@ -51,9 +51,14 @@ pub const INBOUND_WEBHOOK_PATH: &str = "/api/t/webhook/ses-inbound";
 /// Builds the AWS client for a provider. Tests substitute a fake.
 #[async_trait]
 pub trait AwsFactory: Send + Sync {
+    /// A client for `provider`'s credentials in `region`. Resources a
+    /// receiving domain owns live in the region it was set up in
+    /// (`email_inbound_domains.region`), which can differ from the
+    /// provider's current region.
     async fn for_provider(
         &self,
         provider: &email_providers::Model,
+        region: &str,
     ) -> Result<Arc<dyn InboundAws>, InboundError>;
 }
 
@@ -73,6 +78,7 @@ impl AwsFactory for SdkAwsFactory {
     async fn for_provider(
         &self,
         provider: &email_providers::Model,
+        region: &str,
     ) -> Result<Arc<dyn InboundAws>, InboundError> {
         let credentials = self
             .provider_service
@@ -81,9 +87,7 @@ impl AwsFactory for SdkAwsFactory {
                 provider_id: provider.id,
                 source,
             })?;
-        Ok(Arc::new(
-            SdkInboundAws::new(&credentials, &provider.region).await,
-        ))
+        Ok(Arc::new(SdkInboundAws::new(&credentials, region).await))
     }
 }
 
@@ -113,26 +117,49 @@ pub fn ses_inbound_mx_host(region: &str) -> String {
     format!("inbound-smtp.{region}.amazonaws.com")
 }
 
-/// Resource names for one receiving domain. Derived from IDs so a re-run of
-/// setup finds the same resources.
+/// Resource names for one receiving domain. Derived from the email domain's
+/// ID and name, so a re-run of setup finds the same resources.
+///
+/// The ID alone is not enough: two Temps installations can share an AWS
+/// account and region, and both have an email domain 1. The short hash of
+/// the domain name keeps their topics, rules and buckets apart (receiving
+/// the same domain from two installations cannot work anyway: SES delivers
+/// each recipient through one rule).
 pub struct ResourceNames {
     pub topic: String,
     pub rule: String,
 }
 
 impl ResourceNames {
-    pub fn for_domain(email_domain_id: i32) -> Self {
+    pub fn for_domain(email_domain_id: i32, domain: &str) -> Self {
+        let tag = domain_tag(domain);
         Self {
-            topic: format!("temps-email-inbound-{email_domain_id}"),
-            rule: format!("temps-inbound-{email_domain_id}"),
+            topic: format!("temps-email-inbound-{email_domain_id}-{tag}"),
+            rule: format!("temps-inbound-{email_domain_id}-{tag}"),
         }
     }
 
     /// One bucket per receiving domain, so each has its own expiration rule.
     /// S3 bucket names are global; the account ID makes this one unique.
-    pub fn bucket(account_id: &str, region: &str, email_domain_id: i32) -> String {
-        format!("temps-inbound-{account_id}-{region}-{email_domain_id}")
+    /// At most 61 characters for a 12-digit account, a 14-character region
+    /// and the largest ID, within S3's 63.
+    pub fn bucket(account_id: &str, region: &str, email_domain_id: i32, domain: &str) -> String {
+        format!(
+            "temps-inbound-{account_id}-{region}-{email_domain_id}-{}",
+            domain_tag(domain)
+        )
     }
+}
+
+/// Eight hex digits identifying `domain` (FNV-1a, stable across releases
+/// and platforms, unlike the standard library's hasher).
+fn domain_tag(domain: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in domain.trim().to_ascii_lowercase().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 /// Why AWS could not deliver to `url`, or `None` if it looks reachable.
@@ -262,12 +289,25 @@ mod tests {
 
     #[test]
     fn names_are_stable_and_bucket_names_are_valid() {
-        let names = ResourceNames::for_domain(42);
-        assert_eq!(names.topic, "temps-email-inbound-42");
-        assert_eq!(names.rule, "temps-inbound-42");
-        let bucket = ResourceNames::bucket("123456789012", "eu-central-1", 42);
-        assert_eq!(bucket, "temps-inbound-123456789012-eu-central-1-42");
-        assert!(bucket.len() <= 63);
+        let names = ResourceNames::for_domain(42, "in.example.com");
+        let again = ResourceNames::for_domain(42, " IN.Example.com ");
+        assert_eq!(names.topic, again.topic);
+        assert!(names.topic.starts_with("temps-email-inbound-42-"));
+        assert!(names.rule.starts_with("temps-inbound-42-"));
+        assert_eq!(names.rule.len(), "temps-inbound-42-".len() + 8);
+        // Another installation's domain 42 gets other names.
+        let other = ResourceNames::for_domain(42, "in.example.org");
+        assert_ne!(names.topic, other.topic);
+        assert_ne!(names.rule, other.rule);
+        let bucket = ResourceNames::bucket("123456789012", "eu-central-1", 42, "in.example.com");
+        assert!(bucket.starts_with("temps-inbound-123456789012-eu-central-1-42-"));
+        assert_ne!(
+            bucket,
+            ResourceNames::bucket("123456789012", "eu-central-1", 42, "in.example.org")
+        );
+        let longest =
+            ResourceNames::bucket("123456789012", "ap-southeast-4", i32::MAX, "x.example.com");
+        assert!(longest.len() <= 63, "{longest}");
         assert!(bucket
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));

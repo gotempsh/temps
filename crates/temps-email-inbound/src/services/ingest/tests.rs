@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use sea_orm::{EntityTrait, PaginatorTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait, Statement};
 
 use super::*;
 use crate::mime::fixtures::multipart_message;
@@ -360,4 +360,151 @@ async fn a_missing_object_is_a_fetch_error_naming_the_object() {
         .unwrap()
         .unwrap();
     assert!(row.last_error.unwrap().contains("mail/gone-1"));
+}
+
+async fn stored_for(h: &Harness, recipient: &str) -> u64 {
+    email_inbound_messages::Entity::find()
+        .filter(email_inbound_messages::Column::Recipient.eq(recipient))
+        .count(h.db.as_ref())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_recipient_keeps_its_first_outcome_on_redelivery() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let body = h.deliver(
+        "ses-msg-first",
+        &["support@in.example.com", "sales@in.example.com"],
+    );
+    h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(stored_for(&h, "sales@in.example.com").await, 0);
+
+    // `sales` is registered afterwards (by anyone, for any project). A
+    // redelivery of the old receipt must not hand them the old mail.
+    h.address("sales", false).await;
+    let again = h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(
+        again,
+        IngestOutcome::Processed {
+            stored: 0,
+            duplicates: 1,
+            unrouted: 0,
+            probes: 0
+        }
+    );
+    assert_eq!(stored_for(&h, "sales@in.example.com").await, 0);
+    assert_eq!(h.jobs.received().len(), 1);
+
+    // New mail to the new address routes normally.
+    let fresh = h.deliver("ses-msg-after", &["sales@in.example.com"]);
+    h.ingest.ingest(&h.topic(), &fresh).await.unwrap();
+    assert_eq!(stored_for(&h, "sales@in.example.com").await, 1);
+}
+
+#[tokio::test]
+async fn a_redelivery_after_its_address_is_removed_keeps_the_stored_body() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let support = h.address("support", false).await;
+    let body = h.deliver("ses-msg-kept", &["support@in.example.com"]);
+    h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    h.mailbox.delete_address(support.id).await.unwrap();
+
+    let again = h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(
+        again,
+        IngestOutcome::Processed {
+            stored: 0,
+            duplicates: 1,
+            unrouted: 0,
+            probes: 0
+        }
+    );
+    // The stored message still downloads its attachment from this object.
+    assert!(h.aws.has_object(&h.bucket(), "mail/ses-msg-kept"));
+    assert!(!h.aws.calls().iter().any(|c| c == "s3:DeleteObject"));
+}
+
+#[tokio::test]
+async fn an_accepted_receipt_is_kept_until_its_mail_is_stored() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let body = h.deliver("ses-msg-durable", &["support@in.example.com"]);
+
+    let id = h
+        .ingest
+        .accept(&h.topic(), "sns-1", &body)
+        .await
+        .unwrap()
+        .expect("stored");
+    // SNS redelivers the same notification: stored once.
+    assert_eq!(
+        h.ingest.accept(&h.topic(), "sns-1", &body).await.unwrap(),
+        None
+    );
+    // Fresh receipts are in flight; the sweep leaves them to the worker.
+    assert!(h.ingest.unfinished_receipts().await.unwrap().is_empty());
+
+    // The process stopped before the worker ran: once stale, the sweep
+    // finds the receipt and processing stores the mail.
+    h.db.execute(Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE email_inbound_receipts SET updated_at = now() - interval '10 minutes'",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(h.ingest.unfinished_receipts().await.unwrap(), vec![id]);
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 1);
+    assert!(email_inbound_receipts::Entity::find_by_id(id)
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    // Processing a finished receipt again is a no-op.
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(h.jobs.received().len(), 1);
+}
+
+#[tokio::test]
+async fn a_receipt_that_can_never_be_processed_is_not_retried() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let other_topic = "arn:aws:sns:us-east-1:123456789012:someone-else";
+    let body = receipt_json(
+        "ses-x",
+        &["a@in.example.com"],
+        &h.bucket(),
+        "mail/x",
+        other_topic,
+    );
+    let id = h
+        .ingest
+        .accept(other_topic, "sns-x", &body)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(h.ingest.process_receipt(id).await.is_err());
+    let receipt = email_inbound_receipts::Entity::find_by_id(id)
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.attempts, MAX_RECEIPT_ATTEMPTS);
+    assert!(receipt.last_error.unwrap().contains("not bound"));
+    h.db.execute(Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE email_inbound_receipts SET updated_at = now() - interval '10 minutes'",
+    ))
+    .await
+    .unwrap();
+    assert!(h.ingest.unfinished_receipts().await.unwrap().is_empty());
 }

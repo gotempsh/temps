@@ -14468,13 +14468,15 @@ async fn test_proxy_route_state_migration_up_and_down() -> anyhow::Result<()> {
     Ok(())
 }
 
-const EMAIL_INBOUND_TABLES: [&str; 6] = [
+const EMAIL_INBOUND_TABLES: [&str; 8] = [
     "email_inbound_domains",
     "email_inbound_addresses",
     "email_inbound_messages",
     "email_inbound_attachments",
     "email_inbound_unrouted",
     "email_inbound_probes",
+    "email_inbound_rule_sets",
+    "email_inbound_receipts",
 ];
 
 async fn existing_email_inbound_tables(db: &DatabaseConnection) -> anyhow::Result<Vec<String>> {
@@ -14552,6 +14554,8 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
         "email_inbound_messages USING btree (ses_message_id, recipient)",
         "email_inbound_unrouted USING btree (ses_message_id, recipient)",
         "email_inbound_addresses USING btree (inbound_domain_id, local_part)",
+        "email_inbound_rule_sets USING btree (account_id, region, name)",
+        "email_inbound_receipts USING btree (sns_message_id)",
     ] {
         assert!(
             indexes.iter().any(|index| index.contains(needle)),

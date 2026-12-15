@@ -118932,7 +118932,7 @@ export type SesInboundWebhookErrors = {
      */
     403: unknown;
     /**
-     * Busy; SNS retries
+     * Not stored, or the signing certificate is unavailable; SNS retries
      */
     503: unknown;
 };

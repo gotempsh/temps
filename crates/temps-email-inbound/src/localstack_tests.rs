@@ -141,7 +141,7 @@ async fn the_sdk_client_works_against_localstack() {
     );
 
     // S3: create twice, policy, expiration.
-    let bucket = ResourceNames::bucket(ACCOUNT, REGION, 1);
+    let bucket = ResourceNames::bucket(ACCOUNT, REGION, 1, "in.example.com");
     aws.ensure_bucket(&bucket).await.unwrap();
     aws.ensure_bucket(&bucket).await.unwrap();
     assert_eq!(aws.bucket_policy(&bucket).await.unwrap(), None);
@@ -174,9 +174,10 @@ async fn the_sdk_client_works_against_localstack() {
         .unwrap()
         .is_empty());
 
-    // SES receipt rules: create the set twice, create then update the rule.
-    aws.create_rule_set(TEMPS_RULE_SET).await.unwrap();
-    aws.create_rule_set(TEMPS_RULE_SET).await.unwrap();
+    // SES receipt rules: creating the set reports whether this call made
+    // it (ownership is recorded only then); create then update the rule.
+    assert!(aws.create_rule_set(TEMPS_RULE_SET).await.unwrap());
+    assert!(!aws.create_rule_set(TEMPS_RULE_SET).await.unwrap());
     assert_eq!(
         aws.describe_rule(TEMPS_RULE_SET, "temps-inbound-1")
             .await
@@ -247,7 +248,7 @@ impl InboundAws for LocalStackGaps {
                 rules: Vec::new(),
             }))
     }
-    async fn create_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
+    async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
         self.inner.create_rule_set(name).await
     }
     async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
@@ -336,9 +337,10 @@ impl AwsFactory for LocalStackFactory {
     async fn for_provider(
         &self,
         provider: &email_providers::Model,
+        region: &str,
     ) -> Result<Arc<dyn InboundAws>, InboundError> {
         Ok(Arc::new(LocalStackGaps {
-            inner: self.inner.for_provider(provider).await?,
+            inner: self.inner.for_provider(provider, region).await?,
             active: self.active.clone(),
         }))
     }
@@ -380,7 +382,7 @@ async fn setup_then_ingest_round_trips_through_localstack() {
     let topic = domain.topic_arn.clone().unwrap();
     assert_eq!(
         bucket,
-        ResourceNames::bucket(ACCOUNT, REGION, fx.email_domain.id)
+        ResourceNames::bucket(ACCOUNT, REGION, fx.email_domain.id, &fx.email_domain.domain)
     );
 
     let aws = SdkInboundAws::new(&credentials(&endpoint), REGION).await;

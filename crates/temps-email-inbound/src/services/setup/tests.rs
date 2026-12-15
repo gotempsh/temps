@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::services::test_support::{database, fixture, FakeAws, FakeFactory, FakeMx};
+use crate::aws::S3ActionSummary;
+use crate::services::test_support::{
+    database, fixture, fixture_for_domain, FakeAws, FakeFactory, FakeMx,
+};
 
 const WEBHOOK: &str = "https://temps.example.com/api/t/webhook/ses-inbound";
 
@@ -72,9 +75,11 @@ async fn plan_reads_only_and_lists_every_change() {
     assert_eq!(
         plan.bucket.as_deref(),
         Some(
-            format!(
-                "temps-inbound-123456789012-us-east-1-{}",
-                fx.email_domain.id
+            ResourceNames::bucket(
+                "123456789012",
+                "us-east-1",
+                fx.email_domain.id,
+                "in.example.com"
             )
             .as_str()
         )
@@ -428,4 +433,331 @@ async fn unknown_email_domain_is_not_found_with_its_id() {
             ..
         }
     ));
+}
+
+fn rule(action_kinds: &[&str], bucket: &str, topic: &str) -> ReceiptRuleSummary {
+    ReceiptRuleSummary {
+        name: "r".into(),
+        enabled: true,
+        recipients: vec!["in.example.com".into()],
+        s3_actions: action_kinds
+            .iter()
+            .filter(|k| **k == "S3")
+            .map(|_| S3ActionSummary {
+                bucket: bucket.into(),
+                object_key_prefix: None,
+                topic_arn: Some(topic.into()),
+            })
+            .collect(),
+        action_kinds: action_kinds.iter().map(|k| k.to_string()).collect(),
+    }
+}
+
+#[test]
+fn a_rule_that_stops_before_storing_does_not_deliver() {
+    let (bucket, topic) = ("b", "arn:aws:sns:us-east-1:1:t");
+    assert!(rule_matches(
+        &rule(&["S3"], bucket, topic),
+        "in.example.com",
+        bucket,
+        topic
+    ));
+    assert!(rule_matches(
+        &rule(&["Lambda", "S3", "Stop"], bucket, topic),
+        "in.example.com",
+        bucket,
+        topic
+    ));
+    assert!(!rule_matches(
+        &rule(&["Stop", "S3"], bucket, topic),
+        "in.example.com",
+        bucket,
+        topic
+    ));
+    assert!(!rule_matches(
+        &rule(&["Bounce", "Stop", "S3"], bucket, topic),
+        "in.example.com",
+        bucket,
+        topic
+    ));
+    // The S3 action that matters is the one storing in Temps' bucket.
+    let mut two = rule(&["S3", "Stop", "S3"], "someone-elses-bucket", topic);
+    two.s3_actions[1].bucket = bucket.into();
+    assert!(!rule_matches(&two, "in.example.com", bucket, topic));
+}
+
+#[test]
+fn the_iam_policy_scopes_s3_and_sns_to_temps_resources() {
+    let policy: serde_json::Value = serde_json::from_str(IAM_POLICY).unwrap();
+    for statement in policy["Statement"].as_array().unwrap() {
+        let actions: Vec<&str> = statement["Action"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        let resource = statement["Resource"].as_str().unwrap();
+        if resource == "*" {
+            assert!(
+                actions.iter().all(|a| a.starts_with("ses:")),
+                "only SES actions may use every resource: {actions:?}"
+            );
+        } else if actions.iter().any(|a| a.starts_with("s3:")) {
+            assert!(
+                resource.starts_with("arn:aws:s3:::temps-inbound-"),
+                "{resource}"
+            );
+        } else {
+            assert!(resource.contains(":temps-email-inbound-"), "{resource}");
+        }
+    }
+    // Every bucket and topic setup creates is inside those patterns.
+    let names = ResourceNames::for_domain(7, "in.example.com");
+    assert!(names.topic.starts_with("temps-email-inbound-"));
+    assert!(
+        ResourceNames::bucket("1", "us-east-1", 7, "in.example.com").starts_with("temps-inbound-")
+    );
+}
+
+#[tokio::test]
+async fn a_rule_set_named_like_temps_but_not_created_by_it_is_the_users() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+
+    // Active: treated like any user set, never written to.
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::with_user_rule_set(TEMPS_RULE_SET);
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let plan = setup.plan(fx.email_domain.id, WEBHOOK).await.unwrap();
+    assert!(
+        matches!(&plan.rule_set, RuleSetPlan::UserOwned { name, .. } if name == TEMPS_RULE_SET)
+    );
+    let outcome = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert_eq!(outcome.domain.status, status::AWAITING_RULE);
+    assert!(!outcome.domain.rule_set_owned_by_temps);
+    assert!(!aws.calls().iter().any(|c| c == "ses:CreateReceiptRule"));
+    assert_eq!(outcome.manual_rule.unwrap().rule_set_name, TEMPS_RULE_SET);
+
+    // Inactive: never activated or changed; setup explains instead.
+    let fx = fixture_for_domain(&db, None, "in2.example.com").await;
+    let aws = FakeAws::default();
+    aws.state
+        .lock()
+        .unwrap()
+        .rule_sets
+        .insert(TEMPS_RULE_SET.to_string(), Vec::new());
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let error = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, InboundError::Precondition { reason, .. } if reason.contains("did not create")),
+        "{error}"
+    );
+    let calls = aws.calls();
+    assert!(
+        !calls.iter().any(|c| c == "ses:CreateReceiptRule"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c == "ses:SetActiveReceiptRuleSet"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn ownership_of_temps_set_is_recorded_and_outlives_its_domains() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let aws = FakeAws::default();
+    let fx = fixture(&db, None).await;
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let first = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    assert!(first.rule_set_owned_by_temps);
+    setup.delete(first.id).await.unwrap();
+
+    // Same account and region, another domain: Temps' set is still Temps'.
+    let other = fixture_for_domain(&db, None, "in2.example.com").await;
+    let setup = service(
+        &db,
+        other.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let plan = setup.plan(other.email_domain.id, WEBHOOK).await.unwrap();
+    assert_eq!(
+        plan.rule_set,
+        RuleSetPlan::AddToTempsSet {
+            name: TEMPS_RULE_SET.into()
+        }
+    );
+    let second = setup
+        .apply(other.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+    assert_eq!(second.domain.status, status::ACTIVE);
+    assert!(second.domain.rule_set_owned_by_temps);
+}
+
+#[tokio::test]
+async fn a_set_the_user_activates_during_setup_is_never_displaced() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    aws.state.lock().unwrap().activate_during_put_rule = Some("company-mail".into());
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+
+    let outcome = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap();
+
+    assert!(!aws
+        .calls()
+        .iter()
+        .any(|c| c == "ses:SetActiveReceiptRuleSet"));
+    assert_eq!(
+        aws.state.lock().unwrap().active.as_deref(),
+        Some("company-mail")
+    );
+    assert_eq!(outcome.domain.status, status::AWAITING_RULE);
+    assert!(!outcome.domain.rule_set_owned_by_temps);
+    assert_eq!(outcome.manual_rule.unwrap().rule_set_name, "company-mail");
+}
+
+#[tokio::test]
+async fn retention_is_recorded_only_once_s3_has_it() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let row = setup
+        .apply(fx.email_domain.id, Some(30), WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    let bucket = row.bucket.clone().unwrap();
+
+    aws.state.lock().unwrap().deny = Some("s3:PutLifecycleConfiguration");
+    // Apply with a shorter retention fails at S3: the row keeps 30, so
+    // cleanup never deletes mail S3 still keeps.
+    setup
+        .apply(fx.email_domain.id, Some(1), WEBHOOK)
+        .await
+        .unwrap_err();
+    assert_eq!(setup.get(row.id).await.unwrap().retention_days, 30);
+    setup.set_retention(row.id, 7).await.unwrap_err();
+    assert_eq!(setup.get(row.id).await.unwrap().retention_days, 30);
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(30));
+
+    aws.state.lock().unwrap().deny = None;
+    let updated = setup.set_retention(row.id, 7).await.unwrap();
+    assert_eq!(updated.retention_days, 7);
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(7));
+    // A retry of setup without a value keeps the applied retention.
+    let again = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    assert_eq!(again.retention_days, 7);
+    assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(7));
+}
+
+#[tokio::test]
+async fn a_domain_stays_bound_to_the_region_it_was_set_up_in() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    let row = setup
+        .apply(fx.email_domain.id, None, WEBHOOK)
+        .await
+        .unwrap()
+        .domain;
+    assert_eq!(row.region, "us-east-1");
+
+    // The provider moves to another region.
+    let provider = email_providers::Entity::find_by_id(row.provider_id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active = provider.into_active_model();
+    active.region = Set("us-west-2".into());
+    active.update(db.as_ref()).await.unwrap();
+
+    let plan = setup.plan(fx.email_domain.id, WEBHOOK).await.unwrap();
+    assert!(
+        plan.blockers
+            .iter()
+            .any(|b| b.contains("us-east-1") && b.contains("us-west-2")),
+        "{:?}",
+        plan.blockers
+    );
+    assert!(matches!(
+        setup.apply(fx.email_domain.id, None, WEBHOOK).await,
+        Err(InboundError::Precondition { .. })
+    ));
+    assert_eq!(setup.get(row.id).await.unwrap().region, "us-east-1");
+
+    // Stopping and retention changes still reach the original region.
+    aws.state.lock().unwrap().regions.clear();
+    setup.set_retention(row.id, 9).await.unwrap();
+    setup.delete(row.id).await.unwrap();
+    let regions = aws.state.lock().unwrap().regions.clone();
+    assert!(!regions.is_empty());
+    assert!(regions.iter().all(|r| r == "us-east-1"), "{regions:?}");
+    assert!(aws.state.lock().unwrap().rule_sets[TEMPS_RULE_SET].is_empty());
 }

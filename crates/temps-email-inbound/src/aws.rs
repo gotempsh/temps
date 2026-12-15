@@ -153,8 +153,9 @@ pub trait InboundAws: Send + Sync {
     /// The active receipt rule set, `None` if no set is active. An error here
     /// also means the region does not receive mail at all.
     async fn active_rule_set(&self) -> Result<Option<ActiveRuleSet>, AwsCallError>;
-    /// Create a rule set; succeeds if it already exists.
-    async fn create_rule_set(&self, name: &str) -> Result<(), AwsCallError>;
+    /// Create a rule set. `Ok(true)` when this call created it, `Ok(false)`
+    /// when a set with that name already existed (whoever made it).
+    async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError>;
     async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError>;
     async fn describe_rule(
         &self,
@@ -334,7 +335,7 @@ impl InboundAws for SdkInboundAws {
         }))
     }
 
-    async fn create_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
+    async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
         match self
             .ses
             .create_receipt_rule_set()
@@ -342,11 +343,11 @@ impl InboundAws for SdkInboundAws {
             .send()
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(e) => {
                 let error = sdk_error("ses:CreateReceiptRuleSet", e);
                 if error.has_code(ALREADY_EXISTS) {
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(error)
                 }

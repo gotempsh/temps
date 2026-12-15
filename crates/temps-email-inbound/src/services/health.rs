@@ -145,7 +145,7 @@ impl HealthService {
             .map(|t| t == EmailProviderType::Ses)
             .unwrap_or(false);
         let aws = if is_ses {
-            Some(self.aws.for_provider(&provider).await?)
+            Some(self.aws.for_provider(&provider, &domain.region).await?)
         } else {
             None
         };

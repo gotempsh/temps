@@ -16324,7 +16324,7 @@ Domains that receive mail
 - `show` - Show a receiving domain, with the rule to add if its rule set is yours
 - `recheck` - Check the AWS side again (after adding a rule yourself) and repair what Temps owns
 - `retention` - Change how many days raw mail is kept in the S3 bucket
-- `remove` (`rm`) - Stop receiving on a domain; reports anything left in AWS
+- `remove` (`rm`) - Stop receiving on a domain and delete its addresses and received mail from Temps; reports what stays in AWS
 - `health` - Check MX, the receipt rule, the SNS subscription and the bucket
 - `test` - Send a test message to the domain through SES and wait for it to arrive
 - `unrouted` - Mail for addresses that do not exist (kept 7 days, metadata only)
@@ -16373,7 +16373,7 @@ Change how many days raw mail is kept in the S3 bucket
 
 #### `email-inbound domains remove` (alias: `rm`)
 
-Stop receiving on a domain; reports anything left in AWS
+Stop receiving on a domain and delete its addresses and received mail from Temps; reports what stays in AWS
 
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 

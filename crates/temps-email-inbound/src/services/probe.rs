@@ -217,7 +217,11 @@ impl ProbeService {
         };
         let listed = async {
             let provider = self.provider_service.get(domain.provider_id).await.ok()?;
-            let aws = self.aws.for_provider(&provider).await.ok()?;
+            let aws = self
+                .aws
+                .for_provider(&provider, &domain.region)
+                .await
+                .ok()?;
             aws.list_objects(bucket, OBJECT_PREFIX, 1000).await.ok()
         }
         .await;

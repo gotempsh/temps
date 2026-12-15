@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { Command } from 'commander'
 import { registerEmailInboundCommands, roundTripFinished, wholeId } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -136,6 +137,16 @@ describe('messages', () => {
 })
 
 describe('domains', () => {
+  test('removing a domain says its received mail is deleted', () => {
+    const program = new Command()
+    registerEmailInboundCommands(program)
+    const remove = program.commands
+      .find((c) => c.name() === 'email-inbound')
+      ?.commands.find((c) => c.name() === 'domains')
+      ?.commands.find((c) => c.name() === 'remove')
+    expect(remove?.description()).toContain('delete its addresses and received mail')
+  })
+
   test('remove reports what was left in AWS', async () => {
     const run = await runWithApi(
       registerEmailInboundCommands,

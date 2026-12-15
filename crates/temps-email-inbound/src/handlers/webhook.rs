@@ -5,19 +5,31 @@
 //!
 //! Unauthenticated by design: a request is accepted only when its topic is
 //! bound to a receiving domain and its SNS signature verifies against an
-//! AWS signing certificate. The body is queued and processed off the
-//! request path; a full queue answers 503 so SNS retries later.
+//! AWS signing certificate. A receipt notification is stored before the
+//! answer is 200 and processed off the request path; when it cannot be
+//! stored, or the signing certificate cannot be fetched right now, the
+//! answer is 503 so SNS retries later.
 
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use temps_email_tracking::errors::EmailTrackingError;
 use temps_email_tracking::sns::SnsMessage;
 use tracing::{error, info, warn};
 
 use super::InboundAppState;
-use crate::services::IngestItem;
+
+/// The answer for a notification whose signature did not verify: 503 when
+/// the signing certificate was unavailable (SNS retries), 403 otherwise
+/// (SNS treats it as permanent).
+pub(crate) fn verification_failure_status(error: &EmailTrackingError) -> StatusCode {
+    match error {
+        EmailTrackingError::SnsCertUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    }
+}
 
 /// Receive an SES receipt notification (SNS)
 ///
@@ -32,7 +44,7 @@ use crate::services::IngestItem;
         (status = 200, description = "Accepted"),
         (status = 400, description = "Not an SNS envelope"),
         (status = 403, description = "Unknown topic or invalid signature"),
-        (status = 503, description = "Busy; SNS retries")
+        (status = 503, description = "Not stored, or the signing certificate is unavailable; SNS retries")
     )
 )]
 pub async fn ses_inbound_webhook(
@@ -66,7 +78,7 @@ pub async fn ses_inbound_webhook(
     }
     if let Err(e) = state.sns_verifier.verify_signature(&message).await {
         warn!(topic_arn = %topic_arn, error = %e, "Inbound SES webhook: signature verification failed");
-        return StatusCode::FORBIDDEN.into_response();
+        return verification_failure_status(&e).into_response();
     }
 
     match message.message_type.as_str() {
@@ -86,16 +98,39 @@ pub async fn ses_inbound_webhook(
             info!(topic_arn = %topic_arn, "Inbound SES webhook: subscription confirmed");
             StatusCode::OK.into_response()
         }
-        "Notification" => match state.ingest_queue.submit(IngestItem {
-            topic_arn,
-            body: message.message,
-        }) {
+        "Notification" => match state
+            .ingest_queue
+            .accept(&topic_arn, &message.message_id, &message.message)
+            .await
+        {
             Ok(()) => StatusCode::OK.into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(e) => {
+                error!(topic_arn = %topic_arn, error = %e, "Inbound SES webhook: could not store the receipt");
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
         },
         other => {
             info!(topic_arn = %topic_arn, message_type = other, "Inbound SES webhook: ignored SNS message");
             StatusCode::OK.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unavailable_certificate_is_retried_and_a_bad_signature_is_refused() {
+        let unavailable = EmailTrackingError::SnsCertUnavailable {
+            url: "https://sns.us-east-1.amazonaws.com/c.pem".into(),
+            reason: "timed out".into(),
+        };
+        assert_eq!(
+            verification_failure_status(&unavailable),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let forged = EmailTrackingError::SnsValidation("Signature does not verify".into());
+        assert_eq!(verification_failure_status(&forged), StatusCode::FORBIDDEN);
     }
 }
