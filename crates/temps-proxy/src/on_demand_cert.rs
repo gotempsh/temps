@@ -19,7 +19,9 @@
 //!
 //! Every enqueue decision is made by a sequence of O(1), I/O-free checks
 //! (ADR §2). A hostname is enqueued for issuance only if ALL hold:
-//!   1. it is a **direct** subdomain of the configured on-demand zone;
+//!   1. it is a **direct** subdomain of the configured on-demand zone, or
+//!      that name with the zone's IP address spelled the other way
+//!      ([`temps_config::respelled_in_zone`]);
 //!   2. it has a route in the proxy's in-memory route table AND that route is
 //!      **cert-eligible** (stable env/console host, NOT an ephemeral
 //!      per-deployment hostname — see [`temps_routes::RouteInfo::cert_eligible`]);
@@ -625,8 +627,16 @@ impl OnDemandCertManager {
     pub fn try_enqueue(&self, sni: &str, peer_ip: Option<IpAddr>) -> EnqueueOutcome {
         let hostname = sni.trim().to_ascii_lowercase();
 
+        // `app.203.0.113.7.sslip.io` names the same server as
+        // `app.203-0-113-7.sslip.io`. Checks 1 and 2 judge it by the name the
+        // zone spells, so it is admitted exactly when that one is; the
+        // certificate, and every limit below, is for the name the client asked
+        // for (#2475).
+        let respelled = temps_config::respelled_in_zone(&self.config.zone, &hostname);
+        let name_in_zone = respelled.as_deref().unwrap_or(&hostname);
+
         // Check 1 — direct subdomain of the configured zone.
-        if !self.is_direct_subdomain_of_zone(&hostname) {
+        if !self.is_direct_subdomain_of_zone(name_in_zone) {
             debug!(sni = %hostname, "on-demand cert gate: out of zone");
             return EnqueueOutcome::SkippedGate;
         }
@@ -641,8 +651,8 @@ impl OnDemandCertManager {
         // should get on-demand HTTPS, so it bypasses the route check. Everything
         // else still requires a cert-eligible route, which is what keeps a
         // random-SNI flood from creating issuance jobs.
-        if !self.is_console_host(&hostname) {
-            match self.route_table.resolve_route_for_sni(&hostname) {
+        if !self.is_console_host(name_in_zone) {
+            match self.route_table.resolve_route_for_sni(name_in_zone) {
                 Some(route) if route.cert_eligible => {}
                 _ => {
                     debug!(sni = %hostname, "on-demand cert gate: no cert-eligible route");
@@ -1459,6 +1469,67 @@ mod tests {
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             &["myapp.1.2.3.4.sslip.io"]
+        );
+    }
+
+    /// #2475: with the zone spelled `1-2-3-4.sslip.io`, the same names
+    /// spelled `1.2.3.4` reach this server too. They get a certificate of
+    /// their own, for exactly the names that get one in the zone's spelling.
+    #[tokio::test]
+    async fn the_other_spelling_of_the_address_is_admitted_like_the_zones_own() {
+        for (zone, other) in [
+            ("1-2-3-4.sslip.io", "1.2.3.4.sslip.io"),
+            ("1.2.3.4.sslip.io", "1-2-3-4.sslip.io"),
+        ] {
+            let (p, calls) = fake(true);
+            let rt = empty_route_table();
+            rt.insert_route_for_test(&format!("myapp.{zone}"), route(true));
+            rt.insert_route_for_test(&format!("myapp-d42.{zone}"), route(false));
+            let mgr = manager_with_console(zone, Some(&format!("console.{zone}")), rt, p);
+
+            for host in ["myapp", "console"] {
+                let host = format!("{host}.{other}");
+                assert_eq!(mgr.try_enqueue(&host, ip()), EnqueueOutcome::Enqueued);
+                wait_for_state(&mgr, &host, |s| {
+                    matches!(s, OnDemandCertState::Issued { .. })
+                })
+                .await;
+            }
+            // The order is for the name the client sent, not the zone's.
+            let mut issued = calls.lock().unwrap().clone();
+            issued.sort();
+            assert_eq!(
+                issued,
+                [format!("console.{other}"), format!("myapp.{other}")]
+            );
+            assert_eq!(orders_spent(&mgr), 2, "they count against the cap");
+
+            // No route, or one that never gets a certificate.
+            for host in ["ghost", "myapp-d42"] {
+                assert_eq!(
+                    mgr.try_enqueue(&format!("{host}.{other}"), ip()),
+                    EnqueueOutcome::SkippedNoRoute,
+                    "{host}.{other}"
+                );
+            }
+            // Another server's address is out of the zone however it is spelled.
+            for host in ["myapp.1.2.3.5.sslip.io", "myapp.1-2-3-5.sslip.io"] {
+                assert_eq!(mgr.try_enqueue(host, ip()), EnqueueOutcome::SkippedGate);
+            }
+        }
+    }
+
+    /// `app-1.1.2.3.4.sslip.io` is the address 1.1.2.3: an order for it could
+    /// only fail, so a forged SNI must not cause one.
+    #[tokio::test]
+    async fn a_name_that_resolves_to_another_address_is_not_admitted() {
+        let (p, _) = fake(true);
+        let rt = empty_route_table();
+        rt.insert_route_for_test("app-1.1-2-3-4.sslip.io", route(true));
+        let mgr = manager_with("1-2-3-4.sslip.io", rt, p);
+        assert_eq!(
+            mgr.try_enqueue("app-1.1.2.3.4.sslip.io", ip()),
+            EnqueueOutcome::SkippedGate
         );
     }
 

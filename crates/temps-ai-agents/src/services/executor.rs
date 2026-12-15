@@ -3069,6 +3069,7 @@ impl AgentExecutor {
             // rules apply. The first-deploy exception covers a freshly
             // created preview env.
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             // Webhook-like: infer the target environment from the branch.
             target_environment_id: None,

@@ -65,6 +65,17 @@ interface LinkCertOptions {
 }
 
 /** Custom-domain API timestamps are ISO 8601 strings in UTC. */
+/** The redirect codes the server answers with; anything else is stored by mistake. */
+const REDIRECT_STATUS_CODES = [301, 302, 303, 307, 308]
+
+/**
+ * The status a redirect is answered with, as the proxy picks it: the stored
+ * code when it is a redirect code, otherwise 301, marked as the default.
+ */
+export function redirectStatusLabel(stored: number | null | undefined): string {
+  return stored != null && REDIRECT_STATUS_CODES.includes(stored) ? String(stored) : '301 (default)'
+}
+
 export function customDomainTimestamp(timestamp: string): Date {
   return new Date(timestamp)
 }
@@ -92,7 +103,7 @@ export function registerCustomDomainsCommands(program: Command): void {
     .option('--environment-id <id>', 'Environment ID', '0')
     .option('--branch <branch>', 'Branch name')
     .option('--redirect-to <url>', 'Redirect target URL')
-    .option('--status-code <code>', 'HTTP status code for redirects')
+    .option('--status-code <code>', 'HTTP status code for redirects (the server uses 301 when left out)')
     .option('--service <name>', 'Docker Compose service the domain routes to (compose projects only)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createCustomDomainAction)
@@ -297,9 +308,7 @@ async function showCustomDomain(options: ShowOptions): Promise<void> {
   }
   if (domain.redirect_to) {
     keyValue('Redirect To', domain.redirect_to)
-  }
-  if (domain.status_code) {
-    keyValue('Status Code', domain.status_code)
+    keyValue('Status Code', redirectStatusLabel(domain.status_code))
   }
   if (domain.domain_id) {
     keyValue('Linked Domain ID', domain.domain_id)
