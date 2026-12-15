@@ -39,8 +39,11 @@ use crate::services::failure_classifier::{
     classify_failure_reason, compose_security_check, FAILURE_CLASSIFIER_VERSION,
 };
 
+mod abandoned_cleanup;
 mod job_registry;
 mod superseded_cleanup;
+
+pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
 pub use superseded_cleanup::{
     SupersededCleanupPass, MAX_ENVIRONMENTS_PER_PASS, SUPERSEDED_CLEANUP_SETTLE_SECS,
 };
@@ -1073,7 +1076,7 @@ impl WorkflowExecutionService {
         deployment: &deployments::Model,
         db_jobs: &[deployment_jobs::Model],
     ) -> Result<WorkflowBuilder, WorkflowExecutionError> {
-        self.preflight_dedicated_placement(project, environment, deployment, db_jobs)
+        self.preflight_placement(project, environment, deployment, db_jobs)
             .await?;
 
         for db_job in db_jobs {
@@ -1126,16 +1129,17 @@ impl WorkflowExecutionService {
     }
 
     /// Fail a deployment whose replicas could only land on dedicated nodes it
-    /// does not pin, before its source is downloaded or built.
+    /// does not pin, or on workers that are online but blocked (full disk,
+    /// address that is not private), before its source is downloaded or built.
     ///
     /// Replicas are placed by `DeployImageJob`, after the build, because the
     /// image's platforms narrow the pool. This runs that same placement now,
     /// with no platform constraint: platforms only ever remove nodes, so a
-    /// pool that holds nothing but unpinned dedicated nodes now holds nothing
-    /// later either, and the build would be wasted. Only that answer fails
-    /// the deployment here. Every other placement outcome is still decided by
+    /// pool that holds nothing but unpinned dedicated or blocked nodes now
+    /// holds nothing later either, and the build would be wasted. Only those
+    /// answers fail the deployment here. Every other placement outcome is still decided by
     /// `DeployImageJob` with the image in hand, as before.
-    async fn preflight_dedicated_placement(
+    async fn preflight_placement(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
@@ -1178,6 +1182,19 @@ impl WorkflowExecutionService {
                     source
                 );
                 Err(WorkflowExecutionError::DedicatedNodesNotPinned {
+                    deployment_id: deployment.id,
+                    source,
+                })
+            }
+            Err(source @ crate::services::node_service::NodeError::WorkersBlocked { .. }) => {
+                warn!(
+                    deployment_id = deployment.id,
+                    project_slug = %project.slug,
+                    environment_id = environment.id,
+                    "Failing deployment before the build: {}",
+                    source
+                );
+                Err(WorkflowExecutionError::WorkersBlocked {
                     deployment_id: deployment.id,
                     source,
                 })
@@ -2924,6 +2941,16 @@ pub enum WorkflowExecutionError {
         source: crate::services::node_service::NodeError,
     },
 
+    /// Every worker that could take the deployment is online but cannot run
+    /// it: its disk is almost full, or app ports are never published on its
+    /// address.
+    #[error("Deployment {deployment_id} has no node to run on: {source}")]
+    WorkersBlocked {
+        deployment_id: i32,
+        #[source]
+        source: crate::services::node_service::NodeError,
+    },
+
     /// A mixed-architecture deployment has a target architecture that no
     /// reachable worker of that architecture can build. Builds are never
     /// emulated, so the deployment stops before anything is built.
@@ -2986,6 +3013,8 @@ impl WorkflowExecutionError {
             // The operator's placement configuration, recorded on the
             // deployment as its failure reason.
             | Self::DedicatedNodesNotPinned { .. }
+            // The state of the workers it could use, recorded with the fix.
+            | Self::WorkersBlocked { .. }
             // The cluster's state: a target architecture has no reachable
             // worker. Recorded on the deployment with the fix.
             | Self::NoBuilderForArchitecture { .. }
@@ -3017,6 +3046,7 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod abandoned_cleanup;
     mod ci_build_output;
 
     #[test]
@@ -7260,7 +7290,7 @@ pub(crate) mod tests {
                 service.set_node_scheduler(dedicated_scheduler(local_workloads_enabled));
                 Ok::<_, Box<dyn std::error::Error>>(
                     service
-                        .preflight_dedicated_placement(&project, &environment, &deployment, &jobs)
+                        .preflight_placement(&project, &environment, &deployment, &jobs)
                         .await,
                 )
             }

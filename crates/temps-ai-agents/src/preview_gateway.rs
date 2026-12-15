@@ -186,6 +186,16 @@ pub(crate) enum PreviewGatewayOwnershipError {
 /// it with [`error_chain`].
 #[derive(Debug, thiserror::Error)]
 pub enum PreviewGatewayError {
+    #[error("failed to read the preview gateway settings (settings row 1)")]
+    ReadSettings {
+        #[source]
+        source: sea_orm::DbErr,
+    },
+    #[error("the preview gateway settings stored in settings row 1 are invalid")]
+    InvalidSettings {
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("failed to list Docker containers to look up preview gateway container {container}")]
     ListContainers {
         container: String,
@@ -693,6 +703,70 @@ fn created_by_another_instance(container_secret: Option<&str>, own_secret: &str)
         Some(secret) if !secret.is_empty() && !own_secret.is_empty() => secret != own_secret,
         Some(_) | None => false,
     }
+}
+
+/// How the gateway container named by a just-restored control plane relates
+/// to it, so `temps backup restore` can say whether previews will work once
+/// the restored server starts. Reading it changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoredGatewayState {
+    /// The restored settings turn the gateway off.
+    Disabled,
+    /// No container has the configured name: the restored server creates
+    /// one when it starts.
+    Absent { container_name: String },
+    /// The container carries the restored shared secret, or there is no
+    /// secret to compare: the restored server adopts it.
+    Matches { container_name: String },
+    /// The container carries a different shared secret. The restored server
+    /// treats it as another instance's, leaves it running and serves no
+    /// previews until an operator replaces it or picks another name.
+    OtherSecret { container_name: String },
+}
+
+/// Classify the container named by `settings`. `existing` is `None` when no
+/// such container exists, and otherwise holds the secret it carries.
+pub fn classify_restored_gateway(
+    settings: &PreviewGatewaySettings,
+    existing: Option<Option<&str>>,
+) -> RestoredGatewayState {
+    if !settings.enabled {
+        return RestoredGatewayState::Disabled;
+    }
+    let container_name = container_name(settings);
+    match existing {
+        None => RestoredGatewayState::Absent { container_name },
+        Some(secret) if created_by_another_instance(secret, &settings.shared_secret) => {
+            RestoredGatewayState::OtherSecret { container_name }
+        }
+        Some(_) => RestoredGatewayState::Matches { container_name },
+    }
+}
+
+/// Read the restored settings from `db` and inspect the container they name.
+pub async fn restored_gateway_state(
+    db: &DatabaseConnection,
+    docker: &Docker,
+) -> Result<RestoredGatewayState, PreviewGatewayError> {
+    let row = temps_entities::settings::Entity::find_by_id(1)
+        .one(db)
+        .await
+        .map_err(|source| PreviewGatewayError::ReadSettings { source })?;
+    let settings = match row.and_then(|row| row.data.get("preview_gateway").cloned()) {
+        Some(value) => serde_json::from_value::<PreviewGatewaySettings>(value)
+            .map_err(|source| PreviewGatewayError::InvalidSettings { source })?,
+        None => PreviewGatewaySettings::default(),
+    };
+    if !settings.enabled {
+        return Ok(RestoredGatewayState::Disabled);
+    }
+    let existing = inspect(docker, &container_name(&settings)).await?;
+    Ok(classify_restored_gateway(
+        &settings,
+        existing
+            .as_ref()
+            .map(|container| container.shared_secret_env.as_deref()),
+    ))
 }
 
 /// Reconcile the gateway to match `spec`. Idempotent. The outcome is what

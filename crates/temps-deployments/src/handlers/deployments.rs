@@ -5278,6 +5278,7 @@ pub(crate) mod tests {
                 db.clone(),
                 queue_service.clone(),
                 deployment_token_service,
+                encryption_service.clone(),
             )
             .expect("cron service"),
         );

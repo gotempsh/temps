@@ -271,6 +271,7 @@ pub fn node_facts_from_row(
         name: node.name.clone(),
         status: node.status.clone(),
         heartbeat_fresh: node.last_heartbeat.is_some_and(|at| at >= cutoff),
+        block: node.placement_block(),
         // A node the old `temps edge` command registered carries the role in
         // the `nodes.role` column, not in a label (ADR-119 D1).
         role: if node.role == temps_core::node_labels::EDGE_NODE_ROLE {
@@ -352,6 +353,7 @@ pub fn legacy_reason(error: &NodeError) -> &'static str {
         NodeError::InsufficientCompatibleNodes { .. } => "InsufficientCompatibleNodes",
         NodeError::PlacementConstraintsUnsatisfied { .. } => "PlacementConstraintsUnsatisfied",
         NodeError::DedicatedNodesNotPinned { .. } => "DedicatedNodesNotPinned",
+        NodeError::WorkersBlocked { .. } => "WorkersBlocked",
         NodeError::LocalWorkloadsDisabled { .. } => "LocalWorkloadsDisabled",
         NodeError::DockerSocketNotSchedulable { .. } => "DockerSocketNotSchedulable",
         NodeError::Validation { .. } => "Validation",
@@ -1659,6 +1661,19 @@ mod tests {
     }
 
     #[test]
+    fn a_node_row_carries_why_it_takes_no_deployments() {
+        let mut row = node_row(4, "worker-a", "worker");
+        let facts =
+            |row: &nodes::Model| node_facts_from_row(row, None, None, false, Utc::now(), 90);
+        assert_eq!(facts(&row).block, None, "no disk data");
+        row.private_address = "203.0.113.10".to_string();
+        assert_eq!(
+            facts(&row).block.map(|block| block.code()),
+            Some("NodeAddressNotPrivate")
+        );
+    }
+
+    #[test]
     fn a_node_row_maps_to_facts_with_its_role_reserve_and_load() {
         let row = node_row(4, "worker-a", "worker");
         let load = ContainerLoad {
@@ -2242,6 +2257,23 @@ mod tests {
                 serde_json::json!({"region": "sa"}),
                 capacity(87.0, 6.9, 8.0, 16),
             ),
+            // The least loaded of all, with a full disk: in the pool of every
+            // unpinned and `region: eu` case, and never chosen.
+            node(
+                "k-full-disk",
+                "active",
+                5,
+                "linux/amd64",
+                serde_json::json!({"region": "eu"}),
+                serde_json::json!({
+                    "cpu_percent": 1.0,
+                    "memory_used_bytes": 1.0,
+                    "memory_total_bytes": 8.0 * 1024.0 * 1024.0 * 1024.0,
+                    "cpu_cores": 4,
+                    "disk_used_bytes": 40_000_000_000_u64,
+                    "disk_total_bytes": 40_000_000_000_u64,
+                }),
+            ),
             node(
                 "i-offline",
                 "offline",
@@ -2384,6 +2416,11 @@ mod tests {
             env(
                 "pinned-offline",
                 cfg(Some(vec![id("i-offline")]), None, true, 1),
+                None,
+            ),
+            env(
+                "pinned-full-disk",
+                cfg(Some(vec![id("k-full-disk")]), None, true, 1),
                 None,
             ),
             env(
@@ -2578,6 +2615,15 @@ mod tests {
                 "{:<28} legacy={:?} unified={:?} -> {:?}",
                 seed.name, comparison.legacy, comparison.unified, comparison.disagreement
             ));
+            for outcome in [&comparison.legacy, &comparison.unified] {
+                if let ShadowOutcome::Placed { nodes } = outcome {
+                    assert!(
+                        !nodes.contains(&ids["k-full-disk"]),
+                        "{}: placed on a full disk: {comparison:?}",
+                        seed.name
+                    );
+                }
+            }
             match (seed.expect, &comparison.disagreement) {
                 (None, None) => agreed += 1,
                 (Some(want), Some(Disagreement::Expected { difference }))
