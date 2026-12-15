@@ -11,14 +11,14 @@ use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Select, Set,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set,
 };
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
-use temps_core::UtcDateTime;
+use temps_core::{EncryptionService, UtcDateTime};
 use temps_database::DbConnection;
-use temps_entities::{cron_executions, crons, deployment_containers, deployments};
+use temps_entities::{cron_executions, crons, deployment_containers, deployment_jobs, deployments};
 use temps_monitoring::alarm_service::{AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest};
 use thiserror::Error;
 use tokio::time::{self, Duration};
@@ -30,6 +30,7 @@ use crate::services::cron_jobs::{
     CronJobColumns, JobDispatch, CRON_OWNER_KIND, RECORD_RUN_FINALIZER,
 };
 use crate::services::deployment_token_service::DeploymentTokenService;
+use crate::services::sensitive_envelope::{read_sealed, SensitiveEnvelopeError};
 use temps_core::CronConcurrencyPolicy;
 use temps_entities::{environments, nodes, projects};
 use temps_workload_plane::{ApplyRequest, Owner, WorkloadPlane};
@@ -155,15 +156,28 @@ const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Node status of a node whose heartbeats stopped.
 const NODE_STATUS_OFFLINE: &str = "offline";
 
+/// The variable an app compares a cron call's `Authorization` header with.
+const CRON_SECRET_VARIABLE: &str = "CRON_SECRET";
+
+/// The jobs that start a deployment's containers, and so hold in their config
+/// the variables those containers got.
+const CONTAINER_JOB_TYPES: [&str; 3] = ["DeployImageJob", "DeployContainerJob", "DeployComposeJob"];
+
+/// The config fields those variables are sealed under: image deployments use
+/// the first, Compose stacks the second.
+const DEPLOYED_VARIABLE_FIELDS: [&str; 2] = ["environment_variables", "environment_vars"];
+
 /// Database-backed cron configuration service
 pub struct DatabaseCronConfigService {
     db: Arc<DatabaseConnection>,
     /// Never follows a redirect: a cron request goes to the app's own
-    /// container and carries the project's deployment token, and the app (the
-    /// repository's code) chooses what it answers with.
+    /// container and carries its `CRON_SECRET` (a deployment token), and the
+    /// app (the repository's code) chooses what it answers with.
     http_client: reqwest::Client,
     queue: Arc<dyn temps_core::JobQueue>,
     deployment_token_service: Arc<DeploymentTokenService>,
+    /// Opens the variables a deployment was started with.
+    encryption_service: Arc<EncryptionService>,
     /// Raises an alarm (and its notifications) when an invocation fails.
     /// Late-bound: the monitoring plugin registers after this one, so it is
     /// set from `initialize_plugin_services`. Unset means failures are only
@@ -197,6 +211,7 @@ impl DatabaseCronConfigService {
         db: Arc<DbConnection>,
         queue: Arc<dyn temps_core::JobQueue>,
         deployment_token_service: Arc<DeploymentTokenService>,
+        encryption_service: Arc<EncryptionService>,
     ) -> Result<Self, CronServiceError> {
         // A 3xx answer is recorded as the cron's result. Following it would
         // send the request, and the deployment token, wherever the app points.
@@ -213,6 +228,7 @@ impl DatabaseCronConfigService {
             http_client,
             queue,
             deployment_token_service,
+            encryption_service,
             alarm_service: OnceLock::new(),
             plane: OnceLock::new(),
             workflows: OnceLock::new(),
@@ -785,10 +801,10 @@ impl DatabaseCronConfigService {
             // to call is recorded and alarmed like any failed run, with why.
             let start_time = std::time::Instant::now();
             let (result, url) = match self.get_deployment_url(cron).await {
-                Ok(base_url) => match Self::cron_request_url(cron, &base_url) {
+                Ok((deployment_id, base_url)) => match Self::cron_request_url(cron, &base_url) {
                     Ok(target) => {
                         let url = target.to_string();
-                        (self.execute_cron(cron, &url).await, url)
+                        (self.execute_cron(cron, deployment_id, &url).await, url)
                     }
                     Err(refusal) => {
                         // The path no longer passes. Nothing is sent; the row
@@ -1215,16 +1231,19 @@ impl DatabaseCronConfigService {
         }
     }
 
-    /// The address an HTTP cron calls: a replica of the environment's
-    /// current deployment (its newest one when none is marked current), at
-    /// the address the control plane reaches it on.
+    /// The deployment an HTTP cron calls and its address: a replica of the
+    /// environment's current deployment (its newest one when none is marked
+    /// current), at the address the control plane reaches it on.
     ///
     /// A replica on a worker publishes its port on that node's routable
     /// address (`nodes::Model::data_address`, the mesh address for a node
     /// that joined with a public one), not on the control plane's loopback,
     /// so it is called there. Replicas on nodes that are not offline come
     /// first; among those the choice is stable per deployment.
-    async fn get_deployment_url(&self, cron: &crons::Model) -> Result<String, CronServiceError> {
+    async fn get_deployment_url(
+        &self,
+        cron: &crons::Model,
+    ) -> Result<(i32, String), CronServiceError> {
         let no_deployment = || CronServiceError::NoActiveDeployment {
             env_id: cron.environment_id,
         };
@@ -1267,7 +1286,7 @@ impl DatabaseCronConfigService {
                 replicas: replicas.len(),
             },
         )?;
-        Ok(replica.url())
+        Ok((deployment_id, replica.url()))
     }
 
     /// The URL an HTTP cron calls: `cron.path` on the app's address `base`.
@@ -1285,9 +1304,74 @@ impl DatabaseCronConfigService {
         })
     }
 
+    /// The `CRON_SECRET` the containers of `deployment_id` were started with,
+    /// from the sealed variables of the job that started them. `None`, with
+    /// the reason logged, when none can be read: the deployment got no
+    /// `CRON_SECRET`, or was made by a version that stored no variables for it.
+    ///
+    /// Whether that token was revoked or restricted since does not matter
+    /// here: the app compares the header with its own copy, and the value is
+    /// sent nowhere but to that app.
+    async fn deployed_cron_secret(
+        &self,
+        cron: &crons::Model,
+        deployment_id: i32,
+    ) -> Option<String> {
+        let stored = deployment_jobs::Entity::find()
+            .select_only()
+            .column(deployment_jobs::Column::JobConfig)
+            .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
+            .filter(deployment_jobs::Column::JobType.is_in(CONTAINER_JOB_TYPES))
+            .filter(deployment_jobs::Column::JobConfig.is_not_null())
+            .order_by_desc(deployment_jobs::Column::Id)
+            .into_tuple::<serde_json::Value>()
+            .one(self.db.as_ref())
+            .await;
+        let reason = match stored {
+            Ok(Some(config)) => match self.read_cron_secret(&config) {
+                Ok(Some(secret)) => return Some(secret),
+                Ok(None) => "its stored variables have no CRON_SECRET".to_string(),
+                Err(SensitiveEnvelopeError::Decrypt { reason, .. }) => {
+                    format!("its stored variables cannot be decrypted: {reason}")
+                }
+                // A parse error can quote what it choked on, which here is
+                // decrypted secret material.
+                Err(SensitiveEnvelopeError::Serialize(_) | SensitiveEnvelopeError::Encrypt(_)) => {
+                    "its stored variables are not a map of strings".to_string()
+                }
+            },
+            Ok(None) => "no variables are stored for it".to_string(),
+            Err(error) => format!("its stored variables cannot be loaded: {error}"),
+        };
+        warn!(
+            cron_id = cron.id,
+            project_id = cron.project_id,
+            environment_id = cron.environment_id,
+            deployment_id,
+            reason = %reason,
+            "Cannot read the CRON_SECRET this deployment was started with; sending the \
+             environment's current deployment token. Redeploy if the app refuses its crons"
+        );
+        None
+    }
+
+    fn read_cron_secret(
+        &self,
+        job_config: &serde_json::Value,
+    ) -> Result<Option<String>, SensitiveEnvelopeError> {
+        for field in DEPLOYED_VARIABLE_FIELDS {
+            let mut variables = read_sealed(job_config, Some(&self.encryption_service), field)?;
+            if let Some(secret) = variables.remove(CRON_SECRET_VARIABLE) {
+                return Ok(Some(secret));
+            }
+        }
+        Ok(None)
+    }
+
     async fn execute_cron(
         &self,
         cron: &crons::Model,
+        deployment_id: i32,
         url: &str,
     ) -> Result<reqwest::Response, CronServiceError> {
         let url = url.to_string();
@@ -1295,23 +1379,26 @@ impl DatabaseCronConfigService {
 
         let mut request = self.http_client.get(&url).header("X-Cron-Job", "true");
 
-        // Attach Authorization: Bearer <CRON_SECRET> so the deployed app can verify
-        // the request came from the Temps cron scheduler. The secret is the same
-        // deployment token injected as CRON_SECRET into the container env vars.
-        match self
-            .deployment_token_service
-            .get_or_create_deployment_token(cron.project_id, Some(cron.environment_id), None)
-            .await
-        {
-            Ok(token) => {
-                request = request.header("Authorization", format!("Bearer {}", token));
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to get deployment token for cron {} (project {}, env {}): {}. \
-                     Sending request without Authorization header.",
-                    cron.id, cron.project_id, cron.environment_id, e
-                );
+        // Attach Authorization: Bearer <CRON_SECRET> so the deployed app can
+        // verify the request came from the Temps cron scheduler. It compares
+        // with the value it was started with, so that one is sent. The token a
+        // deployment would get now may be another one.
+        if let Some(secret) = self.deployed_cron_secret(cron, deployment_id).await {
+            request = request.bearer_auth(secret);
+        } else {
+            match self
+                .deployment_token_service
+                .get_or_create_deployment_token(cron.project_id, Some(cron.environment_id), None)
+                .await
+            {
+                Ok(token) => request = request.bearer_auth(token),
+                Err(e) => {
+                    warn!(
+                        "Failed to get deployment token for cron {} (project {}, env {}): {}. \
+                         Sending request without Authorization header.",
+                        cron.id, cron.project_id, cron.environment_id, e
+                    );
+                }
             }
         }
 
@@ -1429,6 +1516,8 @@ fn request_failure(error: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod deployed_secret;
 
     fn replica_row(
         node_id: Option<i32>,
@@ -1623,7 +1712,7 @@ mod tests {
         .await;
         let service = cron_service(&db);
         assert_eq!(
-            service.get_deployment_url(&cron).await.expect("resolves"),
+            service.get_deployment_url(&cron).await.expect("resolves").1,
             "http://10.30.0.7:41001"
         );
 
@@ -1657,7 +1746,7 @@ mod tests {
         .await
         .expect("container insert");
         assert_eq!(
-            service.get_deployment_url(&cron).await.expect("resolves"),
+            service.get_deployment_url(&cron).await.expect("resolves").1,
             "http://10.30.0.7:41003",
             "the newest deployment while none is current"
         );
@@ -1671,7 +1760,7 @@ mod tests {
             .await
             .expect("mark current");
         assert_eq!(
-            service.get_deployment_url(&cron).await.expect("resolves"),
+            service.get_deployment_url(&cron).await.expect("resolves").1,
             "http://10.30.0.7:41001",
             "the environment's current deployment"
         );
@@ -1784,16 +1873,19 @@ mod tests {
         }
     }
 
-    fn create_test_deployment_token_service(
-        db: Arc<DatabaseConnection>,
-    ) -> Arc<DeploymentTokenService> {
-        let encryption_service = Arc::new(
-            temps_core::EncryptionService::new(
+    fn test_encryption_service() -> Arc<EncryptionService> {
+        Arc::new(
+            EncryptionService::new(
                 "0000000000000000000000000000000000000000000000000000000000000000",
             )
             .expect("Failed to create test encryption service"),
-        );
-        Arc::new(DeploymentTokenService::new(db, encryption_service))
+        )
+    }
+
+    fn create_test_deployment_token_service(
+        db: Arc<DatabaseConnection>,
+    ) -> Arc<DeploymentTokenService> {
+        Arc::new(DeploymentTokenService::new(db, test_encryption_service()))
     }
 
     // Helper function to create test project and environment
@@ -1867,6 +1959,7 @@ mod tests {
             db.clone(),
             Arc::new(MockQueue),
             create_test_deployment_token_service(db.clone()),
+            test_encryption_service(),
         )
         .expect("cron service")
     }
@@ -2245,8 +2338,13 @@ mod tests {
         // Create test project and environment
         let (project, environment) = create_test_project_and_environment(db.as_ref()).await?;
 
-        let service =
-            DatabaseCronConfigService::new(db.clone(), queue, token_service).expect("cron service");
+        let service = DatabaseCronConfigService::new(
+            db.clone(),
+            queue,
+            token_service,
+            test_encryption_service(),
+        )
+        .expect("cron service");
 
         let configs = vec![CronConfig {
             workflow: None,
@@ -2283,8 +2381,13 @@ mod tests {
 
         let (project, environment) = create_test_project_and_environment(db.as_ref()).await?;
 
-        let service =
-            DatabaseCronConfigService::new(db.clone(), queue, token_service).expect("cron service");
+        let service = DatabaseCronConfigService::new(
+            db.clone(),
+            queue,
+            token_service,
+            test_encryption_service(),
+        )
+        .expect("cron service");
 
         // Use standard 5-field cron (the format users actually write in .temps.yaml)
         let configs = vec![CronConfig {
@@ -2323,8 +2426,13 @@ mod tests {
         // Create test project and environment
         let (project, environment) = create_test_project_and_environment(db.as_ref()).await?;
 
-        let service =
-            DatabaseCronConfigService::new(db.clone(), queue, token_service).expect("cron service");
+        let service = DatabaseCronConfigService::new(
+            db.clone(),
+            queue,
+            token_service,
+            test_encryption_service(),
+        )
+        .expect("cron service");
 
         // Create initial cron
         let configs = vec![CronConfig {
@@ -2372,8 +2480,13 @@ mod tests {
         // Create test project and environment
         let (project, environment) = create_test_project_and_environment(db.as_ref()).await?;
 
-        let service =
-            DatabaseCronConfigService::new(db.clone(), queue, token_service).expect("cron service");
+        let service = DatabaseCronConfigService::new(
+            db.clone(),
+            queue,
+            token_service,
+            test_encryption_service(),
+        )
+        .expect("cron service");
 
         // Create two crons
         let configs = vec![
@@ -2803,6 +2916,7 @@ mod tests {
             db.clone(),
             queue.clone(),
             create_test_deployment_token_service(db.clone()),
+            test_encryption_service(),
         )
         .expect("cron service");
         service.set_alarm_service(Arc::new(AlarmService::new(
@@ -2991,6 +3105,7 @@ mod tests {
             db.clone(),
             queue.clone(),
             create_test_deployment_token_service(db.clone()),
+            test_encryption_service(),
         )
         .expect("cron service");
         service.set_alarm_service(Arc::new(AlarmService::new(

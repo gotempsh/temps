@@ -4,6 +4,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { cleanup, fireEvent, render } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { EnvironmentResponse, ProjectResponse } from '@/api/client'
 import {
   ProjectEnvironmentContext,
@@ -38,15 +39,17 @@ function renderHeader(
     defaultEnvironment: environments[0],
   } as unknown as ProjectEnvironmentContextValue
   return render(
-    <MemoryRouter initialEntries={['/projects/synthetic/errors']}>
-      <ProjectEnvironmentContext.Provider value={bar}>
-        <MonitoringProjectHeader
-          project={
-            { id: 1, slug: 'synthetic', name: 'Synthetic' } as ProjectResponse
-          }
-        />
-      </ProjectEnvironmentContext.Provider>
-    </MemoryRouter>
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={['/projects/synthetic/errors']}>
+        <ProjectEnvironmentContext.Provider value={bar}>
+          <MonitoringProjectHeader
+            project={
+              { id: 1, slug: 'synthetic', name: 'Synthetic' } as ProjectResponse
+            }
+          />
+        </ProjectEnvironmentContext.Provider>
+      </MemoryRouter>
+    </QueryClientProvider>
   )
 }
 
@@ -81,4 +84,22 @@ test('a failed environments read offers a retry instead of hiding the picker', (
     view.getByRole('button', { name: 'Environments failed to load · Retry' })
   )
   expect(retries).toBe(1)
+})
+
+test('an environment can be added next to where it is picked', () => {
+  for (const environments of [[production], []]) {
+    const view = renderHeader(environments)
+    fireEvent.click(view.getByRole('button', { name: 'Add environment' }))
+    expect(view.getByRole('dialog')).toBeTruthy()
+    expect(view.getByLabelText('Environment name')).toBeTruthy()
+    cleanup()
+  }
+})
+
+test('no Add environment while environments load or failed to load', () => {
+  for (const state of [{ isPending: true }, { isError: true }]) {
+    const view = renderHeader([], state)
+    expect(view.queryByRole('button', { name: 'Add environment' })).toBeNull()
+    cleanup()
+  }
 })

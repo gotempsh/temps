@@ -2473,7 +2473,8 @@ async fn remove_role(
     responses(
         (status = 200, description = "User updated successfully", body = RouteUserWithRoles),
         (status = 401, description = "Unauthorized"),
-        (status = 400, description = "Invalid input"),
+        (status = 400, description = "Invalid input, including an email that is not a valid address"),
+        (status = 409, description = "Another account already uses that email address"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -2532,7 +2533,8 @@ async fn update_self(
         target_user_id: auth.user_id(),
         username: updated_user.user.name.clone(),
         new_values: UpdatedFields {
-            email: update_req.email,
+            // The address as stored (validated and lowercased), not as typed.
+            email: update_req.email.map(|_| updated_user.user.email.clone()),
             name: update_req.name,
         },
     };
@@ -2556,7 +2558,8 @@ async fn update_self(
         (status = 404, description = "User not found"),
         (status = 403, description = "Forbidden - Non-admin attempt"),
         (status = 401, description = "Unauthorized"),
-        (status = 400, description = "Invalid input"),
+        (status = 400, description = "Invalid input, including an email that is not a valid address"),
+        (status = 409, description = "Another account already uses that email address"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2620,7 +2623,8 @@ async fn update_user(
         target_user_id: user_id,
         username: updated_user.user.name.clone(),
         new_values: UpdatedFields {
-            email: update_req.email,
+            // The address as stored (validated and lowercased), not as typed.
+            email: update_req.email.map(|_| updated_user.user.email.clone()),
             name: username,
         },
     };
@@ -4947,6 +4951,76 @@ mod tests {
             )
             .await;
             assert!(status.is_client_error(), "unknown field: {status}");
+        }
+
+        /// #2448 through the real routes: an email another account holds, in
+        /// any case, is a 409 Problem naming the address on both
+        /// `PATCH /users/{id}` and `PATCH /users/me`, and a malformed one is
+        /// a 400. Neither is the 500 "Database error" the unique-index
+        /// violation used to produce, and neither changes the stored rows.
+        #[tokio::test]
+        async fn an_email_update_answers_409_when_taken_and_400_when_invalid() {
+            use sea_orm::EntityTrait;
+            let Some(test_db) = test_db().await else {
+                return;
+            };
+            let db = test_db.db.clone();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            make_admin(&state, &db, admin.id).await;
+            let admin_cookie = session_cookie(&state, admin.id).await;
+            let holder =
+                insert_user(&db, &format!("holder-{}@example.com", uuid::Uuid::new_v4())).await;
+            let target =
+                insert_user(&db, &format!("target-{}@example.com", uuid::Uuid::new_v4())).await;
+            let uri = format!("/users/{}", target.id);
+
+            for (path, email) in [
+                (uri.as_str(), holder.email.clone()),
+                (uri.as_str(), holder.email.to_uppercase()),
+                // The admin changing their own address.
+                ("/users/me", holder.email.clone()),
+            ] {
+                let (status, body) = send(
+                    &app,
+                    "PATCH",
+                    path,
+                    Some(("cookie", &admin_cookie)),
+                    Some(serde_json::json!({ "email": email })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CONFLICT, "{path} {email}: {body}");
+                assert_eq!(body["title"], "Email already in use", "{body}");
+                assert!(
+                    body["detail"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(&holder.email),
+                    "the detail names the address: {body}"
+                );
+            }
+
+            let (status, body) = send(
+                &app,
+                "PATCH",
+                &uri,
+                Some(("cookie", &admin_cookie)),
+                Some(serde_json::json!({ "email": "not an email" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["title"], "Validation error", "{body}");
+
+            for (user, label) in [(&holder, "holder"), (&target, "target"), (&admin, "admin")] {
+                let stored = users::Entity::find_by_id(user.id)
+                    .one(db.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.email, user.email, "the {label}'s email is unchanged");
+            }
         }
 
         #[tokio::test]

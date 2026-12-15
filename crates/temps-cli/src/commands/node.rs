@@ -120,6 +120,24 @@ struct NodeInfoResponse {
     labels: serde_json::Value,
     last_heartbeat: Option<String>,
     created_at: String,
+    /// Why the node takes no deployments right now. Absent from servers that
+    /// predate it.
+    #[serde(default)]
+    placement_block: Option<NodePlacementBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodePlacementBlock {
+    message: String,
+}
+
+/// Why each listed node takes no deployments, for the nodes that take none.
+fn placement_blocks(nodes: &[NodeInfoResponse]) -> Vec<&str> {
+    nodes
+        .iter()
+        .filter_map(|node| node.placement_block.as_ref())
+        .map(|block| block.message.as_str())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +311,14 @@ async fn execute_list(cmd: NodeListCommand) -> anyhow::Result<()> {
         );
     }
 
+    let blocked = placement_blocks(&data.nodes);
+    if !blocked.is_empty() {
+        println!();
+        for message in blocked {
+            println!("  {} {}", "Takes no deployments:".bright_yellow(), message);
+        }
+    }
+
     println!();
     println!("  {} node(s) total", data.total);
     println!();
@@ -353,6 +379,13 @@ async fn execute_show(cmd: NodeShowCommand) -> anyhow::Result<()> {
             .unwrap_or_else(|| "Never".to_string())
     );
     println!("  {} {}", "Created:".bright_white(), node.created_at);
+    if let Some(block) = &node.placement_block {
+        println!(
+            "  {} {}",
+            "Takes no deployments:".bright_yellow(),
+            block.message
+        );
+    }
 
     // Labels
     if let Some(labels) = node.labels.as_object() {
@@ -621,5 +654,44 @@ mod tests {
         }))
         .expect("drain status");
         assert_eq!(status.remaining_sandboxes, 0);
+    }
+
+    fn node(name: &str, placement_block: Option<serde_json::Value>) -> serde_json::Value {
+        let mut node = serde_json::json!({
+            "id": 3,
+            "name": name,
+            "address": "https://10.0.0.3:3100",
+            "private_address": "10.0.0.3",
+            "role": "worker",
+            "status": "active",
+            "labels": {},
+            "last_heartbeat": null,
+            "created_at": "2026-01-01T00:00:00Z"
+        });
+        if let Some(block) = placement_block {
+            node["placement_block"] = block;
+        }
+        node
+    }
+
+    #[test]
+    fn the_node_list_says_which_workers_take_no_deployments_and_why() {
+        let list: NodeListResponse = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                node("worker-a", None),
+                node("worker-b", Some(serde_json::json!({
+                    "code": "NodeDiskFull",
+                    "message": "'worker-b' has almost no free disk"
+                }))),
+                // An older server sends no such field.
+                node("worker-c", None),
+            ],
+            "total": 3
+        }))
+        .expect("node list");
+        assert_eq!(
+            placement_blocks(&list.nodes),
+            vec!["'worker-b' has almost no free disk"]
+        );
     }
 }

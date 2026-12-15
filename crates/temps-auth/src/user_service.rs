@@ -945,6 +945,16 @@ impl UserService {
             }
         }
 
+        // The unique index compares case-sensitively; an account an older
+        // release stored as `Someone@…` must still block `someone@…`.
+        if let Some(holder) = other_user_with_email(&transaction, None, &email).await? {
+            warn!(
+                holder_user_id = holder.id,
+                "Refusing to create user: another account already holds the email"
+            );
+            return Err(UserServiceError::EmailTaken { email });
+        }
+
         // Create the user and all role assignments atomically. If any write
         // fails, dropping the uncommitted transaction rolls back every write.
         let new_user = temps_entities::users::ActiveModel {
@@ -1093,45 +1103,102 @@ impl UserService {
         Ok(())
     }
 
+    /// Change a user's email, name, or both.
+    ///
+    /// A new email goes through the same gate as
+    /// [`create_user`](Self::create_user): [`normalize_user_email`] validates
+    /// and lowercases it, so `PATCH` can no longer store a value that `POST`
+    /// would have rejected. An address another account already holds, in any
+    /// letter case, is [`UserServiceError::EmailTaken`] (409), not the raw
+    /// unique-index violation that used to surface as a 500.
+    ///
+    /// An email identical to the stored one is not a change: the console's
+    /// edit forms send the email with every save, and an account an older
+    /// release stored with an unnormalized address (mixed case, or sharing an
+    /// address with another account in a different case) must stay editable
+    /// without its address being rewritten or refused. Such rows are left
+    /// exactly as they are until someone changes the address on purpose.
     pub async fn update_user(
         &self,
         user_id: i32,
         email_p: Option<String>,
         name_p: Option<String>,
     ) -> Result<UserWithRoles, UserServiceError> {
-        // First check if user exists
+        // The same rule `create_user` applies to a new username, checked
+        // before touching the database.
+        let name = name_p
+            .map(|name| {
+                let name = name.trim().to_string();
+                let name_chars = name.chars().count();
+                if !(1..=MAX_USER_NAME_CHARS).contains(&name_chars)
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(UserServiceError::Validation(format!(
+                        "Username for user {user_id} must contain between 1 and \
+                         {MAX_USER_NAME_CHARS} characters"
+                    )));
+                }
+                Ok(name)
+            })
+            .transpose()?;
+
+        // The row lock serializes this with a concurrent edit of the same
+        // user; the unique index settles a race with another account claiming
+        // the address between the check below and the write (every address
+        // written from now on is lowercase, so the index sees the collision).
+        let transaction = self.db.begin().await?;
         let existing_user = temps_entities::users::Entity::find_by_id(user_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        // Update the user with new values
-        let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
-
-        if let Some(email) = email_p {
-            user_update.email = Set(email);
-        }
-        if let Some(name) = name_p {
-            // The same rule `create_user` applies to a new username.
-            let name = name.trim().to_string();
-            let name_chars = name.chars().count();
-            if !(1..=MAX_USER_NAME_CHARS).contains(&name_chars)
-                || name.chars().any(char::is_control)
-            {
-                return Err(UserServiceError::Validation(format!(
-                    "Username for user {user_id} must contain between 1 and \
-                     {MAX_USER_NAME_CHARS} characters"
-                )));
+        let email = match email_p {
+            Some(requested) if requested != existing_user.email => {
+                let email = normalize_user_email(&requested).ok_or_else(|| {
+                    UserServiceError::Validation(format!(
+                        "Cannot update user {user_id}: {requested:?} is not a valid email address"
+                    ))
+                })?;
+                if let Some(holder) =
+                    other_user_with_email(&transaction, Some(user_id), &email).await?
+                {
+                    warn!(
+                        user_id,
+                        holder_user_id = holder.id,
+                        "Refusing to update user email: another account already holds it"
+                    );
+                    return Err(UserServiceError::EmailTaken { email });
+                }
+                Some(email)
             }
+            // Unchanged: keep the stored value byte for byte.
+            _ => None,
+        };
+
+        let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
+        if let Some(email) = &email {
+            user_update.email = Set(email.clone());
+        }
+        if let Some(name) = name {
             user_update.name = Set(name);
         }
 
-        let updated_user = user_update.update(self.db.as_ref()).await?;
+        let updated_user =
+            user_update
+                .update(&transaction)
+                .await
+                .map_err(|error| match &email {
+                    // The index is the backstop for a claim that lands between
+                    // the check and this write.
+                    Some(email) => email_taken_or(error, email),
+                    None => error.into(),
+                })?;
 
-        // Get user with roles
-        let user_with_roles = self.get_user_with_roles(updated_user.id).await?;
+        let user_with_roles = user_with_roles_in(&transaction, updated_user.id).await?;
+        transaction.commit().await?;
 
-        info!("Updated user {}", user_id);
+        info!(user_id, email_changed = email.is_some(), "Updated user");
         Ok(user_with_roles)
     }
 
@@ -1279,17 +1346,7 @@ impl UserService {
 
         // Compared case-insensitively: sign-in lowercases the address it
         // looks up, so two accounts differing only in case would share it.
-        let holder = temps_entities::users::Entity::find()
-            .filter(
-                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
-                    sea_orm::sea_query::Expr::col(temps_entities::users::Column::Email),
-                ))
-                .eq(email.to_lowercase()),
-            )
-            .filter(temps_entities::users::Column::Id.ne(user_id))
-            .one(&transaction)
-            .await?;
-        if let Some(holder) = holder {
+        if let Some(holder) = other_user_with_email(&transaction, Some(user_id), &email).await? {
             warn!(
                 user_id,
                 holder_user_id = holder.id,
@@ -1637,6 +1694,37 @@ fn email_taken_or(error: sea_orm::DbErr, email: &str) -> UserServiceError {
     }
 }
 
+/// The account other than `except_user_id` that already holds `email`,
+/// compared case-insensitively.
+///
+/// `users.email` is unique, but only case-sensitively: `idx_users_email_unique`
+/// indexes the column itself, not `lower(email)`. Every address written now is
+/// lowercase, but an older release stored addresses as given, so a row may
+/// hold `Someone@example.com` and the index would still accept
+/// `someone@example.com` beside it. An address is therefore refused when any
+/// other row holds it in any case.
+///
+/// Soft-deleted rows are included on purpose: `delete_user` rewrites their
+/// address to `deleted_<unix seconds>_<email>`, so a deleted account does not
+/// normally hold a plain address, and a row that does would leave two
+/// accounts claiming it once restored.
+async fn other_user_with_email<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    except_user_id: Option<i32>,
+    email: &str,
+) -> Result<Option<temps_entities::users::Model>, UserServiceError> {
+    let mut query = temps_entities::users::Entity::find().filter(
+        sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+            sea_orm::sea_query::Expr::col(temps_entities::users::Column::Email),
+        ))
+        .eq(email.to_lowercase()),
+    );
+    if let Some(user_id) = except_user_id {
+        query = query.filter(temps_entities::users::Column::Id.ne(user_id));
+    }
+    Ok(query.one(conn).await?)
+}
+
 /// A user and every role they hold, read through `conn` (the pool or an
 /// open transaction). One query for every role, not one per assignment.
 async fn user_with_roles_in<C: sea_orm::ConnectionTrait>(
@@ -1922,6 +2010,8 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![role(RoleType::User)]])
+                // No other account holds the address in any case.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .append_query_results([vec![new_user]])
                 .append_query_errors([DbErr::Custom(
                     "simulated role assignment failure".to_string(),
@@ -1965,6 +2055,8 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![role(RoleType::User)]])
+                // No other account holds the address in any case.
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
                 .append_query_results([vec![new_user.clone()]])
                 .append_query_results([vec![temps_entities::user_roles::Model {
                     id: 1,
@@ -1999,13 +2091,25 @@ mod tests {
             .iter()
             .flat_map(|transaction| transaction.statements())
             .collect();
+        // Role resolution and the any-case email check read before the
+        // account is written; nothing reads after it.
+        let insert_at = statements
+            .iter()
+            .position(|statement| statement.sql.starts_with("INSERT INTO \"users\""))
+            .expect("the account is inserted");
         assert_eq!(
-            statements
+            statements[..insert_at]
                 .iter()
                 .filter(|statement| statement.sql.starts_with("SELECT"))
                 .count(),
-            1,
-            "only role resolution may read during account creation"
+            2,
+            "role resolution and the email check are the only reads"
+        );
+        assert!(
+            !statements[insert_at..]
+                .iter()
+                .any(|statement| statement.sql.starts_with("SELECT")),
+            "no read after the account is written"
         );
     }
 
@@ -2686,22 +2790,9 @@ mod tests {
         }
     }
 
-    async fn restore_db() -> Option<temps_test_utils::TestDatabase> {
-        match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => Some(db),
-            Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-            {
-                println!("Database not available, skipping test: {error}");
-                None
-            }
-            Err(error) => panic!("test database setup failed: {error}"),
-        }
-    }
-
     #[tokio::test]
     async fn restoring_a_deleted_user_puts_back_their_original_email() {
-        let Some(db) = restore_db().await else {
+        let Some(db) = email_update_db().await else {
             return;
         };
         let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
@@ -2752,7 +2843,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_is_refused_when_another_account_took_the_email() {
-        let Some(db) = restore_db().await else {
+        let Some(db) = email_update_db().await else {
             return;
         };
         let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
@@ -2821,7 +2912,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_is_refused_when_the_original_email_cannot_be_recovered() {
-        let Some(db) = restore_db().await else {
+        let Some(db) = email_update_db().await else {
             return;
         };
         let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
@@ -2852,5 +2943,387 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(unchanged, deleted);
+    }
+
+    /// A database for the email-update and restore tests, or `None` when no
+    /// container runtime or external PostgreSQL is available.
+    async fn email_update_db() -> Option<temps_test_utils::TestDatabase> {
+        match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Database not available, skipping test: {error}");
+                None
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        }
+    }
+
+    async fn user_service_with_roles(db: &temps_test_utils::TestDatabase) -> UserService {
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        service.initialize_roles().await.unwrap();
+        service
+    }
+
+    async fn create_account(service: &UserService, name: &str, email: &str) -> i32 {
+        service
+            .create_user(
+                name.to_string(),
+                email.to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("creating {email} failed: {error:?}"))
+            .user
+            .id
+    }
+
+    async fn stored_user(
+        db: &temps_test_utils::TestDatabase,
+        user_id: i32,
+    ) -> temps_entities::users::Model {
+        temps_entities::users::Entity::find_by_id(user_id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("user still exists")
+    }
+
+    /// Reproduces #2448: `PATCH /api/users/{id}` (and `/users/me`, which
+    /// shares this method) answered a taken address with the raw unique-index
+    /// violation as a 500 "Database error".
+    #[tokio::test]
+    async fn updating_a_user_email_to_one_another_account_holds_is_reported_as_taken() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let holder = create_account(&service, "Holder", "holder@example.test").await;
+        let mover = create_account(&service, "Mover", "mover@example.test").await;
+
+        let holder_before = stored_user(&db, holder).await;
+        let mover_before = stored_user(&db, mover).await;
+
+        let result = service
+            .update_user(mover, Some("holder@example.test".to_string()), None)
+            .await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(UserServiceError::EmailTaken { email }) if email == "holder@example.test"
+            ),
+            "a taken address must be reported as taken, not as a database error: {result:?}"
+        );
+
+        // Neither account changed: the holder keeps its address, and the
+        // refused update left the mover exactly as it was.
+        assert_eq!(stored_user(&db, holder).await, holder_before);
+        assert_eq!(stored_user(&db, mover).await, mover_before);
+    }
+
+    /// Reproduces #2448 step 3: an address differing only in case used to be
+    /// accepted, leaving two accounts competing for one login (sign-in looks
+    /// the address up lowercased).
+    #[tokio::test]
+    async fn updating_a_user_email_to_a_case_variant_of_another_account_is_refused() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let holder = create_account(&service, "Holder", "holder@example.test").await;
+        let mover = create_account(&service, "Mover", "mover@example.test").await;
+
+        let holder_before = stored_user(&db, holder).await;
+        let mover_before = stored_user(&db, mover).await;
+
+        for variant in ["HOLDER@example.test", "Holder@Example.Test"] {
+            let result = service
+                .update_user(mover, Some(variant.to_string()), None)
+                .await;
+            assert!(
+                matches!(&result, Err(UserServiceError::EmailTaken { .. })),
+                "{variant} differs from an existing address only in case: {result:?}"
+            );
+        }
+
+        assert_eq!(stored_user(&db, holder).await, holder_before);
+        assert_eq!(stored_user(&db, mover).await, mover_before);
+    }
+
+    /// Reproduces #2448: the update path performed no email validation at
+    /// all, so a non-address string was stored happily.
+    #[tokio::test]
+    async fn updating_a_user_email_to_an_invalid_address_is_a_validation_error() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let user_id = create_account(&service, "Mover", "mover@example.test").await;
+        let before = stored_user(&db, user_id).await;
+
+        for invalid in [
+            "not an email",
+            "no-at-sign.example.test",
+            "missing@tld",
+            "@example.test",
+            "trailing@example.test.",
+            "",
+            "   ",
+        ] {
+            let result = service
+                .update_user(user_id, Some(invalid.to_string()), None)
+                .await;
+            assert!(
+                matches!(&result, Err(UserServiceError::Validation(_))),
+                "{invalid:?} is not a valid address: {result:?}"
+            );
+        }
+
+        assert_eq!(
+            stored_user(&db, user_id).await,
+            before,
+            "a rejected address must not be written"
+        );
+    }
+
+    /// The happy path still works, and stores the address the way
+    /// `create_user` would: trimmed and lowercased, so sign-in finds it.
+    #[tokio::test]
+    async fn updating_a_user_email_normalizes_it_the_way_create_does() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let user_id = create_account(&service, "Mover", "mover@example.test").await;
+
+        let updated = service
+            .update_user(
+                user_id,
+                Some("  New.Address@Example.Test  ".to_string()),
+                None,
+            )
+            .await
+            .expect("a valid address is accepted");
+
+        assert_eq!(updated.user.email, "new.address@example.test");
+        assert_eq!(
+            stored_user(&db, user_id).await.email,
+            "new.address@example.test"
+        );
+        assert_eq!(updated.roles.len(), 1, "roles survive the update");
+
+        // Re-stating the account's own address in another case is not a
+        // conflict with itself.
+        let same = service
+            .update_user(user_id, Some("NEW.ADDRESS@EXAMPLE.TEST".to_string()), None)
+            .await
+            .expect("an account may restate its own address");
+        assert_eq!(same.user.email, "new.address@example.test");
+    }
+
+    /// A row an older release left behind, written straight to the table:
+    /// `create_user` and `update_user` normalize, so this is the only way to
+    /// reproduce one.
+    async fn insert_legacy_account(
+        db: &temps_test_utils::TestDatabase,
+        name: &str,
+        email: &str,
+    ) -> i32 {
+        temps_entities::users::ActiveModel {
+            name: Set(name.to_string()),
+            email: Set(email.to_string()),
+            deleted_at: Set(None),
+            mfa_enabled: Set(false),
+            email_verified: Set(false),
+            must_change_password: Set(false),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap_or_else(|error| panic!("inserting legacy {email} failed: {error:?}"))
+        .id
+    }
+
+    /// Accounts that already differ only in case predate this validation:
+    /// `idx_users_email_unique` indexes `email`, not `lower(email)`, so the
+    /// old update path could store both. They are **left exactly as they
+    /// are**: nothing merges, renames or deletes one of them, and no migration
+    /// is added that would fail on them. An operator finds them with
+    /// `SELECT lower(email) FROM users GROUP BY 1 HAVING count(*) > 1`.
+    ///
+    /// What the new code does with them: edits that keep the email (the
+    /// console resends it with every save) still work and keep the stored
+    /// value byte for byte, a case-only change onto the other row's address
+    /// is refused, and no third account can join them on that address.
+    #[tokio::test]
+    async fn accounts_that_already_differ_only_by_case_are_left_untouched() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+
+        let lower = create_account(&service, "Lower", "shared@example.test").await;
+        let upper = insert_legacy_account(&db, "Upper", "SHARED@example.test").await;
+        let lower_before = stored_user(&db, lower).await;
+
+        // A name-only edit, with and without the unchanged email resent.
+        service
+            .update_user(upper, None, Some("Upper Renamed".to_string()))
+            .await
+            .expect("an edit that does not touch the email still works");
+        service
+            .update_user(
+                upper,
+                Some("SHARED@example.test".to_string()),
+                Some("Upper Renamed Again".to_string()),
+            )
+            .await
+            .expect("resending the stored email unchanged is not an email change");
+        let upper_after = stored_user(&db, upper).await;
+        assert_eq!(
+            upper_after.email, "SHARED@example.test",
+            "the stored address is left exactly as it was"
+        );
+        assert_eq!(upper_after.name, "Upper Renamed Again");
+
+        // Moving the mixed-case row onto its twin's exact address is a
+        // collision, not a normalization: refused, nothing written.
+        let result = service
+            .update_user(upper, Some("shared@example.test".to_string()), None)
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::EmailTaken { email }) if email == "shared@example.test"),
+            "{result:?}"
+        );
+        assert_eq!(stored_user(&db, upper).await, upper_after);
+
+        // The other row is untouched by all of it.
+        assert_eq!(stored_user(&db, lower).await, lower_before);
+
+        // And a third account cannot join them, by update or by create.
+        let third = create_account(&service, "Third", "third@example.test").await;
+        let result = service
+            .update_user(third, Some("Shared@Example.Test".to_string()), None)
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::EmailTaken { .. })),
+            "a third case variant must be refused: {result:?}"
+        );
+        assert_eq!(stored_user(&db, third).await.email, "third@example.test");
+    }
+
+    /// A lone account the old update path stored with capitals (sign-in
+    /// matches the lowercased address exactly, so it cannot sign in with a
+    /// password) can now be corrected by setting the same address in lower
+    /// case: no other account holds it, so it is not a conflict.
+    #[tokio::test]
+    async fn a_lone_mixed_case_address_can_be_corrected_to_lower_case() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let solo = insert_legacy_account(&db, "Solo", "Solo@Example.test").await;
+
+        let updated = service
+            .update_user(solo, Some("solo@example.test".to_string()), None)
+            .await
+            .expect("an address only this account holds is free for it to take");
+        assert_eq!(updated.user.email, "solo@example.test");
+        assert_eq!(stored_user(&db, solo).await.email, "solo@example.test");
+    }
+
+    /// Reproduces the create side of #2448's case problem: `create_user`
+    /// lowercases, and the case-sensitive unique index let a new account sit
+    /// beside an older one stored as `Someone@…`.
+    #[tokio::test]
+    async fn creating_a_user_whose_email_an_older_account_holds_in_another_case_is_refused() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let legacy = insert_legacy_account(&db, "Legacy", "Legacy@Example.test").await;
+        let legacy_before = stored_user(&db, legacy).await;
+
+        let result = service
+            .create_user(
+                "Newcomer".to_string(),
+                "legacy@example.test".to_string(),
+                Some("Password123!".to_string()),
+                vec![RoleType::User],
+                false,
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::EmailTaken { email }) if email == "legacy@example.test"),
+            "{result:?}"
+        );
+        assert_eq!(stored_user(&db, legacy).await, legacy_before);
+        let created = temps_entities::users::Entity::find()
+            .filter(temps_entities::users::Column::Email.eq("legacy@example.test"))
+            .all(db.db.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            created.is_empty(),
+            "no second account was created: {created:?}"
+        );
+    }
+
+    /// The neighbour: an account that shares nothing with the address being
+    /// set is untouched by the check, and an update that legitimately moves
+    /// onto a *freed* address still succeeds.
+    #[tokio::test]
+    async fn an_unrelated_account_is_untouched_by_an_email_update() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let bystander = create_account(&service, "Bystander", "bystander@example.test").await;
+        let mover = create_account(&service, "Mover", "mover@example.test").await;
+        let bystander_before = stored_user(&db, bystander).await;
+
+        service
+            .update_user(mover, Some("moved@example.test".to_string()), None)
+            .await
+            .expect("an unused address is free to take");
+
+        assert_eq!(
+            stored_user(&db, bystander).await,
+            bystander_before,
+            "an unrelated account must not be touched"
+        );
+        assert_eq!(stored_user(&db, mover).await.email, "moved@example.test");
+
+        // The address the mover left is free for the bystander to take.
+        service
+            .update_user(bystander, Some("mover@example.test".to_string()), None)
+            .await
+            .expect("a released address can be claimed");
+        assert_eq!(
+            stored_user(&db, bystander).await.email,
+            "mover@example.test"
+        );
+    }
+
+    /// A missing user is still a not-found, and the email is validated before
+    /// the lookup only in the sense that both answers stay distinguishable.
+    #[tokio::test]
+    async fn updating_a_missing_user_is_not_found() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+
+        let result = service
+            .update_user(987_654, Some("ghost@example.test".to_string()), None)
+            .await;
+        assert!(
+            matches!(&result, Err(UserServiceError::NotFound(message)) if message.contains("987654")),
+            "{result:?}"
+        );
     }
 }

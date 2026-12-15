@@ -187,6 +187,7 @@ impl DeploymentService {
                 project_id,
                 environment_id,
                 PipelineTriggerOptions {
+                    caller,
                     branch: target_deployment.branch_ref.clone(),
                     tag: target_deployment.tag_ref.clone(),
                     commit: target_deployment.commit_sha.clone(),
@@ -642,6 +643,8 @@ impl DeploymentService {
 
                     // Update deploy job record to Success
                     let mut active_job: deployment_jobs::ActiveModel = deploy_job_model.into();
+                    active_job.job_config =
+                        Set(self.sealed_reuse_variables(rollback_deployment_id, &resolved_env));
                     active_job.status = Set(temps_entities::types::JobStatus::Success);
                     active_job.finished_at = Set(Some(chrono::Utc::now()));
                     let _ = active_job.update(self.db.as_ref()).await;

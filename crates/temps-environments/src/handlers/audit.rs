@@ -74,6 +74,10 @@ pub struct EnvironmentSettingsUpdatedFields {
     /// `Some(Some(location))` = overridden.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_location: Option<Option<temps_entities::deployment_config::BuildLocation>>,
+    /// Container exec/terminal access written by this change: `None` =
+    /// unchanged, `Some(enabled)` = turned on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container_exec_enabled: Option<bool>,
 }
 
 // Add these new audit structs after the other audit structs
@@ -573,6 +577,7 @@ mod tests {
                 shield_exempt_paths: None,
                 force_https: None,
                 build_location: None,
+                container_exec_enabled: None,
             },
         };
         let keys = [

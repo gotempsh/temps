@@ -11,6 +11,8 @@
 //! - `image_builder`: the `ImageBuilder` impl and build-context packing
 //! - `build_limits`: build concurrency and per-build resource caps
 //! - `build_failure`: classifying failed builds (OOM attribution)
+//! - `build_output`: the build's log sinks, with secret values masked
+//! - `build_history`: removing a build's BuildKit history record that holds a secret
 //! - `deployer`: the `ContainerDeployer` impl and container inspection
 //! - `static_archive`: bounded extraction of static files from images
 //! - `log_tail`: bounded container log capture
@@ -18,7 +20,9 @@
 
 mod build_dns;
 mod build_failure;
+mod build_history;
 mod build_limits;
+mod build_output;
 mod deployer;
 pub(crate) mod file_capabilities;
 mod guards;

@@ -244,8 +244,94 @@ pub fn validate_provider_config(
                 })
             })
         }
-        _ => Ok(()),
+        "email" => {
+            let provider: EmailProvider = serde_json::from_value(config.clone()).map_err(|e| {
+                invalid(format!(
+                    "expected smtp_host, smtp_port, from_address and to_addresses, with \
+                     optional username, password, from_name, tls_mode, starttls_required and \
+                     accept_invalid_certs: {}",
+                    config_parse_reason(&e)
+                ))
+            })?;
+            let host = provider.smtp_host.trim();
+            if host.is_empty() {
+                return Err(invalid("smtp_host must not be empty".to_string()));
+            }
+            if host.chars().any(char::is_whitespace) || host.contains('/') {
+                return Err(invalid(format!(
+                    "smtp_host '{host}' is not a host name or IP address"
+                )));
+            }
+            if provider.smtp_port == 0 {
+                return Err(invalid(
+                    "smtp_port is 0; it must be between 1 and 65535".to_string(),
+                ));
+            }
+            validate_sender_address(&provider.from_address).map_err(invalid)?;
+            // An empty list is allowed: delivery falls back to the admin
+            // users' addresses (see `EmailDeliveryError::NoRecipients`).
+            validate_recipient_addresses(&provider.to_addresses).map_err(invalid)
+        }
+        "cloudflare" => {
+            let provider: CloudflareProvider =
+                serde_json::from_value(config.clone()).map_err(|e| {
+                    invalid(format!(
+                        "expected account_id, api_token, from_address, to_addresses and \
+                         optional from_name: {}",
+                        config_parse_reason(&e)
+                    ))
+                })?;
+            if provider.account_id.trim().is_empty() {
+                return Err(invalid("account_id must not be empty".to_string()));
+            }
+            if provider.api_token.trim().is_empty() {
+                return Err(invalid("api_token must not be empty".to_string()));
+            }
+            validate_sender_address(&provider.from_address).map_err(invalid)?;
+            // Unlike SMTP there is no admin fallback: `CloudflareProvider`
+            // refuses to send without configured recipients.
+            if provider.to_addresses.is_empty() {
+                return Err(invalid(
+                    "to_addresses must contain at least one valid address".to_string(),
+                ));
+            }
+            validate_recipient_addresses(&provider.to_addresses).map_err(invalid)
+        }
+        other => Err(invalid(format!(
+            "'{other}' is not a supported provider type; use one of {}",
+            SUPPORTED_PROVIDER_TYPES.join(", ")
+        ))),
     }
+}
+
+/// Every provider type `NotificationService` can build and deliver through.
+/// A stored row of any other type fails with `UnsupportedProviderType` on
+/// every send, so it is refused when saved.
+const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
+    "email",
+    "slack",
+    "webhook",
+    "cloudflare",
+    TELEGRAM_PROVIDER_TYPE,
+];
+
+/// The sender as delivery parses it: a bare address, the display name lives
+/// in `from_name`.
+fn validate_sender_address(address: &str) -> std::result::Result<(), String> {
+    address
+        .parse::<lettre::Address>()
+        .map(|_| ())
+        .map_err(|e| format!("from_address '{address}' is not a valid email address: {e}"))
+}
+
+/// Each recipient as delivery parses it (`Mailbox`, so `Name <addr>` works).
+fn validate_recipient_addresses(addresses: &[String]) -> std::result::Result<(), String> {
+    for address in addresses {
+        address.parse::<Mailbox>().map_err(|e| {
+            format!("to_addresses entry '{address}' is not a valid email address: {e}")
+        })?;
+    }
+    Ok(())
 }
 
 /// The part of delivery's URL check that needs DNS: a webhook host that
@@ -478,25 +564,25 @@ pub enum EmailDeliveryError {
     },
 }
 
-/// Per-recipient outcome of one SMTP send.
+/// Outcomes are returned to provider operators, who may not be able to
+/// list users. Never retain addresses or SMTP replies that may quote them.
 #[derive(Debug, Default)]
 struct EmailDeliveryReport {
-    accepted: Vec<String>,
-    /// `(recipient, reason)` for every address the SMTP server did not accept.
-    failed: Vec<(String, String)>,
+    accepted: usize,
+    invalid: usize,
+    refused: usize,
 }
 
 impl EmailDeliveryReport {
     fn attempted(&self) -> usize {
-        self.accepted.len() + self.failed.len()
+        self.accepted + self.invalid + self.refused
     }
 
     fn describe_failures(&self) -> String {
-        self.failed
-            .iter()
-            .map(|(addr, reason)| format!("{addr} ({reason})"))
-            .collect::<Vec<_>>()
-            .join("; ")
+        format!(
+            "{} invalid address(es), {} SMTP delivery failure(s)",
+            self.invalid, self.refused
+        )
     }
 }
 
@@ -1474,28 +1560,17 @@ impl EmailProvider {
                         .subject(format!("{}{}", priority_prefix, notification.title))
                         .header(ContentType::TEXT_HTML)
                         .body(email_body.clone())
-                        .map_err(|e| NotificationError::EmailBuild {
-                            recipient: addr.clone(),
-                            reason: e.to_string(),
+                        .map_err(|_| NotificationError::EmailBuild {
+                            recipient: "a notification recipient".into(),
+                            reason: "could not construct the notification message".into(),
                         })?;
 
                     match mailer.send(email_msg).await {
-                        Ok(_) => report.accepted.push(addr.clone()),
-                        Err(e) => {
-                            error!(
-                                "Failed to send email to {} via SMTP server {}:{}: {}",
-                                addr, self.smtp_host, self.smtp_port, e
-                            );
-                            report.failed.push((addr.clone(), e.to_string()));
-                        }
+                        Ok(_) => report.accepted += 1,
+                        Err(_) => report.refused += 1,
                     }
                 }
-                Err(e) => {
-                    error!("Invalid email address {}: {}", addr, e);
-                    report
-                        .failed
-                        .push((addr.clone(), format!("invalid address: {e}")));
-                }
+                Err(_) => report.invalid += 1,
             }
         }
 
@@ -1516,7 +1591,7 @@ impl EmailProvider {
                 smtp_port: self.smtp_port,
             });
         }
-        if report.accepted.is_empty() {
+        if report.accepted == 0 {
             return Err(EmailDeliveryError::AllRecipientsFailed {
                 smtp_host: self.smtp_host.clone(),
                 smtp_port: self.smtp_port,
@@ -1525,11 +1600,11 @@ impl EmailProvider {
                 failures: report.describe_failures(),
             });
         }
-        if !report.failed.is_empty() {
+        if report.accepted < report.attempted() {
             let partial = EmailDeliveryError::PartialDelivery {
                 smtp_host: self.smtp_host.clone(),
                 smtp_port: self.smtp_port,
-                accepted: report.accepted.len(),
+                accepted: report.accepted,
                 attempted: report.attempted(),
                 failures: report.describe_failures(),
             };
@@ -1562,12 +1637,9 @@ impl NotificationProvider for EmailProvider {
         // SMTP acceptance is all Temps can observe; the receiving mail server
         // may still bounce or spam-filter the message afterwards.
         Ok(format!(
-            "SMTP server {}:{} accepted the test message for {} recipient(s): {}. \
+            "SMTP server {}:{} accepted the test message for {} recipient(s). \
              Check the inbox (and spam folder) to confirm final delivery.",
-            self.smtp_host,
-            self.smtp_port,
-            report.accepted.len(),
-            report.accepted.join(", ")
+            self.smtp_host, self.smtp_port, report.accepted
         ))
     }
 
@@ -3970,6 +4042,95 @@ pub enum NotificationPreferencesError {
         #[source]
         source: serde_json::Error,
     },
+    /// A value the caller sent can never work (a negative threshold, a digest
+    /// time that is not a clock time). Refused before anything is stored.
+    #[error("Invalid notification preferences: {field} {reason}")]
+    Validation { field: &'static str, reason: String },
+}
+
+/// Weekdays `DigestScheduler::parse_weekday` understands. Anything else is
+/// silently treated as Monday there, so it is refused when saved.
+const DIGEST_SEND_DAYS: &[&str] = &[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun",
+];
+
+/// Whether `time` is a 24-hour `HH:MM` clock time between 00:00 and 23:59.
+fn is_valid_digest_send_time(time: &str) -> bool {
+    let Some((hour, minute)) = time.split_once(':') else {
+        return false;
+    };
+    let two_digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if !two_digits(hour) || !two_digits(minute) {
+        return false;
+    }
+    matches!((hour.parse::<u32>(), minute.parse::<u32>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+}
+
+impl NotificationPreferences {
+    /// Refuse values that would silently disable or break an alert.
+    ///
+    /// Only checked when preferences are written: preferences stored before
+    /// this check existed still load, so the console can show and correct
+    /// them.
+    pub fn validate(&self) -> Result<(), NotificationPreferencesError> {
+        let invalid = |field: &'static str, reason: String| {
+            Err(NotificationPreferencesError::Validation { field, reason })
+        };
+        if NotificationSeverity::from_str(&self.minimum_severity).is_none() {
+            return invalid(
+                "minimum_severity",
+                format!(
+                    "'{}' is not a severity; use one of debug, info, warning, error, critical \
+                     or emergency",
+                    self.minimum_severity
+                ),
+            );
+        }
+        for (field, value) in [
+            ("error_threshold", self.error_threshold),
+            ("error_time_window", self.error_time_window),
+            (
+                "ssl_days_before_expiration",
+                self.ssl_days_before_expiration,
+            ),
+        ] {
+            if value < 1 {
+                return invalid(field, format!("is {value}; it must be at least 1"));
+            }
+        }
+        if !DIGEST_SEND_DAYS.contains(&self.digest_send_day.to_lowercase().as_str()) {
+            return invalid(
+                "digest_send_day",
+                format!(
+                    "'{}' is not a day of the week; use monday to sunday",
+                    self.digest_send_day
+                ),
+            );
+        }
+        if !is_valid_digest_send_time(&self.digest_send_time) {
+            return invalid(
+                "digest_send_time",
+                format!(
+                    "'{}' is not a time; use 24-hour HH:MM between 00:00 and 23:59",
+                    self.digest_send_time
+                ),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl NotificationPreferencesError {
@@ -4017,6 +4178,7 @@ impl NotificationPreferencesService {
         &self,
         preferences: NotificationPreferences,
     ) -> Result<NotificationPreferences, NotificationPreferencesError> {
+        preferences.validate()?;
         let preferences_json = serde_json::to_string(&preferences).map_err(|source| {
             NotificationPreferencesError::Serialization {
                 operation: "serialize",
@@ -4757,6 +4919,7 @@ mod tests {
 
         provider.send(&notification).await.unwrap();
         let message = provider.send_test(&notification).await.unwrap();
+        assert!(!message.contains("ops@example.com"));
         assert!(
             message.contains(&format!("127.0.0.1:{port}"))
                 && message.contains("1 recipient(s)")
@@ -4783,10 +4946,11 @@ mod tests {
         assert!(
             message.contains(&format!("127.0.0.1:{port}"))
                 && message.contains("TLS mode: none")
-                && message.contains("ops@example.com"),
-            "error should name endpoint, TLS mode and recipient: {message}"
+                && !message.contains("ops@example.com"),
+            "error should identify the endpoint and TLS mode only: {message}"
         );
-        assert!(provider.send_test(&notification).await.is_err());
+        let test_error = provider.send_test(&notification).await.unwrap_err();
+        assert!(!test_error.to_string().contains("ops@example.com"));
     }
 
     #[tokio::test]
@@ -4798,7 +4962,7 @@ mod tests {
         // A real alert that reached some recipients is delivered (no resend).
         provider.send(&notification).await.unwrap();
 
-        // A provider test must surface the refused recipient.
+        // Report partial delivery without identifying individual recipients.
         let error = provider.send_test(&notification).await.unwrap_err();
         assert!(matches!(
             &error,
@@ -4808,7 +4972,8 @@ mod tests {
                 ..
             })
         ));
-        assert!(error.to_string().contains("reject@example.com"));
+        assert!(!error.to_string().contains("reject@example.com"));
+        assert!(!error.to_string().contains("ops@example.com"));
     }
 
     #[tokio::test]
@@ -7024,8 +7189,139 @@ mod tests {
             .expect("notification route test data should clean up");
     }
 
+    fn preferences_refusal(preferences: &NotificationPreferences) -> (&'static str, String) {
+        match preferences.validate() {
+            Err(NotificationPreferencesError::Validation { field, reason }) => (field, reason),
+            other => panic!("{preferences:?} must be refused, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn telegram_config_is_validated_and_other_types_are_unchanged() {
+    fn default_and_console_preferences_are_valid() {
+        assert!(NotificationPreferences::default().validate().is_ok());
+        for severity in ["info", "warning", "critical", "Error", "emergency", "debug"] {
+            let preferences = NotificationPreferences {
+                minimum_severity: severity.to_string(),
+                ..Default::default()
+            };
+            assert!(preferences.validate().is_ok(), "{severity} is a severity");
+        }
+        for (day, time) in [("monday", "00:00"), ("Friday", "23:59"), ("sun", "09:30")] {
+            let preferences = NotificationPreferences {
+                digest_send_day: day.to_string(),
+                digest_send_time: time.to_string(),
+                ..Default::default()
+            };
+            assert!(preferences.validate().is_ok(), "{day} {time} is valid");
+        }
+    }
+
+    /// The reported values: each one is refused and the refusal names its
+    /// field and what would be accepted.
+    #[test]
+    fn preferences_that_can_never_work_are_refused() {
+        let cases: Vec<(NotificationPreferences, &str, &str)> = vec![
+            (
+                NotificationPreferences {
+                    error_threshold: 0,
+                    ..Default::default()
+                },
+                "error_threshold",
+                "at least 1",
+            ),
+            (
+                NotificationPreferences {
+                    error_time_window: -1,
+                    ..Default::default()
+                },
+                "error_time_window",
+                "at least 1",
+            ),
+            (
+                NotificationPreferences {
+                    ssl_days_before_expiration: -30,
+                    ..Default::default()
+                },
+                "ssl_days_before_expiration",
+                "at least 1",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_time: "25:61".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_time",
+                "HH:MM",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_time: "9:00".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_time",
+                "HH:MM",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_time: "".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_time",
+                "HH:MM",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_day: "funday".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_day",
+                "monday to sunday",
+            ),
+            (
+                NotificationPreferences {
+                    minimum_severity: "nonsense".to_string(),
+                    ..Default::default()
+                },
+                "minimum_severity",
+                "warning",
+            ),
+        ];
+        for (preferences, expected_field, expected_hint) in cases {
+            let (field, reason) = preferences_refusal(&preferences);
+            assert_eq!(field, expected_field);
+            assert!(
+                reason.contains(expected_hint),
+                "{field} refusal must say what is allowed, got {reason:?}"
+            );
+        }
+    }
+
+    /// Nothing reaches the database when a value is refused: the mock has no
+    /// query results, so any query would fail with a database error instead.
+    #[tokio::test]
+    async fn update_preferences_refuses_before_touching_the_database() {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let service = NotificationPreferencesService::new(Arc::new(db));
+        let result = service
+            .update_preferences(NotificationPreferences {
+                error_threshold: 0,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(NotificationPreferencesError::Validation {
+                    field: "error_threshold",
+                    ..
+                })
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn telegram_config_is_validated() {
         let valid = serde_json::json!({
             "bot_token": "123456789:AAExampleSecretToken",
             "chat_id": "-1001234567890",
@@ -7045,9 +7341,147 @@ mod tests {
         let error = validate_provider_config("telegram", &missing_token)
             .expect_err("bot_token is required");
         assert!(error.to_string().contains("bot_token"), "{error}");
+    }
 
-        // Types without a schema keep accepting arbitrary config.
-        assert!(validate_provider_config("custom", &serde_json::json!({"x": 1})).is_ok());
+    fn email_config(overrides: serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 587,
+            "username": "user",
+            "password": "secret",
+            "from_address": "alerts@example.com",
+            "to_addresses": ["ops@example.com"],
+        });
+        for (key, value) in overrides.as_object().cloned().unwrap_or_default() {
+            config[key] = value;
+        }
+        config
+    }
+
+    fn cloudflare_config(overrides: serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({
+            "account_id": "0123456789abcdef",
+            "api_token": "token",
+            "from_address": "alerts@example.com",
+            "to_addresses": ["ops@example.com"],
+        });
+        for (key, value) in overrides.as_object().cloned().unwrap_or_default() {
+            config[key] = value;
+        }
+        config
+    }
+
+    fn invalid_reason(provider_type: &str, config: &serde_json::Value) -> String {
+        match validate_provider_config(provider_type, config) {
+            Err(NotificationProviderConfigError::Invalid { reason, .. }) => reason,
+            other => panic!("{provider_type} config {config} must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn email_config_is_validated() {
+        assert!(validate_provider_config("email", &email_config(serde_json::json!({}))).is_ok());
+        // No credentials (an open relay) and no recipients (delivery falls
+        // back to the admins) are both deliverable.
+        assert!(validate_provider_config(
+            "email",
+            &email_config(serde_json::json!({"username": "", "password": "", "to_addresses": []}))
+        )
+        .is_ok());
+        assert!(validate_provider_config(
+            "email",
+            &email_config(serde_json::json!({"to_addresses": ["Ops Team <ops@example.com>"]}))
+        )
+        .is_ok());
+
+        for (overrides, expected) in [
+            (
+                serde_json::json!({"smtp_host": ""}),
+                "smtp_host must not be empty",
+            ),
+            (
+                serde_json::json!({"smtp_host": "  "}),
+                "smtp_host must not be empty",
+            ),
+            (
+                serde_json::json!({"smtp_host": "smtp://mail.example.com"}),
+                "smtp_host",
+            ),
+            (serde_json::json!({"smtp_port": 0}), "smtp_port"),
+            (
+                serde_json::json!({"from_address": "no at sign"}),
+                "from_address 'no at sign'",
+            ),
+            (
+                serde_json::json!({"from_address": "@@"}),
+                "from_address '@@'",
+            ),
+            (
+                serde_json::json!({"to_addresses": ["also bad"]}),
+                "to_addresses entry 'also bad'",
+            ),
+            (
+                serde_json::json!({"to_addresses": ["ops@example.com", "x"]}),
+                "to_addresses entry 'x'",
+            ),
+        ] {
+            let reason = invalid_reason("email", &email_config(overrides.clone()));
+            assert!(
+                reason.contains(expected),
+                "{overrides} must be refused naming {expected:?}, got {reason:?}"
+            );
+        }
+
+        let missing_host = serde_json::json!({"smtp_port": 587, "from_address": "a@example.com", "to_addresses": []});
+        assert!(invalid_reason("email", &missing_host).contains("smtp_host"));
+    }
+
+    #[test]
+    fn cloudflare_config_is_validated() {
+        assert!(
+            validate_provider_config("cloudflare", &cloudflare_config(serde_json::json!({})))
+                .is_ok()
+        );
+
+        for (overrides, expected) in [
+            (
+                serde_json::json!({"account_id": ""}),
+                "account_id must not be empty",
+            ),
+            (
+                serde_json::json!({"api_token": ""}),
+                "api_token must not be empty",
+            ),
+            (
+                serde_json::json!({"from_address": "zzz"}),
+                "from_address 'zzz'",
+            ),
+            (
+                serde_json::json!({"to_addresses": []}),
+                "at least one valid address",
+            ),
+            (
+                serde_json::json!({"to_addresses": ["nope"]}),
+                "to_addresses entry 'nope'",
+            ),
+        ] {
+            let reason = invalid_reason("cloudflare", &cloudflare_config(overrides.clone()));
+            assert!(
+                reason.contains(expected),
+                "{overrides} must be refused naming {expected:?}, got {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_provider_types_are_refused() {
+        for provider_type in ["bogus", "custom", "", "Email"] {
+            let reason = invalid_reason(provider_type, &serde_json::json!({}));
+            assert!(
+                reason.contains("not a supported provider type") && reason.contains("webhook"),
+                "{provider_type:?} must be refused with the supported types, got {reason:?}"
+            );
+        }
     }
 
     #[test]

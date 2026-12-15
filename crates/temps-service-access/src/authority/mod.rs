@@ -255,7 +255,8 @@ impl AuthorityStore {
         let snapshot_key = fresh_signing_key();
         let session_key = fresh_signing_key();
         let certificate = |source| AuthorityError::Certificate { boot_id, source };
-        let ca_key = rcgen::KeyPair::generate().map_err(certificate)?;
+        let ca_key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(certificate)?;
         let mut params =
             rcgen::CertificateParams::new(Vec::<String>::new()).map_err(certificate)?;
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

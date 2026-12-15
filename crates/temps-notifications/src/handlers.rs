@@ -9,8 +9,9 @@ use crate::routing::{
     RouteTestDelivery, RouteTestDeliveryStatus, UpdateNotificationRoute,
 };
 use crate::services::{
-    NotificationPreferences, NotificationPreferencesService, NotificationProviderConfigError,
-    NotificationProviderCreateError, NotificationProviderRevealError, NotificationService, TlsMode,
+    NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
+    NotificationProviderConfigError, NotificationProviderCreateError,
+    NotificationProviderRevealError, NotificationService, TlsMode,
 };
 use crate::telegram::TELEGRAM_PROVIDER_TYPE;
 use axum::{
@@ -28,7 +29,7 @@ use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
 use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
 pub struct NotificationState {
@@ -2062,6 +2063,7 @@ async fn get_preferences(
     request_body = UpdatePreferencesRequest,
     responses(
         (status = 200, description = "Successfully updated preferences", body = NotificationPreferencesResponse),
+        (status = 400, description = "A preference has a value that can never work (the problem names the field)"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Internal server error")
     ),
@@ -2129,12 +2131,29 @@ async fn update_preferences(
                 Json(NotificationPreferencesResponse::from(preferences)),
             ))
         }
-        Err(e) => {
-            error!("Failed to update notification preferences: {}", e);
-            Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        Err(e) => Err(preferences_update_problem(&e)),
+    }
+}
+
+/// Problem Details for a failed preferences write: a value the caller sent is
+/// a 400 naming the field, anything else is a server fault.
+fn preferences_update_problem(error: &NotificationPreferencesError) -> Problem {
+    match error {
+        NotificationPreferencesError::Validation { field, .. } => {
+            warn!("Refused notification preferences: {}", error);
+            ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .title("Invalid notification preferences")
+                .detail(error.to_string())
+                .value("field", *field)
+                .build()
+        }
+        NotificationPreferencesError::Database { .. }
+        | NotificationPreferencesError::Serialization { .. } => {
+            error!("Failed to update notification preferences: {}", error);
+            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .title("Failed to update notification preferences")
-                .detail(format!("Error: {}", e))
-                .build())
+                .detail(error.to_string())
+                .build()
         }
     }
 }
@@ -2767,6 +2786,22 @@ mod tests {
     use temps_test_containers::TestContainerExt;
     use temps_test_utils::TestDatabase;
     use testcontainers::{core::ContainerPort, runners::AsyncRunner, ContainerAsync, GenericImage};
+
+    #[test]
+    fn invalid_preferences_answer_400_naming_the_field() {
+        let error = NotificationPreferencesError::Validation {
+            field: "digest_send_time",
+            reason: "'25:61' is not a time; use 24-hour HH:MM between 00:00 and 23:59".to_string(),
+        };
+        let problem = preferences_update_problem(&error);
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        let body = serde_json::to_value(&problem.body).expect("problem body serializes");
+        assert_eq!(body["field"], "digest_send_time");
+        assert!(body["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("25:61"));
+    }
 
     use tower::ServiceExt;
 

@@ -14,7 +14,8 @@ use tokio::time::{sleep, Duration};
 use tracing::{debug, error, info, warn};
 
 use super::local_image_pruning::{
-    image_repository, prune_local_images_without_database, LocalImagePrunePolicy, LocalPrunePasses,
+    image_repository, prune_local_images_without_database, unneeded_infra_repositories,
+    LocalImagePrunePolicy, LocalPrunePasses, TEMPS_SANDBOX_NODE_REPOSITORY,
 };
 
 /// Trait for Docker operations (mockable for testing)
@@ -817,10 +818,13 @@ impl DockerOnlyCleanupScheduler {
     async fn perform_cleanup(&self) {
         info!("🧹 Starting nightly Docker cleanup (agent node)");
         perform_docker_prune(&self.docker_client, self.build_cache_policy).await;
+        // A worker never runs the preview gateway, and its sandbox images
+        // are there because sandboxes run on it: nothing is unneeded.
         prune_local_images_without_database(
             &self.docker_client,
             self.local_image_policy,
             LocalPrunePasses::WorkerNode,
+            &[],
         )
         .await;
         info!("Nightly Docker cleanup completed (agent node)");
@@ -910,63 +914,9 @@ fn sql_registry_pull() -> String {
     )
 }
 
-/// The one spelling an image reference is compared by, so that every way of
-/// writing a Docker Hub name matches the others: `nginx:1`,
-/// `docker.io/nginx:1`, `index.docker.io/library/nginx:1` and
-/// `docker.io/library/nginx:1` all give `docker.io/library/nginx:1`, and
-/// `org/app:1` gives `docker.io/org/app:1`. Docker resolves all of them to the
-/// same local image, so a protection recorded under one spelling must cover a
-/// candidate recorded under another.
-///
-/// A reference that names a registry host (its first component has a `.` or
-/// `:`, or is `localhost`) keeps its registry, and a bare image ID is
-/// returned unchanged.
-///
-/// A reference with neither a tag nor a digest gets `:latest`, the tag
-/// Docker pulls and stores it under: `nginx` gives
-/// `docker.io/library/nginx:latest`, so a deployment that recorded `nginx`
-/// matches the local `nginx:latest` tag.
-///
-/// [`sql_canonical_image_reference`] is the same rule in SQL; keep them in
-/// step.
-pub fn canonical_image_reference(reference: &str) -> String {
-    if reference.is_empty() || reference.starts_with("sha256:") {
-        return reference.to_string();
-    }
-    let canonical = canonical_repository_spelling(reference);
-    let has_tag = canonical
-        .rsplit('/')
-        .next()
-        .is_some_and(|last| last.contains(':'));
-    if canonical.contains('@') || has_tag {
-        canonical
-    } else {
-        format!("{canonical}:latest")
-    }
-}
-
-/// [`canonical_image_reference`] before the default tag: the registry and
-/// repository spelled one way, tag or digest kept as written.
-fn canonical_repository_spelling(reference: &str) -> String {
-    let reference = match reference.strip_prefix("index.docker.io/") {
-        Some(rest) => format!("docker.io/{rest}"),
-        None => reference.to_string(),
-    };
-    if let Some(rest) = reference.strip_prefix("docker.io/") {
-        return if rest.contains('/') {
-            reference
-        } else {
-            format!("docker.io/library/{rest}")
-        };
-    }
-    match reference.split_once('/') {
-        None => format!("docker.io/library/{reference}"),
-        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
-            reference
-        }
-        Some(_) => format!("docker.io/{reference}"),
-    }
-}
+/// The one spelling an image reference is compared by; the Rust twin of
+/// [`sql_canonical_image_reference`]. Keep the two in step.
+pub use temps_docker_util::image_reference::canonical_image_reference;
 
 /// SQL expression giving [`canonical_image_reference`] of `expr`, a column
 /// expression (never user input). NULL stays NULL.
@@ -1350,6 +1300,67 @@ impl DockerCleanupService {
                     "Could not read image retention settings; using last-known values"
                 );
                 last_known
+            }
+        }
+    }
+
+    /// Whether the preview gateway is switched on, read live. `None` when the
+    /// settings cannot be read (or no settings service is wired, in tests):
+    /// the cleanup then keeps the images the gateway may need.
+    async fn preview_gateway_enabled(&self) -> Option<bool> {
+        let config_service = self.config_service.as_ref()?;
+        match config_service.get_settings().await {
+            Ok(settings) => Some(settings.preview_gateway.enabled),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Could not read the preview gateway setting; keeping the sandbox image it may need"
+                );
+                None
+            }
+        }
+    }
+
+    /// [`unneeded_infra_repositories`] for this console, less the node sandbox
+    /// image when the operator asked to keep this host prepared for sandboxes
+    /// with it: removing it would only have it downloaded again, every night.
+    async fn unneeded_infra(
+        &self,
+        preview_gateway_enabled: Option<bool>,
+    ) -> &'static [&'static str] {
+        let unneeded = unneeded_infra_repositories(preview_gateway_enabled);
+        if unneeded.is_empty() || self.keeps_node_sandbox_image_prepared().await {
+            return &[];
+        }
+        unneeded
+    }
+
+    /// Whether the operator keeps this host prepared (`keep_prepared`) with the
+    /// node sandbox image. An image not recorded yet may be that one, and so
+    /// may an unreadable row: both count as kept.
+    async fn keeps_node_sandbox_image_prepared(&self) -> bool {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::sandbox_image_preparations as preparations;
+
+        // The control plane's own row is the one without a node.
+        match preparations::Entity::find()
+            .filter(preparations::Column::NodeId.is_null())
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(row)) => {
+                row.keep_prepared
+                    && row.prepared_image.as_deref().is_none_or(|image| {
+                        image_repository(image).as_deref() == Some(TEMPS_SANDBOX_NODE_REPOSITORY)
+                    })
+            }
+            Ok(None) => false,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Could not read whether this host is kept prepared for sandboxes; keeping its node sandbox image"
+                );
+                true
             }
         }
     }
@@ -2219,10 +2230,14 @@ impl DockerCleanupService {
 
         // Remove superseded sandbox/gateway images. Deployment images are
         // the retention pass's job here, so only the infrastructure rule runs.
+        let unneeded = self
+            .unneeded_infra(self.preview_gateway_enabled().await)
+            .await;
         prune_local_images_without_database(
             &self.docker_client,
             LocalImagePrunePolicy::default(),
             LocalPrunePasses::InfraOnly,
+            unneeded,
         )
         .await;
 

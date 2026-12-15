@@ -810,12 +810,14 @@ pub async fn record_speed_metrics(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             error!("Failed to record speed metrics: {:?}", e);
+            // The error stays in the log: this route is public, and the
+            // database's own message is no business of the browser (#2492).
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "Failed to record speed metrics",
-                    "details": format!("{:?}", e)
-                })),
+                Json(ErrorResponse {
+                    error: "Failed to record speed metrics".to_string(),
+                    details: None,
+                }),
             )
                 .into_response()
         }
@@ -971,12 +973,14 @@ pub async fn update_speed_metrics(
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             error!("Failed to update speed metrics: {:?}", e);
+            // The error stays in the log: this route is public, and the
+            // database's own message is no business of the browser (#2492).
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "Failed to update speed metrics",
-                    "details": format!("{:?}", e)
-                })),
+                Json(ErrorResponse {
+                    error: "Failed to update speed metrics".to_string(),
+                    details: None,
+                }),
             )
                 .into_response()
         }
@@ -2423,6 +2427,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        test_db.cleanup().await;
+    }
+    async fn post_speed(app: axum::Router, body: String) -> (StatusCode, String) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_temps/speed")
+                    .header("host", "app.example.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// #2492: PostgreSQL cannot store a NUL. A sample carrying one is refused
+    /// with a 400 naming the field, before anything is written.
+    #[tokio::test]
+    async fn a_nul_in_a_speed_sample_is_a_400_naming_the_field() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+
+        let (status, body) = post_speed(
+            setup_public_app(state),
+            r#"{"ttfb":1,"pathname":"/a\u0000b","query":""}"#.to_string(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("Problem Details");
+        assert_eq!(problem["field"], "pathname");
+        assert!(stored_metrics(db.as_ref()).await.is_empty());
+
+        test_db.cleanup().await;
+    }
+
+    /// #2492: a failed insert answers 500 without the database's message,
+    /// which stays in the server log.
+    #[tokio::test]
+    async fn a_failed_speed_insert_does_not_return_the_database_error() {
+        use sea_orm::ConnectionTrait;
+
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        insert_test_route(&state.route_table, "app.example.test", Some(project));
+        // Make the insert fail: the test's own isolated schema.
+        db.execute_unprepared("DROP TABLE performance_metrics CASCADE")
+            .await
+            .expect("drop table");
+
+        let (status, body) = post_speed(setup_public_app(state), speed_payload().to_string()).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let lowered = body.to_ascii_lowercase();
+        for leaked in ["performance_metrics", "database", "relation", "query"] {
+            assert!(
+                !lowered.contains(leaked),
+                "500 body leaks {leaked:?}: {body}"
+            );
+        }
 
         test_db.cleanup().await;
     }

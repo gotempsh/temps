@@ -15,7 +15,10 @@
 //!
 //! What it guarantees, in order:
 //! 1. An internal control network and a dedicated ingress network exist.
-//! 2. The pinned routing-gateway and ingress-relay images are present.
+//! 2. The pinned routing-gateway image is present. The ingress relay runs
+//!    the same image in its `relay` mode, so serving previews never pulls the
+//!    sandbox image (only a gateway image that predates that mode still
+//!    needs it; see [`IngressRelay`]).
 //! 3. The routing gateway runs only on internal networks. A separate,
 //!    hardened TCP relay owns the `127.0.0.1:<port>` publish and connects to
 //!    the router over the internal control network. Any drift recreates both.
@@ -183,6 +186,16 @@ pub(crate) enum PreviewGatewayOwnershipError {
 /// it with [`error_chain`].
 #[derive(Debug, thiserror::Error)]
 pub enum PreviewGatewayError {
+    #[error("failed to read the preview gateway settings (settings row 1)")]
+    ReadSettings {
+        #[source]
+        source: sea_orm::DbErr,
+    },
+    #[error("the preview gateway settings stored in settings row 1 are invalid")]
+    InvalidSettings {
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("failed to list Docker containers to look up preview gateway container {container}")]
     ListContainers {
         container: String,
@@ -241,6 +254,14 @@ const PREVIEW_GATEWAY_SECURITY_PROTOCOL_VERSION: &str = "strip-token-v1";
 const BRIDGE_ENABLE_ICC_OPTION: &str = "com.docker.network.bridge.enable_icc";
 const BRIDGE_ENABLE_MASQUERADE_OPTION: &str = "com.docker.network.bridge.enable_ip_masquerade";
 const SANDBOX_NETWORK_OWNER_LABEL: &str = "sh.temps.sandbox-network-for";
+/// Label a gateway image carries when its binary also runs the ingress relay
+/// (`temps-preview-gateway relay`), with the relay protocol it speaks.
+const PREVIEW_GATEWAY_RELAY_LABEL: &str = "sh.temps.preview-gateway-relay";
+const PREVIEW_GATEWAY_RELAY_VERSION: &str = "tcp-relay-v1";
+/// Where the gateway image installs its binary.
+const PREVIEW_GATEWAY_BINARY: &str = "/usr/local/bin/temps-preview-gateway";
+/// The ingress relay that predates the gateway's relay mode, kept only for
+/// gateway images without it (see [`IngressRelay::LegacyNode`]).
 const PREVIEW_GATEWAY_INGRESS_SCRIPT: &str = r#"
 const net = require("net");
 const upstreamHost = process.env.PREVIEW_GATEWAY_UPSTREAM;
@@ -432,8 +453,10 @@ impl PreviewGatewaySpec {
     }
 }
 
-/// Read the persisted `preview_gateway` settings from the DB. Falls back to
-/// defaults if the row or field is missing — never errors.
+/// Read the persisted `preview_gateway` settings from the DB, for display.
+/// Falls back to defaults if the row or field is missing or the read fails —
+/// never errors. Anything that changes containers uses [`read_settings`]: the
+/// defaults say the gateway is on, under the default name.
 pub async fn load_settings(db: &DatabaseConnection) -> PreviewGatewaySettings {
     read_settings(db).await.unwrap_or_else(|error| {
         warn!(%error, "failed to load preview gateway settings");
@@ -682,6 +705,70 @@ fn created_by_another_instance(container_secret: Option<&str>, own_secret: &str)
     }
 }
 
+/// How the gateway container named by a just-restored control plane relates
+/// to it, so `temps backup restore` can say whether previews will work once
+/// the restored server starts. Reading it changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoredGatewayState {
+    /// The restored settings turn the gateway off.
+    Disabled,
+    /// No container has the configured name: the restored server creates
+    /// one when it starts.
+    Absent { container_name: String },
+    /// The container carries the restored shared secret, or there is no
+    /// secret to compare: the restored server adopts it.
+    Matches { container_name: String },
+    /// The container carries a different shared secret. The restored server
+    /// treats it as another instance's, leaves it running and serves no
+    /// previews until an operator replaces it or picks another name.
+    OtherSecret { container_name: String },
+}
+
+/// Classify the container named by `settings`. `existing` is `None` when no
+/// such container exists, and otherwise holds the secret it carries.
+pub fn classify_restored_gateway(
+    settings: &PreviewGatewaySettings,
+    existing: Option<Option<&str>>,
+) -> RestoredGatewayState {
+    if !settings.enabled {
+        return RestoredGatewayState::Disabled;
+    }
+    let container_name = container_name(settings);
+    match existing {
+        None => RestoredGatewayState::Absent { container_name },
+        Some(secret) if created_by_another_instance(secret, &settings.shared_secret) => {
+            RestoredGatewayState::OtherSecret { container_name }
+        }
+        Some(_) => RestoredGatewayState::Matches { container_name },
+    }
+}
+
+/// Read the restored settings from `db` and inspect the container they name.
+pub async fn restored_gateway_state(
+    db: &DatabaseConnection,
+    docker: &Docker,
+) -> Result<RestoredGatewayState, PreviewGatewayError> {
+    let row = temps_entities::settings::Entity::find_by_id(1)
+        .one(db)
+        .await
+        .map_err(|source| PreviewGatewayError::ReadSettings { source })?;
+    let settings = match row.and_then(|row| row.data.get("preview_gateway").cloned()) {
+        Some(value) => serde_json::from_value::<PreviewGatewaySettings>(value)
+            .map_err(|source| PreviewGatewayError::InvalidSettings { source })?,
+        None => PreviewGatewaySettings::default(),
+    };
+    if !settings.enabled {
+        return Ok(RestoredGatewayState::Disabled);
+    }
+    let existing = inspect(docker, &container_name(&settings)).await?;
+    Ok(classify_restored_gateway(
+        &settings,
+        existing
+            .as_ref()
+            .map(|container| container.shared_secret_env.as_deref()),
+    ))
+}
+
 /// Reconcile the gateway to match `spec`. Idempotent. The outcome is what
 /// the gateway's status reports (see [`last_reconcile_failure`]).
 pub async fn reconcile(
@@ -746,14 +833,13 @@ async fn reconcile_unrecorded(
             return Err(error.context("preview gateway disabled because its image is unverified"));
         }
     };
-    let ingress_image = crate::sandbox::docker::image_name_for_runtime("node");
-    ensure_image_present(&docker, &ingress_image).await?;
+    let relay = ensure_ingress_relay(&docker, &desired_image_id).await?;
 
     let replaced_image = match inspect(&docker, &spec.container_name).await? {
         Some(existing)
             if container_matches(&existing, spec, &desired_image_id)
                 && existing.running
-                && ingress_matches(&docker, spec, &ingress_image).await? =>
+                && ingress_matches(&docker, spec, &relay).await? =>
         {
             debug!("preview gateway already running with desired spec");
             None
@@ -765,14 +851,14 @@ async fn reconcile_unrecorded(
                 "preview gateway drift detected — recreating"
             );
             remove_gateway_pair(&docker, &spec.container_name).await?;
-            create_and_start(&docker, spec, &ingress_image, &legacy_owned_networks).await?;
+            create_and_start(&docker, spec, &relay, &legacy_owned_networks).await?;
             superseded_gateway_image(&existing.image, &existing.image_id, &desired_image_id)
                 .map(str::to_owned)
         }
         None => {
             info!("preview gateway not present — creating");
             remove_if_present(&docker, &ingress_container_name(&spec.container_name)).await?;
-            create_and_start(&docker, spec, &ingress_image, &legacy_owned_networks).await?;
+            create_and_start(&docker, spec, &relay, &legacy_owned_networks).await?;
             None
         }
     };
@@ -1198,10 +1284,69 @@ fn should_preserve_existing_image(auto_upgrade: bool, protocol_verified: bool) -
     !auto_upgrade && protocol_verified
 }
 
+/// What runs the host-published ingress relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IngressRelay {
+    /// The gateway binary's own `relay` mode, on the very image (by ID) the
+    /// router runs: nothing else is pulled, and a gateway update replaces both
+    /// halves together.
+    GatewayImage { image_id: String },
+    /// A gateway image that predates the relay mode (an operator pin, or a
+    /// running image kept because automatic upgrades are off): the former
+    /// Node.js relay, on the node sandbox image.
+    LegacyNode { image: String },
+}
+
+/// The relay a gateway image with these labels supports, if it has one.
+fn gateway_image_relay(
+    labels: Option<&HashMap<String, String>>,
+    gateway_image_id: &str,
+) -> Option<IngressRelay> {
+    labels
+        .and_then(|labels| labels.get(PREVIEW_GATEWAY_RELAY_LABEL))
+        .filter(|version| version.as_str() == PREVIEW_GATEWAY_RELAY_VERSION)
+        .map(|_| IngressRelay::GatewayImage {
+            image_id: gateway_image_id.to_string(),
+        })
+}
+
+/// Pick the ingress relay for the verified gateway image `gateway_image_id`,
+/// and make sure its image is present. Only a gateway image without the relay
+/// mode makes the host pull the node sandbox image, and that is logged.
+async fn ensure_ingress_relay(docker: &Docker, gateway_image_id: &str) -> Result<IngressRelay> {
+    let inspected = docker
+        .inspect_image(gateway_image_id)
+        .await
+        .map_err(|error| {
+            docker_operation_error(
+                format!("failed to inspect gateway image {gateway_image_id}"),
+                error,
+            )
+        })?;
+    let labels = inspected
+        .config
+        .as_ref()
+        .and_then(|config| config.labels.as_ref());
+    if let Some(relay) = gateway_image_relay(labels, gateway_image_id) {
+        return Ok(relay);
+    }
+    let image = crate::sandbox::docker::image_name_for_runtime("node");
+    warn!(
+        gateway_image_id = %gateway_image_id,
+        relay_image = %image,
+        "preview gateway image {gateway_image_id} has no built-in ingress relay \
+         ({PREVIEW_GATEWAY_RELAY_LABEL}={PREVIEW_GATEWAY_RELAY_VERSION}), so the relay runs on the \
+         node sandbox image {image}, which is pulled if missing. To stop needing it, run the \
+         gateway image an official release pins: leave the image setting empty and turn \
+         automatic upgrades on"
+    );
+    ensure_image_present(docker, &image).await?;
+    Ok(IngressRelay::LegacyNode { image })
+}
+
 /// Ensure a supporting image exists without refreshing a tag that is already
-/// usable locally. The relay reuses the configured sandbox runtime image; a
-/// registry outage must not break previews on an otherwise self-contained
-/// host that already has that image.
+/// usable locally. A registry outage must not break previews on an otherwise
+/// self-contained host that already has that image.
 async fn ensure_image_present(docker: &Docker, image: &str) -> Result<()> {
     match docker.inspect_image(image).await {
         Ok(_) => {
@@ -1502,7 +1647,7 @@ fn ingress_container_name(router_name: &str) -> String {
 async fn ingress_matches(
     docker: &Docker,
     spec: &PreviewGatewaySpec,
-    expected_image: &str,
+    relay: &IngressRelay,
 ) -> Result<bool> {
     let name = ingress_container_name(&spec.container_name);
     let inspected = match docker
@@ -1530,32 +1675,39 @@ async fn ingress_matches(
             && networks.contains_key(&spec.network)
     });
     let binding_matches = ingress_binds_port(&inspected, spec.host_port);
-    let config = inspected.config.as_ref();
-    let image_matches = config.and_then(|config| config.image.as_deref()) == Some(expected_image);
-    let expected_command = ["-e", PREVIEW_GATEWAY_INGRESS_SCRIPT];
-    let command_matches = config
-        .and_then(|config| config.cmd.as_ref())
-        .is_some_and(|command| command.iter().map(String::as_str).eq(expected_command));
-    let upstream_matches =
-        config
-            .and_then(|config| config.env.as_ref())
-            .is_some_and(|environment| {
-                environment.iter().any(|entry| {
-                    entry == &format!("PREVIEW_GATEWAY_UPSTREAM={}", spec.container_name)
-                })
-            });
+    let expected = ingress_container_body(spec, relay, PREVIEW_GATEWAY_INGRESS_NETWORK);
+    let config_matches = ingress_config_matches(inspected.config.as_ref(), &expected);
     let running = inspected
         .state
         .as_ref()
         .and_then(|state| state.running)
         .unwrap_or(false);
 
-    Ok(image_matches
-        && command_matches
-        && upstream_matches
-        && networks_match
-        && binding_matches
-        && running)
+    Ok(config_matches && networks_match && binding_matches && running)
+}
+
+/// Whether a relay container's configuration is the one `expected` would
+/// create: same image, entrypoint, command and user, and every environment
+/// entry set (Docker adds the image's own to the ones given). A relay left on
+/// another image, such as the Node.js relay on the sandbox image, does not
+/// match, so reconciliation replaces it.
+fn ingress_config_matches(
+    config: Option<&bollard::models::ContainerConfig>,
+    expected: &ContainerCreateBody,
+) -> bool {
+    let Some(config) = config else {
+        return false;
+    };
+    let environment = config.env.as_deref().unwrap_or_default();
+    config.image == expected.image
+        && config.entrypoint == expected.entrypoint
+        && config.cmd == expected.cmd
+        && config.user == expected.user
+        && expected
+            .env
+            .iter()
+            .flatten()
+            .all(|entry| environment.contains(entry))
 }
 
 fn ingress_binds_port(inspected: &bollard::models::ContainerInspectResponse, port: u16) -> bool {
@@ -1606,13 +1758,13 @@ async fn remove_gateway_pair(
 async fn create_and_start(
     docker: &Docker,
     spec: &PreviewGatewaySpec,
-    ingress_image: &str,
+    relay: &IngressRelay,
     legacy_owned_networks: &HashSet<String>,
 ) -> Result<()> {
     create_and_start_on_ingress(
         docker,
         spec,
-        ingress_image,
+        relay,
         legacy_owned_networks,
         PREVIEW_GATEWAY_INGRESS_NETWORK,
     )
@@ -1622,7 +1774,7 @@ async fn create_and_start(
 async fn create_and_start_on_ingress(
     docker: &Docker,
     spec: &PreviewGatewaySpec,
-    ingress_image: &str,
+    relay: &IngressRelay,
     legacy_owned_networks: &HashSet<String>,
     ingress_network: &str,
 ) -> Result<()> {
@@ -1712,8 +1864,7 @@ async fn create_and_start_on_ingress(
         return Err(error);
     }
 
-    if let Err(error) = create_and_start_ingress(docker, spec, ingress_image, ingress_network).await
-    {
+    if let Err(error) = create_and_start_ingress(docker, spec, relay, ingress_network).await {
         let _ = remove_gateway_pair(docker, &spec.container_name).await;
         return Err(error);
     }
@@ -1721,13 +1872,13 @@ async fn create_and_start_on_ingress(
     Ok(())
 }
 
-async fn create_and_start_ingress(
-    docker: &Docker,
+/// The relay container's create request. Both relays get the same hardening,
+/// port publish and networks; they differ in image, user and command.
+fn ingress_container_body(
     spec: &PreviewGatewaySpec,
-    ingress_image: &str,
+    relay: &IngressRelay,
     ingress_network: &str,
-) -> Result<()> {
-    let name = ingress_container_name(&spec.container_name);
+) -> ContainerCreateBody {
     let container_port_key = format!("{GATEWAY_CONTAINER_PORT}/tcp");
     let port_bindings = HashMap::from([(
         container_port_key.clone(),
@@ -1736,18 +1887,33 @@ async fn create_and_start_ingress(
             host_port: Some(spec.host_port.to_string()),
         }]),
     )]);
-    let body = ContainerCreateBody {
-        image: Some(ingress_image.to_string()),
-        user: Some("1000:1000".to_string()),
-        entrypoint: Some(vec!["node".to_string()]),
-        cmd: Some(vec![
-            "-e".to_string(),
-            PREVIEW_GATEWAY_INGRESS_SCRIPT.to_string(),
-        ]),
-        env: Some(vec![format!(
-            "PREVIEW_GATEWAY_UPSTREAM={}",
-            spec.container_name
-        )]),
+    let upstream = format!("PREVIEW_GATEWAY_UPSTREAM={}", spec.container_name);
+    let (image, user, entrypoint, cmd, env) = match relay {
+        IngressRelay::GatewayImage { image_id } => (
+            image_id.clone(),
+            "65532:65532",
+            PREVIEW_GATEWAY_BINARY.to_string(),
+            vec!["relay".to_string()],
+            vec![
+                upstream,
+                format!("LISTEN_ADDR=0.0.0.0:{GATEWAY_CONTAINER_PORT}"),
+                "RUST_LOG=info".to_string(),
+            ],
+        ),
+        IngressRelay::LegacyNode { image } => (
+            image.clone(),
+            "1000:1000",
+            "node".to_string(),
+            vec!["-e".to_string(), PREVIEW_GATEWAY_INGRESS_SCRIPT.to_string()],
+            vec![upstream],
+        ),
+    };
+    ContainerCreateBody {
+        image: Some(image),
+        user: Some(user.to_string()),
+        entrypoint: Some(vec![entrypoint]),
+        cmd: Some(cmd),
+        env: Some(env),
         exposed_ports: Some(vec![container_port_key]),
         labels: Some(HashMap::from([(
             PREVIEW_GATEWAY_INGRESS_LABEL.to_string(),
@@ -1771,7 +1937,17 @@ async fn create_and_start_ingress(
             ..Default::default()
         }),
         ..Default::default()
-    };
+    }
+}
+
+async fn create_and_start_ingress(
+    docker: &Docker,
+    spec: &PreviewGatewaySpec,
+    relay: &IngressRelay,
+    ingress_network: &str,
+) -> Result<()> {
+    let name = ingress_container_name(&spec.container_name);
+    let body = ingress_container_body(spec, relay, ingress_network);
 
     docker
         .create_container(
@@ -1963,6 +2139,8 @@ fn export_env(secret: &str) {
 /// - Once the gateway is up, it is checked every
 ///   [`GATEWAY_HEALTH_CHECK_INTERVAL`] and set up again if a container went
 ///   missing or stopped.
+/// - While the settings cannot be read, nothing is changed: defaults would
+///   start a gateway the operator switched off or renamed.
 pub fn spawn_reconcile(
     rt: &tokio::runtime::Runtime,
     docker: Arc<Docker>,
@@ -2026,6 +2204,17 @@ pub fn spawn_reconcile(
                     }
                     delay
                 }
+                // The same pass runs again: a startup pass still has to
+                // remove a gateway that is switched off.
+                PassOutcome::SettingsUnreadable(reason) => {
+                    let delay = retry_delay(failures.saturating_add(1));
+                    if warnings.should_warn(&reason, std::time::Instant::now()) {
+                        warn!(retry_in_secs = delay.as_secs(), "{reason}; trying again");
+                    } else {
+                        debug!(retry_in_secs = delay.as_secs(), "{reason}; trying again");
+                    }
+                    delay
+                }
             };
             tokio::time::sleep(delay).await;
         }
@@ -2050,6 +2239,8 @@ enum PassOutcome {
     Healthy,
     /// Should run and does not, for the reason given; retried with backoff.
     Failed(String),
+    /// Whether it should run is unknown, so nothing was changed.
+    SettingsUnreadable(String),
 }
 
 async fn supervise_once(
@@ -2062,7 +2253,15 @@ async fn supervise_once(
     // settings save, restart or upgrade from the UI waits for it instead of
     // racing it.
     let held = lock_operations().await;
-    let settings = load_settings(db).await;
+    let settings = match read_settings(db).await {
+        Ok(settings) => settings,
+        Err(error) => {
+            return PassOutcome::SettingsUnreadable(format!(
+                "could not read the preview gateway settings, so the gateway was left as it is: \
+                 {error:#}"
+            ))
+        }
+    };
 
     if !should_reconcile(&settings) {
         LAST_FAILURE.clear();
@@ -2465,12 +2664,11 @@ async fn force_restart_unrecorded(
     let legacy_owned_networks = owned_legacy_sandbox_networks(db).await?;
     ensure_network(&docker, &spec.network).await?;
     ensure_ingress_network(&docker).await?;
-    ensure_image(&docker, &spec.image).await?;
-    let ingress_image = crate::sandbox::docker::image_name_for_runtime("node");
-    ensure_image_present(&docker, &ingress_image).await?;
+    let image_id = ensure_image(&docker, &spec.image).await?;
+    let relay = ensure_ingress_relay(&docker, &image_id).await?;
 
     remove_gateway_pair(&docker, &spec.container_name).await?;
-    create_and_start(&docker, spec, &ingress_image, &legacy_owned_networks).await?;
+    create_and_start(&docker, spec, &relay, &legacy_owned_networks).await?;
     info!("preview gateway restarted");
     Ok(())
 }
