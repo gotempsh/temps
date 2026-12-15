@@ -520,11 +520,28 @@ impl std::fmt::Debug for BuildRegistryCredentials {
     }
 }
 
+/// `url` without a leading `scheme://`. Only a scheme at the very start is
+/// one: a `://` later on (inside a query, say) is left in place, so it is
+/// never mistaken for where the host begins.
+pub fn strip_url_scheme(url: &str) -> &str {
+    match url.split_once("://") {
+        Some((scheme, rest))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => url,
+    }
+}
+
 /// The host (with its port) a registry URL names, lowercased, as Docker keys
 /// registry credentials; Docker Hub under its own fixed key.
 fn registry_auth_key(registry_url: &str) -> Option<String> {
     let trimmed = registry_url.trim();
-    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let without_scheme = strip_url_scheme(trimmed);
     // A registry URL never holds an `@`: one means `user:password@` userinfo,
     // whose password may itself hold the `/` the host is cut at, so the URL
     // is refused as a whole rather than read up to the first `/`.
@@ -1757,6 +1774,15 @@ mod tests {
                 "registry.example.com:5000",
             ),
             ("registry.example.com?x=1#frag", "registry.example.com"),
+            // A `://` in the query is not the scheme.
+            (
+                "registry.example.com?redirect=https://other.example.com",
+                "registry.example.com",
+            ),
+            (
+                "https://registry.example.com/v2?next=https://other.example.com",
+                "registry.example.com",
+            ),
             ("docker.io", DOCKER_HUB_AUTH_KEY),
             ("https://index.docker.io/v1/", DOCKER_HUB_AUTH_KEY),
             ("registry-1.docker.io", DOCKER_HUB_AUTH_KEY),

@@ -88,7 +88,7 @@ fn build_registry_credentials(
 /// credentials never puts them in the logs.
 fn registry_host_for_log(registry_url: &str) -> &str {
     let trimmed = registry_url.trim();
-    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let without_scheme = temps_deployer::strip_url_scheme(trimmed);
     // Everything up to the last `@` is userinfo, even when the password
     // itself holds an `@` or a `/`.
     let without_userinfo = without_scheme
@@ -884,6 +884,10 @@ mod tests {
                 "registry.example.com",
             ),
             ("https://", ""),
+            (
+                "registry.example.com?redirect=https://other.example.com",
+                "registry.example.com",
+            ),
         ] {
             assert_eq!(registry_host_for_log(url), host, "{url}");
         }
