@@ -60,6 +60,7 @@ async fn main() {
         .build_image_with_callback(BuildRequestWithCallback {
             request,
             log_callback: None,
+            output_secrets: Default::default(),
         })
         .await;
     let wall_ms = started.elapsed().as_millis();

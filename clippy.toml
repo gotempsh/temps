@@ -34,4 +34,11 @@ disallowed-methods = [
     # classical key exchange. Temps' provider comes from one place (ADR-129).
     # The exception is a test that needs a peer from before the switch.
     { path = "rustls::crypto::ring::default_provider", reason = "use temps_core::tls_provider::crypto_provider() or install_default(); ring cannot negotiate the X25519MLKEM768 hybrid (ADR-129)" },
+
+    # `rcgen` 0.14.11 changed the key this makes from P-256 to P-384. The
+    # algorithm of a certificate key is our decision (ADR-129 D4, D6), not
+    # something a dependency update may change. `generate_simple_self_signed`
+    # has the same default and is fine in tests, so `scripts/rule_drift.py`
+    # keeps it out of production code instead.
+    { path = "rcgen::KeyPair::generate", reason = "its algorithm is rcgen's default, which changes between patch releases; name one with KeyPair::generate_for (ADR-129)" },
 ]

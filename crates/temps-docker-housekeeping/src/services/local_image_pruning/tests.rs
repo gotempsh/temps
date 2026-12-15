@@ -326,6 +326,7 @@ fn superseded_infra_images_are_removed_only_when_unreferenced() {
         &images,
         &containers,
         &[],
+        &[],
         &LocalImagePrunePolicy::default(),
     );
 
@@ -348,6 +349,7 @@ fn pinned_infra_images_are_kept_even_when_unused() {
         &images,
         &[],
         &[pinned.as_str()],
+        &[],
         &LocalImagePrunePolicy::default(),
     );
 
@@ -389,8 +391,13 @@ fn infra_pruning_keeps_local_builds_it_cannot_pull_again() {
         gateway_image(4),
     ];
 
-    let removals =
-        plan_superseded_infra_image_removals(&images, &[], &[], &LocalImagePrunePolicy::default());
+    let removals = plan_superseded_infra_image_removals(
+        &images,
+        &[],
+        &[],
+        &[],
+        &LocalImagePrunePolicy::default(),
+    );
 
     assert_eq!(
         removals,
@@ -424,8 +431,120 @@ fn infra_pruning_never_touches_other_images() {
         local_image("sha256:untagged", 1, &[], &[]),
     ];
 
-    let removals =
-        plan_superseded_infra_image_removals(&images, &[], &[], &LocalImagePrunePolicy::default());
+    let removals = plan_superseded_infra_image_removals(
+        &images,
+        &[],
+        &[],
+        &[],
+        &LocalImagePrunePolicy::default(),
+    );
+
+    assert!(removals.is_empty(), "{removals:?}");
+}
+
+/// The node sandbox image a release pins, as the preview gateway's former
+/// ingress relay pulled it: one version, pinned by digest, used by nothing.
+fn sandbox_node_image(n: i64) -> LocalImage {
+    local_image(
+        &format!("sha256:sandboxnode{n}"),
+        n,
+        &[],
+        &[&format!(
+            "{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:sandboxnodedigest{n}"
+        )],
+    )
+}
+
+#[test]
+fn only_a_switched_off_gateway_makes_the_node_sandbox_image_unneeded() {
+    assert_eq!(
+        unneeded_infra_repositories(Some(false)),
+        &[TEMPS_SANDBOX_NODE_REPOSITORY]
+    );
+    assert!(unneeded_infra_repositories(Some(true)).is_empty());
+    // An unreadable setting changes nothing.
+    assert!(unneeded_infra_repositories(None).is_empty());
+}
+
+#[test]
+fn gateway_off_removes_the_pinned_node_sandbox_image_no_container_uses() {
+    let images = vec![sandbox_node_image(1), gateway_image(1)];
+    let pinned_node = format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:sandboxnodedigest1");
+    let pinned_gateway = format!("{TEMPS_PREVIEW_GATEWAY_REPOSITORY}@sha256:gwdigest1");
+    let pinned = [pinned_node.as_str(), pinned_gateway.as_str()];
+
+    let gateway_off = plan_superseded_infra_image_removals(
+        &images,
+        &[],
+        &pinned,
+        unneeded_infra_repositories(Some(false)),
+        &LocalImagePrunePolicy::default(),
+    );
+    assert_eq!(
+        gateway_off,
+        vec!["sha256:sandboxnode1".to_string()],
+        "the pin and the newest-version floor no longer keep it; the gateway image stays"
+    );
+
+    let gateway_on = plan_superseded_infra_image_removals(
+        &images,
+        &[],
+        &pinned,
+        unneeded_infra_repositories(Some(true)),
+        &LocalImagePrunePolicy::default(),
+    );
+    assert!(gateway_on.is_empty(), "{gateway_on:?}");
+}
+
+#[test]
+fn gateway_off_keeps_a_node_sandbox_image_a_container_uses() {
+    let images = vec![sandbox_node_image(1), sandbox_node_image(2)];
+    // A stopped sandbox on the older version, referenced by digest; and a
+    // running one on the newer, referenced only by image ID.
+    let containers = vec![
+        container(
+            &format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:sandboxnodedigest1"),
+            "sha256:other",
+            false,
+        ),
+        container("temps-sandbox-7", "sha256:sandboxnode2", false),
+    ];
+
+    let removals = plan_superseded_infra_image_removals(
+        &images,
+        &containers,
+        &[],
+        unneeded_infra_repositories(Some(false)),
+        &LocalImagePrunePolicy::default(),
+    );
+
+    assert!(removals.is_empty(), "{removals:?}");
+}
+
+#[test]
+fn gateway_off_still_keeps_a_node_sandbox_image_that_cannot_be_pulled_again() {
+    let images = vec![
+        local_image(
+            "sha256:localnode",
+            1,
+            &[&format!("{TEMPS_SANDBOX_NODE_REPOSITORY}:dev")],
+            &[],
+        ),
+        local_image(
+            "sha256:sharednode",
+            2,
+            &["registry.internal/mirror/node:1"],
+            &[&format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:shared")],
+        ),
+    ];
+
+    let removals = plan_superseded_infra_image_removals(
+        &images,
+        &[],
+        &[],
+        unneeded_infra_repositories(Some(false)),
+        &LocalImagePrunePolicy::default(),
+    );
 
     assert!(removals.is_empty(), "{removals:?}");
 }

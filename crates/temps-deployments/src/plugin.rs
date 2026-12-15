@@ -482,6 +482,7 @@ impl TempsPlugin for DeploymentsPlugin {
                     db.clone(),
                     queue_service.clone(),
                     deployment_token_service.clone(),
+                    encryption_service.clone(),
                 )
                 .map_err(|error| PluginError::PluginRegistrationFailed {
                     plugin_name: "deployments".to_string(),
@@ -534,6 +535,9 @@ impl TempsPlugin for DeploymentsPlugin {
                 config_service.data_dir(),
             )
             .map_err(|error| PluginError::InitializationFailed(error.to_string()))?;
+            // The only instance: the deployment job that executes a CI build
+            // and the routes its runner calls share this one's state, so every
+            // user takes it from the registry.
             let ci_dispatch = Arc::new(ci_dispatch);
             context.register_service(ci_dispatch.clone());
             if let Err(error) = ci_dispatch.reconcile().await {
@@ -732,6 +736,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 screenshot_service,
                 capture_guard.clone(),
                 docker_handle,
+                context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
             ));
 
             // Wire SourceMapService for auto-capture during deployments (optional)
@@ -1485,9 +1490,8 @@ impl TempsPlugin for DeploymentsPlugin {
         });
         let ci_admin_routes = handlers::ci_dispatch::admin_routes().with_state(Arc::new(
             handlers::ci_dispatch::CiAdminState {
-                db: db.clone(),
-                encryption_service: encryption_service.clone(),
-                data_dir: data_dir.clone(),
+                dispatch: context
+                    .require_service::<crate::services::ci_dispatch::CiDispatchService>(),
                 audit_service: audit_service.clone(),
             },
         ));
