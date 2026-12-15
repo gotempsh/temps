@@ -134,6 +134,8 @@ export interface NodeAlertInput {
     public_ingress_running?: boolean | null
     public_ingress_last_error?: string | null
     public_ingress_effective_lease_secs?: number
+    /** Why the scheduler places nothing on it right now. */
+    placement_block?: { code: string; message: string } | null
   }
   /** This node's resolver as the cluster DNS status reports it. */
   dns?: {
@@ -177,6 +179,15 @@ export function nodeOverviewAlerts(input: NodeAlertInput): NodeAlert[] {
       description: node.last_heartbeat
         ? `No heartbeat for ${silentFor(node.last_heartbeat, input.now ?? Date.now())}. Its workloads may still run, but nothing new is placed on it and its status here is out of date. Check that the agent is running on the machine (systemctl status temps-agent).`
         : 'Its agent has never reported. Check that it is running on the machine (systemctl status temps-agent).',
+    })
+  }
+
+  if (node.placement_block) {
+    alerts.push({
+      key: 'placement-block',
+      tone: 'warn',
+      title: 'Takes no deployments',
+      description: node.placement_block.message,
     })
   }
 
