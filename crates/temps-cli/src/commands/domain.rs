@@ -1219,6 +1219,14 @@ async fn execute_provision(cmd: ProvisionDomainCommand) -> anyhow::Result<()> {
             );
             print_domain_details(&domain);
         }
+        ProvisionApiResponse::Pending(challenge) if challenge.txt_records.is_empty() => {
+            println!(
+                "  {} HTTP-01 challenge started for {}. Once port 80 of this domain reaches the \
+                 server, validate it with: temps domain order finalize --domain-id <id>",
+                "⏳".bright_yellow(),
+                challenge.domain.bright_cyan()
+            );
+        }
         ProvisionApiResponse::Pending(challenge) => {
             println!(
                 "  {} Challenge is pending. DNS records needed:",

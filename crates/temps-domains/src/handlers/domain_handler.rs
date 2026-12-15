@@ -910,7 +910,8 @@ async fn get_domain_by_host(
     post,
     path = "/domains/{domain}/provision",
     responses(
-        (status = 200, description = "Certificate provisioning initiated", body = ProvisionResponse),
+        (status = 200, description = "Certificate provisioned (`type: complete`), or provisioning failed (`type: error`)", body = ProvisionResponse),
+        (status = 202, description = "HTTP-01 challenge started and waiting for validation (`type: pending`). Finalize the domain's order to validate it and issue the certificate", body = ProvisionResponse),
         (status = 400, description = "Bad request - account email or challenge is invalid"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Domain permission denied or a user account is required"),
@@ -1110,18 +1111,15 @@ async fn provision_domain(
                 ))),
             ))
         }
-        Err(TlsError::Provider(crate::tls::ProviderError::ChallengeFailed(msg))) => {
-            info!(
-                "HTTP challenge requires manual intervention for {}: {}",
-                domain, msg
-            );
+        // How `provision_certificate` says that the challenge is started and
+        // the CA has yet to validate it: the normal answer to a first call.
+        Err(TlsError::ManualActionRequired(msg)) => {
+            info!("HTTP-01 challenge pending for {}: {}", domain, msg);
 
             let challenge_response = DomainChallengeResponse {
                 domain: domain.clone(),
-                txt_records: vec![TxtRecord {
-                    name: format!("_acme-challenge.{}", domain),
-                    value: "HTTP challenge - see domain validation instructions".to_string(),
-                }],
+                // Served by the proxy over HTTP; there is nothing to add to DNS.
+                txt_records: vec![],
                 status: "pending_http".to_string(),
             };
 

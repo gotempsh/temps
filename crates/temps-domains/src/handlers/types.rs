@@ -73,7 +73,8 @@ pub struct DomainResponse {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct DomainChallengeResponse {
     pub domain: String,
-    /// Array of TXT records to add to DNS. For wildcards, multiple records are required.
+    /// Array of TXT records to add to DNS. For wildcards, multiple records are
+    /// required. Empty for an HTTP-01 challenge, which needs none.
     pub txt_records: Vec<TxtRecord>,
     pub status: String,
 }
@@ -110,6 +111,13 @@ pub enum ProvisionResponse {
 
 impl From<temps_entities::domains::Model> for DomainResponse {
     fn from(domain: temps_entities::domains::Model) -> Self {
+        // While a challenge is pending these columns hold its validation and
+        // order URLs (see `CertificateRepository::save_http_challenge`), not an
+        // error.
+        let (last_error, last_error_type) = match domain.status.as_str() {
+            "pending_http" | "pending_dns" => (None, None),
+            _ => (domain.last_error, domain.last_error_type),
+        };
         Self {
             id: domain.id,
             domain: domain.domain,
@@ -118,8 +126,8 @@ impl From<temps_entities::domains::Model> for DomainResponse {
             last_renewed: domain.last_renewed,
             dns_challenge_token: domain.dns_challenge_token,
             dns_challenge_value: domain.dns_challenge_value,
-            last_error: domain.last_error,
-            last_error_type: domain.last_error_type,
+            last_error,
+            last_error_type,
             is_wildcard: domain.is_wildcard,
             verification_method: domain.verification_method,
             created_at: domain.created_at,

@@ -486,7 +486,11 @@ async function verifyDomain(options: VerifyOptions): Promise<void> {
     }
   } else if (result.type === 'pending') {
     info(`Domain ${domain} is pending verification`)
-    info('Please ensure DNS records are properly configured')
+    if (result.txt_records.length > 0) {
+      info('Please ensure DNS records are properly configured')
+    } else {
+      info(`The HTTP-01 challenge is started. Once port 80 of ${domain} reaches your server, run "temps domains orders finalize --domain-id <id>"`)
+    }
   } else if (result.type === 'error') {
     const errorData = result
     warning(`Domain provisioning error: ${errorData.message}`)
