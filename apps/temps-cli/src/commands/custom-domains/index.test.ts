@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { buildCustomDomainUpdateBody, customDomainTimestamp } from './index.js'
+import { buildCustomDomainUpdateBody, customDomainTimestamp, redirectStatusLabel } from './index.js'
 
 test('custom domain timestamps are read as ISO 8601', () => {
   expect(customDomainTimestamp('2026-12-03T06:07:15Z').toISOString()).toBe('2026-12-03T06:07:15.000Z')
@@ -56,4 +56,11 @@ describe('buildCustomDomainUpdateBody', () => {
       status_code: 308,
     })
   })
+})
+
+test('a redirect shows the status the server answers with', () => {
+  expect(redirectStatusLabel(307)).toBe('307')
+  for (const stored of [null, undefined, 0, 200]) {
+    expect(redirectStatusLabel(stored)).toBe('301 (default)')
+  }
 })

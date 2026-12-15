@@ -119,6 +119,13 @@ pub struct CustomDomainEnrichment {
     pub environment: Option<environments::Model>,
 }
 
+/// The custom-domain row a hop of a redirect chain reaches.
+enum ChainRow {
+    /// The row being created or updated, not stored yet.
+    BeingSaved,
+    Stored(Box<project_custom_domains::Model>),
+}
+
 pub struct CustomDomainService {
     db: Arc<DatabaseConnection>,
 }
@@ -401,10 +408,11 @@ impl CustomDomainService {
                     "Redirect URL must have a valid host".to_string(),
                 )
             })?
+            .trim_end_matches('.')
             .to_lowercase();
 
         // Prevent self-redirect (domain redirecting to itself)
-        if domain.to_lowercase() == redirect_host {
+        if domain.trim_end_matches('.').to_lowercase() == redirect_host {
             return Err(CustomDomainError::CircularRedirect(format!(
                 "Domain '{}' cannot redirect to itself",
                 domain
@@ -418,82 +426,155 @@ impl CustomDomainService {
         Ok(normalized_url)
     }
 
-    /// Detects circular redirect chains by following the redirect chain
+    /// Detects circular redirect chains by following the redirects a request
+    /// takes after `original_domain` (the row being saved, whose target is
+    /// `current_host`), resolving each host the way the proxy does: its own
+    /// row, else the wildcard one label up (`*.example.com` covers
+    /// `api.example.com`). A wildcard can therefore close a loop that no
+    /// exact name repeats: `*.alpha.example.com` → `bridge.example.net` →
+    /// `shop.alpha.example.com` comes back to the wildcard.
     ///
-    /// This recursively checks if following the redirect chain would eventually
-    /// lead back to the original domain.
+    /// A redirect to a host the redirecting row itself answers ends the chain:
+    /// the proxy serves that host instead of redirecting it to itself.
     ///
     /// # Arguments
-    /// * `current_host` - The current host in the chain
-    /// * `original_domain` - The domain we started from
+    /// * `current_host` - The target host of the domain being saved
+    /// * `original_domain` - The domain being saved (possibly `*.` wildcard)
     /// * `exclude_id` - Optional domain ID to exclude from check (for updates)
-    /// * `max_depth` - Maximum depth to prevent infinite recursion
+    /// * `max_depth` - Maximum number of hops to follow
     ///
     /// # Returns
     /// * `Ok(())` if no circular redirect detected
     /// * `Err(CustomDomainError::CircularRedirect)` if circular redirect found
-    fn detect_redirect_chain<'a>(
-        &'a self,
-        current_host: &'a str,
-        original_domain: &'a str,
+    async fn detect_redirect_chain(
+        &self,
+        current_host: &str,
+        original_domain: &str,
         exclude_id: Option<i32>,
         max_depth: usize,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), CustomDomainError>> + 'a + Send>,
-    > {
-        Box::pin(async move {
-            if max_depth == 0 {
-                return Err(CustomDomainError::CircularRedirect(
-                    "Redirect chain exceeds maximum depth of 10".to_string(),
-                ));
+    ) -> Result<(), CustomDomainError> {
+        let original_domain = original_domain.to_ascii_lowercase();
+        let first_target = current_host.to_ascii_lowercase();
+        let mut host = first_target.clone();
+        let mut chain = vec![original_domain.clone()];
+        for _ in 0..max_depth {
+            let record = match self
+                .redirect_row_for(&host, &original_domain, exclude_id)
+                .await?
+            {
+                None => return Ok(()),
+                // The domain being saved answers `host`: a loop, unless
+                // `host` is its own target, which it serves instead.
+                Some(ChainRow::BeingSaved) if host == first_target => return Ok(()),
+                Some(ChainRow::BeingSaved) => {
+                    chain.push(host);
+                    return Err(CustomDomainError::CircularRedirect(format!(
+                        "Circular redirect detected: {} (covered by {})",
+                        chain.join(" -> "),
+                        original_domain
+                    )));
+                }
+                Some(ChainRow::Stored(record)) => record,
+            };
+            let Some(next_redirect) = &record.redirect_to else {
+                return Ok(());
+            };
+            let next_url = Url::parse(next_redirect).map_err(|e| {
+                CustomDomainError::Internal(format!(
+                    "Failed to parse the redirect URL '{}' of custom domain '{}': {}",
+                    next_redirect, record.domain, e
+                ))
+            })?;
+            let next_host = next_url
+                .host_str()
+                .ok_or_else(|| {
+                    CustomDomainError::Internal(format!(
+                        "The redirect URL '{}' of custom domain '{}' has no host",
+                        next_redirect, record.domain
+                    ))
+                })?
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if next_host == host {
+                return Ok(());
             }
+            chain.push(host);
+            host = next_host;
+        }
+        Err(CustomDomainError::CircularRedirect(format!(
+            "Redirect chain exceeds maximum depth of {max_depth}: {}",
+            chain.join(" -> ")
+        )))
+    }
 
-            // Check if current_host has a redirect configured
-            let mut query = project_custom_domains::Entity::find()
-                .filter(project_custom_domains::Column::Domain.eq(current_host));
-
-            // Exclude the domain being updated to avoid false positives
-            if let Some(id) = exclude_id {
-                query = query.filter(project_custom_domains::Column::Id.ne(id));
-            }
-
-            let domain_record = query.one(self.db.as_ref()).await?;
-
-            if let Some(record) = domain_record {
-                if let Some(next_redirect) = &record.redirect_to {
-                    // Parse the next redirect URL
-                    let next_url = Url::parse(next_redirect).map_err(|e| {
-                        CustomDomainError::Internal(format!("Failed to parse redirect URL: {}", e))
-                    })?;
-
-                    let next_host = next_url
-                        .host_str()
-                        .ok_or_else(|| {
-                            CustomDomainError::Internal("Redirect URL missing host".to_string())
-                        })?
-                        .to_lowercase();
-
-                    // Check if we've circled back to the original domain
-                    if next_host == original_domain.to_lowercase() {
-                        return Err(CustomDomainError::CircularRedirect(format!(
-                            "Circular redirect detected: {} -> {} -> {}",
-                            original_domain, current_host, next_host
-                        )));
-                    }
-
-                    // Recursively check the next hop in the chain
-                    self.detect_redirect_chain(
-                        &next_host,
-                        original_domain,
-                        exclude_id,
-                        max_depth - 1,
-                    )
-                    .await?;
+    /// The row a request for `host` reaches, as the proxy picks it; `None`
+    /// when no custom-domain row answers it. An exact environment address
+    /// answers before any wildcard does, so a chain reaching one ends there.
+    async fn redirect_row_for(
+        &self,
+        host: &str,
+        original_domain: &str,
+        exclude_id: Option<i32>,
+    ) -> Result<Option<ChainRow>, CustomDomainError> {
+        if host == original_domain {
+            return Ok(Some(ChainRow::BeingSaved));
+        }
+        // An environment address answers before any custom-domain row: the
+        // route table skips a row whose name one holds. Spelled the way the
+        // route table keys it (no trailing dot, lower case). A live
+        // environment ends the chain there, even one not deployed yet, so
+        // domains can be set up before the first deploy; until it is deployed
+        // the route table drops a redirect that would loop through its
+        // address. A deleted environment serves nothing, so the wildcard
+        // answers its address.
+        let environment_address = temps_entities::environment_domains::Entity::find()
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "LOWER(RTRIM(environment_domains.domain, '.')) = $1",
+                [host],
+            ))
+            .find_also_related(temps_entities::environments::Entity)
+            .one(self.db.as_ref())
+            .await?;
+        match environment_address {
+            Some((_, Some(environment))) if environment.deleted_at.is_none() => return Ok(None),
+            Some(_) => {}
+            None => {
+                if let Some(row) = self.stored_row(host, exclude_id).await? {
+                    return Ok(Some(ChainRow::Stored(Box::new(row))));
                 }
             }
+        }
+        let Some(pattern) = host
+            .split_once('.')
+            .filter(|(_, parent)| !parent.is_empty())
+            .map(|(_, parent)| format!("*.{parent}"))
+        else {
+            return Ok(None);
+        };
+        if pattern == original_domain {
+            return Ok(Some(ChainRow::BeingSaved));
+        }
+        Ok(self
+            .stored_row(&pattern, exclude_id)
+            .await?
+            .map(|row| ChainRow::Stored(Box::new(row))))
+    }
 
-            Ok(())
-        })
+    async fn stored_row(
+        &self,
+        domain: &str,
+        exclude_id: Option<i32>,
+    ) -> Result<Option<project_custom_domains::Model>, CustomDomainError> {
+        // A deleted environment's rows route nothing until they are removed.
+        let mut query = project_custom_domains::Entity::find()
+            .inner_join(temps_entities::environments::Entity)
+            .filter(temps_entities::environments::Column::DeletedAt.is_null())
+            .filter(project_custom_domains::Column::Domain.eq(domain));
+        // Exclude the domain being updated: its stored row is being replaced.
+        if let Some(id) = exclude_id {
+            query = query.filter(project_custom_domains::Column::Id.ne(id));
+        }
+        Ok(query.one(self.db.as_ref()).await?)
     }
 
     /// Create a new custom domain for a project
@@ -1128,6 +1209,15 @@ impl CustomDomainService {
                     .await?;
                 active_model.redirect_to = Set(Some(normalized_redirect));
             }
+        } else if let Some(kept) = custom_domain
+            .redirect_to
+            .as_deref()
+            .filter(|_| final_domain != custom_domain.domain)
+        {
+            // A redirect that was fine on the old name can lead back to the
+            // new one.
+            self.validate_redirect_url(final_domain, kept, Some(id))
+                .await?;
         }
         let status_after = match status_code {
             // null or 0 clears the field
@@ -1404,13 +1494,12 @@ impl CustomDomainService {
     }
 }
 
-/// The redirect codes a custom domain can use. Anything else either isn't a
-/// redirect at all or isn't an HTTP status, and only shows up once a visitor is
-/// served it.
-const REDIRECT_STATUS_CODES: [i32; 5] = [301, 302, 303, 307, 308];
-
+/// Refuses a code that would only show up as wrong once a visitor is served it.
 fn validate_redirect_status_code(code: i32) -> Result<(), CustomDomainError> {
-    if REDIRECT_STATUS_CODES.contains(&code) {
+    if project_custom_domains::REDIRECT_STATUS_CODES
+        .iter()
+        .any(|allowed| i32::from(*allowed) == code)
+    {
         return Ok(());
     }
     Err(CustomDomainError::InvalidRedirectStatusCode { code })
@@ -1452,7 +1541,7 @@ mod redirect_status_code_tests {
 
     #[test]
     fn only_redirect_codes_are_accepted() {
-        for code in REDIRECT_STATUS_CODES {
+        for code in project_custom_domains::REDIRECT_STATUS_CODES.map(i32::from) {
             assert!(validate_redirect_status_code(code).is_ok(), "{code}");
         }
         for code in [i32::MIN, -1, 0, 200, 300, 304, 404, 1000, i32::MAX] {
@@ -3370,6 +3459,265 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+
+    /// #2505: a redirect that is kept is checked against the new name, so a
+    /// rename cannot make a domain redirect to itself or close a loop.
+    #[tokio::test]
+    async fn a_rename_cannot_turn_a_kept_redirect_into_a_loop() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let create = |domain: &str, target: &str| {
+            service.create_custom_domain(
+                project_id,
+                env_id,
+                domain.to_string(),
+                Some(target.to_string()),
+                None,
+                None,
+                None,
+            )
+        };
+        let first = create("old.example.com", "https://new.example.com")
+            .await
+            .expect("a redirect without a status code");
+        assert_eq!(first.status_code, None);
+        create("a.example.com", "https://b.example.com")
+            .await
+            .expect("a redirect");
+        let second = create("c.example.com", "https://a.example.com")
+            .await
+            .expect("a chain");
+        let rename = |id: i32, to: &str| {
+            service.update_custom_domain(
+                id,
+                Some(to.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        for (id, to) in [(first.id, "new.example.com"), (second.id, "b.example.com")] {
+            let refused = rename(id, to).await;
+            assert!(
+                matches!(refused, Err(CustomDomainError::CircularRedirect(_))),
+                "{to}: {refused:?}"
+            );
+        }
+        let renamed = rename(first.id, "older.example.com")
+            .await
+            .expect("a rename that makes no loop");
+        assert_eq!(
+            renamed.redirect_to.as_deref(),
+            Some("https://new.example.com")
+        );
+    }
+
+    /// A wildcard answers every name one label under it, so a chain can come
+    /// back to it through a name no row spells out, in either order of saving.
+    #[tokio::test]
+    async fn a_wildcard_cannot_close_a_redirect_loop() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let create = |domain: &str, target: &str| {
+            service.create_custom_domain(
+                project_id,
+                env_id,
+                domain.to_string(),
+                Some(target.to_string()),
+                None,
+                None,
+                None,
+            )
+        };
+
+        create("*.alpha.example.com", "https://bridge.example.net")
+            .await
+            .expect("a wildcard redirect");
+        let refused = create("bridge.example.net", "https://shop.alpha.example.com").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(msg)) if msg.contains("Circular redirect detected")),
+            "{refused:?}"
+        );
+
+        create("gate.example.org", "https://shop.beta.example.com")
+            .await
+            .expect("a redirect");
+        let refused = create("*.beta.example.com", "https://gate.example.org").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
+            "{refused:?}"
+        );
+
+        // Its own target is served, not redirected, and a name with a row of
+        // its own is not the wildcard's.
+        create("*.gamma.example.com", "https://www.gamma.example.com")
+            .await
+            .expect("a wildcard to a name under it");
+        create("shop.delta.example.com", "https://elsewhere.example.net")
+            .await
+            .expect("a redirect");
+        create("*.delta.example.com", "https://hub.example.net")
+            .await
+            .expect("a wildcard");
+        create("hub.example.net", "https://shop.delta.example.com")
+            .await
+            .expect("a chain that leaves through the name's own row");
+
+        // An environment's own address answers before the wildcard, in
+        // either order of saving.
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("shop.epsilon.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.epsilon.example.com", "https://relay.example.net")
+            .await
+            .expect("a wildcard");
+        create("relay.example.net", "https://shop.epsilon.example.com")
+            .await
+            .expect("a chain that ends at an environment address");
+        create("relay.example.org", "https://shop.zeta.example.com")
+            .await
+            .expect("a redirect");
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("shop.zeta.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.zeta.example.com", "https://relay.example.org")
+            .await
+            .expect("a wildcard whose chain ends at an environment address");
+
+        // Stored with capitals and a trailing dot, it is the same address.
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("Shop.Eta.Example.com.".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.eta.example.com", "https://link.example.net")
+            .await
+            .expect("a wildcard");
+        create("link.example.net", "https://shop.eta.example.com")
+            .await
+            .expect("a chain that ends at an address stored as it was typed");
+
+        // A deleted environment serves nothing, so the wildcard answers its
+        // address and the chain comes back.
+        let deleted = environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set("removed".to_string()),
+            slug: Set("removed".to_string()),
+            subdomain: Set("removed-env".to_string()),
+            host: Set("removed-env.temps.dev".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            deleted_at: Set(Some(chrono::Utc::now())),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(deleted.id),
+            domain: Set("shop.theta.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.theta.example.com", "https://hop.example.net")
+            .await
+            .expect("a wildcard");
+        let refused = create("hop.example.net", "https://shop.theta.example.com").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
+            "{refused:?}"
+        );
+
+        // A trailing dot on the target names the same host.
+        create("*.iota.example.com", "https://span.example.net")
+            .await
+            .expect("a wildcard");
+        let refused = create("span.example.net", "https://shop.iota.example.com./").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
+            "{refused:?}"
+        );
+
+        // An environment address answers before a custom-domain row of the
+        // same name, which the route table skips.
+        create("shop.example.org", "https://host.kappa.example.com")
+            .await
+            .expect("a redirect");
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("shop.example.org".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.kappa.example.com", "https://shop.example.org")
+            .await
+            .expect("a chain that ends at the environment holding the name");
+
+        // A deleted environment's custom domains route nothing.
+        let staging = environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            subdomain: Set("staging-env".to_string()),
+            host: Set("staging-env.temps.dev".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        service
+            .create_custom_domain(
+                project_id,
+                staging.id,
+                "*.lambda.example.com".to_string(),
+                Some("https://pass.example.net".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a wildcard on staging");
+        let mut removed: environments::ActiveModel = staging.into();
+        removed.deleted_at = Set(Some(chrono::Utc::now()));
+        removed.update(test_db.db.as_ref()).await.unwrap();
+        create("pass.example.net", "https://shop.lambda.example.com")
+            .await
+            .expect("a chain through a deleted environment's wildcard");
     }
 
     /// #2103: `service_name` routes to a Compose service; other projects have

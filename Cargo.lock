@@ -15783,6 +15783,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "woothee",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -15880,6 +15881,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "x509-parser",
 ]

@@ -270,6 +270,68 @@ mod route_table_tests {
         Ok(())
     }
 
+    /// A redirect chain may end at the console: the console hostname is never
+    /// answered by a project wildcard, so it is no loop and both redirects
+    /// stay.
+    #[tokio::test]
+    async fn a_redirect_chain_to_the_console_is_no_loop() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use sea_orm::{ActiveModelBehavior, EntityTrait};
+        use temps_config::AppSettings;
+        use temps_entities::settings;
+
+        let test_db_mock = TestDatabase::with_migrations().await?;
+        let test_db = TestDBMockOperations::new(test_db_mock.db.clone()).await?;
+        let app_settings = AppSettings {
+            external_url: Some("https://console.alpha.example.org".to_string()),
+            ..Default::default()
+        };
+        settings::Entity::insert(settings::ActiveModel {
+            id: Set(1),
+            data: Set(app_settings.to_json()),
+            ..settings::ActiveModel::new()
+        })
+        .on_conflict(
+            sea_orm::sea_query::OnConflict::column(settings::Column::Id)
+                .update_column(settings::Column::Data)
+                .to_owned(),
+        )
+        .exec(test_db.db.as_ref())
+        .await?;
+        let (project, environment, deployment) = test_db
+            .create_test_project_with_domain("test.example.com")
+            .await?;
+        test_db
+            .create_deployment_container(deployment.id, 9011, Some(9011))
+            .await?;
+        for (domain, target) in [
+            ("*.alpha.example.org", "https://bridge.example.net"),
+            ("bridge.example.net", "https://console.alpha.example.org"),
+        ] {
+            project_custom_domains::ActiveModel {
+                domain: Set(domain.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                status: Set("active".to_string()),
+                redirect_to: Set(Some(target.to_string())),
+                status_code: Set(None),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await?;
+        }
+
+        let route_table = Arc::new(CachedPeerTable::new(test_db.db.clone()));
+        route_table.load_routes().await?;
+        for host in ["shop.alpha.example.org", "bridge.example.net"] {
+            let route = route_table.get_route(host).expect("the domain's route");
+            assert!(route.redirect_for(host).is_some(), "{host}");
+        }
+
+        test_db.cleanup().await?;
+        Ok(())
+    }
+
     /// Issue #478: a project custom domain that matches the console hostname
     /// (`external_url`) must never win the route, otherwise the operator is
     /// locked out of the console and can only recover over the public IP.
@@ -474,6 +536,61 @@ mod route_table_tests {
             Some("https://new-domain.com".to_string())
         );
         assert_eq!(route_info.status_code, Some(301));
+
+        // Rows saved without a status, or with one that is not a redirect,
+        // redirect with 301.
+        for (domain, stored, answered) in [
+            ("no-status.example.org", None, 301),
+            ("zero-status.example.org", Some(0), 301),
+            ("temporary.example.org", Some(307), 307),
+        ] {
+            project_custom_domains::ActiveModel {
+                domain: Set(domain.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                status: Set("active".to_string()),
+                redirect_to: Set(Some("https://new-domain.com".to_string())),
+                status_code: Set(stored),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await?;
+            route_table.load_routes().await?;
+            let route = route_table.get_route(domain).expect("the domain's route");
+            assert_eq!(
+                route.redirect_for(domain),
+                Some(("https://new-domain.com", answered)),
+                "{domain}"
+            );
+        }
+
+        // A loop stored before the API refused it, here through a wildcard:
+        // its redirects are ignored rather than sending visitors round.
+        for (domain, target) in [
+            ("*.alpha.example.org", "https://bridge.example.net"),
+            ("bridge.example.net", "https://shop.alpha.example.org"),
+        ] {
+            project_custom_domains::ActiveModel {
+                domain: Set(domain.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                status: Set("active".to_string()),
+                redirect_to: Set(Some(target.to_string())),
+                status_code: Set(None),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await?;
+        }
+        route_table.load_routes().await?;
+        for host in ["shop.alpha.example.org", "bridge.example.net"] {
+            let route = route_table.get_route(host).expect("the domain's route");
+            assert_eq!(route.redirect_for(host), None, "{host}");
+        }
+        let route = route_table
+            .get_route("no-status.example.org")
+            .expect("the domain's route");
+        assert!(route.redirect_for("no-status.example.org").is_some());
 
         test_db.cleanup().await?;
         Ok(())
