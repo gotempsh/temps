@@ -28,7 +28,7 @@ Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to i
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-新しい Ubuntu 24.04 または 22.04 サーバーで実行してください。Docker がなければインストールし、PostgreSQL を起動し、自動 HTTPS 付きのサービスとして Temps をセットアップして、コンソールの URL と管理者パスワードを表示します。まだドメインがない場合は `quick` モードを選ぶと `https://console.<サーバーIP>.sslip.io` が使えます。
+新しい Ubuntu 24.04 または 22.04 サーバーで実行してください。Docker がなければインストールし、PostgreSQL を起動し、自動 HTTPS 付きのサービスとして Temps をセットアップして、コンソールの URL と管理者パスワードを表示します。まだドメインがない場合は `quick` モードを選ぶと `https://console.203-0-113-7.sslip.io`（サーバーの IP をハイフン区切りで書いたもの） が使えます。
 
 [クイックスタート](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_ja) · [サーバーの選び方](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_ja) · サーバーを運用したくない場合は [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_ja)
 

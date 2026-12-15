@@ -145,10 +145,10 @@ pub async fn list_saved_insights(
     request_body = CreateSavedInsightRequest,
     responses(
         (status = 201, description = "The saved insight", body = SavedInsightResponse),
-        (status = 400, description = "Invalid name or definition; the detail names the field"),
+        (status = 400, description = "Invalid name or definition, such as a funnel step with no next step; the detail names the field"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:write; deployment tokens are refused)"),
-        (status = 404, description = "Project not found"),
+        (status = 404, description = "Project not found, or the funnel, deployment, flag change or alarm the definition names is not in the project"),
         (status = 409, description = "The name is taken, or the project keeps the most saved insights allowed"),
         (status = 422, description = "The body does not parse, or has an unknown field"),
         (status = 500, description = "Internal server error")
@@ -241,10 +241,10 @@ pub async fn get_saved_insight(
     request_body = UpdateSavedInsightRequest,
     responses(
         (status = 200, description = "The saved insight", body = SavedInsightResponse),
-        (status = 400, description = "Invalid name or definition; the detail names the field"),
+        (status = 400, description = "Invalid name or definition, such as a funnel step with no next step; the detail names the field"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:write; deployment tokens are refused)"),
-        (status = 404, description = "No saved insight with this id in the project"),
+        (status = 404, description = "No saved insight with this id in the project, or the funnel, deployment, flag change or alarm the definition names is not in it"),
         (status = 409, description = "The new name is taken"),
         (status = 422, description = "The body does not parse, or has an unknown field"),
         (status = 500, description = "Internal server error")

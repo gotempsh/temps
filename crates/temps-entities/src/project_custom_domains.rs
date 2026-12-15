@@ -7,6 +7,23 @@ use sea_orm::{ActiveValue::Set, ConnectionTrait, DbErr};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
 
+/// The redirect codes a custom domain can use. Anything else either isn't a
+/// redirect at all or isn't an HTTP status.
+pub const REDIRECT_STATUS_CODES: [u16; 5] = [301, 302, 303, 307, 308];
+
+/// What a domain with a `redirect_to` and no `status_code` answers with.
+pub const DEFAULT_REDIRECT_STATUS_CODE: u16 = 301;
+
+/// The status a redirecting domain answers with, from its stored
+/// `status_code`. A code that is missing, or that is not a redirect (stored
+/// before codes were validated), is the default.
+pub fn effective_redirect_status_code(stored: Option<i32>) -> u16 {
+    stored
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| REDIRECT_STATUS_CODES.contains(code))
+        .unwrap_or(DEFAULT_REDIRECT_STATUS_CODE)
+}
+
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "project_custom_domains")]
 pub struct Model {
@@ -16,6 +33,8 @@ pub struct Model {
     pub environment_id: i32,
     pub domain: String,
     pub redirect_to: Option<String>,
+    /// Null with a `redirect_to` means [`DEFAULT_REDIRECT_STATUS_CODE`]: read
+    /// it through [`effective_redirect_status_code`].
     pub status_code: Option<i32>,
     pub branch: Option<String>,
     pub status: String,

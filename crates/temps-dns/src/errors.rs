@@ -44,6 +44,9 @@ pub enum DnsError {
     #[error("Delivery profile {profile_id} not found")]
     DeliveryProfileNotFound { profile_id: i32 },
 
+    #[error("A delivery profile named '{name}' already exists; choose another name")]
+    DeliveryProfileNameTaken { name: String },
+
     #[error(
         "Managed DNS domain '{requested_domain}' canonicalizes to '{canonical_domain}', which is already managed by domain ID {existing_managed_domain_id} on provider {existing_provider_id}"
     )]

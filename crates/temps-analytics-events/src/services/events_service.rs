@@ -2122,7 +2122,12 @@ WHERE project_id = $1
     /// `ProxyLogBatchWriter::upsert_visitor` upsert exactly (same columns,
     /// same `ON CONFLICT (visitor_id, project_id)` key) so whichever async
     /// writer -- the proxy's batch flush or this event -- lands first creates
-    /// the canonical row; the other bumps `last_seen`.
+    /// the canonical row. The writers stamp different clocks (this one
+    /// processing time, the proxy the request's own time, flushed later), so
+    /// on conflict `first_seen` only moves earlier and `last_seen` only later
+    /// (#2459). The location fills only a NULL, and the first-touch
+    /// attribution is taken as a whole only when the row has none yet, as
+    /// session-replay init leaves it.
     ///
     /// Two first events for one visitor can both miss the lookup. The conflict
     /// branch then reconciles the filter verdict as the lookup-hit path does
@@ -2168,7 +2173,21 @@ WHERE project_id = $1
                 $10, $11, $12, $13, $14, $15
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
-                last_seen = EXCLUDED.last_seen,
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen),
+                ip_address_id = COALESCE(visitor.ip_address_id, EXCLUDED.ip_address_id),
+                first_referrer = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer ELSE visitor.first_referrer END,
+                first_referrer_hostname = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer_hostname ELSE visitor.first_referrer_hostname END,
+                first_channel = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_channel ELSE visitor.first_channel END,
+                first_utm_source = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_source ELSE visitor.first_utm_source END,
+                first_utm_medium = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_medium ELSE visitor.first_utm_medium END,
+                first_utm_campaign = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_campaign ELSE visitor.first_utm_campaign END,
                 has_activity = true,
                 is_crawler = CASE
                     WHEN EXCLUDED.is_crawler
@@ -8569,5 +8588,100 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// #2459: the visitor row's writers stamp different clocks. When this
+    /// writer's upsert lands on a row another writer stamped later, it must
+    /// not move `last_seen` back; and a row session-replay init created
+    /// without location or attribution gets them from this event.
+    #[tokio::test]
+    async fn the_on_miss_upsert_widens_seen_times_and_fills_a_bare_row() {
+        use chrono::SubsecRound;
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use temps_entities::{projects, visitor};
+        use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-clock".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-clock".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ip = IpAddressService::new(
+            db.clone(),
+            Arc::new(GeoIpService::Mock(temps_geo::MockGeoIpService::new())),
+        )
+        .get_or_create_ip("127.0.0.1")
+        .await
+        .expect("mock geolocation");
+
+        // As session-replay init leaves it: no location, no attribution, and
+        // stamped by a clock ahead of this writer's.
+        let ahead = (Utc::now() + chrono::Duration::seconds(30)).trunc_subsecs(6);
+        let row = visitor::ActiveModel {
+            visitor_id: Set("visitor-clock-uuid".to_string()),
+            project_id: Set(project.id),
+            first_seen: Set(ahead),
+            last_seen: Set(ahead),
+            is_crawler: Set(false),
+            has_activity: Set(false),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("visitor");
+
+        let service = AnalyticsEventsService::new(db.clone());
+        let before = Utc::now();
+        let id = service
+            .upsert_visitor_on_miss(
+                "visitor-clock-uuid",
+                project.id,
+                None,
+                None,
+                Some(ip.id),
+                false,
+                None,
+                Some("https://search.example.com/".to_string()),
+                Some("search.example.com".to_string()),
+                Some("Organic Search".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("upsert");
+        assert_eq!(id, row.id);
+
+        let stored = visitor::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("visitor row");
+        assert_eq!(stored.last_seen, ahead, "last_seen must not move backwards");
+        assert!(stored.first_seen >= before.trunc_subsecs(6) && stored.first_seen < ahead);
+        assert_eq!(stored.ip_address_id, Some(ip.id));
+        assert_eq!(stored.first_channel.as_deref(), Some("Organic Search"));
+        assert_eq!(
+            stored.first_referrer_hostname.as_deref(),
+            Some("search.example.com")
+        );
+        assert!(stored.has_activity);
     }
 }

@@ -73,7 +73,8 @@ pub struct DomainResponse {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct DomainChallengeResponse {
     pub domain: String,
-    /// Array of TXT records to add to DNS. For wildcards, multiple records are required.
+    /// Array of TXT records to add to DNS. For wildcards, multiple records are
+    /// required. Empty for an HTTP-01 challenge, which needs none.
     pub txt_records: Vec<TxtRecord>,
     pub status: String,
 }
@@ -110,6 +111,21 @@ pub enum ProvisionResponse {
 
 impl From<temps_entities::domains::Model> for DomainResponse {
     fn from(domain: temps_entities::domains::Model) -> Self {
+        // While an HTTP-01 challenge is pending these columns hold its
+        // validation and order URLs (see
+        // `CertificateRepository::save_http_challenge`), not an error. A
+        // failure recorded later keeps the status but writes its own type
+        // (`challenge_request`), and stays visible.
+        let holds_challenge_urls = domain.status.starts_with("pending_")
+            && domain
+                .last_error_type
+                .as_deref()
+                .is_some_and(|kind| kind.starts_with("https://") || kind.starts_with("http://"));
+        let (last_error, last_error_type) = if holds_challenge_urls {
+            (None, None)
+        } else {
+            (domain.last_error, domain.last_error_type)
+        };
         Self {
             id: domain.id,
             domain: domain.domain,
@@ -118,8 +134,8 @@ impl From<temps_entities::domains::Model> for DomainResponse {
             last_renewed: domain.last_renewed,
             dns_challenge_token: domain.dns_challenge_token,
             dns_challenge_value: domain.dns_challenge_value,
-            last_error: domain.last_error,
-            last_error_type: domain.last_error_type,
+            last_error,
+            last_error_type,
             is_wildcard: domain.is_wildcard,
             verification_method: domain.verification_method,
             created_at: domain.created_at,
@@ -600,6 +616,29 @@ mod failure_cause_response_tests {
         let response = DomainResponse::from(row(None));
         assert_eq!(response.failure_cause, None);
         assert!(serde_json::to_value(&response).expect("serializes")["failure_cause"].is_null());
+    }
+
+    #[test]
+    fn a_pending_challenge_shows_its_errors_but_not_its_urls() {
+        let pending = |error: &str, kind: &str| temps_entities::domains::Model {
+            status: "pending_http".to_string(),
+            last_error: Some(error.to_string()),
+            last_error_type: Some(kind.to_string()),
+            ..row(None)
+        };
+        let started = DomainResponse::from(pending(
+            "https://acme.example.test/chall/1",
+            "https://acme.example.test/order/1",
+        ));
+        assert_eq!(started.last_error, None);
+        assert_eq!(started.last_error_type, None);
+
+        let failed = DomainResponse::from(pending("Rate limit reached", "challenge_request"));
+        assert_eq!(failed.last_error.as_deref(), Some("Rate limit reached"));
+        assert_eq!(failed.last_error_type.as_deref(), Some("challenge_request"));
+
+        let settled = DomainResponse::from(row(None));
+        assert_eq!(settled.last_error.as_deref(), Some("Connection refused"));
     }
 
     #[test]

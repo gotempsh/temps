@@ -38,14 +38,16 @@ use temps_core::{
 };
 use temps_entities::custom_routes::RouteType;
 use temps_entities::preset::ComposePublicPort;
-use temps_entities::{deployments, environments, nodes, projects};
+use temps_entities::{deployments, environments, nodes, project_custom_domains, projects};
 use tracing::{debug, error, info, warn};
 
 mod load;
 mod node_liveness;
 mod pinned_upstream;
 mod private_view;
+mod redirects;
 pub use pinned_upstream::{PinnedUpstream, UpstreamAddresses, REFRESH_INTERVAL};
+use redirects::{redirect_target, same_host};
 
 /// Look up the address a container's node publishes its ports on (see
 /// `nodes::Model::data_address`: the mesh address for a node that joined with
@@ -669,7 +671,8 @@ pub struct RouteInfo {
     pub backend: BackendType,
     /// Optional redirect URL for project custom domains
     pub redirect_to: Option<String>,
-    /// Optional status code for redirects
+    /// Stored status code of that redirect; [`RouteInfo::redirect_for`] fills
+    /// in the default for a redirect saved without one.
     pub status_code: Option<i32>,
     /// Cached project model (None for custom_routes without project)
     pub project: Option<Arc<projects::Model>>,
@@ -699,6 +702,27 @@ impl RouteInfo {
         self.project
             .as_ref()
             .is_some_and(|project| project.serves_own_temps_api)
+    }
+
+    /// Where a request for `host` on this route is redirected, and with which
+    /// status. A redirect saved without a status answers 301.
+    ///
+    /// `None` when the redirect leads back to `host` itself, which is how
+    /// `*.example.com` → `https://www.example.com` looks from
+    /// `www.example.com`: that name serves the environment instead of
+    /// redirecting to itself forever.
+    pub fn redirect_for(&self, host: &str) -> Option<(&str, u16)> {
+        let target = self.redirect_to.as_deref()?;
+        let host = host.trim_end_matches('.');
+        if redirect_target(target)
+            .is_some_and(|url| url.host_str().is_some_and(|name| same_host(name, host)))
+        {
+            return None;
+        }
+        Some((
+            target,
+            project_custom_domains::effective_redirect_status_code(self.status_code),
+        ))
     }
 
     /// Select the next backend (address + container metadata) using round-robin.
@@ -2364,7 +2388,7 @@ impl CachedPeerTable {
         // environment to carry rules and are deliberately not consulted.
         // A redirecting hostname (e.g. `www` → apex) redirects every path.
         let host_route = snapshot.legacy.get(host)?;
-        if host_route.redirect_to.is_some() {
+        if host_route.redirect_for(host).is_some() {
             return None;
         }
         let environment_id = host_route.environment.as_ref()?.id;
@@ -4478,6 +4502,37 @@ mod tests {
 
         assert_eq!(route.redirect_to, Some("https://example.com".to_string()));
         assert_eq!(route.status_code, Some(301));
+
+        // The target's host is compared as a browser reads it: escaped,
+        // in capitals, with a trailing dot or the scheme's own port, it is
+        // still the request's own name, which is served, not redirected.
+        for target in [
+            "https://example.com",
+            "https://%65xample.com/path",
+            "https://EXAMPLE.com.",
+            "https://example.com:443/",
+            "http://example.com:80",
+        ] {
+            let route = RouteInfo {
+                redirect_to: Some(target.to_string()),
+                ..route.clone()
+            };
+            assert_eq!(route.redirect_for("example.com"), None, "{target}");
+            assert_eq!(
+                route.redirect_for("www.example.com"),
+                Some((target, 301)),
+                "{target}"
+            );
+        }
+        // On another port it is another address.
+        let route = RouteInfo {
+            redirect_to: Some("https://example.com:8443".to_string()),
+            ..route
+        };
+        assert_eq!(
+            route.redirect_for("example.com"),
+            Some(("https://example.com:8443", 301))
+        );
     }
 
     #[test]
