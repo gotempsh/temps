@@ -180,7 +180,7 @@ mod tests {
     /// a CA. Trusted, it is still refused, and the error says how to fix it.
     #[tokio::test]
     async fn a_trusted_ca_certificate_served_as_the_servers_own_is_explained() {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let certificate = params(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained))
             .self_signed(&key)
             .unwrap();
@@ -211,7 +211,7 @@ mod tests {
     /// leaf, trusted directly, is accepted and the request goes through.
     #[tokio::test]
     async fn a_trusted_self_signed_leaf_is_accepted() {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let certificate = params(rcgen::IsCa::ExplicitNoCa).self_signed(&key).unwrap();
         let address = serve(&certificate, &key).await;
         let response = request(address, &certificate)
@@ -224,7 +224,7 @@ mod tests {
     /// about the certificate gets no explanation.
     #[tokio::test]
     async fn a_leaf_signed_by_the_trusted_ca_is_accepted_and_other_errors_are_left_alone() {
-        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca = params(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained))
             .self_signed(&ca_key)
             .unwrap();
@@ -232,7 +232,7 @@ mod tests {
             params(rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained)),
             &ca_key,
         );
-        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf = params(rcgen::IsCa::ExplicitNoCa)
             .signed_by(&leaf_key, &issuer)
             .unwrap();

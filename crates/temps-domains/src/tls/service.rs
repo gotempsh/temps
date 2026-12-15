@@ -1494,7 +1494,7 @@ mod tests {
             rcgen::CertificateParams::new(vec!["validity.example.test".into()]).unwrap();
         params.not_before = issued;
         params.not_after = issued + time::Duration::days(60);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
         let mut cert = expiring_cert("validity.example.test", "http-01");
         cert.certificate_pem = pem;

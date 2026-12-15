@@ -22,7 +22,7 @@ use rand::RngExt;
 use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber, PKCS_ECDSA_P256_SHA256,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -131,9 +131,11 @@ impl std::fmt::Debug for ServerCertificate {
 pub fn generate_managed_services_ca(
     now: DateTime<Utc>,
 ) -> Result<ManagedServicesCa, ManagedPkiError> {
-    let key = KeyPair::generate().map_err(|e| ManagedPkiError::KeyGeneration {
-        purpose: "the managed-services CA".into(),
-        reason: e.to_string(),
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| {
+        ManagedPkiError::KeyGeneration {
+            purpose: "the managed-services CA".into(),
+            reason: e.to_string(),
+        }
     })?;
     let subject = MANAGED_SERVICES_CA_COMMON_NAME;
     let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|e| {
@@ -203,9 +205,11 @@ pub fn issue_server_certificate(
         }
     })?;
 
-    let key = KeyPair::generate().map_err(|e| ManagedPkiError::KeyGeneration {
-        purpose: format!("the server certificate of '{common_name}'"),
-        reason: e.to_string(),
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|e| {
+        ManagedPkiError::KeyGeneration {
+            purpose: format!("the server certificate of '{common_name}'"),
+            reason: e.to_string(),
+        }
     })?;
     let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|e| {
         ManagedPkiError::CertificateBuild {
@@ -344,6 +348,25 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()
+    }
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to.
+    #[test]
+    fn the_ca_and_the_server_certificate_have_p256_keys() {
+        let ca = generate_managed_services_ca(now()).unwrap();
+        let server = issue_server_certificate(
+            &ca.cert_pem,
+            &ca.key_pem,
+            "db",
+            &["db.internal".to_string()],
+            now(),
+        )
+        .unwrap();
+        let algorithms = [&ca.key_pem, &server.key_pem].map(|pem| {
+            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+            KeyPair::from_pem(pem).unwrap().algorithm()
+        });
+        assert_eq!(algorithms, [&PKCS_ECDSA_P256_SHA256; 2]);
     }
 
     #[test]

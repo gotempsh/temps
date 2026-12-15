@@ -229,6 +229,28 @@ function MacWorkerBadge({ capacity }: { capacity: unknown }) {
   )
 }
 
+/**
+ * The scheduler places nothing on this node right now (a full disk, an
+ * address app ports cannot be published on). The node's page says why.
+ */
+function PlacementBlockBadge({
+  block,
+}: {
+  block?: { message: string } | null
+}) {
+  if (!block) return null
+  return (
+    <Badge
+      variant="warning-subtle"
+      className="text-[10px]"
+      title={block.message}
+    >
+      No deployments
+      <span className="sr-only">: {block.message}</span>
+    </Badge>
+  )
+}
+
 function formatRelativeTime(dateStr: string | null | undefined): string {
   if (!dateStr) return 'Never'
   const date = new Date(dateStr)
@@ -725,6 +747,7 @@ function NodeTable({
                         <NodeRoleBadge labels={node.labels} />
                         <LabelRequestBadge node={node} />
                         <MacWorkerBadge capacity={node.capacity} />
+                        <PlacementBlockBadge block={node.placement_block} />
                       </div>
                     </div>
                   </div>

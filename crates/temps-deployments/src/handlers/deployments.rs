@@ -5299,7 +5299,7 @@ pub(crate) mod tests {
             external_service_manager,
             config_service.clone(),
             dsn_service,
-            encryption_service,
+            encryption_service.clone(),
         ));
 
         let rustfs_service = Arc::new(temps_providers::externalsvc::RustfsService::new(
@@ -5361,6 +5361,14 @@ pub(crate) mod tests {
             Arc::new(temps_core::DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults().expect("docker"),
             ))),
+            Arc::new(
+                crate::services::ci_dispatch::CiDispatchService::new(
+                    db.clone(),
+                    encryption_service.clone(),
+                    temp_dir.clone(),
+                )
+                .expect("CI dispatch service"),
+            ),
         ));
 
         let failure_report_service = Arc::new(
