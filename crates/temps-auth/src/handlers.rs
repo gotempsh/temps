@@ -45,6 +45,8 @@ use crate::types::{
 };
 use temps_core::problemdetails::{new as problem_new, Problem};
 
+mod user_problem;
+
 const MAX_LOGIN_EMAIL_BYTES: usize = 254;
 
 fn bounded_audit_identity(identity: &str) -> String {
@@ -1842,147 +1844,6 @@ pub async fn verify_email(
         Err(e) => Err(problem_new(StatusCode::BAD_REQUEST)
             .with_title("Email Verification Failed")
             .with_detail(e.to_string())),
-    }
-}
-
-impl From<UserServiceError> for Problem {
-    fn from(err: UserServiceError) -> Self {
-        match err {
-            UserServiceError::DatabaseConnection(msg) => {
-                error!("Database connection error: {}", msg);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Database connection error")
-                    .with_detail(msg)
-            }
-            UserServiceError::Database { reason } => problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Database error")
-                .with_detail(reason),
-            UserServiceError::NotFound(msg) => problem_new(StatusCode::NOT_FOUND)
-                .with_title("User not found")
-                .with_detail(msg),
-            UserServiceError::RoleNotFound(msg) => problem_new(StatusCode::NOT_FOUND)
-                .with_title("Role not found")
-                .with_detail(msg),
-            UserServiceError::Mfa(msg) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("MFA error")
-                .with_detail(msg),
-            UserServiceError::InvalidMfaCode => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("Invalid MFA code")
-                .with_detail("The provided MFA code is invalid"),
-            UserServiceError::MfaNotSetup(user_id) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("MFA not setup")
-                .with_detail(format!("MFA is not setup for user {}", user_id)),
-            UserServiceError::MfaAlreadyEnabled(user_id) => problem_new(StatusCode::CONFLICT)
-                .with_title("MFA already enabled")
-                .with_detail(format!(
-                    "MFA is already enabled for user {}. Disable it with current MFA verification before setting it up again.",
-                    user_id
-                )),
-            UserServiceError::AlreadyDeleted(user_id) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("User already deleted")
-                .with_detail(format!("User {} is already deleted", user_id)),
-            UserServiceError::NotDeleted(user_id) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("User not deleted")
-                .with_detail(format!("User {} is not deleted", user_id)),
-            e @ UserServiceError::RestoreEmailTaken { .. } => problem_new(StatusCode::CONFLICT)
-                .with_title("Email already in use")
-                .with_detail(format!(
-                    "{e}. Give the user a different email, then restore them again."
-                )),
-            e @ UserServiceError::RestoreEmailUnrecoverable { .. } => {
-                problem_new(StatusCode::CONFLICT)
-                    .with_title("Original email unrecoverable")
-                    .with_detail(format!(
-                        "{e}. Give the user a valid email, then restore them again."
-                    ))
-            }
-            UserServiceError::RoleAlreadyAssigned(role, user_id) => {
-                problem_new(StatusCode::BAD_REQUEST)
-                    .with_title("Role already assigned")
-                    .with_detail(format!(
-                        "Role {} is already assigned to user {}",
-                        role, user_id
-                    ))
-            }
-            UserServiceError::RoleNotAssigned(role, user_id) => {
-                problem_new(StatusCode::BAD_REQUEST)
-                    .with_title("Role not assigned")
-                    .with_detail(format!("Role {} is not assigned to user {}", role, user_id))
-            }
-            UserServiceError::Validation(msg) => problem_new(StatusCode::BAD_REQUEST)
-                .with_title("Validation error")
-                .with_detail(msg),
-            UserServiceError::EmailTaken { .. } => problem_new(StatusCode::CONFLICT)
-                .with_title("Email already in use")
-                .with_detail(err.to_string()),
-            UserServiceError::Encryption(msg) => {
-                error!("Encryption error: {}", msg);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::Io(e) => {
-                error!("IO error: {}", e);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::Serialization(e) => {
-                error!("Serialization error: {}", e);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::Internal(msg) => {
-                error!("Internal error: {}", msg);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Internal Error")
-                    .with_detail("An unexpected error occurred. Please try again.")
-            }
-            UserServiceError::CurrentPasswordRequired { .. } => {
-                problem_new(StatusCode::BAD_REQUEST)
-                    .with_title("Current Password Required")
-                    .with_detail("Provide your current password to enroll MFA.")
-            }
-            UserServiceError::InvalidCurrentPassword { .. } => {
-                problem_new(StatusCode::UNAUTHORIZED)
-                    .with_title("Invalid Current Password")
-                    .with_detail("The current password you entered is incorrect.")
-            }
-            UserServiceError::MfaLocked {
-                retry_after_seconds,
-                ..
-            } => mfa_locked_problem(retry_after_seconds),
-            e @ UserServiceError::IngressGrantRevocation { .. } => {
-                let message = e.to_string();
-                error!("{}", message);
-                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_title("Access Revocation Failed")
-                    .with_detail(message)
-            }
-            UserServiceError::PasswordResetOnDeletedUser { user_id } => {
-                problem_new(StatusCode::CONFLICT)
-                    .with_title("User Deleted")
-                    .with_detail(format!(
-                        "User {} is deleted. Restore the user before resetting their password.",
-                        user_id
-                    ))
-            }
-            UserServiceError::MfaResetOnDeletedUser { user_id } => {
-                problem_new(StatusCode::CONFLICT)
-                    .with_title("User Deleted")
-                    .with_detail(format!(
-                        "User {} is deleted. Restore the user before resetting their MFA.",
-                        user_id
-                    ))
-            }
-            UserServiceError::MfaNotEnrolled { user_id } => problem_new(StatusCode::CONFLICT)
-                .with_title("MFA Not Enrolled")
-                .with_detail(format!(
-                    "User {} has no multi-factor authentication enrolled, so there is nothing to reset.",
-                    user_id
-                )),
-        }
     }
 }
 
