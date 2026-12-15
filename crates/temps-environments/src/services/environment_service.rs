@@ -120,6 +120,11 @@ pub enum EnvironmentError {
     #[error("Environment '{name}' already exists in project {project_id}")]
     NameAlreadyExists { project_id: i32, name: String },
 
+    /// The requested name cannot be stored, or cannot form the
+    /// `<project>-<environment>` host label the environment is reached at.
+    #[error("Invalid environment name in project {project_id}: {reason}")]
+    InvalidName { project_id: i32, reason: String },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -168,6 +173,11 @@ impl From<EnvironmentError> for Problem {
                     .detail("A database error occurred while processing the request")
                     .build()
             }
+            EnvironmentError::InvalidName { .. } => temps_core::error_builder::bad_request()
+                .title("Invalid Environment Name")
+                .detail(error.to_string())
+                .value("field", "name")
+                .build(),
             EnvironmentError::BranchAlreadyInUse { .. } => temps_core::error_builder::bad_request()
                 .title("Branch Already In Use")
                 .detail(error.to_string())
@@ -230,6 +240,43 @@ fn format_public_url(host: &str, external_url: Option<&str>, proxy_port: u16) ->
 const MAX_HOSTNAME_LEN: usize = 253;
 /// Longest legal DNS label.
 const MAX_LABEL_LEN: usize = 63;
+
+/// Longest environment name. The host label it becomes is bounded separately,
+/// by [`environment_host_label_fits`].
+const MAX_ENVIRONMENT_NAME_LEN: usize = 100;
+
+/// Refuse a new environment whose `<project>-<environment>` subdomain would
+/// be empty on the environment side or longer than one DNS label, either of
+/// which leaves the environment with an address nothing can resolve.
+fn environment_host_label_fits(
+    project_id: i32,
+    project_slug: &str,
+    name: &str,
+    env_slug: &str,
+    subdomain: &str,
+) -> Result<(), EnvironmentError> {
+    if env_slug.is_empty() {
+        return Err(EnvironmentError::InvalidName {
+            project_id,
+            reason: format!(
+                "name {name:?} has no letters or digits to build the environment's subdomain from"
+            ),
+        });
+    }
+    if subdomain.len() > MAX_LABEL_LEN {
+        let room = MAX_LABEL_LEN.saturating_sub(project_slug.len() + 1);
+        return Err(EnvironmentError::InvalidName {
+            project_id,
+            reason: format!(
+                "name {name:?} makes the subdomain '{subdomain}' {} characters long; a DNS label \
+                 is at most {MAX_LABEL_LEN}, which leaves {room} characters for the environment \
+                 after '{project_slug}-'",
+                subdomain.len()
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// Normalize and validate a hostname destined for the proxy route table.
 ///
@@ -805,6 +852,11 @@ impl EnvironmentService {
         branch: String,
         replicas: Option<i32>,
     ) -> Result<environments::Model, EnvironmentError> {
+        let name = temps_core::names::display_name("name", &name, MAX_ENVIRONMENT_NAME_LEN)
+            .map_err(|error| EnvironmentError::InvalidName {
+                project_id,
+                reason: error.to_string(),
+            })?;
         if let Some(replicas) = replicas {
             temps_config::deployment_config::validate_replicas(replicas).map_err(|e| {
                 EnvironmentError::InvalidInput(format!(
@@ -890,6 +942,7 @@ impl EnvironmentService {
 
         // Create main_url using project_slug-env_slug format
         let main_url = format!("{}-{}", project.slug, env_slug).to_ascii_lowercase();
+        environment_host_label_fits(project_id, &project.slug, &name, &env_slug, &main_url)?;
 
         // Create the new environment
         let new_environment = environments::ActiveModel {
@@ -4190,6 +4243,96 @@ mod tests {
             rows[0].deleted_at.is_some(),
             "the soft-deleted environment must stay deleted"
         );
+    }
+
+    /// A blank or unusable environment name (#2466) is refused before
+    /// anything is written, and so is one whose `<project>-<environment>`
+    /// subdomain would not fit in one DNS label.
+    #[tokio::test]
+    async fn environment_names_that_cannot_form_a_subdomain_are_refused() {
+        use sea_orm::PaginatorTrait;
+        use temps_entities::preset::Preset;
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment name test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment name test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        // "shop-" leaves 58 characters for the environment.
+        let longest = "a".repeat(58);
+        let too_long = "a".repeat(59);
+        for name in [
+            "",
+            "   ",
+            "!!!",
+            "qa\nfake",
+            "qa\u{202E}",
+            too_long.as_str(),
+            &"a".repeat(200),
+        ] {
+            let result = service
+                .create_new_environment(project.id, name.to_string(), "main".to_string(), None)
+                .await;
+            assert!(
+                matches!(&result, Err(EnvironmentError::InvalidName { project_id, .. }) if *project_id == project.id),
+                "{name:?} must be refused, got {:?}",
+                result.map(|environment| environment.subdomain)
+            );
+            let problem = Problem::from(result.unwrap_err());
+            assert_eq!(problem.status_code, axum::http::StatusCode::BAD_REQUEST);
+        }
+        let stored = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .count(db.as_ref())
+            .await
+            .expect("count environments");
+        assert_eq!(stored, 0, "a refused name must write nothing");
+
+        let created = service
+            .create_new_environment(
+                project.id,
+                format!("  {longest}  "),
+                "main".to_string(),
+                None,
+            )
+            .await
+            .expect("a name that fits the label is accepted");
+        assert_eq!(created.name, longest);
+        assert_eq!(created.subdomain, format!("shop-{longest}"));
+        assert_eq!(created.subdomain.len(), MAX_LABEL_LEN);
     }
 
     /// A settings save racing a node removal: the removal holds the node

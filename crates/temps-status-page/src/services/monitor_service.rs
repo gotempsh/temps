@@ -685,6 +685,8 @@ impl MonitorService {
         project_id: i32,
         request: CreateMonitorRequest,
     ) -> Result<MonitorResponse, StatusPageError> {
+        let name = super::types::validate_monitor_name(&request.name)?;
+        let monitor_type = super::types::validate_monitor_type(&request.monitor_type)?;
         if let Some(ref path) = request.check_path {
             validate_check_path(path)?;
         }
@@ -714,8 +716,8 @@ impl MonitorService {
         let monitor = status_monitors::ActiveModel {
             project_id: Set(project_id),
             environment_id: Set(Some(request.environment_id)),
-            name: Set(request.name),
-            monitor_type: Set(request.monitor_type),
+            name: Set(name),
+            monitor_type: Set(monitor_type),
             check_path: Set(request.check_path),
             accepted_statuses: Set(accepted_statuses.map(|patterns| serde_json::json!(patterns))),
             // Normalise at the write boundary rather than storing the
@@ -769,6 +771,33 @@ impl MonitorService {
 
     /// Update a monitor's settings without replacing the monitor row.
     /// Keeping the same row preserves its managed ownership and status-check history.
+    /// The name a rename stores. A name refused only for a control or
+    /// invisible formatting character is kept when it is the monitor's current
+    /// name, so a monitor saved before that rule can still be edited. Blank
+    /// and oversized names were refused before the rule too, so they are
+    /// refused without reading the monitor.
+    async fn checked_monitor_rename(
+        &self,
+        monitor_id: i32,
+        name: &str,
+    ) -> Result<String, StatusPageError> {
+        use temps_core::names::NameError;
+        match super::types::monitor_name(name) {
+            Ok(name) => Ok(name),
+            Err(
+                error @ (NameError::ControlCharacter { .. } | NameError::InvisibleCharacter { .. }),
+            ) => {
+                let current = self.find_monitor_model(monitor_id).await?;
+                if name == current.name || name.trim() == current.name {
+                    Ok(current.name)
+                } else {
+                    Err(StatusPageError::Validation(error.to_string()))
+                }
+            }
+            Err(error) => Err(StatusPageError::Validation(error.to_string())),
+        }
+    }
+
     pub async fn update_monitor(
         &self,
         monitor_id: i32,
@@ -784,11 +813,10 @@ impl MonitorService {
                  name, check_interval_seconds, check_path or accepted_statuses"
             )));
         }
-        let name = request
-            .name
-            .as_deref()
-            .map(super::types::validate_monitor_name)
-            .transpose()?;
+        let name = match request.name.as_deref() {
+            Some(name) => Some(self.checked_monitor_rename(monitor_id, name).await?),
+            None => None,
+        };
         if let Some(path) = request.check_path.as_deref() {
             validate_check_path(path)?;
         }
@@ -2270,6 +2298,91 @@ mod tests {
         drop(service);
         let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("mock database still has owners"));
         assert!(db.into_transaction_log().is_empty());
+    }
+
+    /// An oversized `monitor_type` was a database 500 and a name was never
+    /// checked on create (#2466); both are now a 400 before anything runs.
+    #[tokio::test]
+    async fn create_monitor_checks_name_and_type_before_the_database() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let long_type = "a".repeat(super::super::types::MAX_MONITOR_TYPE_LEN + 1);
+        for (name, monitor_type, field) in [
+            ("m", long_type.as_str(), "monitor_type"),
+            ("m", "  ", "monitor_type"),
+            ("", "web", "name"),
+            ("api\nhealth", "web", "name"),
+            ("api\u{202E}", "web", "name"),
+        ] {
+            let result = service
+                .create_monitor(
+                    1,
+                    CreateMonitorRequest {
+                        name: name.to_string(),
+                        monitor_type: monitor_type.to_string(),
+                        environment_id: 1,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            match result {
+                Err(StatusPageError::Validation(message)) => {
+                    assert!(
+                        message.starts_with(field),
+                        "{name:?}/{monitor_type:?}: {message}"
+                    )
+                }
+                other => panic!("{name:?}/{monitor_type:?}: expected a 400, got {other:?}"),
+            }
+        }
+        drop(service);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("mock database still has owners"));
+        assert!(db.into_transaction_log().is_empty());
+    }
+
+    /// A monitor saved before the name rule keeps its name through an edit
+    /// that sends it back; a new name with a control character is refused.
+    #[tokio::test]
+    async fn update_monitor_keeps_a_legacy_name_but_refuses_a_new_bad_one() {
+        let mut legacy = mock_monitor(11, Some("/old"));
+        legacy.name = "api\thealth".to_string();
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![legacy.clone()], vec![legacy.clone()]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_query_results([vec![legacy.clone()]])
+                .into_connection(),
+        );
+        let service = MonitorService::new(db.clone(), create_mock_config_service(&db));
+        let refused = service
+            .update_monitor(
+                11,
+                UpdateMonitorRequest {
+                    name: Some("other\nname".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(StatusPageError::Validation(_))),
+            "{refused:?}"
+        );
+        let kept = service
+            .update_monitor(
+                11,
+                UpdateMonitorRequest {
+                    name: Some("api\thealth".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("an unchanged legacy name must still save");
+        assert_eq!(kept.name, "api\thealth");
     }
 
     #[tokio::test]
