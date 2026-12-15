@@ -8,6 +8,7 @@
 import { ExternalLink } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { CustomDomainResponse } from '@/api/client'
+import { effectiveRedirectStatus } from '@/components/domains/redirect-status'
 import { HostnameTunnelProblem } from '@/components/domains/TunnelHostnames'
 import { addressUrl } from '@/lib/reachability'
 
@@ -27,7 +28,8 @@ export function CustomDomainNotes({
       )}
       {domain.redirect_to && (
         <p className="text-muted-foreground">
-          Redirects to {domain.redirect_to} ({domain.status_code || 301})
+          Redirects to {domain.redirect_to} (
+          {effectiveRedirectStatus(domain.status_code)})
         </p>
       )}
       {domain.service_name && (

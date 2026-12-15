@@ -502,6 +502,34 @@ mod route_table_tests {
             );
         }
 
+        // A loop stored before the API refused it, here through a wildcard:
+        // its redirects are ignored rather than sending visitors round.
+        for (domain, target) in [
+            ("*.alpha.example.org", "https://bridge.example.net"),
+            ("bridge.example.net", "https://shop.alpha.example.org"),
+        ] {
+            project_custom_domains::ActiveModel {
+                domain: Set(domain.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                status: Set("active".to_string()),
+                redirect_to: Set(Some(target.to_string())),
+                status_code: Set(None),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await?;
+        }
+        route_table.load_routes().await?;
+        for host in ["shop.alpha.example.org", "bridge.example.net"] {
+            let route = route_table.get_route(host).expect("the domain's route");
+            assert_eq!(route.redirect_for(host), None, "{host}");
+        }
+        let route = route_table
+            .get_route("no-status.example.org")
+            .expect("the domain's route");
+        assert!(route.redirect_for("no-status.example.org").is_some());
+
         test_db.cleanup().await?;
         Ok(())
     }

@@ -45,7 +45,9 @@ mod load;
 mod node_liveness;
 mod pinned_upstream;
 mod private_view;
+mod redirects;
 pub use pinned_upstream::{PinnedUpstream, UpstreamAddresses, REFRESH_INTERVAL};
+use redirects::{redirect_target, same_host};
 
 /// Look up the address a container's node publishes its ports on (see
 /// `nodes::Model::data_address`: the mesh address for a node that joined with
@@ -711,7 +713,10 @@ impl RouteInfo {
     /// redirecting to itself forever.
     pub fn redirect_for(&self, host: &str) -> Option<(&str, u16)> {
         let target = self.redirect_to.as_deref()?;
-        if redirect_target_host(target).is_some_and(|name| name.eq_ignore_ascii_case(host)) {
+        let host = host.trim_end_matches('.');
+        if redirect_target(target)
+            .is_some_and(|url| url.host_str().is_some_and(|name| same_host(name, host)))
+        {
             return None;
         }
         Some((
@@ -755,21 +760,6 @@ impl RouteInfo {
     /// Get the static directory path if this is a static deployment
     pub fn static_dir(&self) -> Option<&str> {
         self.backend.static_dir()
-    }
-}
-
-/// The host an absolute redirect target leads to. `None` for a target on a
-/// port of its own, which is another address even on the same host.
-fn redirect_target_host(target: &str) -> Option<&str> {
-    let (_, rest) = target.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    match authority.split_once(':') {
-        None => Some(authority),
-        Some((host, "" | "80" | "443")) => Some(host),
-        Some(_) => None,
     }
 }
 
@@ -4512,6 +4502,37 @@ mod tests {
 
         assert_eq!(route.redirect_to, Some("https://example.com".to_string()));
         assert_eq!(route.status_code, Some(301));
+
+        // The target's host is compared as a browser reads it: escaped,
+        // in capitals, with a trailing dot or the scheme's own port, it is
+        // still the request's own name, which is served, not redirected.
+        for target in [
+            "https://example.com",
+            "https://%65xample.com/path",
+            "https://EXAMPLE.com.",
+            "https://example.com:443/",
+            "http://example.com:80",
+        ] {
+            let route = RouteInfo {
+                redirect_to: Some(target.to_string()),
+                ..route.clone()
+            };
+            assert_eq!(route.redirect_for("example.com"), None, "{target}");
+            assert_eq!(
+                route.redirect_for("www.example.com"),
+                Some((target, 301)),
+                "{target}"
+            );
+        }
+        // On another port it is another address.
+        let route = RouteInfo {
+            redirect_to: Some("https://example.com:8443".to_string()),
+            ..route
+        };
+        assert_eq!(
+            route.redirect_for("example.com"),
+            Some(("https://example.com:8443", 301))
+        );
     }
 
     #[test]

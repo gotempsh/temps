@@ -119,6 +119,13 @@ pub struct CustomDomainEnrichment {
     pub environment: Option<environments::Model>,
 }
 
+/// The custom-domain row a hop of a redirect chain reaches.
+enum ChainRow {
+    /// The row being created or updated, not stored yet.
+    BeingSaved,
+    Stored(Box<project_custom_domains::Model>),
+}
+
 pub struct CustomDomainService {
     db: Arc<DatabaseConnection>,
 }
@@ -418,82 +425,129 @@ impl CustomDomainService {
         Ok(normalized_url)
     }
 
-    /// Detects circular redirect chains by following the redirect chain
+    /// Detects circular redirect chains by following the redirects a request
+    /// takes after `original_domain` (the row being saved, whose target is
+    /// `current_host`), resolving each host the way the proxy does: its own
+    /// row, else the wildcard one label up (`*.example.com` covers
+    /// `api.example.com`). A wildcard can therefore close a loop that no
+    /// exact name repeats: `*.alpha.example.com` → `bridge.example.net` →
+    /// `shop.alpha.example.com` comes back to the wildcard.
     ///
-    /// This recursively checks if following the redirect chain would eventually
-    /// lead back to the original domain.
+    /// A redirect to a host the redirecting row itself answers ends the chain:
+    /// the proxy serves that host instead of redirecting it to itself.
     ///
     /// # Arguments
-    /// * `current_host` - The current host in the chain
-    /// * `original_domain` - The domain we started from
+    /// * `current_host` - The target host of the domain being saved
+    /// * `original_domain` - The domain being saved (possibly `*.` wildcard)
     /// * `exclude_id` - Optional domain ID to exclude from check (for updates)
-    /// * `max_depth` - Maximum depth to prevent infinite recursion
+    /// * `max_depth` - Maximum number of hops to follow
     ///
     /// # Returns
     /// * `Ok(())` if no circular redirect detected
     /// * `Err(CustomDomainError::CircularRedirect)` if circular redirect found
-    fn detect_redirect_chain<'a>(
-        &'a self,
-        current_host: &'a str,
-        original_domain: &'a str,
+    async fn detect_redirect_chain(
+        &self,
+        current_host: &str,
+        original_domain: &str,
         exclude_id: Option<i32>,
         max_depth: usize,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), CustomDomainError>> + 'a + Send>,
-    > {
-        Box::pin(async move {
-            if max_depth == 0 {
-                return Err(CustomDomainError::CircularRedirect(
-                    "Redirect chain exceeds maximum depth of 10".to_string(),
-                ));
-            }
-
-            // Check if current_host has a redirect configured
-            let mut query = project_custom_domains::Entity::find()
-                .filter(project_custom_domains::Column::Domain.eq(current_host));
-
-            // Exclude the domain being updated to avoid false positives
-            if let Some(id) = exclude_id {
-                query = query.filter(project_custom_domains::Column::Id.ne(id));
-            }
-
-            let domain_record = query.one(self.db.as_ref()).await?;
-
-            if let Some(record) = domain_record {
-                if let Some(next_redirect) = &record.redirect_to {
-                    // Parse the next redirect URL
-                    let next_url = Url::parse(next_redirect).map_err(|e| {
-                        CustomDomainError::Internal(format!("Failed to parse redirect URL: {}", e))
-                    })?;
-
-                    let next_host = next_url
-                        .host_str()
-                        .ok_or_else(|| {
-                            CustomDomainError::Internal("Redirect URL missing host".to_string())
-                        })?
-                        .to_lowercase();
-
-                    // Check if we've circled back to the original domain
-                    if next_host == original_domain.to_lowercase() {
-                        return Err(CustomDomainError::CircularRedirect(format!(
-                            "Circular redirect detected: {} -> {} -> {}",
-                            original_domain, current_host, next_host
-                        )));
-                    }
-
-                    // Recursively check the next hop in the chain
-                    self.detect_redirect_chain(
-                        &next_host,
-                        original_domain,
-                        exclude_id,
-                        max_depth - 1,
-                    )
-                    .await?;
+    ) -> Result<(), CustomDomainError> {
+        let original_domain = original_domain.to_ascii_lowercase();
+        let first_target = current_host.to_ascii_lowercase();
+        let mut host = first_target.clone();
+        let mut chain = vec![original_domain.clone()];
+        for _ in 0..max_depth {
+            let record = match self
+                .redirect_row_for(&host, &original_domain, exclude_id)
+                .await?
+            {
+                None => return Ok(()),
+                // The domain being saved answers `host`: a loop, unless
+                // `host` is its own target, which it serves instead.
+                Some(ChainRow::BeingSaved) if host == first_target => return Ok(()),
+                Some(ChainRow::BeingSaved) => {
+                    chain.push(host);
+                    return Err(CustomDomainError::CircularRedirect(format!(
+                        "Circular redirect detected: {} (covered by {})",
+                        chain.join(" -> "),
+                        original_domain
+                    )));
                 }
+                Some(ChainRow::Stored(record)) => record,
+            };
+            let Some(next_redirect) = &record.redirect_to else {
+                return Ok(());
+            };
+            let next_url = Url::parse(next_redirect).map_err(|e| {
+                CustomDomainError::Internal(format!(
+                    "Failed to parse the redirect URL '{}' of custom domain '{}': {}",
+                    next_redirect, record.domain, e
+                ))
+            })?;
+            let next_host = next_url
+                .host_str()
+                .ok_or_else(|| {
+                    CustomDomainError::Internal(format!(
+                        "The redirect URL '{}' of custom domain '{}' has no host",
+                        next_redirect, record.domain
+                    ))
+                })?
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if next_host == host {
+                return Ok(());
             }
+            chain.push(host);
+            host = next_host;
+        }
+        Err(CustomDomainError::CircularRedirect(format!(
+            "Redirect chain exceeds maximum depth of {max_depth}: {}",
+            chain.join(" -> ")
+        )))
+    }
 
-            Ok(())
-        })
+    /// The row a request for `host` reaches, as the proxy picks it; `None`
+    /// when no row answers it.
+    async fn redirect_row_for(
+        &self,
+        host: &str,
+        original_domain: &str,
+        exclude_id: Option<i32>,
+    ) -> Result<Option<ChainRow>, CustomDomainError> {
+        if host == original_domain {
+            return Ok(Some(ChainRow::BeingSaved));
+        }
+        if let Some(row) = self.stored_row(host, exclude_id).await? {
+            return Ok(Some(ChainRow::Stored(Box::new(row))));
+        }
+        let Some(pattern) = host
+            .split_once('.')
+            .filter(|(_, parent)| !parent.is_empty())
+            .map(|(_, parent)| format!("*.{parent}"))
+        else {
+            return Ok(None);
+        };
+        if pattern == original_domain {
+            return Ok(Some(ChainRow::BeingSaved));
+        }
+        Ok(self
+            .stored_row(&pattern, exclude_id)
+            .await?
+            .map(|row| ChainRow::Stored(Box::new(row))))
+    }
+
+    async fn stored_row(
+        &self,
+        domain: &str,
+        exclude_id: Option<i32>,
+    ) -> Result<Option<project_custom_domains::Model>, CustomDomainError> {
+        let mut query = project_custom_domains::Entity::find()
+            .filter(project_custom_domains::Column::Domain.eq(domain));
+        // Exclude the domain being updated: its stored row is being replaced.
+        if let Some(id) = exclude_id {
+            query = query.filter(project_custom_domains::Column::Id.ne(id));
+        }
+        Ok(query.one(self.db.as_ref()).await?)
     }
 
     /// Create a new custom domain for a project
@@ -3439,6 +3493,61 @@ mod tests {
             renamed.redirect_to.as_deref(),
             Some("https://new.example.com")
         );
+    }
+
+    /// A wildcard answers every name one label under it, so a chain can come
+    /// back to it through a name no row spells out, in either order of saving.
+    #[tokio::test]
+    async fn a_wildcard_cannot_close_a_redirect_loop() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let create = |domain: &str, target: &str| {
+            service.create_custom_domain(
+                project_id,
+                env_id,
+                domain.to_string(),
+                Some(target.to_string()),
+                None,
+                None,
+                None,
+            )
+        };
+
+        create("*.alpha.example.com", "https://bridge.example.net")
+            .await
+            .expect("a wildcard redirect");
+        let refused = create("bridge.example.net", "https://shop.alpha.example.com").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(msg)) if msg.contains("Circular redirect detected")),
+            "{refused:?}"
+        );
+
+        create("gate.example.org", "https://shop.beta.example.com")
+            .await
+            .expect("a redirect");
+        let refused = create("*.beta.example.com", "https://gate.example.org").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
+            "{refused:?}"
+        );
+
+        // Its own target is served, not redirected, and a name with a row of
+        // its own is not the wildcard's.
+        create("*.gamma.example.com", "https://www.gamma.example.com")
+            .await
+            .expect("a wildcard to a name under it");
+        create("shop.delta.example.com", "https://elsewhere.example.net")
+            .await
+            .expect("a redirect");
+        create("*.delta.example.com", "https://hub.example.net")
+            .await
+            .expect("a wildcard");
+        create("hub.example.net", "https://shop.delta.example.com")
+            .await
+            .expect("a chain that leaves through the name's own row");
     }
 
     /// #2103: `service_name` routes to a Compose service; other projects have

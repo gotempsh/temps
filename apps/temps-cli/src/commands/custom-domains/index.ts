@@ -65,6 +65,17 @@ interface LinkCertOptions {
 }
 
 /** Custom-domain API timestamps are ISO 8601 strings in UTC. */
+/** The redirect codes the server answers with; anything else is stored by mistake. */
+const REDIRECT_STATUS_CODES = [301, 302, 303, 307, 308]
+
+/**
+ * The status a redirect is answered with, as the proxy picks it: the stored
+ * code when it is a redirect code, otherwise 301, marked as the default.
+ */
+export function redirectStatusLabel(stored: number | null | undefined): string {
+  return stored != null && REDIRECT_STATUS_CODES.includes(stored) ? String(stored) : '301 (default)'
+}
+
 export function customDomainTimestamp(timestamp: string): Date {
   return new Date(timestamp)
 }
@@ -297,7 +308,7 @@ async function showCustomDomain(options: ShowOptions): Promise<void> {
   }
   if (domain.redirect_to) {
     keyValue('Redirect To', domain.redirect_to)
-    keyValue('Status Code', domain.status_code || '301 (default)')
+    keyValue('Status Code', redirectStatusLabel(domain.status_code))
   }
   if (domain.domain_id) {
     keyValue('Linked Domain ID', domain.domain_id)
