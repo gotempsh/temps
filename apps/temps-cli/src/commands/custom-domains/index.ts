@@ -10,12 +10,13 @@ import {
   getCustomDomain,
   updateCustomDomain,
   deleteCustomDomain,
+  getEnvironments,
   linkCustomDomainToCertificate,
 } from '../../api/sdk.gen.js'
-import type { CustomDomainResponse } from '../../api/types.gen.js'
+import type { CustomDomainResponse, EnvironmentResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
-import { promptText, promptConfirm } from '../../ui/prompts.js'
+import { promptText, promptConfirm, promptSelect } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
@@ -100,7 +101,7 @@ export function registerCustomDomainsCommands(program: Command): void {
     .description('Create a custom domain for a project')
     .requiredOption('--project-id <id>', 'Project ID')
     .option('-d, --domain <domain>', 'Domain name')
-    .option('--environment-id <id>', 'Environment ID', '0')
+    .option('--environment-id <id>', "Environment ID (default: the project's production environment)")
     .option('--branch <branch>', 'Branch name')
     .option('--redirect-to <url>', 'Redirect target URL')
     .option('--status-code <code>', 'HTTP status code for redirects (the server uses 301 when left out)')
@@ -198,6 +199,37 @@ async function listCustomDomains(options: ListOptions): Promise<void> {
   newline()
 }
 
+/**
+ * The environment a domain belongs to when `--environment-id` is omitted:
+ * the project's production environment, else its only non-preview one, else
+ * `undefined` when the project has nothing a domain can point at.
+ *
+ * Preview environments are excluded because they come and go with their
+ * branch, taking a custom domain's route with them.
+ */
+export function defaultEnvironment(
+  environments: Pick<EnvironmentResponse, 'id' | 'name' | 'slug' | 'is_preview'>[],
+): Pick<EnvironmentResponse, 'id' | 'name' | 'slug' | 'is_preview'> | undefined {
+  const durable = environments.filter((environment) => !environment.is_preview)
+  return (
+    durable.find((environment) => environment.slug === 'production' || environment.name.toLowerCase() === 'production') ??
+    durable[0]
+  )
+}
+
+/**
+ * The environments a domain can be created for. Fails with the API's own
+ * explanation rather than sending environment 0, which the server rejects
+ * with "Environment 0 not found" (#2438).
+ */
+async function projectEnvironments(projectId: number): Promise<EnvironmentResponse[]> {
+  const { data, error } = await getEnvironments({ client, path: { project_id: projectId } })
+  if (error || !data) {
+    throw new Error(`Could not read the environments of project ${projectId}: ${getErrorMessage(error)}`)
+  }
+  return data
+}
+
 async function createCustomDomainAction(options: CreateOptions): Promise<void> {
   await requireAuth()
   await setupClient()
@@ -213,18 +245,43 @@ async function createCustomDomainAction(options: CreateOptions): Promise<void> {
 
   if (options.yes && options.domain) {
     domain = options.domain
-    environmentId = options.environmentId ? parseInt(options.environmentId, 10) : 0
   } else {
     domain = options.domain || await promptText({
       message: 'Domain name',
       required: true,
     })
+  }
 
-    const envInput = options.environmentId || await promptText({
-      message: 'Environment ID (0 for production)',
-      default: '0',
-    })
-    environmentId = parseInt(envInput, 10)
+  // `--environment-id` used to default to `0`, which is no environment: every
+  // run without the flag was rejected with "Environment 0 not found" and no
+  // domain was created (#2438). Without the flag the project's environments
+  // are read and one is chosen — picked on a terminal, the production one
+  // under `--yes`.
+  if (options.environmentId) {
+    environmentId = parseInt(options.environmentId, 10)
+  } else {
+    const environments = await withSpinner('Fetching environments...', () => projectEnvironments(projectId))
+    const fallback = defaultEnvironment(environments)
+    if (!fallback) {
+      failure(`Project ${projectId} has no environment a custom domain can point at`)
+      info(`Create one first: temps environments create --project ${projectId}`)
+      return
+    }
+    if (options.yes) {
+      environmentId = fallback.id
+      info(`Using environment ${colors.bold(fallback.name)} (${fallback.id})`)
+    } else {
+      const picked = await promptSelect({
+        message: 'Environment',
+        choices: environments.map((environment) => ({
+          name: `${environment.name} (${environment.id})`,
+          value: String(environment.id),
+          description: environment.is_preview ? 'Preview environment' : undefined,
+        })),
+        default: String(fallback.id),
+      })
+      environmentId = parseInt(picked, 10)
+    }
   }
 
   if (isNaN(environmentId)) {
