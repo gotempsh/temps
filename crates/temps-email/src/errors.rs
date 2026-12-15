@@ -177,6 +177,18 @@ pub enum EmailError {
         reason: String,
     },
 
+    /// An external provider call exceeded its deadline. Kept separate from
+    /// `ProviderDeliveryUnknown` so the operator sees how long Temps waited
+    /// and on what, but carries the same "may have been accepted" caution:
+    /// a deadline that fires after the payload left this process cannot prove
+    /// the provider did not take it, so callers must never retry it.
+    #[error("{provider} did not respond within {timeout_secs}s while {operation}")]
+    ProviderTimeout {
+        provider: String,
+        operation: String,
+        timeout_secs: u64,
+    },
+
     /// The provider has no API to perform this operation at all (e.g. SMTP
     /// has no domain-management API to list registered domains against).
     /// Distinct from `ProviderUnreachable` and other transient failures:
