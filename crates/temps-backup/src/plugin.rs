@@ -580,6 +580,12 @@ impl TempsPlugin for BackupPlugin {
                                 schedule_run_id,
                                 backup_id, "Published native whole-instance recovery set"
                             ),
+                            Ok(crate::services::RecoverySetPublication::ManualPublished {
+                                backup_id,
+                            }) => info!(
+                                backup_id,
+                                "Published manual control-plane backup to the recovery index"
+                            ),
                             Ok(crate::services::RecoverySetPublication::Incomplete {
                                 schedule_run_id,
                                 failed_backup_ids,

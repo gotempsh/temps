@@ -48,6 +48,8 @@ Application runtime artifacts are not currently stored in the recovery set. Dock
 
 <Note>
 Temps publishes a whole-instance recovery entry only after every job in a scheduled fan-out run succeeds. A run with one failed database backup is deliberately absent from the recovery index and cannot be selected for a full restore.
+
+A completed manual control-plane backup (**Run backup** on an S3 source) is published to the same index. It restores the control plane only: managed services keep their records but not their data, and the restore lists them so you can restore each one from its own backup with `temps backup restore-service`.
 </Note>
 
 ---
@@ -96,7 +98,7 @@ export TEMPS_DATABASE_URL='postgresql://temps:REDACTED@127.0.0.1:5432/temps'
 export TEMPS_DATA_DIR='/var/lib/temps'
 ```
 
-`S3_BUCKET_PATH` points to the recovery index directory, not only the S3 source's configured root. If the S3 source has `bucket_path = platform-a`, use `platform-a/backups`. If its root path is empty, use `backups`.
+`S3_BUCKET_PATH` points to the recovery index directory, not only the S3 source's configured root. If the S3 source has `bucket_path = platform-a`, use `platform-a/backups`. If its root path is empty, use `backups`. When the index is not where the path says, `temps backup list` names the exact object it looked for, for example `No backup index at s3://my-bucket/platform-a/index.json`.
 
 For AWS S3, omit `S3_ENDPOINT` and set `S3_FORCE_PATH_STYLE=false`. For MinIO, RustFS, and many other compatible services, provide the endpoint and use path-style access.
 
@@ -116,7 +118,7 @@ Choose the required UUID from the `Backup ID` field, then place only that non-se
 export BACKUP_ID='00000000-0000-4000-8000-000000000000'
 ```
 
-Prefer a recovery point created before the failure but after the most recent important configuration change. A recovery set represents one successful scheduled run; do not assemble artifacts from different runs.
+Prefer a recovery point created before the failure but after the most recent important configuration change. A recovery set represents one successful scheduled run, or one manual control-plane backup; do not assemble artifacts from different runs.
 
 ---
 
