@@ -73,9 +73,16 @@ function rateLimitState(
     return security.rateLimiting || parent?.rateLimiting ? 'on' : 'inherit'
   }
   // The shared `false` only withheld the limits set here and above, never the
-  // instance's. That differs from inheriting only where there were limits
-  // above to withhold.
-  if (security.enabled === false && parentState === 'on') return 'instance'
+  // instance's. That differs from inheriting where the level above decides
+  // for itself, and where its own shared `true` would switch on the limits
+  // stored here once this `false` is gone.
+  if (
+    security.enabled === false &&
+    (parentState !== 'inherit' ||
+      (security.rateLimiting != null && parent?.enabled === true))
+  ) {
+    return 'instance'
+  }
   return 'inherit'
 }
 

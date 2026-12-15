@@ -75,7 +75,18 @@ describe('securityToForm', () => {
   test("an environment's shared off is no choice of its own where the service limits", () => {
     const old = { enabled: false, rateLimiting: {} }
     expect(states(old, { rateLimiting: { enabled: true } })[1]).toBe('instance')
-    expect(states(old, { rateLimiting: { enabled: false } })[1]).toBe('inherit')
+    // The service's own Off would lift the instance's limits.
+    expect(states(old, { rateLimiting: { enabled: false } })[1]).toBe(
+      'instance'
+    )
+    // The service's shared on would switch on the limits stored here.
+    const withLimits = {
+      enabled: false,
+      rateLimiting: { maxRequestsPerMinute: 5 },
+    }
+    expect(states(withLimits, { enabled: true })[1]).toBe('instance')
+    expect(states({ enabled: false }, { enabled: true })[1]).toBe('inherit')
+    expect(states(withLimits, { enabled: false })[1]).toBe('inherit')
     expect(states(old, undefined)[1]).toBe('inherit')
   })
 })
