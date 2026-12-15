@@ -166,6 +166,7 @@ mod tests {
             format!(".unwrap_or(1){max_one}"),
             format!("let page = page{max_one}"),
             format!("page: page{max_one}"),
+            format!("query.page{max_one}"),
         ];
         let mut offenders = Vec::new();
         let mut pending = vec![crates_dir];
