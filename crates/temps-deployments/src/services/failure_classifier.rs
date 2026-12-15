@@ -1292,6 +1292,15 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
         return make(S::Configuration, C::InvalidConfiguration);
     }
 
+    // Every worker that could run it is online but blocked (a full disk, an
+    // address that is not private). The message names each one and the fix;
+    // the disk wording must not read as this host's disk being full.
+    if matches!(phase, None | Some(JobPhase::Deploy))
+        && r.contains("no worker node can take this deployment")
+    {
+        return make(S::Configuration, C::InvalidConfiguration);
+    }
+
     // An explicit policy rejection happened before any workload ran. Its
     // diagnostic may name the OOM killer or other resources without exhausting them.
     if is_compose
@@ -2457,6 +2466,17 @@ mod tests {
                 node_name: "worker-a".to_string(),
                 state: "offline".to_string(),
             },
+            E::HomeNodeBlocked {
+                environment_id: 2,
+                environment_name: "production".to_string(),
+                node_id: 3,
+                node_name: "worker-a".to_string(),
+                block: temps_core::node_placement::NodePlacementBlock::DiskFull {
+                    free_bytes: 0,
+                    total_bytes: 40 << 30,
+                    required_free_bytes: 2 << 30,
+                },
+            },
             E::NoPlacement {
                 environment_id: 2,
                 environment_name: "production".to_string(),
@@ -2486,6 +2506,23 @@ mod tests {
                 S::Configuration,
                 C::InvalidConfiguration,
             );
+        }
+    }
+
+    #[test]
+    fn blocked_workers_are_a_configuration_failure() {
+        let refusal = crate::services::node_service::NodeError::WorkersBlocked {
+            excluded: "'worker-a' has almost no free disk (0 MiB free of 40.0 GiB)".to_string(),
+        };
+        for reason in [
+            wrapped(
+                "deploy_container",
+                &format!("Cannot schedule this deployment: {refusal}"),
+            ),
+            // Raised before the build, when no job ran yet.
+            format!("Deployment 9 has no node to run on: {refusal}"),
+        ] {
+            assert_class(&reason, S::Configuration, C::InvalidConfiguration);
         }
     }
 

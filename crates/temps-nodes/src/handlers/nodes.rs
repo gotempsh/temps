@@ -577,6 +577,36 @@ pub struct NodeInfoResponse {
     /// for the control plane, or when they could not be read.
     #[serde(default)]
     pub hosted_services: Option<Vec<HostedServiceResponse>>,
+    /// Why this node gets no deployments although it is online: an almost
+    /// full disk, or an address app ports are never published on. `None` when
+    /// it can take them, and for nodes that never do (build-only, edge).
+    #[serde(default)]
+    pub placement_block: Option<NodePlacementBlockResponse>,
+}
+
+/// Why an online worker is passed over when deployments are placed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NodePlacementBlockResponse {
+    /// `NodeDiskFull` or `NodeAddressNotPrivate`.
+    #[schema(example = "NodeDiskFull")]
+    pub code: String,
+    /// What is wrong with the node and how to fix it.
+    pub message: String,
+}
+
+impl NodePlacementBlockResponse {
+    fn of(node: &temps_entities::nodes::Model) -> Option<Self> {
+        if crate::services::node_scheduler::is_build_only_node(node)
+            || crate::services::node_scheduler::is_edge_node(node)
+        {
+            return None;
+        }
+        let block = node.placement_block()?;
+        Some(Self {
+            code: block.code().to_string(),
+            message: format!("'{}' {block}", node.name),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -3091,6 +3121,7 @@ fn control_plane_node_response(app_state: &NodeAdminState) -> NodeInfoResponse {
         serving_containers: None,
         live_sandboxes: None,
         hosted_services: None,
+        placement_block: None,
     }
 }
 
@@ -3144,6 +3175,7 @@ async fn admin_list_nodes(
     let mut node_responses: Vec<NodeInfoResponse> = nodes
         .into_iter()
         .map(|n| NodeInfoResponse {
+            placement_block: NodePlacementBlockResponse::of(&n),
             hosted_services: hosted.as_mut().map(|by_node| {
                 by_node
                     .remove(&n.id)
@@ -3270,6 +3302,7 @@ async fn admin_get_node(
     };
 
     Ok(Json(NodeInfoResponse {
+        placement_block: NodePlacementBlockResponse::of(&node),
         serving_containers,
         live_sandboxes,
         hosted_services,
@@ -5019,6 +5052,9 @@ impl From<NodeError> for Problem {
                     .with_title("Placement Constraints Unsatisfied")
                     .with_detail(error.to_string())
             }
+            NodeError::WorkersBlocked { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("No Worker Can Take Deployments")
+                .with_detail(error.to_string()),
             NodeError::DedicatedNodesNotPinned { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Only Dedicated Nodes Available")
                 .with_detail(error.to_string()),

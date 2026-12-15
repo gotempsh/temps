@@ -29,6 +29,7 @@ use sea_orm::{
     sea_query::OnConflict, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter,
 };
+use temps_core::node_placement::NodePlacementBlock;
 use temps_entities::{compose_placements, environments, nodes, projects};
 
 use super::node_scheduler::{NodeAssignment, NodeScheduler, ReplicaPlacementRequest};
@@ -57,6 +58,19 @@ pub enum ComposePlacementError {
         node_id: i32,
         node_name: String,
         state: String,
+    },
+
+    #[error(
+        "The Compose stack of environment '{environment_name}' (id {environment_id}) lives on \
+         worker node '{node_name}' (id {node_id}), which {block}. Its volumes are on that node, \
+         so Temps will not start the stack anywhere else on its own"
+    )]
+    HomeNodeBlocked {
+        environment_id: i32,
+        environment_name: String,
+        node_id: i32,
+        node_name: String,
+        block: NodePlacementBlock,
     },
 
     #[error(
@@ -293,18 +307,27 @@ impl ComposePlacementService {
                         });
                     };
                     let active = match scheduler {
-                        Some(scheduler) => scheduler
-                            .active_node(node_id)
-                            .await
-                            .map_err(|error| ComposePlacementError::NoPlacement {
-                                environment_id: environment.id,
-                                environment_name: environment.name.clone(),
-                                reason: error.to_string(),
+                        Some(scheduler) => {
+                            scheduler.active_node(node_id).await.map_err(|error| {
+                                ComposePlacementError::NoPlacement {
+                                    environment_id: environment.id,
+                                    environment_name: environment.name.clone(),
+                                    reason: error.to_string(),
+                                }
                             })?
-                            .is_some(),
-                        None => false,
+                        }
+                        None => None,
                     };
-                    if !active {
+                    if let Some(block) = active.as_ref().and_then(nodes::Model::placement_block) {
+                        return Err(ComposePlacementError::HomeNodeBlocked {
+                            environment_id: environment.id,
+                            environment_name: environment.name.clone(),
+                            node_id,
+                            node_name: node.name.clone(),
+                            block,
+                        });
+                    }
+                    if active.is_none() {
                         return Err(ComposePlacementError::HomeNodeUnavailable {
                             environment_id: environment.id,
                             environment_name: environment.name.clone(),
@@ -574,6 +597,18 @@ impl ComposePlacementService {
                          which takes public traffic and never runs application containers",
                         node.name
                     ),
+                });
+            }
+            // Going back to the host that still runs the stack starts nothing
+            // new there: it only cancels the move.
+            let cancels_move = self
+                .get(environment_id)
+                .await?
+                .is_some_and(|placement| placement.pending_vacate() == Some(target));
+            if let Some(block) = node.placement_block().filter(|_| !cancels_move) {
+                return Err(ComposePlacementError::InvalidMove {
+                    environment_id,
+                    reason: format!("worker node '{}' (id {node_id}) {block}", node.name),
                 });
             }
         }
@@ -1505,6 +1540,67 @@ mod tests {
             matches!(error, ComposePlacementError::HomeNodeUnavailable { .. }),
             "{error}"
         );
+        Ok(())
+    }
+
+    /// A stack whose home has a full disk is not deployed onto it, nor is one
+    /// moved there, and the message says what to fix. Cancelling a move away
+    /// from it still works: the stack never left.
+    #[tokio::test]
+    async fn a_home_with_a_full_disk_refuses_the_deployment_and_says_why(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::ActiveModelTrait;
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Test database not available, skipping");
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, node) = seed(&db).await?;
+        let service = ComposePlacementService::new(db.clone());
+        let scheduler = NodeScheduler::new(Arc::new(super::super::node_service::NodeService::new(
+            db.clone(),
+        )));
+        service.pin(environment.id, Some(node.id)).await?;
+        let plan = service
+            .plan(Some(&scheduler), &project, &environment, None, None)
+            .await?;
+        assert_eq!(plan.home, Some(node.id));
+
+        let mut full: nodes::ActiveModel = node.clone().into();
+        full.capacity = Set(serde_json::json!({
+            "disk_used_bytes": 40_000_000_000_u64, "disk_total_bytes": 40_000_000_000_u64,
+        }));
+        full.update(db.as_ref()).await?;
+        let error = service
+            .plan(Some(&scheduler), &project, &environment, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ComposePlacementError::HomeNodeBlocked { node_id, .. } if node_id == node.id),
+            "{error}"
+        );
+        assert!(error.to_string().contains("almost no free disk"), "{error}");
+
+        // Moving away is the way out, and so is changing one's mind.
+        service.request_move(environment.id, None, true).await?;
+        service
+            .request_move(environment.id, Some(node.id), true)
+            .await?;
+
+        // A stack that does not run there is not moved onto it.
+        service.request_move(environment.id, None, true).await?;
+        service
+            .complete_vacate(environment.id, 1, None, Some(node.id))
+            .await?;
+        let error = service
+            .request_move(environment.id, Some(node.id), true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ComposePlacementError::InvalidMove { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("almost no free disk"), "{error}");
         Ok(())
     }
 

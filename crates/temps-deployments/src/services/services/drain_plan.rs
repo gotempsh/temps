@@ -794,6 +794,7 @@ fn is_placement_refusal(error: &NodeError) -> bool {
             | NodeError::InsufficientCompatibleNodes { .. }
             | NodeError::PlacementConstraintsUnsatisfied { .. }
             | NodeError::DedicatedNodesNotPinned { .. }
+            | NodeError::WorkersBlocked { .. }
             | NodeError::LocalWorkloadsDisabled { .. }
             | NodeError::DockerSocketNotSchedulable { .. }
     )

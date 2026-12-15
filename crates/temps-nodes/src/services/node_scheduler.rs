@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::node_service::{NodeError, NodeService};
 use temps_core::docker_socket_grant::DockerSocketGrant;
+use temps_core::node_placement::NodePlacementBlock;
 use temps_entities::nodes;
 pub(crate) use temps_entities::nodes::label_value_matches;
 use temps_entities::nodes::node_matches_labels;
@@ -163,6 +164,10 @@ pub enum ExclusionReason {
     /// The node is labelled `temps.sh/role=dedicated` and this placement does
     /// not name it in `target_nodes`.
     DedicatedNode,
+    /// The node is online but cannot take workloads: its disk is almost full,
+    /// or app ports are never published on its address. Like load it does not
+    /// fail an anti-affinity placement; the node is skipped and reported.
+    Blocked(NodePlacementBlock),
     /// `target_nodes` names an ID that no node has: the node was removed (a
     /// machine that rejoins gets a new ID). Permanent until the placement is
     /// edited, so it counts toward the anti-affinity shortfall.
@@ -212,6 +217,7 @@ impl std::fmt::Display for ExclusionReason {
                 "is dedicated ({NODE_ROLE_LABEL}={DEDICATED_NODE_ROLE}) and only runs \
                  environments that pin it in target_nodes"
             ),
+            ExclusionReason::Blocked(block) => write!(f, "{block}"),
             ExclusionReason::TargetNodeMissing => write!(
                 f,
                 "is listed in target_nodes but does not exist (it was removed; a machine \
@@ -354,8 +360,9 @@ pub const NODE_SETUP_PATH: &str = temps_core::WORKER_NODE_SETUP_PATH;
 pub struct SchedulingCapability {
     /// Whether the control plane itself may run containers.
     pub local_workloads: bool,
-    /// Worker nodes that are `active` and have heartbeated recently. Excludes
-    /// the control plane, which is never a row in `nodes`.
+    /// Worker nodes that are `active`, have heartbeated recently and can take
+    /// deployments. Excludes the control plane, which is never a row in
+    /// `nodes`.
     pub active_worker_nodes: u32,
     /// Whether any workload can be placed: local workloads, or ≥1 worker.
     pub schedulable: bool,
@@ -370,15 +377,34 @@ impl SchedulingCapability {
     pub const NO_TARGET_REASON: &'static str =
         "This control plane runs no local workloads and no worker node has joined yet.";
 
-    /// Derive the capability from its two inputs. Pure, so the rule lives in
-    /// one place and is testable without a database.
-    pub fn evaluate(local_workloads: bool, active_worker_nodes: u32) -> Self {
+    /// Derive the capability from its inputs. Pure, so the rule lives in one
+    /// place and is testable without a database. `blocked` are the workers
+    /// that are online but cannot take workloads; they are not part of
+    /// `active_worker_nodes`.
+    pub fn evaluate(
+        local_workloads: bool,
+        active_worker_nodes: u32,
+        blocked: &[(&str, NodePlacementBlock)],
+    ) -> Self {
         let schedulable = local_workloads || active_worker_nodes > 0;
         Self {
             local_workloads,
             active_worker_nodes,
             schedulable,
-            reason: (!schedulable).then(|| Self::NO_TARGET_REASON.to_string()),
+            reason: (!schedulable).then(|| {
+                if blocked.is_empty() {
+                    return Self::NO_TARGET_REASON.to_string();
+                }
+                format!(
+                    "This control plane runs no local workloads and no worker node can take \
+                     deployments: {}.",
+                    blocked
+                        .iter()
+                        .map(|(name, block)| format!("'{name}' {block}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            }),
         }
     }
 }
@@ -524,7 +550,7 @@ impl NodeScheduler {
             .list_active(self.heartbeat_threshold_secs)
             .await?;
 
-        let active_worker_nodes = nodes
+        let workers: Vec<&nodes::Model> = nodes
             .iter()
             .filter(|node| {
                 node.id != CONTROL_PLANE_NODE_ID
@@ -532,11 +558,16 @@ impl NodeScheduler {
                     && !is_build_only_node(node)
                     && !is_edge_node(node)
             })
-            .count() as u32;
+            .collect();
+        let blocked: Vec<(&str, NodePlacementBlock)> = workers
+            .iter()
+            .filter_map(|node| Some((node.name.as_str(), node.placement_block()?)))
+            .collect();
 
         Ok(SchedulingCapability::evaluate(
             self.local_workloads_enabled,
-            active_worker_nodes,
+            (workers.len() - blocked.len()) as u32,
+            &blocked,
         ))
     }
 
@@ -784,6 +815,10 @@ impl NodeScheduler {
             // Build-only nodes and edges never run the image, so their
             // architecture is not a platform any replica needs.
             if is_build_only_node(&node) || is_edge_node(&node) {
+                continue;
+            }
+            // Placement skips a blocked node, so nothing runs its image.
+            if node.placement_block().is_some() {
                 continue;
             }
             // An unpinned dedicated node never takes a replica of this
@@ -1140,6 +1175,28 @@ impl NodeScheduler {
             false
         });
 
+        // Online, but nothing placed there would run: the disk is almost full
+        // or app ports are never published on the node's address. Passed over
+        // like an overloaded node, and reported in the deploy log.
+        eligible_nodes.retain(|node| {
+            let Some(block) = node.placement_block() else {
+                return true;
+            };
+            tracing::warn!(
+                node_id = node.id,
+                node_name = %node.name,
+                reason = block.code(),
+                "Excluding node from scheduling: it {block}"
+            );
+            exclusions.push(NodeExclusion {
+                node_id: node.id,
+                node_name: node.name.clone(),
+                reason: ExclusionReason::Blocked(block),
+                excluded: true,
+            });
+            false
+        });
+
         // ADR 045 Docker socket gate.
         //
         // The control plane cannot know whether a project "needs" the socket
@@ -1189,9 +1246,22 @@ impl NodeScheduler {
             // built or transferred, rather than letting the deployment land
             // somewhere that would silently omit the socket.
             if eligible_nodes.is_empty() && !(self.local_workloads_enabled && local_grants_socket) {
+                let blocked: Vec<String> = exclusions
+                    .iter()
+                    .filter(|e| {
+                        matches!(e.reason, ExclusionReason::Blocked(_))
+                            && gate.granting_node_ids.contains(&e.node_id)
+                    })
+                    .map(ToString::to_string)
+                    .collect();
                 return Err(NodeError::DockerSocketNotSchedulable {
                     project_slug: gate.project_slug.clone(),
-                    reason: if gate.granting_node_names.is_empty() {
+                    reason: if !blocked.is_empty() {
+                        format!(
+                            "no host that grants it can take it right now: {}",
+                            blocked.join("; ")
+                        )
+                    } else if gate.granting_node_names.is_empty() {
                         "only this control plane grants it, and this control plane cannot host \
                          the workload (local workloads are disabled, or the requested \
                          placement excludes it)"
@@ -1307,7 +1377,9 @@ impl NodeScheduler {
             .filter(|e| {
                 !matches!(
                     e.reason,
-                    ExclusionReason::DedicatedNode | ExclusionReason::TargetNodeUnavailable { .. }
+                    ExclusionReason::DedicatedNode
+                        | ExclusionReason::Blocked(_)
+                        | ExclusionReason::TargetNodeUnavailable { .. }
                 )
             })
             .collect();
@@ -1339,6 +1411,23 @@ impl NodeScheduler {
         if targets_control_plane && !self.local_workloads_enabled {
             return Err(NodeError::LocalWorkloadsDisabled {
                 requested_replicas: replica_count,
+            });
+        }
+
+        // A worker is online but cannot take it, and nothing else can: say
+        // what is wrong with that worker rather than ask for another one.
+        if eligible_nodes.is_empty()
+            && !include_local
+            && hard_exclusions
+                .iter()
+                .any(|e| matches!(e.reason, ExclusionReason::Blocked(_)))
+        {
+            return Err(NodeError::WorkersBlocked {
+                excluded: hard_exclusions
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; "),
             });
         }
 
@@ -1700,7 +1789,7 @@ fn exclusion_cause(exclusions: &[&NodeExclusion]) -> &'static str {
             ExclusionReason::UnverifiedArchitecture => {}
             ExclusionReason::TargetNodeMissing => missing_target = true,
             // Filtered out before the shortfall check, like dedicated nodes.
-            ExclusionReason::TargetNodeUnavailable { .. } => {}
+            ExclusionReason::TargetNodeUnavailable { .. } | ExclusionReason::Blocked(_) => {}
         }
     }
     if missing_target {
@@ -2539,7 +2628,7 @@ mod tests {
 
     #[test]
     fn capability_is_schedulable_when_local_workloads_are_allowed() {
-        let capability = SchedulingCapability::evaluate(true, 0);
+        let capability = SchedulingCapability::evaluate(true, 0, &[]);
         assert!(capability.schedulable);
         assert_eq!(capability.active_worker_nodes, 0);
         assert!(capability.reason.is_none());
@@ -2547,14 +2636,14 @@ mod tests {
 
     #[test]
     fn capability_is_schedulable_when_a_worker_has_joined() {
-        let capability = SchedulingCapability::evaluate(false, 1);
+        let capability = SchedulingCapability::evaluate(false, 1, &[]);
         assert!(capability.schedulable);
         assert!(capability.reason.is_none());
     }
 
     #[test]
     fn capability_explains_itself_when_nothing_can_run() {
-        let capability = SchedulingCapability::evaluate(false, 0);
+        let capability = SchedulingCapability::evaluate(false, 0, &[]);
         assert!(!capability.schedulable);
         // The client renders this verbatim; an empty reason would leave a
         // self-hosted operator with a dead console and no explanation.
@@ -5372,6 +5461,140 @@ mod tests {
             .exclusions
             .iter()
             .any(|e| e.node_id == 7 && e.reason == ExclusionReason::DedicatedNode));
+    }
+
+    const DISK: u64 = 40 * 1024 * 1024 * 1024;
+
+    fn full_disk_node(id: i32, name: &str) -> nodes::Model {
+        let mut node = make_node_with_arch(id, name, "linux/amd64");
+        node.capacity = serde_json::json!({
+            "cpu_percent": 1.0, "disk_used_bytes": DISK, "disk_total_bytes": DISK,
+        });
+        node
+    }
+
+    fn public_address_node(id: i32, name: &str) -> nodes::Model {
+        let mut node = make_node_with_arch(id, name, "linux/amd64");
+        node.private_address = "203.0.113.10".to_string();
+        node
+    }
+
+    /// The rest of the cluster takes every replica, and the deploy log gets
+    /// the reason the worker was passed over.
+    #[tokio::test]
+    async fn a_worker_with_a_full_disk_gets_no_replica_and_is_reported() {
+        let scheduler = control_plane_scheduler(vec![
+            full_disk_node(1, "worker-full"),
+            make_node_with_arch(2, "worker-ok", "linux/amd64"),
+        ]);
+        let outcome = scheduler
+            .schedule_placement(placement(3, None, None))
+            .await
+            .expect("the other worker takes the replicas");
+        assert!(outcome
+            .assignments
+            .iter()
+            .all(|assignment| assignment.node_id() == Some(2)));
+        let reported: Vec<String> = outcome.exclusions.iter().map(ToString::to_string).collect();
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            reported[0].starts_with("'worker-full' has almost no free disk (0 MiB free of 40.0"),
+            "{reported:?}"
+        );
+    }
+
+    /// `0` of `0` is what an agent that cannot read its disks sends, and an
+    /// older one sends nothing: neither may take a worker out of service.
+    #[tokio::test]
+    async fn a_worker_that_reports_no_disk_data_stays_eligible() {
+        for capacity in [
+            serde_json::json!({}),
+            serde_json::json!({ "disk_used_bytes": 0, "disk_total_bytes": 0 }),
+            serde_json::json!({ "disk_used_bytes": DISK / 2, "disk_total_bytes": DISK }),
+        ] {
+            let mut node = make_node_with_arch(1, "worker-1", "linux/amd64");
+            node.capacity = capacity.clone();
+            let outcome = control_plane_scheduler(vec![node])
+                .schedule_placement(placement(1, None, None))
+                .await
+                .unwrap_or_else(|error| panic!("{capacity}: {error}"));
+            assert_eq!(outcome.assignments[0].node_id(), Some(1));
+            assert!(outcome.exclusions.is_empty(), "{:?}", outcome.exclusions);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_at_a_public_address_is_skipped_until_the_mesh_gives_it_a_private_one() {
+        // The control plane can run it: the deployment no longer fails there.
+        let outcome =
+            scheduler_with_nodes(vec![public_address_node(1, "worker-public")], "linux/amd64")
+                .schedule_placement(placement(2, None, None))
+                .await
+                .expect("the control plane takes the replicas");
+        assert!(outcome.assignments.iter().all(NodeAssignment::is_local));
+        assert!(
+            outcome.exclusions[0]
+                .to_string()
+                .contains("'203.0.113.10', which is not a private address"),
+            "{:?}",
+            outcome.exclusions
+        );
+
+        let mut on_mesh = public_address_node(1, "worker-public");
+        on_mesh.mesh_wg_address = Some("10.201.0.2".to_string());
+        let outcome = control_plane_scheduler(vec![on_mesh])
+            .schedule_placement(placement(1, None, None))
+            .await
+            .expect("its mesh address is private");
+        assert_eq!(outcome.assignments[0].node_id(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn only_blocked_workers_is_a_typed_error_that_names_each_one() {
+        for target in [None, Some(&[1, 2][..])] {
+            let error = control_plane_scheduler(vec![
+                full_disk_node(1, "worker-full"),
+                public_address_node(2, "worker-public"),
+            ])
+            .schedule_placement(placement(1, None, target))
+            .await
+            .expect_err("no worker can take it");
+            let NodeError::WorkersBlocked { excluded } = &error else {
+                panic!("expected WorkersBlocked, got {error:?}");
+            };
+            assert!(excluded.contains("'worker-full' has almost"), "{excluded}");
+            assert!(
+                excluded.contains("'worker-public' is reached"),
+                "{excluded}"
+            );
+        }
+    }
+
+    /// No replica lands there, so building for its architecture is wasted.
+    #[tokio::test]
+    async fn build_platforms_skip_a_blocked_worker() {
+        let mut arm = full_disk_node(1, "worker-arm");
+        arm.architecture = Some("linux/arm64".to_string());
+        let platforms = scheduler_with_nodes(
+            vec![arm, make_node_with_arch(2, "worker", "linux/amd64")],
+            "linux/amd64",
+        )
+        .required_build_platforms(None, None)
+        .await
+        .expect("platforms");
+        assert!(platforms.is_empty(), "{platforms:?}");
+    }
+
+    #[tokio::test]
+    async fn capability_does_not_count_a_blocked_worker() {
+        let capability = control_plane_scheduler(vec![public_address_node(1, "worker-public")])
+            .scheduling_capability()
+            .await
+            .expect("mock query succeeds");
+        assert_eq!(capability.active_worker_nodes, 0);
+        assert!(!capability.schedulable);
+        let reason = capability.reason.expect("a reason");
+        assert!(reason.contains("'worker-public' is reached at"), "{reason}");
     }
 
     /// A dedicated node is not part of an unpinned deployment's pool, so it

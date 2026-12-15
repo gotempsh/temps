@@ -3741,6 +3741,11 @@ impl DeployImageJob {
                     | crate::services::node_service::NodeError::DedicatedNodesNotPinned {
                         ..
                     }
+                    // Every worker that could take it has a full disk or an
+                    // address app ports are never published on.
+                    | crate::services::node_service::NodeError::WorkersBlocked {
+                        ..
+                    }
                     | crate::services::node_service::NodeError::Validation {
                         ..
                     }

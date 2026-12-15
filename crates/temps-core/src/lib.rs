@@ -54,6 +54,7 @@ pub mod managed_backup_scoped_credentials;
 pub mod managed_service_pki;
 pub mod node_address;
 pub mod node_pki;
+pub mod node_placement;
 pub mod notifications;
 pub mod nullable;
 pub mod on_demand;

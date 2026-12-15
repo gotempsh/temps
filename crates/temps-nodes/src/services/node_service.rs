@@ -566,6 +566,16 @@ pub enum NodeError {
     },
 
     #[error(
+        "No worker node can take this deployment: {excluded}. Fix that worker, or join another \
+         one with `temps join`"
+    )]
+    WorkersBlocked {
+        /// Every node dropped from the pool, formatted as `'<name>' <reason>`;
+        /// at least one is online but cannot take workloads.
+        excluded: String,
+    },
+
+    #[error(
         "This control plane does not run application containers (serve profile \
          'control-plane'), and no eligible worker node is available for the \
          {requested_replicas} requested replica(s). Join a worker node with \
