@@ -15,6 +15,7 @@ use sea_orm::{
 };
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use temps_core::{EncryptionService, UtcDateTime};
 use temps_database::DbConnection;
@@ -218,9 +219,22 @@ enum Admission {
     /// A later occurrence came due while the previous run is still going:
     /// skip it, as the `forbid` policy says.
     Overlaps,
+    /// The cron was rescheduled (a redeploy) while its run still waits for
+    /// a slot. Nothing has run, so nothing is skipped: the waiting run reads
+    /// the cron again once it has a slot, and the next sweep after it ends
+    /// starts whatever is due then.
+    Rescheduled,
     /// The run of this very occurrence ended after the due crons were read,
     /// before it advanced `next_run`: a stale read, not a new occurrence.
     JustRan,
+}
+
+/// The occurrence a cron run task holds.
+struct HeldRun {
+    /// Its due time (`None`: a never-scheduled cron being seeded).
+    due_at: Option<UtcDateTime>,
+    /// Set once the task has a slot and runs; until then it only waits.
+    started: Arc<AtomicBool>,
 }
 
 /// The cron runs a scheduler has started and not yet reaped. Dropping it
@@ -233,9 +247,8 @@ struct CronRuns {
     tasks: JoinSet<()>,
     /// The cron each task runs, so a finished (or panicked) task frees it.
     by_task: HashMap<task::Id, i32>,
-    /// Crons with a task in `tasks`, with the due time of the occurrence
-    /// that task holds (`None`: a never-scheduled cron being seeded).
-    in_flight: HashMap<i32, Option<UtcDateTime>>,
+    /// Crons with a task in `tasks`, with the occurrence that task holds.
+    in_flight: HashMap<i32, HeldRun>,
     /// Crons whose task was reaped since the sweep began, with the due time
     /// of the occurrence it held.
     finished: HashMap<i32, Option<UtcDateTime>>,
@@ -259,10 +272,16 @@ impl CronRuns {
     }
 
     /// Record the task `task_id` started to run `cron_id`'s occurrence due
-    /// at `due_at`.
-    fn hold(&mut self, task_id: task::Id, cron_id: i32, due_at: Option<UtcDateTime>) {
+    /// at `due_at`; it sets `started` once it has a slot.
+    fn hold(
+        &mut self,
+        task_id: task::Id,
+        cron_id: i32,
+        due_at: Option<UtcDateTime>,
+        started: Arc<AtomicBool>,
+    ) {
         self.by_task.insert(task_id, cron_id);
-        self.in_flight.insert(cron_id, due_at);
+        self.in_flight.insert(cron_id, HeldRun { due_at, started });
     }
 
     /// Decide what to do with `cron_id`, read as due at `due_at`.
@@ -273,7 +292,8 @@ impl CronRuns {
     fn admit(&mut self, cron_id: i32, due_at: Option<UtcDateTime>) -> Admission {
         self.reap();
         match self.in_flight.get(&cron_id) {
-            Some(held) if *held == due_at => Admission::AlreadyHeld,
+            Some(held) if held.due_at == due_at => Admission::AlreadyHeld,
+            Some(held) if !held.started.load(Ordering::Acquire) => Admission::Rescheduled,
             Some(_) => Admission::Overlaps,
             None if self.finished.get(&cron_id) == Some(&due_at) => Admission::JustRan,
             None => Admission::Start,
@@ -295,8 +315,8 @@ impl CronRuns {
                 }
             };
             if let Some(cron_id) = self.by_task.remove(&task_id) {
-                if let Some(due_at) = self.in_flight.remove(&cron_id) {
-                    self.finished.insert(cron_id, due_at);
+                if let Some(held) = self.in_flight.remove(&cron_id) {
+                    self.finished.insert(cron_id, held.due_at);
                 }
             }
         }
@@ -830,6 +850,13 @@ impl DatabaseCronConfigService {
                     );
                     continue;
                 }
+                Admission::Rescheduled => {
+                    debug!(
+                        cron_id = cron.id,
+                        "Cron was rescheduled while its run waits for a slot; nothing is skipped"
+                    );
+                    continue;
+                }
                 Admission::JustRan => {
                     debug!(
                         cron_id = cron.id,
@@ -866,11 +893,14 @@ impl DatabaseCronConfigService {
             let due_at = cron.next_run;
             let service = Arc::clone(self);
             let permits = Arc::clone(&runs.permits);
+            let started = Arc::new(AtomicBool::new(false));
+            let started_in_task = Arc::clone(&started);
             let handle = runs.tasks.spawn(async move {
                 // The semaphore is never closed, so this only waits.
                 let Ok(_permit) = permits.acquire_owned().await else {
                     return;
                 };
+                started_in_task.store(true, Ordering::Release);
                 // The wait for a slot can be long: run what the cron is now,
                 // and nothing if it was removed meanwhile.
                 let cron = match crons::Entity::find_by_id(cron.id)
@@ -905,7 +935,7 @@ impl DatabaseCronConfigService {
                     );
                 }
             });
-            runs.hold(handle.id(), cron_id, due_at);
+            runs.hold(handle.id(), cron_id, due_at, started);
         }
     }
 
@@ -941,7 +971,10 @@ impl DatabaseCronConfigService {
                 schedule: cron.schedule.clone(),
                 message: e.to_string(),
             })?;
-        let upcoming = schedule.upcoming(Utc).next();
+        // The next occurrence after the skipped one, not after now: an
+        // occurrence in between is still due, and the next sweep records it
+        // too rather than losing it from the history.
+        let upcoming = schedule.after(&due_at).next();
         let message = format!(
             "ConcurrencyForbidden: the run due at {} was skipped because the previous run \
              of cron {} has not finished (an HTTP cron waits up to {}s for its endpoint \
@@ -959,11 +992,15 @@ impl DatabaseCronConfigService {
             )
             .filter(crons::Column::Id.eq(cron.id))
             .filter(crons::Column::NextRun.eq(due_at))
+            // The policy that decided this skip is the one read: a redeploy
+            // that changed or removed the cron since decides anew.
+            .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
+            .filter(crons::Column::DeletedAt.is_null())
             .exec(&txn)
             .await?;
         if advanced.rows_affected == 0 {
-            // The row changed since it was read (a redeploy rescheduled it):
-            // this occurrence is no longer the one due.
+            // The row changed since it was read (a redeploy rescheduled,
+            // reconfigured or removed it): this skip no longer applies.
             return Ok(());
         }
         Self::job_outcome(cron, now, cron_executions::STATE_SKIPPED, message)

@@ -7,6 +7,11 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The flag of a run that has its slot.
+fn running() -> Arc<std::sync::atomic::AtomicBool> {
+    Arc::new(std::sync::atomic::AtomicBool::new(true))
+}
+
 /// Wait (bounded) until `handle`'s task has ended, without reaping it.
 async fn ended(handle: &tokio::task::AbortHandle) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -28,7 +33,7 @@ async fn the_occurrence_a_task_holds_is_neither_started_again_nor_skipped() {
     let held = Some(Utc::now() - chrono::Duration::minutes(1));
     let later = Some(Utc::now() + chrono::Duration::minutes(1));
     let handle = runs.tasks.spawn(std::future::pending::<()>());
-    runs.hold(handle.id(), 7, held);
+    runs.hold(handle.id(), 7, held, running());
 
     assert_eq!(runs.admit(7, held), Admission::AlreadyHeld);
     assert_eq!(runs.admit(7, later), Admission::Overlaps);
@@ -45,7 +50,7 @@ async fn a_run_that_ended_before_the_decision_does_not_skip_the_next_occurrence(
     let ran = Some(Utc::now() - chrono::Duration::minutes(1));
     let next = Some(Utc::now());
     let handle = runs.tasks.spawn(async {});
-    runs.hold(handle.id(), 7, ran);
+    runs.hold(handle.id(), 7, ran, running());
     ended(&handle).await;
 
     assert_eq!(runs.admit(7, next), Admission::Start);
@@ -61,7 +66,7 @@ async fn a_stale_read_of_the_occurrence_that_just_ran_does_not_run_it_again() {
     runs.begin_sweep();
     let ran = Some(Utc::now() - chrono::Duration::minutes(1));
     let handle = runs.tasks.spawn(async {});
-    runs.hold(handle.id(), 7, ran);
+    runs.hold(handle.id(), 7, ran, running());
     ended(&handle).await;
 
     assert_eq!(runs.admit(7, ran), Admission::JustRan);
@@ -267,7 +272,7 @@ async fn sweep_while_a_dispatch_is_going(
     let due = next_run_of(db.as_ref(), cron.id).await;
     let mut runs = CronRuns::new(1);
     let dispatch = runs.tasks.spawn(std::future::pending::<()>());
-    runs.hold(dispatch.id(), cron.id, Some(earlier));
+    runs.hold(dispatch.id(), cron.id, Some(earlier), running());
     tokio::time::timeout(
         Duration::from_secs(5),
         Arc::new(cron_service(db)).run_due_crons(&mut runs, Utc::now()),
@@ -463,4 +468,156 @@ async fn a_skip_that_cannot_be_recorded_does_not_move_the_due_time() {
         ["BEGIN", "UPDATE", "INSERT", "ROLLBACK"],
         "{statements:?}"
     );
+}
+
+/// A run still waiting for a slot holds an occurrence that has not run.
+/// When a redeploy reschedules the cron meanwhile, the occurrence the sweep
+/// reads is not one that overlaps a running call: it is left alone.
+#[tokio::test]
+async fn a_rescheduled_cron_whose_run_waits_for_a_slot_is_not_overlapping() {
+    let mut runs = CronRuns::new(1);
+    let held = Some(Utc::now() - chrono::Duration::minutes(1));
+    let rescheduled = Some(Utc::now());
+    let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handle = runs.tasks.spawn(std::future::pending::<()>());
+    runs.hold(handle.id(), 7, held, waiting.clone());
+
+    assert_eq!(runs.admit(7, rescheduled), Admission::Rescheduled);
+    waiting.store(true, Ordering::SeqCst);
+    assert_eq!(runs.admit(7, rescheduled), Admission::Overlaps);
+}
+
+/// Hold `cron` with a run of an earlier occurrence (`started`: it has a
+/// slot), make its row due at `due`, and sweep once.
+async fn sweep_with_a_held_run(
+    db: &Arc<DatabaseConnection>,
+    cron_id: i32,
+    due: UtcDateTime,
+    started: bool,
+) -> Option<UtcDateTime> {
+    set_next_run(db.as_ref(), cron_id, due).await;
+    let due = next_run_of(db.as_ref(), cron_id).await;
+    let mut runs = CronRuns::new(1);
+    let run = runs.tasks.spawn(std::future::pending::<()>());
+    runs.hold(
+        run.id(),
+        cron_id,
+        Some(Utc::now() - chrono::Duration::hours(1)),
+        Arc::new(std::sync::atomic::AtomicBool::new(started)),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::new(cron_service(db)).run_due_crons(&mut runs, Utc::now()),
+    )
+    .await
+    .expect("the scheduler must not wait for a run");
+    due
+}
+
+/// Against the real schema: the rescheduled cron whose run waits for a slot
+/// gets no `ConcurrencyForbidden` record, and its due time stays put.
+#[tokio::test]
+async fn a_cron_rescheduled_while_waiting_for_a_slot_records_no_skip() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (_, _, cron) = cron_fixture_on_port(&db, 1).await;
+    let due = sweep_with_a_held_run(
+        &db,
+        cron.id,
+        Utc::now() - chrono::Duration::minutes(1),
+        false,
+    )
+    .await;
+    let history = executions_of(db.as_ref(), cron.id).await;
+    assert!(history.is_empty(), "nothing skipped: {history:?}");
+    assert_eq!(next_run_of(db.as_ref(), cron.id).await, due);
+}
+
+/// A skipped occurrence moves the due time to its own successor, not past
+/// now: the occurrences in between stay due and are recorded by the next
+/// sweeps, instead of disappearing from the history.
+#[tokio::test]
+async fn a_skip_moves_the_due_time_to_the_next_occurrence_only() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (_, _, cron) = cron_fixture_on_port(&db, 1).await;
+    let due = sweep_with_a_held_run(
+        &db,
+        cron.id,
+        Utc::now() - chrono::Duration::minutes(3),
+        true,
+    )
+    .await
+    .expect("due");
+    let history = executions_of(db.as_ref(), cron.id).await;
+    assert_eq!(history.len(), 1, "{history:?}");
+    let next = next_run_of(db.as_ref(), cron.id).await.expect("next run");
+    assert!(next > due, "moved on from {due}: {next}");
+    assert!(
+        next <= due + chrono::Duration::minutes(1),
+        "to the occurrence right after {due}, not past now: {next}"
+    );
+}
+
+/// A skip decided on a row that a redeploy has since reconfigured or
+/// removed is not committed: the newer configuration decides.
+#[tokio::test]
+async fn a_skip_is_not_committed_once_the_cron_changed_or_was_removed() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (_, _, cron) = cron_fixture_on_port(&db, 1).await;
+    set_next_run(
+        db.as_ref(),
+        cron.id,
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let service = cron_service(&db);
+
+    // Reconfigured (a redeploy changed its policy) after the sweep read it.
+    crons::Entity::update_many()
+        .col_expr(
+            crons::Column::UpdatedAt,
+            Expr::value(read.updated_at + chrono::Duration::seconds(1)),
+        )
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("reconfigure");
+    service
+        .skip_in_flight(&read, Utc::now())
+        .await
+        .expect("skip");
+    assert!(executions_of(db.as_ref(), cron.id).await.is_empty());
+    assert_eq!(next_run_of(db.as_ref(), cron.id).await, read.next_run);
+
+    // Removed after the sweep read it.
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    crons::Entity::update_many()
+        .col_expr(crons::Column::DeletedAt, Expr::value(Utc::now()))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("remove");
+    service
+        .skip_in_flight(&read, Utc::now())
+        .await
+        .expect("skip");
+    assert!(executions_of(db.as_ref(), cron.id).await.is_empty());
+    assert_eq!(next_run_of(db.as_ref(), cron.id).await, read.next_run);
 }
