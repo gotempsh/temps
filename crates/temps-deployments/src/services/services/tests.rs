@@ -3090,6 +3090,95 @@ async fn test_rollback_to_deployment() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// A rollback and a promotion record the variables their containers were
+/// started with, as a normal deployment does: that is where a cron finds the
+/// `CRON_SECRET` the app compares with.
+#[tokio::test]
+async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, source) = setup_test_data(&db).await?;
+    let target_environment = environments::ActiveModel {
+        project_id: Set(project.id),
+        name: Set("Promotion Target".to_string()),
+        slug: Set("promotion-target".to_string()),
+        host: Set("promotion-target.example.com".to_string()),
+        upstreams: Set(UpstreamList::default()),
+        subdomain: Set("promotion-target.example.com".to_string()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+    let encryption_service = service.encryption_service.clone();
+    let tokens = Arc::new(
+        crate::services::deployment_token_service::DeploymentTokenService::new(
+            db.clone(),
+            encryption_service.clone(),
+        ),
+    );
+    service.set_env_resolver(Arc::new(
+        crate::services::env_resolver::DeploymentEnvResolver {
+            db: db.clone(),
+            encryption_service: encryption_service.clone(),
+            config_service: service.config_service.clone(),
+            external_service_manager: create_test_external_service_manager(db.clone()),
+            dsn_service: Arc::new(temps_error_tracking::DSNService::new(db.clone())),
+            deployment_token_service: tokens.clone(),
+            secrets_resolver: Arc::new(tokio::sync::RwLock::new(None)),
+        },
+    ));
+
+    let rolled_back = service
+        .rollback_to_deployment(project.id, source.id)
+        .await?;
+    let promoted = service
+        .promote_deployment(project.id, source.id, target_environment.id)
+        .await?;
+
+    let mut recorded = Vec::new();
+    for (deployment_id, environment_id) in [
+        (rolled_back.id, environment.id),
+        (promoted.id, target_environment.id),
+    ] {
+        let config = temps_entities::deployment_jobs::Entity::find()
+            .filter(temps_entities::deployment_jobs::Column::DeploymentId.eq(deployment_id))
+            .filter(temps_entities::deployment_jobs::Column::JobType.eq("DeployImageJob"))
+            .one(db.as_ref())
+            .await?
+            .and_then(|job| job.job_config)
+            .ok_or("the deploy job records no variables")?;
+        let secret = crate::services::sensitive_envelope::read_sealed(
+            &config,
+            Some(&encryption_service),
+            "environment_variables",
+        )?
+        .remove("CRON_SECRET")
+        .ok_or("no CRON_SECRET among the recorded variables")?;
+        assert_eq!(
+            secret,
+            tokens
+                .get_or_create_deployment_token(project.id, Some(environment_id), None)
+                .await?
+        );
+        assert!(!config.to_string().contains(&secret), "stored sealed");
+        recorded.push(secret);
+    }
+    assert_ne!(recorded[0], recorded[1], "each environment has its own");
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_promote_deployment_preserves_image_runtime() -> Result<(), Box<dyn std::error::Error>>
 {

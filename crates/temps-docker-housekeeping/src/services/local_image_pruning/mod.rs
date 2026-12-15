@@ -12,14 +12,16 @@
 //! - **Superseded Temps infrastructure images**
 //!   ([`plan_superseded_infra_image_removals`]): old sandbox and preview
 //!   gateway versions, pinned by digest and so never "dangling", on the
-//!   console and on every worker.
+//!   console and on every worker. On the console, when the preview gateway is
+//!   off, the node sandbox image is also removed once no container uses it
+//!   ([`unneeded_infra_repositories`]).
 //!
 //! The console's database-backed deployment retention lives in
 //! [`super::docker_cleanup_service`]; both are run by its nightly cleanup.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 
 use super::docker_cleanup_service::{
     summarize_removals, DockerClient, ImageRemoval, LocalContainer, LocalImage,
@@ -55,6 +57,10 @@ pub fn image_repository(reference: &str) -> Option<String> {
 /// Repository of the preview routing gateway image Temps pulls.
 pub const TEMPS_PREVIEW_GATEWAY_REPOSITORY: &str = "ghcr.io/gotempsh/temps-preview-gateway";
 
+/// Repository of the node sandbox image: the default sandbox runtime, and the
+/// image earlier releases ran the preview gateway's ingress relay on.
+pub const TEMPS_SANDBOX_NODE_REPOSITORY: &str = "ghcr.io/gotempsh/temps-sandbox-node";
+
 /// Every repository of infrastructure images Temps pulls and runs itself:
 /// the workspace daemons and sandbox runtimes a release pins (the same set
 /// as the release manifest), and the preview gateway. Listed one by one so
@@ -64,7 +70,7 @@ const TEMPS_MANAGED_INFRA_REPOSITORIES: [&str; 9] = [
     "ghcr.io/gotempsh/temps-sandbox-nodejs",
     "ghcr.io/gotempsh/temps-sandbox-python",
     "ghcr.io/gotempsh/temps-sandbox-all",
-    "ghcr.io/gotempsh/temps-sandbox-node",
+    TEMPS_SANDBOX_NODE_REPOSITORY,
     "ghcr.io/gotempsh/temps-sandbox-bun",
     "ghcr.io/gotempsh/temps-sandbox-rust",
     "ghcr.io/gotempsh/temps-sandbox-go",
@@ -106,6 +112,25 @@ fn pinned_infra_image_references() -> Vec<&'static str> {
     .flatten()
     .chain(std::iter::once(pinned::LOCAL_PREVIEW_GATEWAY_IMAGE))
     .collect()
+}
+
+/// Temps infrastructure repositories this console has no reason to keep an
+/// unused image of, given whether its preview gateway is on (`None`: the
+/// setting could not be read, so nothing changes).
+///
+/// Earlier releases ran the gateway's ingress relay on the node sandbox image,
+/// so serving previews pulled that multi-GB image onto hosts that never start
+/// a sandbox, and the pin then kept it there for good. With the gateway off,
+/// nothing Temps runs needs that image until a sandbox starts, which pulls it
+/// again. Its images are then removed like a superseded version once no
+/// container, running or stopped, uses them; a sandbox that exists keeps it.
+pub fn unneeded_infra_repositories(
+    preview_gateway_enabled: Option<bool>,
+) -> &'static [&'static str] {
+    match preview_gateway_enabled {
+        Some(false) => &[TEMPS_SANDBOX_NODE_REPOSITORY],
+        Some(true) | None => &[],
+    }
 }
 
 /// Limits of the database-free image pruning a host applies to its own
@@ -281,12 +306,17 @@ pub fn plan_node_deployment_image_removals(
 /// - and it is not among the newest `keep_newest_infra_images` of its
 ///   repository.
 ///
+/// In an `unneeded` repository ([`unneeded_infra_repositories`]) the last two
+/// rules do not apply: an image there is removed once no container uses it,
+/// pinned or newest. The first three still do.
+///
 /// Removal is by image ID and non-forced, so Docker still refuses one that is
 /// referenced from another repository or became in use meanwhile.
 pub fn plan_superseded_infra_image_removals(
     images: &[LocalImage],
     containers: &[LocalContainer],
     pinned: &[&str],
+    unneeded: &[&str],
     policy: &LocalImagePrunePolicy,
 ) -> Vec<String> {
     let in_use = ImagesInUse::new(containers);
@@ -314,12 +344,15 @@ pub fn plan_superseded_infra_image_removals(
     }
 
     let mut removable: Vec<&LocalImage> = Vec::new();
-    for (_, mut repository_images) in by_repository {
+    for (repository, mut repository_images) in by_repository {
+        let still_needed = !unneeded.contains(&repository.as_str());
+        let keep_newest = if still_needed {
+            policy.keep_newest_infra_images
+        } else {
+            0
+        };
         repository_images.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
-        for image in repository_images
-            .into_iter()
-            .skip(policy.keep_newest_infra_images)
-        {
+        for image in repository_images.into_iter().skip(keep_newest) {
             let re_pullable = !image.repo_digests.is_empty()
                 && !image.repo_tags.iter().any(|tag| tag.ends_with(":dev"));
             if !re_pullable {
@@ -329,7 +362,8 @@ pub fn plan_superseded_infra_image_removals(
                 .repo_tags
                 .iter()
                 .chain(image.repo_digests.iter())
-                .any(|reference| pinned.contains(&reference.as_str()));
+                .any(|reference| pinned.contains(&reference.as_str()))
+                && still_needed;
             let used = in_use.ids.contains(image.id.as_str())
                 || image
                     .repo_tags
@@ -371,6 +405,7 @@ pub(crate) async fn prune_local_images_without_database(
     docker_client: &Arc<dyn DockerClient>,
     policy: LocalImagePrunePolicy,
     passes: LocalPrunePasses,
+    unneeded_infra_repositories: &[&str],
 ) {
     // Containers first: one created after this listing makes its image "in
     // use" at removal time, and non-forced removal then refuses it.
@@ -431,7 +466,13 @@ pub(crate) async fn prune_local_images_without_database(
     }
 
     let pinned = pinned_infra_image_references();
-    let ids = plan_superseded_infra_image_removals(&images, &containers, &pinned, &policy);
+    let ids = plan_superseded_infra_image_removals(
+        &images,
+        &containers,
+        &pinned,
+        unneeded_infra_repositories,
+        &policy,
+    );
     if ids.is_empty() {
         debug!("No superseded Temps infrastructure images to remove");
         return;
@@ -442,7 +483,51 @@ pub(crate) async fn prune_local_images_without_database(
         .collect();
     let removals: Vec<ImageRemoval> = ids.iter().map(|id| ImageRemoval::by_id(id)).collect();
     let outcomes = docker_client.remove_images(&removals).await;
+    report_unneeded_removals(&images, &outcomes, unneeded_infra_repositories);
     summarize_removals("superseded_infra_images", &outcomes, &sizes);
+}
+
+/// Say which images were removed only because nothing on this host needs
+/// their repository any more, with their size and why: unlike a superseded
+/// version, such an image may be the only one of its repository here.
+fn report_unneeded_removals(
+    images: &[LocalImage],
+    outcomes: &[super::docker_cleanup_service::ImageRemovalOutcome],
+    unneeded: &[&str],
+) {
+    if unneeded.is_empty() {
+        return;
+    }
+    for outcome in outcomes {
+        if !matches!(
+            outcome.status,
+            super::docker_cleanup_service::ImageDeleteStatus::Deleted
+        ) {
+            continue;
+        }
+        let Some(image) = images.iter().find(|image| image.id == outcome.image_name) else {
+            continue;
+        };
+        let Some(repository) = image
+            .repo_digests
+            .iter()
+            .chain(image.repo_tags.iter())
+            .find_map(|reference| image_repository(reference))
+            .filter(|repository| unneeded.contains(&repository.as_str()))
+        else {
+            continue;
+        };
+        info!(
+            image_id = %image.id,
+            repository = %repository,
+            size_bytes = image.size_bytes,
+            "Removed sandbox image {} of {repository} ({} MB): the preview gateway is off and \
+             no container uses it, so nothing on this host needs it. The next sandbox start \
+             pulls it again",
+            image.id,
+            image.size_bytes / (1024 * 1024)
+        );
+    }
 }
 
 #[cfg(test)]

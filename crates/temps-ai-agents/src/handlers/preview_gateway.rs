@@ -149,6 +149,24 @@ impl PatchSettingsRequest {
     }
 }
 
+/// The settings `action` changes containers by, from what reading them gave.
+/// Fails when they could not be read: the defaults would act on another
+/// gateway than the configured one.
+fn settings_to_act_on(
+    read: Result<PreviewGatewaySettings, impl std::fmt::Display>,
+    action: &str,
+) -> Result<PreviewGatewaySettings, Problem> {
+    read.map_err(|e| {
+        // `{:#}` names the causes too, as in `anyhow_detail`.
+        internal(sanitize_gateway_diagnostic(
+            &format!(
+                "could not read the preview gateway settings, so the {action} did not run: {e:#}"
+            ),
+            &[],
+        ))
+    })
+}
+
 // ─── Handlers ───────────────────────────────────────────────────────────────
 
 #[utoipa::path(
@@ -249,7 +267,7 @@ pub async fn restart_preview_gateway(
     // Held from before the settings are read until the restart is done, so
     // a disable saved meanwhile waits for it and then removes the result.
     let held = wait_for_gateway_operations("restart the preview gateway", OPERATION_WAIT).await?;
-    let settings = preview_gateway::load_settings(&state.db).await;
+    let settings = settings_to_act_on(preview_gateway::read_settings(&state.db).await, "restart")?;
     require_enabled(&settings, "restart")?;
     let spec = PreviewGatewaySpec::from_settings(&settings);
     info!(
@@ -293,7 +311,8 @@ pub async fn upgrade_preview_gateway(
     let docker = state.docker.require()?;
     // Held through the image save and the reconcile: see the restart above.
     let held = wait_for_gateway_operations("upgrade the preview gateway", OPERATION_WAIT).await?;
-    require_enabled(&preview_gateway::load_settings(&state.db).await, "upgrade")?;
+    let settings = settings_to_act_on(preview_gateway::read_settings(&state.db).await, "upgrade")?;
+    require_enabled(&settings, "upgrade")?;
 
     let new_image = if body.image.trim().is_empty() {
         String::new()
@@ -820,6 +839,24 @@ mod tests {
         };
         let response = PreviewGatewaySettingsResponse::from(explicit);
         assert_eq!(response.image, "ghcr.io/operator/gateway@sha256:old-digest");
+    }
+
+    /// Defaults would restart the default-named gateway, which may be another
+    /// instance's, or one the operator switched off.
+    #[tokio::test]
+    async fn a_restart_does_not_run_on_settings_that_could_not_be_read() {
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![DbErr::Custom("pool timed out".to_string())])
+            .into_connection();
+        let response = settings_to_act_on(preview_gateway::read_settings(&db).await, "restart")
+            .expect_err("unreadable settings are not defaults")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("so the restart did not run"), "{body}");
+        assert!(body.contains("pool timed out"), "{body}");
     }
 
     #[tokio::test]

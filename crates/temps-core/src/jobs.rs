@@ -23,6 +23,10 @@ pub struct GitPushEventJob {
     /// pre-existing gate behaviour for them.
     #[serde(default)]
     pub manual_trigger: bool,
+    /// Authority established by the producer of a manual trigger. Legacy
+    /// messages have no proof of approval, even when marked manual.
+    #[serde(default)]
+    pub deploy_caller: crate::docker_socket_grant::DeployCaller,
     /// Set to the source deployment's id when this push is a rollback that
     /// rebuilds from source (git projects). The deployment record created by
     /// the pipeline is then marked `is_rollback` / `rolled_back_from_id` so the
@@ -59,6 +63,18 @@ pub struct GitPushEventJob {
     /// `#[serde(default)]` keeps jobs queued by older versions compatible.
     #[serde(default)]
     pub commits: Vec<PushedCommit>,
+}
+
+impl GitPushEventJob {
+    /// Provider pushes never represent an authenticated deployment request.
+    /// A manual trigger may carry authority, but the flag alone grants none.
+    pub fn effective_deploy_caller(&self) -> crate::docker_socket_grant::DeployCaller {
+        if self.manual_trigger {
+            self.deploy_caller
+        } else {
+            crate::docker_socket_grant::DeployCaller::ProjectWriter
+        }
+    }
 }
 
 /// One commit of a push, as the provider's webhook lists it.
@@ -772,6 +788,36 @@ mod tests {
 
         // Assert
         assert_eq!(job.recovery_of_deployment_id, None);
+        assert!(!job.effective_deploy_caller().may_deploy_granted_project());
+    }
+
+    #[test]
+    fn queued_git_authority_is_explicit_and_only_applies_to_manual_triggers() {
+        use crate::docker_socket_grant::{
+            deploy_requires_instance_admin, DeployCaller, DockerSocketGrant,
+        };
+        let grant = DockerSocketGrant::parse(Some("infra-service"));
+        for caller in [
+            DeployCaller::InstanceAdmin,
+            DeployCaller::Platform,
+            DeployCaller::ProjectWriter,
+        ] {
+            for manual in [true, false] {
+                let job: GitPushEventJob = serde_json::from_value(serde_json::json!({
+                    "owner": "example", "repo": "demo", "commit": "abc123", "project_id": 7,
+                    "manual_trigger": manual, "deploy_caller": caller
+                }))
+                .unwrap();
+                let authority = job.effective_deploy_caller();
+                assert_eq!(
+                    deploy_requires_instance_admin(&grant, "infra-service", authority),
+                    !manual || caller == DeployCaller::ProjectWriter
+                );
+                assert!(!deploy_requires_instance_admin(
+                    &grant, "ordinary", authority
+                ));
+            }
+        }
     }
 
     #[test]

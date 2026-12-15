@@ -39,7 +39,8 @@ impl WorkloadTls {
         let now = time::OffsetDateTime::now_utc();
         ca_params.not_before = now - time::Duration::minutes(1);
         ca_params.not_after = now + time::Duration::days(2);
-        let ca_key = rcgen::KeyPair::generate().map_err(certificate_error)?;
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(certificate_error)?;
         let ca = ca_params.self_signed(&ca_key).map_err(certificate_error)?;
         let issuer = rcgen::Issuer::new(ca_params, ca_key);
         let leaf = |name: &str, purpose| -> Result<_, RuntimeError> {
@@ -52,7 +53,8 @@ impl WorkloadTls {
             params.not_after = now + time::Duration::days(1);
             params.extended_key_usages = vec![purpose];
             params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
-            let key = rcgen::KeyPair::generate().map_err(certificate_error)?;
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .map_err(certificate_error)?;
             let cert = params.signed_by(&key, &issuer).map_err(certificate_error)?;
             Ok((
                 cert.der().clone(),
@@ -171,6 +173,47 @@ mod tests {
         let mut bytes = [0; 7];
         server.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"allowed");
+    }
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to.
+    #[tokio::test]
+    async fn the_workload_authority_and_both_leaves_have_p256_keys() {
+        use rustls::pki_types::{alg_id, AlgorithmIdentifier, CertificateDer};
+
+        let identity = WorkloadTls::new("sandbox:one-incarnation").unwrap();
+        let (client, server) = tokio::io::duplex(16384);
+        let (client, server) = tokio::join!(
+            identity
+                .connector
+                .connect(WorkloadTls::server_name(), client),
+            identity.accept(server)
+        );
+        let (client, server) = (client.unwrap(), server.unwrap());
+        let proxy_leaf = &client.get_ref().1.peer_certificates().unwrap()[0];
+        let workload_leaf = &server.get_ref().1.peer_certificates().unwrap()[0];
+
+        let contains = |der: &[u8], algorithm: &AlgorithmIdentifier| {
+            der.windows(algorithm.len())
+                .any(|part| part == algorithm.as_ref())
+        };
+        let has_p256_key = |leaf: &CertificateDer<'_>| {
+            let parsed = rustls::server::ParsedCertificate::try_from(leaf).unwrap();
+            contains(&parsed.subject_public_key_info(), &alg_id::ECDSA_P256)
+        };
+        // A leaf's signature algorithm follows from the authority's key.
+        let signed_by_p256 = |leaf: &CertificateDer<'_>| contains(leaf, &alg_id::ECDSA_SHA256);
+        assert_eq!(
+            [
+                ("workload leaf", has_p256_key(workload_leaf)),
+                ("proxy leaf", has_p256_key(proxy_leaf)),
+                ("authority", signed_by_p256(workload_leaf)),
+            ],
+            [
+                ("workload leaf", true),
+                ("proxy leaf", true),
+                ("authority", true)
+            ]
+        );
     }
 
     #[tokio::test]

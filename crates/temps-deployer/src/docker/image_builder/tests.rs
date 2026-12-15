@@ -1226,6 +1226,7 @@ async fn build_queries(
             .build_image_with_callback(crate::BuildRequestWithCallback {
                 request,
                 log_callback: None,
+                output_secrets: Default::default(),
             })
             .await
     } else {

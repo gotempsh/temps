@@ -10,6 +10,7 @@
 use axum::http::StatusCode;
 use chrono::Utc;
 use rand::RngExt;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
@@ -363,6 +364,45 @@ fn require_permissions(
         return Err(DeploymentTokenServiceError::EmptyPermissions { project_id });
     }
     Ok(())
+}
+
+/// Upper bound on the permanent tokens scanned when choosing one to reuse for
+/// a deployment; a project holds a handful, so this only caps a pathology.
+const MAX_REUSABLE_TOKEN_CANDIDATES: u64 = 100;
+
+/// Attempts at reusing or creating a deployment token when concurrent
+/// deployments race on the unique token name.
+const MAX_TOKEN_CREATE_ATTEMPTS: u32 = 3;
+
+/// Every stored permission name that grants `events:write`, so the reuse
+/// query can select eligible tokens in SQL. `full_access` is the long form of
+/// `*` that [`DeploymentTokenPermission::from_str`] also accepts.
+const EVENTS_WRITE_GRANT_NAMES: [&str; 3] = ["events:write", "*", "full_access"];
+
+/// Whether a stored permission list lets the deployment's exporters write
+/// telemetry (`events:write`, directly or through `*`).
+fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
+    permissions
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .filter_map(|name| DeploymentTokenPermission::from_str(name))
+                .any(|grant| grant.grants(&DeploymentTokenPermission::EventsWrite))
+        })
+}
+
+/// `base`, or `base (2)`, `base (3)`, ... : the first not in `taken`.
+fn first_free_token_name(base: &str, taken: &std::collections::HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    // `taken` holds at most `taken.len()` names, so one of the first
+    // `taken.len() + 1` suffixes is free.
+    (2..=taken.len() + 2)
+        .map(|n| format!("{base} ({n})"))
+        .find(|name| !taken.contains(name))
+        .unwrap_or_else(|| format!("{base} ({})", taken.len() + 2))
 }
 
 pub struct DeploymentTokenService {
@@ -859,6 +899,42 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<String, DeploymentTokenServiceError> {
+        // Choosing a free name and inserting it are not atomic, so concurrent
+        // deployments of one project can collide on the unique
+        // `(project_id, name)` index. Start over on that conflict: the winner's
+        // token is then reused, or the next free name is taken.
+        let mut attempt = 1;
+        loop {
+            match self
+                .reuse_or_create_deployment_token(project_id, environment_id, deployment_id)
+                .await
+            {
+                Err(DeploymentTokenServiceError::DatabaseError(error))
+                    if attempt < MAX_TOKEN_CREATE_ATTEMPTS
+                        && matches!(
+                            error.sql_err(),
+                            Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+                        ) =>
+                {
+                    tracing::warn!(
+                        project_id,
+                        environment_id,
+                        attempt,
+                        "Deployment token creation raced another deployment; retrying"
+                    );
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn reuse_or_create_deployment_token(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+        deployment_id: Option<i32>,
+    ) -> Result<String, DeploymentTokenServiceError> {
         // First, try to find an existing active token for this project/environment
         let mut query = DeploymentTokenEntity::find()
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
@@ -905,7 +981,29 @@ impl DeploymentTokenService {
             .order_by_desc(temps_entities::deployment_tokens::Column::EnvironmentId)
             .order_by_desc(temps_entities::deployment_tokens::Column::CreatedAt);
 
-        let existing_token = query.one(self.db.as_ref()).await?;
+        // The deployment's OTel exporter authenticates with this token, and
+        // ingestion requires `events:write`. Skip restricted tokens that lack
+        // it (leaving them untouched) rather than handing the container a
+        // credential the ingest endpoint will reject; a fresh full-access
+        // token is minted below if no candidate qualifies. The grant is
+        // filtered in SQL, so ineligible tokens cannot fill the candidate
+        // limit; the same check runs again on the rows as a backstop.
+        let grants_events_write =
+            EVENTS_WRITE_GRANT_NAMES
+                .iter()
+                .fold(sea_orm::Condition::any(), |condition, name| {
+                    condition.add(Expr::cust_with_values(
+                        "deployment_tokens.permissions::jsonb @> $1::jsonb",
+                        [serde_json::json!([name]).to_string()],
+                    ))
+                });
+        let existing_token = query
+            .filter(grants_events_write)
+            .limit(MAX_REUSABLE_TOKEN_CANDIDATES)
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .find(|token| token_grants_events_write(token.permissions.as_ref()));
 
         if let Some(token_model) = existing_token {
             // Decrypt and return the stored token value
@@ -970,11 +1068,26 @@ impl DeploymentTokenService {
                 ))
             })?;
 
-        let default_name = if let Some(env_id) = environment_id {
+        let base_name = if let Some(env_id) = environment_id {
             format!("Auto-generated for environment {}", env_id)
         } else {
             "Auto-generated project token".to_string()
         };
+        // A token skipped above may already hold the default name (for
+        // example an auto-generated token later restricted by its owner), and
+        // names are unique per project. Leave it untouched and take the first
+        // free name instead, so the deployment still gets a token.
+        let taken_names: std::collections::HashSet<String> = DeploymentTokenEntity::find()
+            .select_only()
+            .column(temps_entities::deployment_tokens::Column::Name)
+            .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
+            .filter(temps_entities::deployment_tokens::Column::Name.starts_with(&base_name))
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .collect();
+        let default_name = first_free_token_name(&base_name, &taken_names);
 
         let new_token = DeploymentTokenActiveModel {
             project_id: Set(project_id),

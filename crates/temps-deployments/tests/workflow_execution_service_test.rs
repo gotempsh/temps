@@ -475,6 +475,14 @@ async fn test_workflow_execution_service_with_real_jobs() {
         screenshot_service.clone(),
         Arc::new(temps_deployments::jobs::DeploymentCaptureGuard::default()),
         docker,
+        Arc::new(
+            temps_deployments::services::ci_dispatch::CiDispatchService::new(
+                db.clone(),
+                encryption_service.clone(),
+                config_service.data_dir(),
+            )
+            .expect("CI dispatch service"),
+        ),
     ));
 
     // Execute the workflow
