@@ -552,9 +552,8 @@ impl ProjectContextResolver for ProjectContextResolverImpl {
     async fn get_redirect_info(&self, host: &str) -> Option<(String, u16)> {
         // Use cached redirect info from route table
         let route_info = self.route_table.get_route(host)?;
-        let redirect_to = route_info.redirect_to?;
-        let status_code = route_info.status_code? as u16;
-        Some((redirect_to, status_code))
+        let (redirect_to, status_code) = route_info.redirect_for(host)?;
+        Some((redirect_to.to_string(), status_code))
     }
 
     async fn get_static_path(&self, host: &str) -> Option<String> {

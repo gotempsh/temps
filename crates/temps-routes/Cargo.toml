@@ -58,6 +58,8 @@ base64 = { workspace = true }
 
 # Fetches Cloudflare Access signing keys (ADR 065 D9).
 reqwest = { workspace = true }
+# Reads redirect targets the way browsers do, to tell when one leads back.
+url = { workspace = true }
 
 futures.workspace = true
 

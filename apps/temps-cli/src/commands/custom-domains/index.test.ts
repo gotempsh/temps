@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { buildCustomDomainUpdateBody, customDomainTimestamp, defaultEnvironment, registerCustomDomainsCommands } from './index.js'
+import { buildCustomDomainUpdateBody, customDomainTimestamp, defaultEnvironment, redirectStatusLabel, registerCustomDomainsCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
 test('custom domain timestamps are read as ISO 8601', () => {
@@ -142,4 +142,11 @@ describe('defaultEnvironment', () => {
     ])).toBeUndefined()
     expect(defaultEnvironment([])).toBeUndefined()
   })
+})
+
+test('a redirect shows the status the server answers with', () => {
+  expect(redirectStatusLabel(307)).toBe('307')
+  for (const stored of [null, undefined, 0, 200]) {
+    expect(redirectStatusLabel(stored)).toBe('301 (default)')
+  }
 })

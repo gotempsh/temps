@@ -14093,7 +14093,7 @@ Create a custom domain for a project
 | `--environment-id <id>` | Environment ID (default: the project's production environment) | - | No |
 | `--branch <branch>` | Branch name | - | No |
 | `--redirect-to <url>` | Redirect target URL | - | No |
-| `--status-code <code>` | HTTP status code for redirects | - | No |
+| `--status-code <code>` | HTTP status code for redirects (the server uses 301 when left out) | - | No |
 | `--service <name>` | Docker Compose service the domain routes to (compose projects only) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 

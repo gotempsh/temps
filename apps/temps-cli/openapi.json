@@ -24360,7 +24360,7 @@
             ]
           },
           "status_code": {
-            "description": "Status of the redirect: 301, 302, 303, 307 or 308. Requires\n`redirect_to`.",
+            "description": "Status of the redirect: 301, 302, 303, 307 or 308. Left out, the\nredirect answers 301. Requires `redirect_to`.",
             "format": "int32",
             "type": [
               "integer",
@@ -24435,6 +24435,7 @@
             "type": "integer"
           },
           "redirect_to": {
+            "description": "Every request to the domain is redirected to this URL.",
             "type": [
               "string",
               "null"
@@ -24451,6 +24452,7 @@
             "type": "string"
           },
           "status_code": {
+            "description": "Status set for the redirect. `null` with a `redirect_to` means the\ndefault: the redirect answers 301.",
             "format": "int32",
             "type": [
               "integer",
@@ -31158,7 +31160,7 @@
             "type": "string"
           },
           "txt_records": {
-            "description": "Array of TXT records to add to DNS. For wildcards, multiple records are required.",
+            "description": "Array of TXT records to add to DNS. For wildcards, multiple records are\nrequired. Empty for an HTTP-01 challenge, which needs none.",
             "items": {
               "$ref": "#/components/schemas/TxtRecord"
             },
@@ -96591,7 +96593,7 @@
             ]
           },
           "status_code": {
-            "description": "Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears\nit. Only valid while the domain has a `redirect_to`.",
+            "description": "Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears\nit, and the redirect then answers 301, the default. Only valid while\nthe domain has a `redirect_to`.",
             "format": "int32",
             "type": [
               "integer",
@@ -131857,7 +131859,17 @@
                 }
               }
             },
-            "description": "Certificate provisioning initiated"
+            "description": "Certificate provisioned (`type: complete`), or provisioning failed (`type: error`)"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvisionResponse"
+                }
+              }
+            },
+            "description": "HTTP-01 challenge started and waiting for validation (`type: pending`). Finalize the domain's order to validate it and issue the certificate"
           },
           "400": {
             "description": "Bad request - account email or challenge is invalid"

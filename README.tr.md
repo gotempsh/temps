@@ -25,7 +25,7 @@ Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to i
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-Komutu temiz bir Ubuntu 24.04 veya 22.04 sunucusunda çalıştırın. Eksikse Docker'ı kurar, PostgreSQL'i başlatır, Temps'i otomatik HTTPS ile bir servis olarak yapılandırır ve konsol URL'niz ile yönetici parolanızı yazdırır. Henüz bir alan adınız yok mu? `quick` modunu seçin ve `https://console.<server-ip>.sslip.io` adresini alın.
+Komutu temiz bir Ubuntu 24.04 veya 22.04 sunucusunda çalıştırın. Eksikse Docker'ı kurar, PostgreSQL'i başlatır, Temps'i otomatik HTTPS ile bir servis olarak yapılandırır ve konsol URL'niz ile yönetici parolanızı yazdırır. Henüz bir alan adınız yok mu? `quick` modunu seçin ve `https://console.203-0-113-7.sslip.io` gibi bir adres alın (sunucunuzun IP'si, tirelerle yazılmış).
 
 [Hızlı Başlangıç](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_tr) · [Sunucu seçimi](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_tr) · Sunucu yönetmek istemiyor musunuz? [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_tr)
 
