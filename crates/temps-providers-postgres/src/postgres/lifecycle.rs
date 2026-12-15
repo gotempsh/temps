@@ -22,6 +22,10 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 use urlencoding;
 
+/// The port PostgreSQL listens on inside its container; the host port the
+/// service is configured with is published to it.
+pub const POSTGRES_CONTAINER_PORT: &str = "5432/tcp";
+
 /// `HostConfig.init` for a standalone PostgreSQL container: always on.
 ///
 /// Docker's init (tini) becomes PID 1 and reaps every process orphaned
@@ -213,11 +217,45 @@ impl PostgresService {
                     .unwrap_or_default();
 
             if existing_image == config.docker_image {
+                // Same image: an edited host port still calls for a new
+                // container, so the service answers on the port it reports
+                // (#2454). Never for an imported, operator-owned one, whose
+                // lifecycle and storage are not Temps' to manage.
+                let drift = match config.container_name {
+                    Some(_) => None,
+                    None => {
+                        crate::externalsvc::port_util::container_host_port_drift(
+                            docker,
+                            &container_name,
+                            &[(POSTGRES_CONTAINER_PORT, &config.port)],
+                        )
+                        .await
+                    }
+                };
+                let Some(drift) = drift else {
+                    info!(
+                        "Container {} already exists with same image",
+                        container_name
+                    );
+                    return Ok(());
+                };
                 info!(
-                    "Container {} already exists with same image",
-                    container_name
+                    "Container {} has host port drift ({}), recreating it; its data volume is kept",
+                    container_name, drift
                 );
-                return Ok(());
+                return crate::externalsvc::keep_original_when_untouched(
+                    self.recreate_container_guarded(
+                        docker,
+                        config,
+                        resource_limits,
+                        enable_archiving,
+                        "applying its edited host port",
+                    )
+                    .await
+                    .map(|_| ()),
+                    &self.name,
+                    &container_name,
+                );
             }
             info!(
                 "Container {} exists with different image ({}), recreating it with {}",
@@ -457,7 +495,10 @@ impl PostgresService {
         let env_vars = postgres_container_env(config, &pgdata_path);
 
         let mut host_config = bollard::models::HostConfig {
-            port_bindings: Some(crate::utils::local_port_binding("5432/tcp", &config.port)),
+            port_bindings: Some(crate::utils::local_port_binding(
+                POSTGRES_CONTAINER_PORT,
+                &config.port,
+            )),
             mounts: Some(vec![bollard::models::Mount {
                 // Always mount at /var/lib/postgresql - PGDATA env var controls subdirectory
                 target: Some(POSTGRES_VOLUME_MOUNT.to_string()),
