@@ -1059,6 +1059,18 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_traefik_discovery_status",
     "list_discoverable_domains",
     "list_email_domain_projects",
+    // Receiving email: capability, domains (status, bucket, topic and rule
+    // names, no credential), health checks, addresses, the message list
+    // (sender, subject and verdicts; bodies are withheld, see EXCLUDED),
+    // the unrouted-mail log (metadata only) and round-trip results.
+    "get_inbound_capability",
+    "list_inbound_domains",
+    "get_inbound_domain",
+    "get_inbound_health",
+    "list_inbound_addresses",
+    "list_inbound_messages",
+    "list_unrouted_mail",
+    "get_round_trip",
     // Cluster and platform
     "cluster_dns_status",
     // Internal DNS observability (ADR-095), SettingsRead: each node's
@@ -1584,6 +1596,12 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "revoke_email_domain_project",
     "test_provider",
     "setup_email_tracking",
+    // Receiving email: routing an address to a project, and a round-trip
+    // test that sends one probe message to the domain's own address.
+    // EmailDomainsCreate / EmailDomainsWrite on the instance.
+    "create_inbound_address",
+    "update_inbound_address",
+    "start_round_trip",
     // Alerting, checks and notifications
     "bulkUpdateProjectAlarms",
     "bulkUpdateSystemAlarms",
@@ -1745,6 +1763,10 @@ pub fn ai_write_allowlist() -> Vec<String> {
 /// enqueues — including the metric-alert CRUD operations that live next to
 /// `preview_alert` in the same handler module.
 pub const AI_READ_SAFE_POSTS: &[&str] = &[
+    // The receiving-setup plan: lists the AWS changes setup would make,
+    // its blockers and the IAM policy. Reads AWS and the database, changes
+    // and stores nothing; a POST only because it takes the domain and URL.
+    "plan_inbound_setup",
     // Backtest a metric-alert detector over historical data: replays the
     // metric against the band the evaluator would use and returns which
     // points would have fired. Explicitly documented read-only, guarded by
