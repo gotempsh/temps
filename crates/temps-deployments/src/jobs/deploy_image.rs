@@ -1113,7 +1113,7 @@ impl std::fmt::Debug for DeployImageJob {
 
 /// Restarts after which a container that has not yet passed its readiness
 /// check is treated as crash-looping. Deployments run with
-/// `RestartPolicy::Always`, and Docker reports a restarting container as
+/// `RestartPolicy::UnlessStopped`, and Docker reports a restarting container as
 /// running, so without this an app that exits immediately would be retried
 /// until the whole readiness budget ran out and fail as a generic timeout.
 /// Docker backs restarts off exponentially (100 ms doubling), so five

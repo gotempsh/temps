@@ -347,7 +347,10 @@ impl DeployImageJob {
             network_name: None,
             extra_networks: Vec::new(),
             resource_limits,
-            restart_policy: RestartPolicy::Always,
+            // Restarts on a crash, and with the daemon or the host while it
+            // runs. Unlike `always`, one Temps stopped stays stopped then:
+            // the replicas kept for a failed deployment's logs, for example.
+            restart_policy: RestartPolicy::UnlessStopped,
             log_path,
             command: self.config.command.clone(),
             entrypoint: self.config.entrypoint.clone(),
@@ -1387,7 +1390,7 @@ impl DeployImageJob {
     /// Check if container is still running (it may have crashed).
     /// This prevents waiting the full timeout for a container that
     /// already exited — or that Docker keeps restarting, which
-    /// `RestartPolicy::Always` reports as running between crashes.
+    /// `RestartPolicy::UnlessStopped` reports as running between crashes.
     async fn fail_if_replica_stopped(
         &self,
         replica: &CreatedReplica<'_>,
@@ -3261,6 +3264,27 @@ mod tests {
         assert_eq!(
             labels["sh.temps.environment"],
             context.environment_id.to_string()
+        );
+    }
+
+    /// #2462: a replica Temps stops (one kept for a failed deployment's
+    /// logs) must stay stopped when Docker or the host restarts. `always`
+    /// started it again; `unless-stopped` still restarts it after a crash.
+    #[tokio::test]
+    async fn a_replica_restarts_unless_temps_stopped_it() {
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder().build(deployer.clone()).unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("a replica with no health path is ready once running");
+
+        let requests = deployer.requests.lock().unwrap();
+        assert!(
+            matches!(requests[0].restart_policy, RestartPolicy::UnlessStopped),
+            "{:?}",
+            requests[0].restart_policy
         );
     }
 }
