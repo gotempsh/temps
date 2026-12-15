@@ -163,7 +163,7 @@ fn fixture() -> Fixture {
     fixture_with(ProxyConfig::default())
 }
 
-pub(super) fn project(id: i32) -> projects::Model {
+pub(in crate::proxy) fn project(id: i32) -> projects::Model {
     let now = chrono::Utc::now();
     projects::Model {
         id,
@@ -229,7 +229,7 @@ pub(super) fn project(id: i32) -> projects::Model {
     }
 }
 
-pub(super) fn environment(id: i32, project_id: i32) -> environments::Model {
+pub(in crate::proxy) fn environment(id: i32, project_id: i32) -> environments::Model {
     let now = chrono::Utc::now();
     environments::Model {
         id,
@@ -261,7 +261,11 @@ pub(super) fn environment(id: i32, project_id: i32) -> environments::Model {
     }
 }
 
-fn deployment(id: i32, project_id: i32, environment_id: i32) -> deployments::Model {
+pub(in crate::proxy) fn deployment(
+    id: i32,
+    project_id: i32,
+    environment_id: i32,
+) -> deployments::Model {
     let now = chrono::Utc::now();
     deployments::Model {
         id,

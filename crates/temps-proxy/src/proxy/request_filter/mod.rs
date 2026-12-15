@@ -71,7 +71,7 @@ mod hostname;
 mod identity;
 mod inbound;
 #[cfg(test)]
-mod order_tests;
+pub(super) mod order_tests;
 mod password_wall;
 mod path_route;
 pub(crate) mod private_ingress;

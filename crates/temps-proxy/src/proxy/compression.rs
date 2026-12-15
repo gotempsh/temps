@@ -27,12 +27,18 @@
 //! At level 6 (what every algorithm used before) zstd holds 2.7 MB and
 //! brotli 0.9 MB per response, and both cost about 25% more CPU than gzip 6;
 //! zstd 3 already holds 0.9 MB.
+//!
+//! Files of a static deployment never pass through Pingora's upstream
+//! response, so its compression does not see them: [`StaticCompression`]
+//! applies the same choice to them while they are written, without brotli
+//! (see [`without_brotli`]).
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use pingora_core::protocols::http::compression::{Algorithm, ResponseCompressionCtx};
-use pingora_http::{RequestHeader, ResponseHeader};
+use pingora_core::Result;
+use pingora_http::{RequestHeader, ResponseHeader, Version};
 
 /// Bodies smaller than this many bytes are sent uncompressed.
 pub(super) const MIN_COMPRESSED_BODY_BYTES: u64 = 1024;
@@ -321,6 +327,138 @@ pub(super) fn skip_compression_for_small_body(
     }
     compression.adjust_level(0);
     true
+}
+
+/// Whether a static file of this type shrinks when compressed. Images, video,
+/// WOFF fonts, PDFs and archives are compressed already, and a file of unknown
+/// type (`app.js.gz`) may be.
+fn static_type_compresses(content_type: &str) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    essence.starts_with("text/")
+        || matches!(
+            essence,
+            "application/javascript"
+                | "application/json"
+                | "application/manifest+json"
+                | "application/vnd.ms-fontobject"
+                | "application/wasm"
+                | "application/xml"
+                | "font/ttf"
+                | "image/svg+xml"
+        )
+}
+
+/// `preferred` without brotli. Pingora's brotli encoder flushes the body but
+/// never writes the end of the stream, so a decoder sees every byte and then
+/// an incomplete stream; zstd and gzip finish theirs. A client that accepts
+/// only brotli gets the file as it is.
+fn without_brotli(preferred: &'static str) -> Option<&'static str> {
+    match preferred {
+        "br" => None,
+        "zstd, br" => Some("zstd"),
+        "br, gzip" => Some("gzip"),
+        "zstd, br, gzip" => Some("zstd, gzip"),
+        other => Some(other),
+    }
+}
+
+/// How a file of a static deployment is encoded for one client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StaticCompression {
+    /// Another `Accept-Encoding` could get this file encoded differently.
+    varies: bool,
+    /// The [`ClientEncodings::Preferred`] value to compress with; `None` sends
+    /// the file as it is.
+    preferred: Option<&'static str>,
+}
+
+impl StaticCompression {
+    /// Decide from the request, the file's type and its size in bytes.
+    /// `accept_encoding` is the client's own header (see [`accept_encoding`]).
+    ///
+    /// Sent as it is: a type that does not shrink, a body under
+    /// [`MIN_COMPRESSED_BODY_BYTES`] (unless the client refuses `identity`), a
+    /// request from an HTTP/1.0 client, which cannot read a body of unknown
+    /// length, and a `Range` request. Static files are always answered in
+    /// full, and a client that asked for a range of the file needs its length
+    /// and its own bytes to carry on from that.
+    pub(super) fn choose(
+        request: &RequestHeader,
+        accept_encoding: Option<&[u8]>,
+        content_type: &str,
+        size_bytes: u64,
+    ) -> Self {
+        if !static_type_compresses(content_type) {
+            return Self {
+                varies: false,
+                preferred: None,
+            };
+        }
+        let as_it_is = matches!(request.version, Version::HTTP_09 | Version::HTTP_10)
+            || request.headers.contains_key("range")
+            || (size_bytes < MIN_COMPRESSED_BODY_BYTES && !identity_refused(accept_encoding));
+        let preferred = match client_encodings(accept_encoding) {
+            ClientEncodings::Preferred(preferred) if !as_it_is => without_brotli(preferred),
+            _ => None,
+        };
+        Self {
+            varies: true,
+            preferred,
+        }
+    }
+
+    /// Complete the header of a `200` or `404` whose body follows, and return
+    /// the encoder for that body, or `None` when the file goes out as it is.
+    /// A compressed body has no `Content-Length`, and its `ETag` is weak: the
+    /// same tag names the uncompressed file.
+    pub(super) fn start(
+        self,
+        response: &mut ResponseHeader,
+    ) -> Result<Option<ResponseCompressionCtx>> {
+        self.describe(response)?;
+        let Some(mut encoder) = self.preferred.and_then(client_compression_ctx) else {
+            return Ok(None);
+        };
+        encoder.response_header_filter(response, false);
+        Ok(encoder.is_enabled().then_some(encoder))
+    }
+
+    /// Complete the header answering `HEAD` with what `GET` would say, without
+    /// building an encoder.
+    pub(super) fn describe_head(self, response: &mut ResponseHeader) -> Result<()> {
+        self.describe(response)?;
+        if let Some(encoding) = self.encoding() {
+            response.insert_header("Content-Encoding", encoding)?;
+            response.remove_header("Content-Length");
+        }
+        Ok(())
+    }
+
+    /// Complete a `304`, or the part of any other header that does not depend
+    /// on a body: it names the representation the client would have received
+    /// (RFC 9110 §15.4.5).
+    pub(super) fn describe(self, response: &mut ResponseHeader) -> Result<()> {
+        if self.varies {
+            vary_on_accept_encoding(response);
+        }
+        if self.encoding().is_some() {
+            let weakened = response
+                .headers
+                .get("etag")
+                .and_then(|etag| etag.to_str().ok())
+                .filter(|etag| !etag.starts_with("W/"))
+                .map(|etag| format!("W/{etag}"));
+            if let Some(weakened) = weakened {
+                response.insert_header("ETag", weakened)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first of the preferred encodings: the one the encoder uses.
+    fn encoding(self) -> Option<&'static str> {
+        self.preferred?.split(", ").next()
+    }
 }
 
 #[cfg(test)]
