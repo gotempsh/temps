@@ -349,7 +349,13 @@ async fn start_data_import(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
     check_replace_confirmation(&request)?;
     if request.replace {
         require_sensitive_action(
@@ -486,7 +492,13 @@ async fn cancel_data_import(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
     let run = app_state.data_import_service.cancel(id, run_id).await?;
 
     let audit = DataImportCancelledAudit {

@@ -19,6 +19,35 @@ use tracing::warn;
 
 use crate::error::{db_err_kind, OtelError, StorageErrorKind};
 
+/// Resolve the permission before caching a project verdict. Public OTLP
+/// routes authenticate directly, outside the normal handler middleware.
+fn api_key_can_ingest(role: &str, permissions: Option<&str>) -> bool {
+    use temps_authz::permissions::{Permission, Role};
+    match Role::from_str(role) {
+        Some(Role::Custom) => permissions
+            .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+            .is_some_and(|grants| {
+                grants
+                    .iter()
+                    .any(|name| Permission::from_str(name) == Some(Permission::OtelWrite))
+            }),
+        Some(role) => role.has_permission(&Permission::OtelWrite),
+        None => false,
+    }
+}
+
+fn deployment_can_ingest(permissions: Option<serde_json::Value>) -> bool {
+    use temps_entities::deployment_tokens::DeploymentTokenPermission as Token;
+    permissions
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .filter_map(|name| Token::from_str(name))
+                .any(|grant| grant.grants(&Token::EventsWrite))
+        })
+}
+
 /// Authenticated project context after token validation.
 #[derive(Debug, Clone)]
 pub struct ProjectAuth {
@@ -407,7 +436,7 @@ impl OtelAuthService {
         // mirroring `project_access_guard!` (admin bypass, fail-closed on
         // infrastructure errors, allow when no checker is registered).
         let sql = r#"
-            SELECT ak.id AS key_id, ak.user_id, ak.role_type, p.name AS project_name,
+            SELECT ak.id AS key_id, ak.user_id, ak.role_type, ak.permissions, p.name AS project_name,
                    EXISTS (
                        SELECT 1
                        FROM user_roles ur
@@ -417,6 +446,8 @@ impl OtelAuthService {
             FROM api_keys ak
             JOIN projects p ON p.id = $2
             WHERE ak.key_hash = $1
+              AND (ak.project_id IS NULL OR ak.project_id = p.id)
+              AND ak.environment_id IS NULL
               AND ak.is_active = true
               AND (ak.expires_at IS NULL OR ak.expires_at > NOW())
             LIMIT 1
@@ -463,6 +494,16 @@ impl OtelAuthService {
                             reason: "Failed to parse auth result".into(),
                         })?;
 
+                let permissions: Option<String> =
+                    row.try_get("", "permissions")
+                        .map_err(|_| OtelError::AuthFailed {
+                            reason: "Could not read API key grants".into(),
+                        })?;
+                if !api_key_can_ingest(&role_type, permissions.as_deref()) {
+                    return Err(OtelError::AuthFailed {
+                        reason: "OTel ingestion requires otel:write".into(),
+                    });
+                }
                 self.check_project_access(user_id, &role_type, owner_is_admin, project_id)
                     .await?;
 
@@ -517,7 +558,23 @@ impl OtelAuthService {
         };
 
         match checker.user_can_access_project(user_id, project_id).await {
-            Ok(true) => Ok(()),
+            Ok(true) => match checker
+                .effective_project_permissions(user_id, project_id)
+                .await
+            {
+                Ok(None) => Ok(()),
+                Ok(Some(grants))
+                    if grants.iter().any(|p| {
+                        temps_authz::permissions::Permission::from_str(p)
+                            == Some(temps_authz::permissions::Permission::OtelWrite)
+                    }) =>
+                {
+                    Ok(())
+                }
+                Ok(Some(_)) | Err(_) => Err(OtelError::AuthFailed {
+                    reason: format!("Cannot authorize OTel writes to project {project_id}"),
+                }),
+            },
             Ok(false) => Err(OtelError::AuthFailed {
                 reason: format!("API key user does not have access to project {project_id}"),
             }),
@@ -582,6 +639,7 @@ impl OtelAuthService {
                    dt.project_id,
                    dt.environment_id,
                    dt.deployment_id,
+                   dt.permissions,
                    p.name AS project_name
             FROM deployment_tokens dt
             JOIN projects p ON p.id = dt.project_id
@@ -606,6 +664,16 @@ impl OtelAuthService {
 
         match result {
             Some(row) => {
+                let permissions =
+                    row.try_get("", "permissions")
+                        .map_err(|_| OtelError::AuthFailed {
+                            reason: "Could not read deployment grants".into(),
+                        })?;
+                if !deployment_can_ingest(permissions) {
+                    return Err(OtelError::AuthFailed {
+                        reason: "Deployment ingestion requires events:write".into(),
+                    });
+                }
                 let token_id: i32 =
                     row.try_get("", "token_id")
                         .map_err(|_| OtelError::AuthFailed {
@@ -680,6 +748,58 @@ impl OtelAuthService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ingest_requires_a_write_grant_from_the_correct_credential_class() {
+        for role in ["admin", "user", "platform_admin"] {
+            assert!(api_key_can_ingest(role, None));
+        }
+        for role in ["reader", "api_reader", "metrics_ingest", "unknown"] {
+            assert!(!api_key_can_ingest(role, Some(r#"["otel:write"]"#)));
+        }
+        for grants in [None, Some("invalid"), Some("[]"), Some(r#"["otel:read"]"#)] {
+            assert!(!api_key_can_ingest("custom", grants));
+        }
+        assert!(api_key_can_ingest("custom", Some(r#"["otel:write"]"#)));
+        assert!(!deployment_can_ingest(None));
+        assert!(!deployment_can_ingest(Some(serde_json::json!([
+            "analytics:read"
+        ]))));
+        for grant in ["events:write", "*"] {
+            assert!(deployment_can_ingest(Some(serde_json::json!([grant]))));
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_ingest_grants_are_denied_before_caching() {
+        use sea_orm::MockDatabase;
+        use std::collections::BTreeMap;
+
+        let mut key: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
+        key.insert("user_id", 19_i32.into());
+        key.insert("key_id", 17_i32.into());
+        key.insert("role_type", "custom".into());
+        key.insert("permissions", r#"["otel:read"]"#.into());
+        key.insert("owner_is_admin", true.into());
+        key.insert("project_name", "demo".into());
+        let mut deployment: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
+        deployment.insert("permissions", serde_json::json!(["analytics:read"]).into());
+        deployment.insert("token_id", 17_i32.into());
+        deployment.insert("project_id", 23_i32.into());
+        deployment.insert("environment_id", Option::<i32>::None.into());
+        deployment.insert("deployment_id", Option::<i32>::None.into());
+        deployment.insert("project_name", "demo".into());
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![key], vec![deployment]])
+            .into_connection();
+        let service = OtelAuthService::new(Arc::new(db));
+        for (token, project) in [("tk_abcdefghij", Some(23)), ("dt_abcdefghij", None)] {
+            assert!(matches!(
+                service.authenticate(token, project).await,
+                Err(OtelError::AuthFailed { .. })
+            ));
+        }
+    }
 
     #[test]
     fn test_invalid_api_key_format() {
@@ -760,6 +880,9 @@ mod tests {
     /// failure. Counts calls so admin-bypass tests can assert it was skipped.
     struct StubChecker {
         allow: Option<bool>,
+        /// What `effective_project_permissions` reports: `Ok(None)` (no
+        /// project-specific grants), `Ok(Some(grants))`, or an error.
+        grants: Result<Option<Vec<String>>, &'static str>,
         calls: std::sync::atomic::AtomicU32,
     }
 
@@ -776,15 +899,31 @@ mod tests {
                 None => Err("checker database unreachable".into()),
             }
         }
+
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            self.grants.clone().map_err(Into::into)
+        }
     }
 
     fn service_with_checker(allow: Option<bool>) -> (OtelAuthService, Arc<StubChecker>) {
+        service_with_grants(allow, Ok(None))
+    }
+
+    fn service_with_grants(
+        allow: Option<bool>,
+        grants: Result<Option<Vec<String>>, &'static str>,
+    ) -> (OtelAuthService, Arc<StubChecker>) {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
         );
         let svc = OtelAuthService::new(db);
         let checker = Arc::new(StubChecker {
             allow,
+            grants,
             calls: std::sync::atomic::AtomicU32::new(0),
         });
         svc.set_project_access_checker(checker.clone());
@@ -854,6 +993,26 @@ mod tests {
     #[tokio::test]
     async fn checker_infrastructure_failure_is_fail_closed() {
         let (svc, _) = service_with_checker(None); // simulates Err from checker
+        assert!(matches!(
+            svc.check_project_access(1, "user", true, 42).await,
+            Err(OtelError::AuthFailed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn project_specific_grants_must_include_otel_write() {
+        let grants = |names: &[&str]| Ok(Some(names.iter().map(|n| n.to_string()).collect()));
+
+        let (svc, _) = service_with_grants(Some(true), grants(&["otel:read"]));
+        assert!(matches!(
+            svc.check_project_access(1, "user", true, 42).await,
+            Err(OtelError::AuthFailed { .. })
+        ));
+
+        let (svc, _) = service_with_grants(Some(true), grants(&["otel:write"]));
+        assert!(svc.check_project_access(1, "user", true, 42).await.is_ok());
+
+        let (svc, _) = service_with_grants(Some(true), Err("grant lookup failed"));
         assert!(matches!(
             svc.check_project_access(1, "user", true, 42).await,
             Err(OtelError::AuthFailed { .. })
@@ -939,6 +1098,7 @@ mod tests {
 
         let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
         row.insert("token_id", 17_i32.into());
+        row.insert("permissions", serde_json::json!(["events:write"]).into());
         row.insert("project_id", 23_i32.into());
         row.insert("environment_id", Option::<i32>::None.into());
         row.insert("deployment_id", Option::<i32>::None.into());
@@ -986,6 +1146,7 @@ mod tests {
             row.insert("key_id", 17_i32.into());
             row.insert("user_id", 19_i32.into());
             row.insert("role_type", "user".into());
+            row.insert("permissions", Option::<String>::None.into());
             row.insert("project_name", project_name.into());
             row.insert("owner_is_admin", false.into());
             row
@@ -1023,6 +1184,7 @@ mod tests {
 
         let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
         row.insert("token_id", 17_i32.into());
+        row.insert("permissions", serde_json::json!(["events:write"]).into());
         row.insert("project_id", 23_i32.into());
         row.insert("environment_id", Option::<i32>::None.into());
         row.insert("deployment_id", Option::<i32>::None.into());
@@ -1075,6 +1237,7 @@ mod tests {
 
         let mut row: BTreeMap<&str, sea_orm::Value> = BTreeMap::new();
         row.insert("token_id", 17_i32.into());
+        row.insert("permissions", serde_json::json!(["events:write"]).into());
         row.insert("project_id", 23_i32.into());
         row.insert("environment_id", Option::<i32>::None.into());
         row.insert("deployment_id", Option::<i32>::None.into());
