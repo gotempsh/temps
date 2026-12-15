@@ -79,6 +79,9 @@ describe('securityToForm', () => {
     expect(states(old, { rateLimiting: { enabled: false } })[1]).toBe(
       'instance'
     )
+    expect(
+      states({ enabled: false }, { rateLimiting: { enabled: false } })[1]
+    ).toBe('instance')
     // The service's shared on would switch on the limits stored here.
     const withLimits = {
       enabled: false,
