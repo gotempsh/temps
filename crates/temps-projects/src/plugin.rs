@@ -108,6 +108,14 @@ impl TempsPlugin for ProjectsPlugin {
                 Arc::new(crate::services::IngestSetupService::new(db.clone()));
             context.register_service(ingest_setup_service);
 
+            // Every `/projects/{id}` and `/nodes/{id}` route answers 404 for an
+            // id that does not exist, before its handler runs.
+            context.register_service::<dyn temps_core::scoped_route_guard::ScopedRouteGuard>(
+                Arc::new(crate::services::scoped_routes::ScopedResourceGuard::new(
+                    db.clone(),
+                )),
+            );
+
             tracing::debug!("Projects plugin services registered successfully");
             Ok(())
         })

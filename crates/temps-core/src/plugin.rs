@@ -1129,6 +1129,22 @@ impl PluginManager {
             crate::json_body_guard::reject_nul_in_json_body,
         ));
 
+        // A route under `/projects/{id}` or `/nodes/{id}` answers 404 for an
+        // id that does not exist, whatever its handler would have done with
+        // it. Layered over the NUL check (so it runs just before it) and
+        // still before the plugin middleware, so it too runs after
+        // authentication and the guard can keep the answer from callers who
+        // may not see that resource. Public routes are not covered.
+        if let Some(guard) =
+            plugin_context.get_service::<dyn crate::scoped_route_guard::ScopedRouteGuard>()
+        {
+            admin_router = admin_router.layer(axum::middleware::from_fn(
+                move |request: Request, next: Next| {
+                    crate::scoped_route_guard::guard_scoped_routes(guard.clone(), request, next)
+                },
+            ));
+        }
+
         let middleware = self.collect_middleware(&plugin_context);
 
         // Middleware that opts into `apply_to_public` (e.g. request metadata
@@ -1738,6 +1754,96 @@ mod split_application_tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["field"], "name");
+    }
+
+    /// What the stand-in for authentication adds to a request.
+    #[derive(Clone)]
+    struct SignedIn;
+
+    /// Objects to project 404 only for a signed-in caller, the way the real
+    /// guard keeps the answer from callers it cannot vouch for.
+    struct MissingProjectGuard;
+
+    #[async_trait::async_trait]
+    impl crate::scoped_route_guard::ScopedRouteGuard for MissingProjectGuard {
+        async fn check(
+            &self,
+            resource: crate::scoped_route_guard::ScopedResource,
+            extensions: &axum::http::Extensions,
+        ) -> Option<crate::problemdetails::Problem> {
+            let signed_in = extensions.get::<SignedIn>().is_some();
+            (signed_in && resource == crate::scoped_route_guard::ScopedResource::Project(404))
+                .then(|| crate::problemdetails::new(axum::http::StatusCode::NOT_FOUND))
+        }
+    }
+
+    /// Registers the guard, a project route on both listeners, and an
+    /// authentication-priority middleware that marks the caller signed in.
+    struct ScopedRoutesPlugin;
+
+    impl TempsPlugin for ScopedRoutesPlugin {
+        fn name(&self) -> &'static str {
+            "scoped-routes"
+        }
+
+        fn register_services<'a>(
+            &'a self,
+            ctx: &'a ServiceRegistrationContext,
+        ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
+            Box::pin(async move {
+                ctx.register_service::<dyn crate::scoped_route_guard::ScopedRouteGuard>(Arc::new(
+                    MissingProjectGuard,
+                ));
+                Ok(())
+            })
+        }
+
+        fn configure_routes(&self, _ctx: &PluginContext) -> Option<PluginRoutes> {
+            let router = Router::new().route("/projects/{id}/items", get(|| async { "[]" }));
+            Some(PluginRoutes::new(router))
+        }
+
+        fn configure_public_routes(&self, _ctx: &PluginContext) -> Option<PluginRoutes> {
+            let router = Router::new().route("/projects/{id}/public-items", get(|| async { "[]" }));
+            Some(PluginRoutes::new(router))
+        }
+
+        fn configure_middleware(&self, _ctx: &PluginContext) -> Option<PluginMiddlewareCollection> {
+            let mut collection = PluginMiddlewareCollection::new();
+            collection.add_simple_middleware(
+                "sign-in",
+                "scoped-routes",
+                MiddlewarePriority::Security,
+                |mut req: Request, next: Next| async move {
+                    req.extensions_mut().insert(SignedIn);
+                    Ok(next.run(req).await)
+                },
+            );
+            Some(collection)
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_routes_answer_404_for_a_missing_project_after_authentication() {
+        let mut manager = PluginManager::default();
+        manager.register_plugin(Box::new(ScopedRoutesPlugin));
+        manager.initialize_plugins().await.unwrap();
+        let split = manager.build_split_application().unwrap();
+
+        // The guard saw what authentication added, so it ran after it.
+        assert_eq!(
+            probe_status(split.admin.clone(), "/projects/404/items").await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            probe_status(split.admin.clone(), "/projects/1/items").await,
+            axum::http::StatusCode::OK
+        );
+        // Public ingest routes are left to their own handlers.
+        assert_eq!(
+            probe_status(split.public.clone(), "/projects/404/public-items").await,
+            axum::http::StatusCode::OK
+        );
     }
 
     /// Plugin used to verify that shared middleware (`apply_to_public = true`)
