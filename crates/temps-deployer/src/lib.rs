@@ -525,6 +525,12 @@ impl std::fmt::Debug for BuildRegistryCredentials {
 fn registry_auth_key(registry_url: &str) -> Option<String> {
     let trimmed = registry_url.trim();
     let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    // A registry URL never holds an `@`: one means `user:password@` userinfo,
+    // whose password may itself hold the `/` the host is cut at, so the URL
+    // is refused as a whole rather than read up to the first `/`.
+    if without_scheme.contains('@') {
+        return None;
+    }
     let host = without_scheme
         .split('/')
         .next()
@@ -1755,7 +1761,15 @@ mod tests {
             assert_eq!(sent[key].password.as_deref(), Some("pw"), "{url}");
             assert_eq!(sent[key].serveraddress.as_deref(), Some(key), "{url}");
         }
-        for url in ["", "   ", "https://", "user@registry.example.com"] {
+        for url in [
+            "",
+            "   ",
+            "https://",
+            "user@registry.example.com",
+            "https://user:secret@registry.example.com/v2",
+            // The password holds the `/` the host is otherwise cut at.
+            "user:pass/word@registry.example.com",
+        ] {
             assert!(
                 BuildRegistryCredentials::for_registry(url, registry_login("pw")).is_none(),
                 "{url:?} names no registry"
