@@ -145,7 +145,7 @@ temps join <control-plane-url> <join-token> --private-address <worker-ip>
     The join token generated in step 1. Required when the control plane has a token configured. The token is hashed (SHA-256) before storage — the plaintext is never persisted on the control plane.
   </Property>
   <Property name="--private-address" type="string">
-    The IP address the control plane should use to reach this worker's containers. Typically a private/internal IP like `10.0.0.5` or `192.168.1.50`.
+    The IP address the control plane should use to reach this worker's containers: a private IP on a network both machines share (`10.x.x.x`, `172.16-31.x.x`, `192.168.x.x`, or an IPv6 unique local address). App ports are only published on a private address, so a public IP is refused unless the [WireGuard mesh](#wireguard-mesh) is on.
   </Property>
 </Properties>
 
@@ -206,7 +206,7 @@ Only the control plane's mesh port has to be open; the worker needs no public IP
 
 Other workers reach a worker joined this way through the control plane. To let them connect to it directly, open UDP `51820` on it and start the agent with `temps agent --wg-endpoint <public-ip>:51820`.
 
-Joining with `--private-address <worker-public-ip>` still works as before: the worker registers under that address and must accept UDP `51820`.
+Joining with `--private-address <worker-public-ip>` works while the mesh is on: the worker registers under that address, must accept UDP `51820`, and takes deployments once its mesh address is up. With the mesh off, Temps refuses that join and says why: app ports are only ever published on a private address, so every deployment on the worker would fail. A worker that joined that way before is listed as taking no deployments, with the same explanation, until the mesh is on or it joins again with a private address.
 
 **The control plane reaches the worker** (the control plane has no address workers can reach). On **Settings → Worker Nodes → Over the internet → This server reaches the worker**, enter the worker's public IP, or run:
 

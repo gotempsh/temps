@@ -1816,6 +1816,18 @@ impl NodeService {
         }))
     }
 
+    /// Whether the managed WireGuard mesh is on, so a node that registers as
+    /// `node_name` gets a private address on it.
+    pub async fn mesh_enabled(&self, node_name: &str) -> Result<bool, NodeError> {
+        temps_network::mesh::load_settings(self.db.as_ref())
+            .await
+            .map(|settings| settings.is_some())
+            .map_err(|source| NodeError::MeshSettings {
+                node_name: node_name.to_string(),
+                source,
+            })
+    }
+
     /// Reserve signed IP identities independently of the node lifecycle.
     /// `own` is the registration's own mesh address (ADR 055), the one pool
     /// address a leaf may name.

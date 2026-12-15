@@ -1303,7 +1303,8 @@ impl std::fmt::Display for NodeAddressError {
 ///
 /// Workers that use public IPs with a WireGuard underlay are intentionally
 /// allowed — the goal is to block dangerous special-purpose ranges, not enforce
-/// private-only addressing.
+/// private-only addressing. Whether deployments can run on a worker at this
+/// address is [`refuse_unpublishable_address`]'s question, at registration.
 ///
 /// `pub`: also called from `temps-cli`'s `temps agent --private-address`/
 /// `TEMPS_AGENT_PRIVATE_ADDRESS` override resolution, so a manually supplied
@@ -1874,6 +1875,82 @@ async fn enable_cluster_dns_for_worker(
     }
 }
 
+/// Refuse a worker whose address app ports are never published on, unless the
+/// WireGuard mesh gives it one they are: registered, it would look healthy
+/// while every deployment placed on it failed. The address rule is the deploy
+/// step's own (`temps_core::node_placement`). Nodes that never host workloads
+/// (build-only, edge) may register with any address.
+async fn refuse_unpublishable_address(
+    node_service: &NodeService,
+    node_name: &str,
+    role: Option<&str>,
+    labels: Option<&serde_json::Value>,
+    private_address: &str,
+) -> Result<(), Problem> {
+    if temps_core::node_placement::address_block(private_address).is_none() {
+        return Ok(());
+    }
+    let no_labels = serde_json::Value::Null;
+    let labels = labels.unwrap_or(&no_labels);
+    let build_only = labels
+        .get(temps_core::node_labels::NODE_ROLE_LABEL)
+        .and_then(serde_json::Value::as_str)
+        == Some(temps_core::node_labels::BUILDER_NODE_ROLE);
+    if build_only
+        || temps_core::node_labels::is_edge_node(role.unwrap_or_default(), labels)
+        || node_service
+            .mesh_enabled(node_name)
+            .await
+            .map_err(Problem::from)?
+    {
+        return Ok(());
+    }
+    warn!(
+        node = %node_name,
+        %private_address,
+        "Node registration rejected: deployments cannot run on a worker at this address"
+    );
+    Err(problemdetails::new(StatusCode::BAD_REQUEST)
+        .with_title("Worker Address Not Private")
+        .with_detail(format!(
+            "Worker '{node_name}' cannot join with the address '{private_address}': it is not a \
+             private address, and app ports are never published outside a private network, so \
+             every deployment on it would fail. Instead, {}. The join token was not used.",
+            temps_core::node_placement::PRIVATE_ADDRESS_REMEDY
+        ))
+        .with_value("private_address", private_address))
+}
+
+/// The registration's `private_address`, validated and normalized to the
+/// bare IP, or why it was refused: a reserved range, or an address that no
+/// deployment on the node could publish its ports on.
+async fn registration_private_address(
+    node_service: &NodeService,
+    request: &RegisterNodeApiRequest,
+) -> Result<String, Problem> {
+    let private_address = validate_node_private_address(request.private_address.trim())
+        .map_err(|e| {
+            warn!(
+                "Node registration rejected: invalid private_address '{}': {}",
+                request.private_address.trim(),
+                e
+            );
+            problemdetails::new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid Node Address")
+                .with_detail(e.to_string())
+        })?
+        .to_string();
+    refuse_unpublishable_address(
+        node_service,
+        request.name.trim(),
+        request.role.as_deref(),
+        request.labels.as_ref(),
+        &private_address,
+    )
+    .await?;
+    Ok(private_address)
+}
+
 async fn register_node_inner(
     State(app_state): State<Arc<NodeAppState>>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
@@ -1934,18 +2011,7 @@ async fn register_node_inner(
     // stored here (`format!("{private_addr}:{port}")`), so a port-suffixed
     // value persisted verbatim would corrupt every proxy backend address
     // built for this node.
-    let private_address = validate_node_private_address(request.private_address.trim())
-        .map_err(|e| {
-            warn!(
-                "Node registration rejected: invalid private_address '{}': {}",
-                request.private_address.trim(),
-                e
-            );
-            problemdetails::new(StatusCode::BAD_REQUEST)
-                .with_title("Invalid Node Address")
-                .with_detail(e.to_string())
-        })?
-        .to_string();
+    let private_address = registration_private_address(&app_state.node_service, &request).await?;
 
     // The `address` field is also user-supplied (used as the deployer agent URL).
     // Extract the host portion and apply the same check.
@@ -8076,6 +8142,66 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Every deployment on it would fail, so the join is refused with the
+    /// way out, before the join token is used.
+    #[tokio::test]
+    async fn test_register_node_rejects_a_public_address_while_the_mesh_is_off() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![
+                crate::handlers::wireguard_mesh::admin_test_support::network_config(false, false),
+            ]])
+            .into_connection();
+        let app = make_app_with_settings(db, settings_with_join_token());
+
+        let response = post_register(app, &register_body("worker-9", "8.8.8.8")).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["title"], "Worker Address Not Private");
+        let detail = problem["detail"].as_str().unwrap();
+        for expected in ["'worker-9'", "'8.8.8.8'", "mesh", "--private-address"] {
+            assert!(detail.contains(expected), "{expected}: {detail}");
+        }
+    }
+
+    /// The neighbours of the rule above: a mesh gives the worker a private
+    /// address, and nodes that never host workloads need none.
+    #[tokio::test]
+    async fn test_a_public_address_is_accepted_where_deployments_do_not_need_it() {
+        let check = |mesh_on: bool, role: Option<&'static str>, labels: serde_json::Value| async move {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![
+                    crate::handlers::wireguard_mesh::admin_test_support::network_config(
+                        mesh_on, mesh_on,
+                    ),
+                ]])
+                .into_connection();
+            refuse_unpublishable_address(
+                &NodeService::new(Arc::new(db)),
+                "worker-9",
+                role,
+                Some(&labels),
+                "8.8.8.8",
+            )
+            .await
+            .is_ok()
+        };
+        let none = || serde_json::json!({});
+        assert!(check(true, None, none()).await, "mesh on");
+        assert!(check(false, Some("edge"), none()).await, "edge role");
+        for role in ["edge", "builder"] {
+            let labels = serde_json::json!({ "temps.sh/role": role });
+            assert!(check(false, None, labels).await, "{role} label");
+        }
+        // A dedicated node does host workloads.
+        let dedicated = serde_json::json!({ "temps.sh/role": "dedicated" });
+        assert!(!check(false, None, dedicated).await);
+        assert!(!check(false, Some("worker"), none()).await);
     }
 
     #[tokio::test]
