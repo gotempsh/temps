@@ -62,23 +62,18 @@ fn is_json_request(request: &Request) -> bool {
     is_json_content_type(request.headers())
 }
 
-/// Whether the `Content-Type` is one axum's `Json` accepts:
-/// `application/json` or an `application/*+json` type, with or without
-/// parameters, in any case. `text/json` and `text/*+json` are not.
+/// Whether the `Content-Type` is one axum's `Json` accepts: a well-formed
+/// media type that is `application/json` or an `application/*+json` type,
+/// parsed with the same rules (`mime`), so `text/json`, `text/*+json` and a
+/// malformed parameter (`application/json; charset`) are not.
 pub fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            let essence = value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            essence
-                .strip_prefix("application/")
-                .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
+        .and_then(|value| value.parse::<mime::Mime>().ok())
+        .is_some_and(|mime| {
+            mime.type_() == mime::APPLICATION
+                && (mime.subtype() == mime::JSON || mime.suffix() == Some(mime::JSON))
         })
 }
 
@@ -456,6 +451,7 @@ mod tests {
         assert!(!is_json("text/json"));
         assert!(!is_json("text/example+json"));
         assert!(!is_json("application/jsonp"));
+        assert!(!is_json("application/json; charset"), "malformed parameter");
         assert!(!is_json("text/plain"));
     }
 

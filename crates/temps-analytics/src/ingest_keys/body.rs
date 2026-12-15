@@ -412,6 +412,18 @@ mod tests {
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
+    /// axum's `Json` refuses a media type it cannot parse; so does this.
+    #[tokio::test]
+    async fn a_malformed_json_content_type_is_still_a_415() {
+        let (status, _) = send(
+            "/ingest",
+            Some("application/json; charset"),
+            r#"{"event_name":"page_view"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
     #[tokio::test]
     async fn a_json_suffix_type_is_parsed_and_checked() {
         let (status, _) = send(
