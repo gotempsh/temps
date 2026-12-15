@@ -33,10 +33,10 @@
 
 use std::sync::Arc;
 
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
 use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
-use temps_entities::{deployments, projects};
+use temps_entities::{alarms, deployments, environments, projects};
 use temps_monitoring::alarm_service::{
     AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
 };
@@ -46,7 +46,9 @@ use temps_notifications::{
 use tracing::{debug, error, info, warn};
 
 use super::failover_recovery_alarms::{recovery_of, shortened};
-use super::failure_classifier::{describe_failure, DeploymentFailureInfo, DeploymentFailureStage};
+use super::failure_classifier::{
+    describe_failure, failed_job_id, DeploymentFailureInfo, DeploymentFailureStage,
+};
 
 /// Attempts per event, as for the failover recovery alarm: a database blip
 /// must not lose a notification, and a database that stays down must not
@@ -121,6 +123,10 @@ pub enum DeploymentFailureAlarmOutcome {
     FailoverRecovery,
     /// The deployment no longer exists.
     DeploymentGone,
+    /// A newer deployment of the environment already succeeded: it runs
+    /// again, so the alarm would only stay open with nothing to fix. Its
+    /// success may have been handled before this failure was published.
+    Superseded,
 }
 
 /// The notification preference a failed deployment falls under.
@@ -157,6 +163,17 @@ impl FailureKind {
         }
     }
 
+    /// The preference a failure with `reason`, classified as `failure`,
+    /// falls under. A required `build_image` job that failed is a build
+    /// error whatever the cause (a full disk, say, is classified as a
+    /// resource failure); otherwise the classified stage decides.
+    pub fn of_failure(reason: Option<&str>, failure: Option<&DeploymentFailureInfo>) -> Self {
+        if reason.and_then(failed_job_id) == Some("build_image") {
+            return Self::Build;
+        }
+        Self::of(failure.map_or(DeploymentFailureStage::Unknown, |failure| failure.stage))
+    }
+
     fn enabled_in(self, preferences: &NotificationPreferences) -> bool {
         match self {
             Self::Build => preferences.build_errors_enabled,
@@ -177,11 +194,7 @@ pub(crate) fn failed_deployment_alarm(
     let deployment_path = format!("/projects/{project_slug}/deployments/{id}");
     let failure: Option<DeploymentFailureInfo> =
         describe_failure(reason, Some(deployment.project_id));
-    let kind = FailureKind::of(
-        failure
-            .as_ref()
-            .map_or(DeploymentFailureStage::Unknown, |failure| failure.stage),
-    );
+    let kind = FailureKind::of_failure(reason, failure.as_ref());
     let title = match kind {
         FailureKind::Build => format!("Build of {label} failed (deployment {id})"),
         FailureKind::Deployment => format!("Deployment {id} of {label} failed"),
@@ -224,6 +237,16 @@ pub(crate) fn failed_deployment_alarm(
         ),
         metadata: Some(metadata),
     }
+}
+
+/// Whether `alarm` is one [`failed_deployment_alarm`] raised: it names the
+/// kind of failure, which a failover recovery's alarm does not.
+fn raised_by_this_listener(alarm: &alarms::Model) -> bool {
+    alarm
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("failure_kind"))
+        .is_some()
 }
 
 /// Raises an alarm for every failed deployment the notification preferences
@@ -362,9 +385,9 @@ impl DeploymentFailureAlarms {
             .as_deref()
             .or(event.error_message.as_deref())
             .filter(|reason| !reason.trim().is_empty());
-        let kind = FailureKind::of(
-            describe_failure(reason, Some(deployment.project_id))
-                .map_or(DeploymentFailureStage::Unknown, |failure| failure.stage),
+        let kind = FailureKind::of_failure(
+            reason,
+            describe_failure(reason, Some(deployment.project_id)).as_ref(),
         );
         let preferences = self.preferences.get_preferences().await.map_err(|source| {
             DeploymentFailureAlarmError::Preferences {
@@ -379,6 +402,23 @@ impl DeploymentFailureAlarms {
                 "Notifications for this kind of deployment failure are turned off"
             );
             return Ok(DeploymentFailureAlarmOutcome::TurnedOff(kind));
+        }
+
+        // The success of a newer deployment can be published, and handled,
+        // before this failure is: the environment then already runs again.
+        let current_deployment_id = environments::Entity::find_by_id(deployment.environment_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(database("the environment"))?
+            .and_then(|environment| environment.current_deployment_id);
+        if current_deployment_id.is_some_and(|current| current > deployment.id) {
+            info!(
+                deployment_id,
+                environment_id = deployment.environment_id,
+                current_deployment_id,
+                "Deployment failed after a newer deployment of the environment succeeded; no alarm raised"
+            );
+            return Ok(DeploymentFailureAlarmOutcome::Superseded);
         }
 
         let project_slug = projects::Entity::find_by_id(deployment.project_id)
@@ -406,26 +446,40 @@ impl DeploymentFailureAlarms {
         Ok(DeploymentFailureAlarmOutcome::Raised)
     }
 
-    /// A successful deployment of the environment closes its open
-    /// failed-deployment alarms: it runs again. Returns how many it closed.
+    /// A successful deployment of the environment closes the open alarms
+    /// this listener raised for it: it runs again. A failover recovery's
+    /// alarm is left to [`super::FailoverRecoveryAlarms`], which handles the
+    /// events in its own order: this success may precede a recovery that
+    /// failed after it. Returns how many it closed.
     pub async fn on_deployment_succeeded(
         &self,
         event: &DeploymentSucceededJob,
     ) -> Result<usize, DeploymentFailureAlarmError> {
+        let resolve_error = |source| DeploymentFailureAlarmError::Resolve {
+            project_id: event.project_id,
+            environment_id: event.environment_id,
+            deployment_id: event.deployment_id,
+            source,
+        };
+        let open: Vec<alarms::Model> = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(event.project_id))
+            .filter(alarms::Column::EnvironmentId.eq(event.environment_id))
+            .filter(alarms::Column::AlarmType.eq(AlarmType::DeploymentFailed.as_str()))
+            .filter(alarms::Column::Status.is_in(["firing", "acknowledged"]))
+            .all(self.db.as_ref())
+            .await
+            .map_err(|source| resolve_error(AlarmError::from(source)))?
+            .into_iter()
+            .filter(raised_by_this_listener)
+            .collect();
+        if open.is_empty() {
+            return Ok(0);
+        }
         let closed = self
             .alarm_service
-            .resolve_environment_alarms(
-                event.project_id,
-                event.environment_id,
-                AlarmType::DeploymentFailed,
-            )
+            .resolve_open_alarms(open, AlarmType::DeploymentFailed)
             .await
-            .map_err(|source| DeploymentFailureAlarmError::Resolve {
-                project_id: event.project_id,
-                environment_id: event.environment_id,
-                deployment_id: event.deployment_id,
-                source,
-            })?;
+            .map_err(resolve_error)?;
         if !closed.is_empty() {
             info!(
                 project_id = event.project_id,
@@ -615,7 +669,8 @@ mod tests {
     /// the cooldown check, the insert, then the project and environment the
     /// notification names.
     fn raising(mock: MockDatabase) -> MockDatabase {
-        mock.append_query_results([vec![project()]])
+        mock.append_query_results([Vec::<temps_entities::environments::Model>::new()])
+            .append_query_results([vec![project()]])
             .append_query_results([Vec::<alarms::Model>::new()])
             .append_query_results([vec![inserted_alarm(5)]])
             .append_query_results([vec![project()]])
@@ -1145,5 +1200,178 @@ mod tests {
             }))
             .await;
         assert_eq!(alarm_of_failed().await.status, "resolved");
+    }
+    /// A required `build_image` job that failed is a build error whatever the
+    /// classifier calls its cause: a full disk is a resource failure, and it
+    /// used to fall under "Deployment failures".
+    #[test]
+    fn a_failed_build_job_is_a_build_error_whatever_its_cause() {
+        let reason = "Required job 'build_image' failed: Failed to build image: write \
+                      /var/lib/docker/tmp/layer: no space left on device";
+        let failure = describe_failure(Some(reason), Some(1));
+        assert_ne!(
+            failure.as_ref().map(|failure| failure.stage),
+            Some(DeploymentFailureStage::Build),
+            "classified by its cause"
+        );
+        assert_eq!(
+            FailureKind::of_failure(Some(reason), failure.as_ref()),
+            FailureKind::Build
+        );
+        let alarm = failed_deployment_alarm(
+            &deployment(7, None, Some(reason)),
+            "shop",
+            "production",
+            Some(reason),
+        );
+        assert_eq!(
+            alarm.title,
+            "Build of shop/production failed (deployment 7)"
+        );
+
+        // An image pull is still a deployment failure.
+        let pull = describe_failure(Some(IMAGE_PULL_FAILURE), Some(1));
+        assert_eq!(
+            FailureKind::of_failure(Some(IMAGE_PULL_FAILURE), pull.as_ref()),
+            FailureKind::Deployment
+        );
+    }
+
+    /// The success of a newer deployment can be published, and handled,
+    /// before an older deployment's failure: the failure then raises no
+    /// alarm, which no later success would close.
+    #[tokio::test]
+    async fn a_failure_after_a_newer_deployment_succeeded_raises_no_alarm() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, failed) = failed_deployment_in(&db).await;
+        let now = chrono::Utc::now();
+        let newer = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set("shop-newer".to_string()),
+            state: Set("completed".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("newer deployment");
+        temps_entities::environments::Entity::update_many()
+            .col_expr(
+                temps_entities::environments::Column::CurrentDeploymentId,
+                sea_orm::sea_query::Expr::value(newer.id),
+            )
+            .filter(temps_entities::environments::Column::Id.eq(environment.id))
+            .exec(db.as_ref())
+            .await
+            .expect("current deployment");
+
+        let notifications = Arc::new(RecordingNotifications::default());
+        let outcome = listener(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(RecordingQueue::default()),
+        )
+        .on_deployment_failed(&DeploymentFailedJob {
+            deployment_id: failed.id,
+            project_id: project.id,
+            environment_id: environment.id,
+            environment_name: environment.name.clone(),
+            error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+        })
+        .await
+        .expect("handled");
+        assert_eq!(outcome, DeploymentFailureAlarmOutcome::Superseded);
+        let raised = alarms::Entity::find()
+            .filter(alarms::Column::DeploymentId.eq(failed.id))
+            .all(db.as_ref())
+            .await
+            .expect("alarm query");
+        assert!(raised.is_empty(), "{raised:?}");
+        assert!(notifications.0.lock().expect("lock").is_empty());
+    }
+
+    /// A success closes the alarms this listener raised, not a failover
+    /// recovery's: that alarm belongs to the failover listener, and the
+    /// recovery may have failed after this success.
+    #[tokio::test]
+    async fn a_success_leaves_a_failover_recovery_alarm_to_its_own_listener() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, failed) = failed_deployment_in(&db).await;
+        let listener = listener(
+            db.clone(),
+            Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingQueue::default()),
+        );
+        listener
+            .on_job(&Job::DeploymentFailed(DeploymentFailedJob {
+                deployment_id: failed.id,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+            }))
+            .await;
+        // The failover listener's alarm about a recovery of the environment.
+        AlarmService::new(
+            db.clone(),
+            Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingQueue::default()),
+        )
+        .fire_alarm(FireAlarmRequest {
+            project_id: Some(project.id),
+            environment_id: Some(environment.id),
+            deployment_id: None,
+            container_id: None,
+            service_id: None,
+            alarm_type: AlarmType::DeploymentFailed,
+            severity: AlarmSeverity::Critical,
+            title: "Failover recovery of shop/production failed".to_string(),
+            message: "The recovery deployment failed.".to_string(),
+            metadata: Some(serde_json::json!({ "trigger": "failover_recovery" })),
+        })
+        .await
+        .expect("failover alarm");
+
+        listener
+            .on_job(&Job::DeploymentSucceeded(DeploymentSucceededJob {
+                deployment_id: failed.id + 1,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            }))
+            .await;
+
+        let statuses: Vec<(Option<i32>, String)> = alarms::Entity::find()
+            .filter(alarms::Column::EnvironmentId.eq(environment.id))
+            .all(db.as_ref())
+            .await
+            .expect("alarm query")
+            .into_iter()
+            .map(|alarm| (alarm.deployment_id, alarm.status))
+            .collect();
+        assert!(
+            statuses.contains(&(Some(failed.id), "resolved".to_string())),
+            "{statuses:?}"
+        );
+        assert!(
+            statuses.contains(&(None, "firing".to_string())),
+            "the failover alarm stays open: {statuses:?}"
+        );
     }
 }
