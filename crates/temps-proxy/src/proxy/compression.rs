@@ -43,6 +43,11 @@ use pingora_http::{RequestHeader, ResponseHeader, Version};
 /// Bodies smaller than this many bytes are sent uncompressed.
 pub(super) const MIN_COMPRESSED_BODY_BYTES: u64 = 1024;
 
+/// Pingora's encoder sends a body with a `Content-Length` under 20 bytes as it
+/// is, whatever the client asked. A static file that small is never compressed
+/// either, so that `HEAD` and a `304` describe what `GET` sends.
+const ENCODER_MIN_BODY_BYTES: u64 = 20;
+
 /// Compression level for gzip.
 pub(super) const GZIP_LEVEL: u32 = 6;
 /// Compression level (quality) for brotli.
@@ -378,6 +383,7 @@ impl StaticCompression {
     ///
     /// Sent as it is: a type that does not shrink, a body under
     /// [`MIN_COMPRESSED_BODY_BYTES`] (unless the client refuses `identity`), a
+    /// body under [`ENCODER_MIN_BODY_BYTES`] whatever the client asked, a
     /// request from an HTTP/1.0 client, which cannot read a body of unknown
     /// length, and a `Range` request. Static files are always answered in
     /// full, and a client that asked for a range of the file needs its length
@@ -396,6 +402,7 @@ impl StaticCompression {
         }
         let as_it_is = matches!(request.version, Version::HTTP_09 | Version::HTTP_10)
             || request.headers.contains_key("range")
+            || size_bytes < ENCODER_MIN_BODY_BYTES
             || (size_bytes < MIN_COMPRESSED_BODY_BYTES && !identity_refused(accept_encoding));
         let preferred = match client_encodings(accept_encoding) {
             ClientEncodings::Preferred(preferred) if !as_it_is => without_brotli(preferred),

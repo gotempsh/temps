@@ -325,25 +325,44 @@ async fn tiny_and_already_compressed_files_are_sent_as_they_are() -> Result<()> 
 #[tokio::test]
 async fn head_describes_what_get_sends_without_a_body() -> Result<()> {
     let script = script();
+    // Under 20 bytes Pingora never compresses; under 1 KiB only a client that
+    // refuses an uncompressed body gets a compressed one.
+    let files: [(&str, &[u8]); 3] = [
+        ("assets/app.js", &script),
+        ("tiny.css", b"body{margin:0}"),
+        ("small.css", &script[..200]),
+    ];
+    const NO_IDENTITY: &str = "Accept-Encoding: gzip, identity;q=0\r\n";
     for source in [Source::Disk, Source::ObjectStore, Source::Blobs] {
-        for accepts in [BROWSER, ""] {
-            let site = site(source, &[("assets/app.js", &script)]).await?;
-            let get = site.get("/assets/app.js", accepts).await?;
-            let head = site
-                .request("HEAD", "/assets/app.js", "HTTP/1.1", accepts)
-                .await?;
-            for name in [
-                "content-type",
-                "content-encoding",
-                "content-length",
-                "etag",
-                "vary",
-                "cache-control",
-            ] {
-                assert_eq!(head.header(name), get.header(name), "{source:?} {name}");
+        let site = site(source, &files).await?;
+        for (file, _) in files {
+            let path = format!("/{file}");
+            for accepts in [BROWSER, "", NO_IDENTITY] {
+                let get = site.get(&path, accepts).await?;
+                let head = site.request("HEAD", &path, "HTTP/1.1", accepts).await?;
+                for name in [
+                    "content-type",
+                    "content-encoding",
+                    "content-length",
+                    "etag",
+                    "vary",
+                    "cache-control",
+                ] {
+                    assert_eq!(
+                        head.header(name),
+                        get.header(name),
+                        "{source:?} {file} {accepts:?} {name}"
+                    );
+                }
+                assert!(head.body.is_empty(), "{source:?} {file}");
             }
-            assert!(head.body.is_empty(), "{source:?}");
         }
+        let refused = site.get("/small.css", NO_IDENTITY).await?;
+        assert_eq!(
+            refused.header("content-encoding").as_deref(),
+            Some("gzip"),
+            "{source:?}"
+        );
     }
     Ok(())
 }
