@@ -3098,10 +3098,11 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let test_db = match TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(e) => {
-            println!("Docker/Postgres not available, skipping: {e}");
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
             return Ok(());
         }
+        Err(error) => return Err(error.into()),
     };
     let db = test_db.connection_arc();
     let (project, environment, source) = setup_test_data(&db).await?;

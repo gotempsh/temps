@@ -65,6 +65,19 @@ impl App {
     }
 }
 
+/// A migrated test database, or `None` (with the reason printed) when no
+/// container runtime is available. Any other setup failure fails the test.
+async fn database() -> Option<TestDatabase> {
+    match TestDatabase::with_migrations().await {
+        Ok(db) => Some(db),
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            None
+        }
+        Err(error) => panic!("failed to prepare test database: {error}"),
+    }
+}
+
 fn bearer(secret: &str) -> String {
     format!("Bearer {secret}")
 }
@@ -211,8 +224,7 @@ async fn run_cron(
 /// every cron until it was redeployed.
 #[tokio::test]
 async fn a_newer_permanent_token_does_not_change_what_a_cron_sends() {
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -270,8 +282,7 @@ async fn a_newer_permanent_token_does_not_change_what_a_cron_sends() {
 /// another, unrestricted token is eligible now.
 #[tokio::test]
 async fn a_restricted_deployed_token_is_still_what_a_cron_sends() {
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -305,8 +316,7 @@ async fn a_restricted_deployed_token_is_still_what_a_cron_sends() {
 /// instance cannot open.
 #[tokio::test]
 async fn without_a_stored_secret_a_cron_sends_the_current_token() {
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -342,8 +352,7 @@ async fn without_a_stored_secret_a_cron_sends_the_current_token() {
 /// deploy job's config are read too.
 #[tokio::test]
 async fn each_environment_gets_the_secret_it_was_deployed_with() {
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database().await else {
         return;
     };
     let db = test_db.connection_arc();
@@ -406,8 +415,7 @@ async fn each_environment_gets_the_secret_it_was_deployed_with() {
 /// gets only when Temps could not provide one, is sent like any other.
 #[tokio::test]
 async fn a_redeploy_switches_crons_to_its_own_secret() {
-    let Ok(test_db) = TestDatabase::with_migrations().await else {
-        println!("Docker not available, skipping");
+    let Some(test_db) = database().await else {
         return;
     };
     let db = test_db.connection_arc();
