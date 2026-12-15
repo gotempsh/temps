@@ -11924,8 +11924,8 @@ export type CustomDomainRequest = {
      */
     service_name?: string | null;
     /**
-     * Status of the redirect: 301, 302, 303, 307 or 308. Requires
-     * `redirect_to`.
+     * Status of the redirect: 301, 302, 303, 307 or 308. Left out, the
+     * redirect answers 301. Requires `redirect_to`.
      */
     status_code?: number | null;
 };
@@ -11941,12 +11941,19 @@ export type CustomDomainResponse = {
     last_renewed?: string | null;
     message?: string | null;
     project_id: number;
+    /**
+     * Every request to the domain is redirected to this URL.
+     */
     redirect_to?: string | null;
     /**
      * Docker Compose service name this domain routes to
      */
     service_name?: string | null;
     status: string;
+    /**
+     * Status set for the redirect. `null` with a `redirect_to` means the
+     * default: the redirect answers 301.
+     */
     status_code?: number | null;
     updated_at: string;
 };
@@ -15011,7 +15018,8 @@ export type DomainChallengeResponse = {
     domain: string;
     status: string;
     /**
-     * Array of TXT records to add to DNS. For wildcards, multiple records are required.
+     * Array of TXT records to add to DNS. For wildcards, multiple records are
+     * required. Empty for an HTTP-01 challenge, which needs none.
      */
     txt_records: Array<TxtRecord>;
 };
@@ -45527,7 +45535,8 @@ export type UpdateCustomDomainRequest = {
     service_name?: string | null;
     /**
      * Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears
-     * it. Only valid while the domain has a `redirect_to`.
+     * it, and the redirect then answers 301, the default. Only valid while
+     * the domain has a `redirect_to`.
      */
     status_code?: number | null;
 };
@@ -64650,9 +64659,13 @@ export type ProvisionDomainErrors = {
 
 export type ProvisionDomainResponses = {
     /**
-     * Certificate provisioning initiated
+     * Certificate provisioned (`type: complete`), or provisioning failed (`type: error`)
      */
     200: ProvisionResponse;
+    /**
+     * HTTP-01 challenge started and waiting for validation (`type: pending`). Finalize the domain's order to validate it and issue the certificate
+     */
+    202: ProvisionResponse;
 };
 
 export type ProvisionDomainResponse = ProvisionDomainResponses[keyof ProvisionDomainResponses];
@@ -107685,7 +107698,7 @@ export type CreateSavedInsightData = {
 
 export type CreateSavedInsightErrors = {
     /**
-     * Invalid name or definition; the detail names the field
+     * Invalid name or definition, such as a funnel step with no next step; the detail names the field
      */
     400: unknown;
     /**
@@ -107697,7 +107710,7 @@ export type CreateSavedInsightErrors = {
      */
     403: unknown;
     /**
-     * Project not found
+     * Project not found, or the funnel, deployment, flag change or alarm the definition names is not in the project
      */
     404: unknown;
     /**
@@ -107829,7 +107842,7 @@ export type UpdateSavedInsightData = {
 
 export type UpdateSavedInsightErrors = {
     /**
-     * Invalid name or definition; the detail names the field
+     * Invalid name or definition, such as a funnel step with no next step; the detail names the field
      */
     400: unknown;
     /**
@@ -107841,7 +107854,7 @@ export type UpdateSavedInsightErrors = {
      */
     403: unknown;
     /**
-     * No saved insight with this id in the project
+     * No saved insight with this id in the project, or the funnel, deployment, flag change or alarm the definition names is not in it
      */
     404: unknown;
     /**

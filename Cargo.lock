@@ -13512,6 +13512,7 @@ dependencies = [
  "hmac 0.13.0",
  "ipnet",
  "jsonwebtoken 12.0.0",
+ "mime",
  "once_cell",
  "rand 0.10.4",
  "rcgen",
@@ -15784,6 +15785,7 @@ dependencies = [
  "utoipa",
  "uuid",
  "woothee",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -15881,6 +15883,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "x509-parser",
 ]
