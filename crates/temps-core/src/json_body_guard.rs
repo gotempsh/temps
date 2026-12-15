@@ -62,8 +62,9 @@ fn is_json_request(request: &Request) -> bool {
     is_json_content_type(request.headers())
 }
 
-/// Whether the `Content-Type` is JSON: `application/json` or any `+json`
-/// type, with or without parameters, in any case.
+/// Whether the `Content-Type` is one axum's `Json` accepts:
+/// `application/json` or an `application/*+json` type, with or without
+/// parameters, in any case. `text/json` and `text/*+json` are not.
 pub fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -75,7 +76,9 @@ pub fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            essence == "application/json" || essence.ends_with("+json")
+            essence
+                .strip_prefix("application/")
+                .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json"))
         })
 }
 
@@ -282,6 +285,25 @@ mod tests {
         let (status, body) = send("application/json", r#"{"name":"ok","n":[1,2]}"#).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, serde_json::json!({"name":"ok","n":[1,2]}));
+    }
+
+    #[test]
+    fn json_content_types_are_the_ones_axum_accepts() {
+        let is_json = |content_type: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                content_type.parse().expect("valid header value"),
+            );
+            is_json_content_type(&headers)
+        };
+        assert!(is_json("application/json"));
+        assert!(is_json("Application/JSON; charset=utf-8"));
+        assert!(is_json("application/cloudevents+json"));
+        assert!(!is_json("text/json"));
+        assert!(!is_json("text/example+json"));
+        assert!(!is_json("application/jsonp"));
+        assert!(!is_json("text/plain"));
     }
 
     #[tokio::test]

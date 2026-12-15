@@ -399,6 +399,19 @@ mod tests {
         );
     }
 
+    /// axum's `Json` takes a `+json` type only under `application/`; the
+    /// unkeyed path keeps its 415 for anything else.
+    #[tokio::test]
+    async fn a_json_suffix_outside_application_is_still_a_415() {
+        let (status, _) = send(
+            "/ingest",
+            Some("text/example+json"),
+            r#"{"event_name":"page_view"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+
     #[tokio::test]
     async fn a_json_suffix_type_is_parsed_and_checked() {
         let (status, _) = send(
