@@ -238,7 +238,7 @@ impl ProjectService {
     /// registered one. The hook ID was stored by this project's own
     /// registration, so it identifies this project's hook and no other, even
     /// when several projects deploy from the same repository.
-    async fn registered_github_webhook(
+    pub(super) async fn registered_github_webhook(
         &self,
         project_id: i32,
     ) -> Result<Option<RegisteredGithubWebhook>, ProjectError> {
@@ -246,18 +246,17 @@ impl ProjectService {
             .one(self.db.as_ref())
             .await?;
         Ok(project.and_then(|project| {
-            match (
-                project.github_webhook_id,
-                project.git_provider_connection_id,
-            ) {
-                (Some(hook_id), Some(connection_id)) => Some(RegisteredGithubWebhook {
-                    connection_id,
+            // A stored hook is kept even without a connection: a settings
+            // save can clear the connection and leave the hook ID, and that
+            // hook still needs removing by hand.
+            project
+                .github_webhook_id
+                .map(|hook_id| RegisteredGithubWebhook {
+                    connection_id: project.git_provider_connection_id,
                     owner: project.repo_owner,
                     repo: project.repo_name,
                     hook_id,
-                }),
-                _ => None,
-            }
+                })
         }))
     }
 
@@ -270,18 +269,26 @@ impl ProjectService {
         project_id: i32,
         hook: RegisteredGithubWebhook,
     ) {
-        match self
-            .delete_github_webhook_for_connection(
-                hook.connection_id,
-                &hook.owner,
-                &hook.repo,
-                hook.hook_id,
-            )
-            .await
-        {
-            Ok(()) => info!(
+        let outcome = match hook.connection_id {
+            Some(connection_id) => {
+                self.delete_github_webhook_for_connection(
+                    connection_id,
+                    &hook.owner,
+                    &hook.repo,
+                    hook.hook_id,
+                )
+                .await
+            }
+            None => Err("the project has no Git connection to remove it with".to_string()),
+        };
+        match outcome {
+            Ok(true) => info!(
                 "Removed GitHub repository webhook {} of deleted project {} from {}/{}",
                 hook.hook_id, project_id, hook.owner, hook.repo
+            ),
+            Ok(false) => warn!(
+                "Project {} was deleted, but its GitHub repository webhook {} on {}/{} was not removed because its connection is no longer a GitHub personal access token or OAuth connection; delete it in the repository's webhook settings",
+                project_id, hook.hook_id, hook.owner, hook.repo
             ),
             Err(error) => warn!(
                 "Project {} was deleted, but its GitHub repository webhook {} on {}/{} could not be removed and must be deleted in the repository's webhook settings: {}",
@@ -354,11 +361,11 @@ impl ProjectService {
 }
 
 /// A GitHub repository webhook a project registered, as stored on its row.
-struct RegisteredGithubWebhook {
-    connection_id: i32,
-    owner: String,
-    repo: String,
-    hook_id: i64,
+pub(super) struct RegisteredGithubWebhook {
+    pub(super) connection_id: Option<i32>,
+    pub(super) owner: String,
+    pub(super) repo: String,
+    pub(super) hook_id: i64,
 }
 
 /// Attempts at the final row delete before giving up with
