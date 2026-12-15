@@ -167,15 +167,26 @@ impl ProjectService {
                 project_id
             )))?;
 
+        // A caller mistake, not a server fault: the project was created from a
+        // public repository (or its connection was removed), so there is no
+        // GitLab repository to install a webhook on.
         let connection_id = project.git_provider_connection_id.ok_or_else(|| {
-            ProjectError::Other(format!(
-                "Project {} has no git provider connection",
+            ProjectError::InvalidInput(format!(
+                "Project {} has no git provider connection, so there is no repository to \
+                 install a GitLab webhook on; connect a GitLab provider to the project first",
                 project_id
             ))
         })?;
 
         let owner = project.repo_owner.clone();
         let repo = project.repo_name.clone();
+        if owner.is_empty() || repo.is_empty() {
+            return Err(ProjectError::InvalidInput(format!(
+                "Project {} has no repository configured, so there is nothing to install a \
+                 GitLab webhook on",
+                project_id
+            )));
+        }
 
         // Best-effort: remove the old webhook first.
         if let Some(old_hook_id) = project.gitlab_webhook_id {

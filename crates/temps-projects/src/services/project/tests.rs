@@ -194,6 +194,37 @@ async fn reinstall_github_webhook_requires_a_git_connection() {
     );
 }
 
+/// A project created from a public repository has no git connection; asking
+/// to reinstall its GitLab webhook is the caller's mistake (400), not a 500.
+#[tokio::test]
+async fn reinstall_gitlab_webhook_requires_a_git_connection() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_reinstall_test_project(db.as_ref(), "no-gitlab-connection", None).await;
+
+    let result = service.reinstall_gitlab_webhook(project.id).await;
+
+    assert!(
+        matches!(result, Err(ProjectError::InvalidInput(ref msg))
+            if msg.contains("no git provider connection") && msg.contains(&project.id.to_string())),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn reinstall_gitlab_webhook_rejects_a_missing_project() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let service = create_test_services(test_db.db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let result = service.reinstall_gitlab_webhook(999_999).await;
+
+    assert!(
+        matches!(result, Err(ProjectError::NotFound(ref msg)) if msg.contains("999999")),
+        "{result:?}"
+    );
+}
+
 /// A GitHub App delivers pushes through its own webhook; installing a
 /// repository webhook as well would deploy every push twice, so the
 /// endpoint refuses (without calling GitHub) and says why.

@@ -62,6 +62,18 @@ export function wildcardBaseDomain(domain: string): string {
   return domain.startsWith('*.') ? domain.slice(2) : domain
 }
 
+/**
+ * What to do with a pending provisioning. Without TXT records it is an
+ * HTTP-01 challenge: the proxy serves its token, so the only step left is
+ * validating the order once the CA can reach the domain.
+ */
+export function pendingProvisionHint(domain: string, txtRecordCount: number): string {
+  if (txtRecordCount > 0) {
+    return 'Please ensure DNS records are properly configured'
+  }
+  return `The HTTP-01 challenge is started. Once port 80 of ${domain} reaches your server, run "temps domains orders finalize --domain-id <id>"`
+}
+
 export function isProvisionedStatus(status: string): boolean {
   return status === 'active' || status === 'provisioned'
 }
@@ -486,7 +498,7 @@ async function verifyDomain(options: VerifyOptions): Promise<void> {
     }
   } else if (result.type === 'pending') {
     info(`Domain ${domain} is pending verification`)
-    info('Please ensure DNS records are properly configured')
+    info(pendingProvisionHint(domain, result.txt_records.length))
   } else if (result.type === 'error') {
     const errorData = result
     warning(`Domain provisioning error: ${errorData.message}`)
