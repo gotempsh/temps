@@ -4042,6 +4042,95 @@ pub enum NotificationPreferencesError {
         #[source]
         source: serde_json::Error,
     },
+    /// A value the caller sent can never work (a negative threshold, a digest
+    /// time that is not a clock time). Refused before anything is stored.
+    #[error("Invalid notification preferences: {field} {reason}")]
+    Validation { field: &'static str, reason: String },
+}
+
+/// Weekdays `DigestScheduler::parse_weekday` understands. Anything else is
+/// silently treated as Monday there, so it is refused when saved.
+const DIGEST_SEND_DAYS: &[&str] = &[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun",
+];
+
+/// Whether `time` is a 24-hour `HH:MM` clock time between 00:00 and 23:59.
+fn is_valid_digest_send_time(time: &str) -> bool {
+    let Some((hour, minute)) = time.split_once(':') else {
+        return false;
+    };
+    let two_digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if !two_digits(hour) || !two_digits(minute) {
+        return false;
+    }
+    matches!((hour.parse::<u32>(), minute.parse::<u32>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+}
+
+impl NotificationPreferences {
+    /// Refuse values that would silently disable or break an alert.
+    ///
+    /// Only checked when preferences are written: preferences stored before
+    /// this check existed still load, so the console can show and correct
+    /// them.
+    pub fn validate(&self) -> Result<(), NotificationPreferencesError> {
+        let invalid = |field: &'static str, reason: String| {
+            Err(NotificationPreferencesError::Validation { field, reason })
+        };
+        if NotificationSeverity::from_str(&self.minimum_severity).is_none() {
+            return invalid(
+                "minimum_severity",
+                format!(
+                    "'{}' is not a severity; use one of debug, info, warning, error, critical \
+                     or emergency",
+                    self.minimum_severity
+                ),
+            );
+        }
+        for (field, value) in [
+            ("error_threshold", self.error_threshold),
+            ("error_time_window", self.error_time_window),
+            (
+                "ssl_days_before_expiration",
+                self.ssl_days_before_expiration,
+            ),
+        ] {
+            if value < 1 {
+                return invalid(field, format!("is {value}; it must be at least 1"));
+            }
+        }
+        if !DIGEST_SEND_DAYS.contains(&self.digest_send_day.to_lowercase().as_str()) {
+            return invalid(
+                "digest_send_day",
+                format!(
+                    "'{}' is not a day of the week; use monday to sunday",
+                    self.digest_send_day
+                ),
+            );
+        }
+        if !is_valid_digest_send_time(&self.digest_send_time) {
+            return invalid(
+                "digest_send_time",
+                format!(
+                    "'{}' is not a time; use 24-hour HH:MM between 00:00 and 23:59",
+                    self.digest_send_time
+                ),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl NotificationPreferencesError {
@@ -4089,6 +4178,7 @@ impl NotificationPreferencesService {
         &self,
         preferences: NotificationPreferences,
     ) -> Result<NotificationPreferences, NotificationPreferencesError> {
+        preferences.validate()?;
         let preferences_json = serde_json::to_string(&preferences).map_err(|source| {
             NotificationPreferencesError::Serialization {
                 operation: "serialize",
@@ -7097,6 +7187,137 @@ mod tests {
             .cleanup_all_tables()
             .await
             .expect("notification route test data should clean up");
+    }
+
+    fn preferences_refusal(preferences: &NotificationPreferences) -> (&'static str, String) {
+        match preferences.validate() {
+            Err(NotificationPreferencesError::Validation { field, reason }) => (field, reason),
+            other => panic!("{preferences:?} must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_and_console_preferences_are_valid() {
+        assert!(NotificationPreferences::default().validate().is_ok());
+        for severity in ["info", "warning", "critical", "Error", "emergency", "debug"] {
+            let preferences = NotificationPreferences {
+                minimum_severity: severity.to_string(),
+                ..Default::default()
+            };
+            assert!(preferences.validate().is_ok(), "{severity} is a severity");
+        }
+        for (day, time) in [("monday", "00:00"), ("Friday", "23:59"), ("sun", "09:30")] {
+            let preferences = NotificationPreferences {
+                digest_send_day: day.to_string(),
+                digest_send_time: time.to_string(),
+                ..Default::default()
+            };
+            assert!(preferences.validate().is_ok(), "{day} {time} is valid");
+        }
+    }
+
+    /// The reported values: each one is refused and the refusal names its
+    /// field and what would be accepted.
+    #[test]
+    fn preferences_that_can_never_work_are_refused() {
+        let cases: Vec<(NotificationPreferences, &str, &str)> = vec![
+            (
+                NotificationPreferences {
+                    error_threshold: 0,
+                    ..Default::default()
+                },
+                "error_threshold",
+                "at least 1",
+            ),
+            (
+                NotificationPreferences {
+                    error_time_window: -1,
+                    ..Default::default()
+                },
+                "error_time_window",
+                "at least 1",
+            ),
+            (
+                NotificationPreferences {
+                    ssl_days_before_expiration: -30,
+                    ..Default::default()
+                },
+                "ssl_days_before_expiration",
+                "at least 1",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_time: "25:61".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_time",
+                "HH:MM",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_time: "9:00".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_time",
+                "HH:MM",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_time: "".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_time",
+                "HH:MM",
+            ),
+            (
+                NotificationPreferences {
+                    digest_send_day: "funday".to_string(),
+                    ..Default::default()
+                },
+                "digest_send_day",
+                "monday to sunday",
+            ),
+            (
+                NotificationPreferences {
+                    minimum_severity: "nonsense".to_string(),
+                    ..Default::default()
+                },
+                "minimum_severity",
+                "warning",
+            ),
+        ];
+        for (preferences, expected_field, expected_hint) in cases {
+            let (field, reason) = preferences_refusal(&preferences);
+            assert_eq!(field, expected_field);
+            assert!(
+                reason.contains(expected_hint),
+                "{field} refusal must say what is allowed, got {reason:?}"
+            );
+        }
+    }
+
+    /// Nothing reaches the database when a value is refused: the mock has no
+    /// query results, so any query would fail with a database error instead.
+    #[tokio::test]
+    async fn update_preferences_refuses_before_touching_the_database() {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+        let service = NotificationPreferencesService::new(Arc::new(db));
+        let result = service
+            .update_preferences(NotificationPreferences {
+                error_threshold: 0,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(NotificationPreferencesError::Validation {
+                    field: "error_threshold",
+                    ..
+                })
+            ),
+            "got {result:?}"
+        );
     }
 
     #[test]
