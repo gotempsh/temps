@@ -244,8 +244,94 @@ pub fn validate_provider_config(
                 })
             })
         }
-        _ => Ok(()),
+        "email" => {
+            let provider: EmailProvider = serde_json::from_value(config.clone()).map_err(|e| {
+                invalid(format!(
+                    "expected smtp_host, smtp_port, from_address and to_addresses, with \
+                     optional username, password, from_name, tls_mode, starttls_required and \
+                     accept_invalid_certs: {}",
+                    config_parse_reason(&e)
+                ))
+            })?;
+            let host = provider.smtp_host.trim();
+            if host.is_empty() {
+                return Err(invalid("smtp_host must not be empty".to_string()));
+            }
+            if host.chars().any(char::is_whitespace) || host.contains('/') {
+                return Err(invalid(format!(
+                    "smtp_host '{host}' is not a host name or IP address"
+                )));
+            }
+            if provider.smtp_port == 0 {
+                return Err(invalid(
+                    "smtp_port is 0; it must be between 1 and 65535".to_string(),
+                ));
+            }
+            validate_sender_address(&provider.from_address).map_err(invalid)?;
+            // An empty list is allowed: delivery falls back to the admin
+            // users' addresses (see `EmailDeliveryError::NoRecipients`).
+            validate_recipient_addresses(&provider.to_addresses).map_err(invalid)
+        }
+        "cloudflare" => {
+            let provider: CloudflareProvider =
+                serde_json::from_value(config.clone()).map_err(|e| {
+                    invalid(format!(
+                        "expected account_id, api_token, from_address, to_addresses and \
+                         optional from_name: {}",
+                        config_parse_reason(&e)
+                    ))
+                })?;
+            if provider.account_id.trim().is_empty() {
+                return Err(invalid("account_id must not be empty".to_string()));
+            }
+            if provider.api_token.trim().is_empty() {
+                return Err(invalid("api_token must not be empty".to_string()));
+            }
+            validate_sender_address(&provider.from_address).map_err(invalid)?;
+            // Unlike SMTP there is no admin fallback: `CloudflareProvider`
+            // refuses to send without configured recipients.
+            if provider.to_addresses.is_empty() {
+                return Err(invalid(
+                    "to_addresses must contain at least one valid address".to_string(),
+                ));
+            }
+            validate_recipient_addresses(&provider.to_addresses).map_err(invalid)
+        }
+        other => Err(invalid(format!(
+            "'{other}' is not a supported provider type; use one of {}",
+            SUPPORTED_PROVIDER_TYPES.join(", ")
+        ))),
     }
+}
+
+/// Every provider type `NotificationService` can build and deliver through.
+/// A stored row of any other type fails with `UnsupportedProviderType` on
+/// every send, so it is refused when saved.
+const SUPPORTED_PROVIDER_TYPES: &[&str] = &[
+    "email",
+    "slack",
+    "webhook",
+    "cloudflare",
+    TELEGRAM_PROVIDER_TYPE,
+];
+
+/// The sender as delivery parses it: a bare address, the display name lives
+/// in `from_name`.
+fn validate_sender_address(address: &str) -> std::result::Result<(), String> {
+    address
+        .parse::<lettre::Address>()
+        .map(|_| ())
+        .map_err(|e| format!("from_address '{address}' is not a valid email address: {e}"))
+}
+
+/// Each recipient as delivery parses it (`Mailbox`, so `Name <addr>` works).
+fn validate_recipient_addresses(addresses: &[String]) -> std::result::Result<(), String> {
+    for address in addresses {
+        address.parse::<Mailbox>().map_err(|e| {
+            format!("to_addresses entry '{address}' is not a valid email address: {e}")
+        })?;
+    }
+    Ok(())
 }
 
 /// The part of delivery's URL check that needs DNS: a webhook host that
@@ -7014,7 +7100,7 @@ mod tests {
     }
 
     #[test]
-    fn telegram_config_is_validated_and_other_types_are_unchanged() {
+    fn telegram_config_is_validated() {
         let valid = serde_json::json!({
             "bot_token": "123456789:AAExampleSecretToken",
             "chat_id": "-1001234567890",
@@ -7034,9 +7120,147 @@ mod tests {
         let error = validate_provider_config("telegram", &missing_token)
             .expect_err("bot_token is required");
         assert!(error.to_string().contains("bot_token"), "{error}");
+    }
 
-        // Types without a schema keep accepting arbitrary config.
-        assert!(validate_provider_config("custom", &serde_json::json!({"x": 1})).is_ok());
+    fn email_config(overrides: serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 587,
+            "username": "user",
+            "password": "secret",
+            "from_address": "alerts@example.com",
+            "to_addresses": ["ops@example.com"],
+        });
+        for (key, value) in overrides.as_object().cloned().unwrap_or_default() {
+            config[key] = value;
+        }
+        config
+    }
+
+    fn cloudflare_config(overrides: serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({
+            "account_id": "0123456789abcdef",
+            "api_token": "token",
+            "from_address": "alerts@example.com",
+            "to_addresses": ["ops@example.com"],
+        });
+        for (key, value) in overrides.as_object().cloned().unwrap_or_default() {
+            config[key] = value;
+        }
+        config
+    }
+
+    fn invalid_reason(provider_type: &str, config: &serde_json::Value) -> String {
+        match validate_provider_config(provider_type, config) {
+            Err(NotificationProviderConfigError::Invalid { reason, .. }) => reason,
+            other => panic!("{provider_type} config {config} must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn email_config_is_validated() {
+        assert!(validate_provider_config("email", &email_config(serde_json::json!({}))).is_ok());
+        // No credentials (an open relay) and no recipients (delivery falls
+        // back to the admins) are both deliverable.
+        assert!(validate_provider_config(
+            "email",
+            &email_config(serde_json::json!({"username": "", "password": "", "to_addresses": []}))
+        )
+        .is_ok());
+        assert!(validate_provider_config(
+            "email",
+            &email_config(serde_json::json!({"to_addresses": ["Ops Team <ops@example.com>"]}))
+        )
+        .is_ok());
+
+        for (overrides, expected) in [
+            (
+                serde_json::json!({"smtp_host": ""}),
+                "smtp_host must not be empty",
+            ),
+            (
+                serde_json::json!({"smtp_host": "  "}),
+                "smtp_host must not be empty",
+            ),
+            (
+                serde_json::json!({"smtp_host": "smtp://mail.example.com"}),
+                "smtp_host",
+            ),
+            (serde_json::json!({"smtp_port": 0}), "smtp_port"),
+            (
+                serde_json::json!({"from_address": "no at sign"}),
+                "from_address 'no at sign'",
+            ),
+            (
+                serde_json::json!({"from_address": "@@"}),
+                "from_address '@@'",
+            ),
+            (
+                serde_json::json!({"to_addresses": ["also bad"]}),
+                "to_addresses entry 'also bad'",
+            ),
+            (
+                serde_json::json!({"to_addresses": ["ops@example.com", "x"]}),
+                "to_addresses entry 'x'",
+            ),
+        ] {
+            let reason = invalid_reason("email", &email_config(overrides.clone()));
+            assert!(
+                reason.contains(expected),
+                "{overrides} must be refused naming {expected:?}, got {reason:?}"
+            );
+        }
+
+        let missing_host = serde_json::json!({"smtp_port": 587, "from_address": "a@example.com", "to_addresses": []});
+        assert!(invalid_reason("email", &missing_host).contains("smtp_host"));
+    }
+
+    #[test]
+    fn cloudflare_config_is_validated() {
+        assert!(
+            validate_provider_config("cloudflare", &cloudflare_config(serde_json::json!({})))
+                .is_ok()
+        );
+
+        for (overrides, expected) in [
+            (
+                serde_json::json!({"account_id": ""}),
+                "account_id must not be empty",
+            ),
+            (
+                serde_json::json!({"api_token": ""}),
+                "api_token must not be empty",
+            ),
+            (
+                serde_json::json!({"from_address": "zzz"}),
+                "from_address 'zzz'",
+            ),
+            (
+                serde_json::json!({"to_addresses": []}),
+                "at least one valid address",
+            ),
+            (
+                serde_json::json!({"to_addresses": ["nope"]}),
+                "to_addresses entry 'nope'",
+            ),
+        ] {
+            let reason = invalid_reason("cloudflare", &cloudflare_config(overrides.clone()));
+            assert!(
+                reason.contains(expected),
+                "{overrides} must be refused naming {expected:?}, got {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_provider_types_are_refused() {
+        for provider_type in ["bogus", "custom", "", "Email"] {
+            let reason = invalid_reason(provider_type, &serde_json::json!({}));
+            assert!(
+                reason.contains("not a supported provider type") && reason.contains("webhook"),
+                "{provider_type:?} must be refused with the supported types, got {reason:?}"
+            );
+        }
     }
 
     #[test]
