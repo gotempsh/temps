@@ -416,6 +416,7 @@ struct CurrentDeploymentRow {
     project_name: String,
     environment_name: String,
     static_dir_location: Option<String>,
+    deployment_state: String,
     container_id: Option<String>,
     container_name: Option<String>,
     node_id: Option<i32>,
@@ -426,6 +427,7 @@ const CURRENT_DEPLOYMENTS_SQL: &str = r#"
 SELECT p.name AS project_name,
        e.name AS environment_name,
        d.static_dir_location,
+       d.state AS deployment_state,
        dc.container_id,
        dc.container_name,
        dc.node_id
@@ -482,7 +484,11 @@ where
         remote_nodes.dedup();
         let mut missing = Vec::new();
         let mut stopped = Vec::new();
+        // Pausing a deployment stops its containers and keeps them, so a
+        // stopped container is what a paused app should have. A missing one
+        // still needs a redeploy: resuming only starts existing containers.
         for row in containers.iter().filter(|row| row.node_id.is_none()) {
+            let paused = row.deployment_state == "paused";
             let name = row
                 .container_name
                 .clone()
@@ -491,6 +497,7 @@ where
                 .unwrap_or_default();
             match exists(name.clone()).await? {
                 ContainerPresence::Running => {}
+                ContainerPresence::Stopped if paused => {}
                 ContainerPresence::Stopped => stopped.push(name),
                 ContainerPresence::Missing => missing.push(name),
             }
@@ -927,10 +934,43 @@ mod tests {
             project_name: project.to_string(),
             environment_name: "production".to_string(),
             static_dir_location: None,
+            deployment_state: "completed".to_string(),
             container_id: container.map(|name| format!("id-{name}")),
             container_name: container.map(str::to_string),
             node_id: node,
         }
+    }
+
+    /// A paused app keeps its containers, stopped: that is not work left
+    /// over from the restore. A paused app whose containers are gone still
+    /// needs a redeploy, since resuming only starts existing containers.
+    #[tokio::test]
+    async fn a_paused_app_with_stopped_containers_needs_nothing() {
+        let paused = |project: &str, container: &str| CurrentDeploymentRow {
+            deployment_state: "paused".to_string(),
+            ..row(project, Some(container), None)
+        };
+        let rows = vec![paused("blog", "blog-3"), paused("shop", "shop-3")];
+        let (to_redeploy, to_check) = classify_apps(rows, |name| {
+            let presence = if name == "blog-3" {
+                ContainerPresence::Stopped
+            } else {
+                ContainerPresence::Missing
+            };
+            async move { Ok(presence) }
+        })
+        .await
+        .expect("classified");
+        assert_eq!(
+            to_redeploy,
+            vec![AppToRedeploy {
+                project: "shop".to_string(),
+                environment: "production".to_string(),
+                missing_containers: vec!["shop-3".to_string()],
+                stopped_containers: vec![],
+            }]
+        );
+        assert!(to_check.is_empty());
     }
 
     #[tokio::test]
