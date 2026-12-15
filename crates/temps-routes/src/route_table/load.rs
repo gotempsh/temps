@@ -2626,13 +2626,28 @@ impl CachedPeerTable {
 
         // A custom-domain redirect chain that comes back to where it started
         // never ends; the domains on it serve their environments instead.
-        // Hosts another kind of route answers end a chain.
-        super::redirects::drop_redirect_loops(&mut routes, |host| {
-            http_routes_map.contains_key(host)
-                || tls_routes_map.contains_key(host)
-                || http_wildcards_matcher.match_domain(host).is_some()
-                || tls_wildcards_matcher.match_domain(host).is_some()
-        });
+        // Hosts another kind of route answers end a chain, in the order
+        // requests are routed: reserved names and exact operator routes
+        // before a host's own route, operator wildcards before a project
+        // wildcard.
+        let console_host = app_settings.console_hostname();
+        super::redirects::drop_redirect_loops(
+            &mut routes,
+            super::redirects::ChainEnds {
+                before_own_route: |host: &str| {
+                    console_host.as_deref() == Some(host)
+                        || ingress_host.as_deref() == Some(host)
+                        || status_page_hosts.contains_key(host)
+                        || private_hosts.contains(host)
+                        || http_routes_map.contains_key(host)
+                        || tls_routes_map.contains_key(host)
+                },
+                before_wildcard: |host: &str| {
+                    http_wildcards_matcher.match_domain(host).is_some()
+                        || tls_wildcards_matcher.match_domain(host).is_some()
+                },
+            },
+        );
 
         // Build the wildcard index for legacy project/environment routes. A
         // concrete hostname resolved through a wildcard is deliberately not

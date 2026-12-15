@@ -47,17 +47,32 @@ pub(super) fn same_host(name: &str, host: &str) -> bool {
 /// this route's.
 const MAX_HOPS: usize = 16;
 
+/// Where a redirect chain ends before it reaches a project route, in the
+/// order requests are routed (`RouteTable::get_route_by_host`): a reserved
+/// name (console, public ingress, status page, private address) or an exact
+/// operator route is answered before the host's own project route; an
+/// operator wildcard only when the host has no project route of its own.
+pub(super) struct ChainEnds<Before, BeforeWildcard> {
+    /// A reserved name or an exact operator route answers the host.
+    pub(super) before_own_route: Before,
+    /// An operator wildcard answers the host.
+    pub(super) before_wildcard: BeforeWildcard,
+}
+
 /// Drop the redirect of every route in `routes` whose redirects lead back to
-/// it. `served_elsewhere` names the hosts another kind of route answers, where
-/// a chain ends: a loop is only cut when it is certain.
-pub(super) fn drop_redirect_loops(
+/// it. A chain ends where `ends` says another kind of route answers: a loop
+/// is only cut when it is certain.
+pub(super) fn drop_redirect_loops<Before, BeforeWildcard>(
     routes: &mut HashMap<String, RouteInfo>,
-    served_elsewhere: impl Fn(&str) -> bool,
-) {
+    ends: ChainEnds<Before, BeforeWildcard>,
+) where
+    Before: Fn(&str) -> bool,
+    BeforeWildcard: Fn(&str) -> bool,
+{
     let looping: Vec<String> = routes
         .iter()
         .filter(|(_, route)| route.redirect_to.is_some())
-        .filter(|(key, _)| comes_back(routes, key, &served_elsewhere))
+        .filter(|(key, _)| comes_back(routes, key, &ends))
         .map(|(key, _)| key.clone())
         .collect();
     for key in looping {
@@ -74,11 +89,15 @@ pub(super) fn drop_redirect_loops(
 
 /// Whether following the redirect of the route stored under `key`, the way
 /// requests follow it, comes back to that route.
-fn comes_back(
+fn comes_back<Before, BeforeWildcard>(
     routes: &HashMap<String, RouteInfo>,
     key: &str,
-    served_elsewhere: &impl Fn(&str) -> bool,
-) -> bool {
+    ends: &ChainEnds<Before, BeforeWildcard>,
+) -> bool
+where
+    Before: Fn(&str) -> bool,
+    BeforeWildcard: Fn(&str) -> bool,
+{
     let Some(mut host) = routes
         .get(key)
         .and_then(|route| route.redirect_to.as_deref())
@@ -87,10 +106,7 @@ fn comes_back(
         return false;
     };
     for _ in 0..MAX_HOPS {
-        if served_elsewhere(&host) {
-            return false;
-        }
-        let Some((found, route)) = route_for(routes, &host) else {
+        let Some((found, route)) = route_for(routes, &host, ends) else {
             return false;
         };
         let Some((target, _)) = route.redirect_for(&host) else {
@@ -107,15 +123,27 @@ fn comes_back(
     false
 }
 
-/// The route a request for `host` takes and the key it is stored under: its
-/// own, else the wildcard one label up (`*.example.com` covers
-/// `api.example.com`, not `a.api.example.com`).
-fn route_for<'a>(
+/// The project route a request for `host` takes and the key it is stored
+/// under: its own, else the wildcard one label up (`*.example.com` covers
+/// `api.example.com`, not `a.api.example.com`). `None` when no project route
+/// answers it, or another kind of route answers it first (see [`ChainEnds`]).
+fn route_for<'a, Before, BeforeWildcard>(
     routes: &'a HashMap<String, RouteInfo>,
     host: &str,
-) -> Option<(&'a str, &'a RouteInfo)> {
+    ends: &ChainEnds<Before, BeforeWildcard>,
+) -> Option<(&'a str, &'a RouteInfo)>
+where
+    Before: Fn(&str) -> bool,
+    BeforeWildcard: Fn(&str) -> bool,
+{
+    if (ends.before_own_route)(host) {
+        return None;
+    }
     if let Some((key, route)) = routes.get_key_value(host) {
         return Some((key.as_str(), route));
+    }
+    if (ends.before_wildcard)(host) {
+        return None;
     }
     let (_, parent) = host.split_once('.')?;
     if parent.is_empty() {
@@ -132,7 +160,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
 
-    use super::drop_redirect_loops;
+    use super::{drop_redirect_loops, ChainEnds};
     use crate::route_table::{BackendEntry, BackendType, RouteInfo};
 
     fn route(redirect_to: Option<&str>) -> RouteInfo {
@@ -168,6 +196,15 @@ mod tests {
             .collect()
     }
 
+    type HostCheck = fn(&str) -> bool;
+
+    fn nothing_else() -> ChainEnds<HostCheck, HostCheck> {
+        ChainEnds {
+            before_own_route: |_| false,
+            before_wildcard: |_| false,
+        }
+    }
+
     fn redirects(routes: &HashMap<String, RouteInfo>) -> Vec<(String, String)> {
         let mut left: Vec<_> = routes
             .iter()
@@ -187,7 +224,7 @@ mod tests {
             ),
             ("old.example.org", Some("https://new.example.org")),
         ]);
-        drop_redirect_loops(&mut routes, |_| false);
+        drop_redirect_loops(&mut routes, nothing_else());
         assert_eq!(
             redirects(&routes),
             vec![(
@@ -205,7 +242,7 @@ mod tests {
             ("c.example.com", Some("https://%61.example.com/path")),
             ("entry.example.com", Some("https://a.example.com")),
         ]);
-        drop_redirect_loops(&mut routes, |_| false);
+        drop_redirect_loops(&mut routes, nothing_else());
         assert_eq!(
             redirects(&routes),
             vec![(
@@ -232,7 +269,7 @@ mod tests {
         ];
         let mut routes = table(&rows);
         let before = redirects(&routes);
-        drop_redirect_loops(&mut routes, |_| false);
+        drop_redirect_loops(&mut routes, nothing_else());
         assert_eq!(redirects(&routes), before);
     }
 
@@ -243,7 +280,70 @@ mod tests {
             ("b.example.com", Some("https://a.example.com")),
         ]);
         let before = redirects(&routes);
-        drop_redirect_loops(&mut routes, |host| host == "b.example.com");
+        drop_redirect_loops(
+            &mut routes,
+            ChainEnds {
+                before_own_route: |host: &str| host == "b.example.com",
+                before_wildcard: |_: &str| false,
+            },
+        );
+        assert_eq!(redirects(&routes), before);
+    }
+
+    /// A redirect may end at the console: a reserved name is never answered
+    /// by a project wildcard, so that chain is no loop.
+    #[test]
+    fn a_reserved_name_ends_the_chain_before_any_wildcard() {
+        let rows = [
+            ("*.alpha.example.com", Some("https://bridge.example.net")),
+            (
+                "bridge.example.net",
+                Some("https://console.alpha.example.com"),
+            ),
+        ];
+        let mut routes = table(&rows);
+        let before = redirects(&routes);
+        drop_redirect_loops(
+            &mut routes,
+            ChainEnds {
+                before_own_route: |host: &str| host == "console.alpha.example.com",
+                before_wildcard: |_: &str| false,
+            },
+        );
+        assert_eq!(redirects(&routes), before);
+    }
+
+    /// An operator wildcard answers only a name with no project route of its
+    /// own: an exact redirecting row under it still continues the chain.
+    #[test]
+    fn an_operator_wildcard_does_not_hide_an_exact_row() {
+        let mut routes = table(&[
+            ("*.alpha.example.com", Some("https://bridge.example.net")),
+            ("bridge.example.net", Some("https://shop.alpha.example.com")),
+        ]);
+        let operator_wildcard = |host: &str| host.ends_with(".example.net");
+        drop_redirect_loops(
+            &mut routes,
+            ChainEnds {
+                before_own_route: |_: &str| false,
+                before_wildcard: operator_wildcard,
+            },
+        );
+        assert!(redirects(&routes).is_empty());
+
+        // A name it does answer ends the chain.
+        let mut routes = table(&[
+            ("*.alpha.example.com", Some("https://other.example.net")),
+            ("bridge.example.net", Some("https://shop.alpha.example.com")),
+        ]);
+        let before = redirects(&routes);
+        drop_redirect_loops(
+            &mut routes,
+            ChainEnds {
+                before_own_route: |_: &str| false,
+                before_wildcard: operator_wildcard,
+            },
+        );
         assert_eq!(redirects(&routes), before);
     }
 }

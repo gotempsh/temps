@@ -507,7 +507,8 @@ impl CustomDomainService {
     }
 
     /// The row a request for `host` reaches, as the proxy picks it; `None`
-    /// when no row answers it.
+    /// when no custom-domain row answers it. An exact environment address
+    /// answers before any wildcard does, so a chain reaching one ends there.
     async fn redirect_row_for(
         &self,
         host: &str,
@@ -519,6 +520,13 @@ impl CustomDomainService {
         }
         if let Some(row) = self.stored_row(host, exclude_id).await? {
             return Ok(Some(ChainRow::Stored(Box::new(row))));
+        }
+        let environment_address = temps_entities::environment_domains::Entity::find()
+            .filter(temps_entities::environment_domains::Column::Domain.eq(host))
+            .one(self.db.as_ref())
+            .await?;
+        if environment_address.is_some() {
+            return Ok(None);
         }
         let Some(pattern) = host
             .split_once('.')
@@ -3548,6 +3556,39 @@ mod tests {
         create("hub.example.net", "https://shop.delta.example.com")
             .await
             .expect("a chain that leaves through the name's own row");
+
+        // An environment's own address answers before the wildcard, in
+        // either order of saving.
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("shop.epsilon.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.epsilon.example.com", "https://relay.example.net")
+            .await
+            .expect("a wildcard");
+        create("relay.example.net", "https://shop.epsilon.example.com")
+            .await
+            .expect("a chain that ends at an environment address");
+        create("relay.example.org", "https://shop.zeta.example.com")
+            .await
+            .expect("a redirect");
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("shop.zeta.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.zeta.example.com", "https://relay.example.org")
+            .await
+            .expect("a wildcard whose chain ends at an environment address");
     }
 
     /// #2103: `service_name` routes to a Compose service; other projects have
