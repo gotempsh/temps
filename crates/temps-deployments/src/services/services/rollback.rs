@@ -187,6 +187,7 @@ impl DeploymentService {
                 project_id,
                 environment_id,
                 PipelineTriggerOptions {
+                    caller,
                     branch: target_deployment.branch_ref.clone(),
                     tag: target_deployment.tag_ref.clone(),
                     commit: target_deployment.commit_sha.clone(),

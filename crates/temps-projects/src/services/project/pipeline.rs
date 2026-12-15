@@ -332,6 +332,7 @@ impl ProjectService {
             // `trigger_pipeline` on the projects service is hit by the
             // "Deploy" button and the CLI — both are user-initiated.
             manual_trigger: true,
+            deploy_caller: caller,
             rollback_from_deployment_id: None,
             // The caller explicitly chose this environment — deploy there
             // directly rather than re-inferring the target from the branch
