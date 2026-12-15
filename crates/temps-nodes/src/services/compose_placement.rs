@@ -572,6 +572,11 @@ impl ComposePlacementService {
         acknowledge_data_loss: bool,
     ) -> Result<(compose_placements::Model, Option<compose_placements::Model>), ComposePlacementError>
     {
+        // Why the target takes no new stack (a full disk, an address app
+        // ports are never published on). Decided under the placement's row
+        // lock, where going back to the host that still runs the stack is
+        // told apart from a real move.
+        let mut target_block = None;
         if let Some(node_id) = target {
             let node = self.node(environment_id, node_id).await?.ok_or(
                 ComposePlacementError::NodeNotFound {
@@ -599,25 +604,21 @@ impl ComposePlacementService {
                     ),
                 });
             }
-            // Going back to the host that still runs the stack starts nothing
-            // new there: it only cancels the move.
-            let cancels_move = self
-                .get(environment_id)
-                .await?
-                .is_some_and(|placement| placement.pending_vacate() == Some(target));
-            if let Some(block) = node.placement_block().filter(|_| !cancels_move) {
-                return Err(ComposePlacementError::InvalidMove {
-                    environment_id,
-                    reason: format!("worker node '{}' (id {node_id}) {block}", node.name),
-                });
-            }
+            target_block = node
+                .placement_block()
+                .map(|block| format!("worker node '{}' (id {node_id}) {block}", node.name));
         }
         // A first deployment may pin the stack between the locked read
         // finding no row and the insert; that insert then does nothing and
         // the move is decided again against the pinned row.
         for _ in 0..3 {
             match self
-                .request_move_once(environment_id, target, acknowledge_data_loss)
+                .request_move_once(
+                    environment_id,
+                    target,
+                    target_block.as_deref(),
+                    acknowledge_data_loss,
+                )
                 .await?
             {
                 MoveAttempt::Moved {
@@ -645,6 +646,7 @@ impl ComposePlacementService {
         &self,
         environment_id: i32,
         target: Option<i32>,
+        target_block: Option<&str>,
         acknowledge_data_loss: bool,
     ) -> Result<MoveAttempt, ComposePlacementError> {
         use sea_orm::{ActiveModelTrait, QuerySelect, TransactionTrait};
@@ -664,7 +666,14 @@ impl ComposePlacementService {
             .one(&txn)
             .await
             .map_err(|source| database("locking the Compose stack placement", source))?;
+        let refuse_blocked_target = |reason: &str| ComposePlacementError::InvalidMove {
+            environment_id,
+            reason: reason.to_string(),
+        };
         let Some(current) = current else {
+            if let Some(reason) = target_block {
+                return Err(refuse_blocked_target(reason));
+            }
             let inserted = compose_placements::Entity::insert(compose_placements::ActiveModel {
                 environment_id: Set(environment_id),
                 node_id: Set(target),
@@ -716,6 +725,11 @@ impl ComposePlacementService {
         // Until the next deployment completes a pending move, the stack (and
         // the data it uses) is still on the host it is leaving.
         let running = current.pending_vacate().unwrap_or(current.node_id);
+        // Going back to the host that still runs the stack starts nothing new
+        // there: it only cancels the move, so a block does not stop it.
+        if let Some(reason) = target_block.filter(|_| running != target) {
+            return Err(refuse_blocked_target(reason));
+        }
         if running != target && !acknowledge_data_loss {
             return Ok(MoveAttempt::DataLossNotAcknowledged { running });
         }
@@ -1601,6 +1615,75 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("almost no free disk"), "{error}");
+        Ok(())
+    }
+
+    /// Whether a move to a full host only cancels a pending move is decided
+    /// under the placement's row lock: a deployment that finishes moving the
+    /// stack away meanwhile turns the "cancel" into a real move, which the
+    /// full disk refuses. A stack with no placement yet is refused too.
+    #[tokio::test]
+    async fn a_cancel_racing_a_completed_move_away_from_a_full_host_is_refused(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::{ActiveModelTrait, QuerySelect, TransactionTrait};
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Test database not available, skipping");
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let (_, environment, node) = seed(&db).await?;
+        let service = ComposePlacementService::new(db.clone());
+        let mut full: nodes::ActiveModel = node.clone().into();
+        full.capacity = Set(serde_json::json!({
+            "disk_used_bytes": 40_000_000_000_u64, "disk_total_bytes": 40_000_000_000_u64,
+        }));
+        full.update(db.as_ref()).await?;
+
+        let error = service
+            .request_move(environment.id, Some(node.id), true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("almost no free disk"), "{error}");
+        assert!(service.get(environment.id).await?.is_none());
+
+        // Pinned on the full host, moving to the control plane.
+        service.pin(environment.id, Some(node.id)).await?;
+        service.request_move(environment.id, None, true).await?;
+
+        // A deployment holds the row while it records that the full host is
+        // stopped; a "cancel" back to the full host arrives meanwhile.
+        let deployment = db.begin().await?;
+        compose_placements::Entity::find_by_id(environment.id)
+            .lock_exclusive()
+            .one(&deployment)
+            .await?;
+        let mover = ComposePlacementService::new(db.clone());
+        let (environment_id, node_id) = (environment.id, node.id);
+        let cancel = tokio::spawn(async move {
+            mover
+                .request_move(environment_id, Some(node_id), true)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!cancel.is_finished(), "the move must wait for the row");
+        compose_placements::Entity::update_many()
+            .col_expr(
+                compose_placements::Column::VacatePending,
+                sea_orm::sea_query::Expr::value(false),
+            )
+            .filter(compose_placements::Column::EnvironmentId.eq(environment.id))
+            .exec(&deployment)
+            .await?;
+        deployment.commit().await?;
+
+        let error = cancel.await?.unwrap_err();
+        assert!(
+            matches!(error, ComposePlacementError::InvalidMove { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("almost no free disk"), "{error}");
+        let placement = service.get(environment.id).await?.ok_or("no placement")?;
+        assert_eq!(placement.node_id, None, "the stack stays where it now runs");
         Ok(())
     }
 

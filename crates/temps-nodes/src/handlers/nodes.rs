@@ -596,8 +596,11 @@ pub struct NodePlacementBlockResponse {
 
 impl NodePlacementBlockResponse {
     fn of(node: &temps_entities::nodes::Model) -> Option<Self> {
+        // A node that never hosts workloads, or one its operator is draining,
+        // takes no deployments for a reason the console already shows.
         if crate::services::node_scheduler::is_build_only_node(node)
             || crate::services::node_scheduler::is_edge_node(node)
+            || matches!(node.status.as_str(), "draining" | "drained")
         {
             return None;
         }
@@ -1896,8 +1899,19 @@ async fn refuse_unpublishable_address(
         .get(temps_core::node_labels::NODE_ROLE_LABEL)
         .and_then(serde_json::Value::as_str)
         == Some(temps_core::node_labels::BUILDER_NODE_ROLE);
-    if build_only
-        || temps_core::node_labels::is_edge_node(role.unwrap_or_default(), labels)
+    if build_only {
+        return Ok(());
+    }
+    // A rejoin keeps the role the node was registered with (the request's
+    // role only applies to a new node), so an edge node that rejoins without
+    // `--role` is still an edge node.
+    let stored_role = match node_service.get_by_name(node_name).await {
+        Ok(node) => Some(node.role),
+        Err(NodeError::NotFound { .. }) => None,
+        Err(e) => return Err(Problem::from(e)),
+    };
+    let role = stored_role.as_deref().or(role).unwrap_or_default();
+    if temps_core::node_labels::is_edge_node(role, labels)
         || node_service
             .mesh_enabled(node_name)
             .await
@@ -8144,11 +8158,47 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// The console warns about a worker that takes no deployments, unless
+    /// it never hosts any or its operator is draining it.
+    #[test]
+    fn a_placement_block_is_reported_only_where_it_explains_something() {
+        let full = nodes::Model {
+            capacity: serde_json::json!({
+                "disk_used_bytes": 40_000_000_000_u64, "disk_total_bytes": 40_000_000_000_u64,
+            }),
+            ..sample_node()
+        };
+        let block = NodePlacementBlockResponse::of(&full).expect("a full disk is reported");
+        assert_eq!(block.code, "NodeDiskFull");
+        assert!(
+            block.message.starts_with("'worker-1' "),
+            "{}",
+            block.message
+        );
+        for status in ["draining", "drained"] {
+            let drained = nodes::Model {
+                status: status.to_string(),
+                ..full.clone()
+            };
+            assert!(
+                NodePlacementBlockResponse::of(&drained).is_none(),
+                "{status}"
+            );
+        }
+        let builder = nodes::Model {
+            labels: serde_json::json!({ "temps.sh/role": "builder" }),
+            ..full.clone()
+        };
+        assert!(NodePlacementBlockResponse::of(&builder).is_none());
+        assert!(NodePlacementBlockResponse::of(&sample_node()).is_none());
+    }
+
     /// Every deployment on it would fail, so the join is refused with the
     /// way out, before the join token is used.
     #[tokio::test]
     async fn test_register_node_rejects_a_public_address_while_the_mesh_is_off() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<temps_entities::nodes::Model>::new()])
             .append_query_results(vec![vec![
                 crate::handlers::wireguard_mesh::admin_test_support::network_config(false, false),
             ]])
@@ -8173,8 +8223,21 @@ mod tests {
     /// address, and nodes that never host workloads need none.
     #[tokio::test]
     async fn test_a_public_address_is_accepted_where_deployments_do_not_need_it() {
-        let check = |mesh_on: bool, role: Option<&'static str>, labels: serde_json::Value| async move {
+        // `stored` is the role of a node already registered under the name.
+        let check = |mesh_on: bool,
+                     stored: Option<&'static str>,
+                     role: Option<&'static str>,
+                     labels: serde_json::Value| async move {
+            let existing: Vec<temps_entities::nodes::Model> = stored
+                .map(|role| temps_entities::nodes::Model {
+                    name: "worker-9".to_string(),
+                    role: role.to_string(),
+                    ..sample_node()
+                })
+                .into_iter()
+                .collect();
             let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![existing])
                 .append_query_results(vec![vec![
                     crate::handlers::wireguard_mesh::admin_test_support::network_config(
                         mesh_on, mesh_on,
@@ -8192,16 +8255,24 @@ mod tests {
             .is_ok()
         };
         let none = || serde_json::json!({});
-        assert!(check(true, None, none()).await, "mesh on");
-        assert!(check(false, Some("edge"), none()).await, "edge role");
+        assert!(check(true, None, None, none()).await, "mesh on");
+        assert!(check(false, None, Some("edge"), none()).await, "edge role");
         for role in ["edge", "builder"] {
             let labels = serde_json::json!({ "temps.sh/role": role });
-            assert!(check(false, None, labels).await, "{role} label");
+            assert!(check(false, None, None, labels).await, "{role} label");
         }
+        // An edge node rejoining without `--role` keeps its stored role.
+        assert!(
+            check(false, Some("edge"), None, none()).await,
+            "edge rejoin"
+        );
+        // A worker cannot become an edge node by rejoining with `--role edge`:
+        // the rejoin keeps the stored role, so it would still host workloads.
+        assert!(!check(false, Some("worker"), Some("edge"), none()).await);
         // A dedicated node does host workloads.
         let dedicated = serde_json::json!({ "temps.sh/role": "dedicated" });
-        assert!(!check(false, None, dedicated).await);
-        assert!(!check(false, Some("worker"), none()).await);
+        assert!(!check(false, None, None, dedicated).await);
+        assert!(!check(false, None, Some("worker"), none()).await);
     }
 
     #[tokio::test]

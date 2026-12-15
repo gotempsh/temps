@@ -246,6 +246,7 @@ function PlacementBlockBadge({
       title={block.message}
     >
       No deployments
+      <span className="sr-only">: {block.message}</span>
     </Badge>
   )
 }

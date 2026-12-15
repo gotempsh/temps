@@ -1180,10 +1180,18 @@ impl UnifiedScheduler {
 
         if let Some(gate) = &request.socket_gate {
             if socket_survivors == 0 && !(local_enabled && local_grants_socket) {
+                // Only a blocked host that grants the socket explains the
+                // refusal: a blocked host without the grant could not take it
+                // either way.
                 let blocked: Vec<&NodeExclusion> = hard
                     .iter()
                     .copied()
                     .filter(|e| matches!(e.reason, ExclusionReason::Blocked { .. }))
+                    .filter(|e| {
+                        nodes
+                            .iter()
+                            .any(|node| node.id == e.node_id && node.grants_socket)
+                    })
                     .collect();
                 let mut reason = "no schedulable host grants it: the granting hosts are inactive, \
                      draining, dedicated to environments that pin them, or excluded by the \
@@ -2332,6 +2340,37 @@ mod tests {
         let placed = scheduler().schedule(&nodes, &req).expect("local grants");
         assert_eq!(placed.nodes, vec![0]);
         assert!(placed.socket_required);
+    }
+
+    #[test]
+    fn the_socket_refusal_names_only_blocked_hosts_that_grant_it() {
+        let mut granting = worker(1, "granting");
+        granting.grants_socket = true;
+        granting.block = Some(full_disk());
+        let mut other = worker(2, "other");
+        other.block = Some(full_disk());
+        let placement = PlacementSpec::default();
+        let resources = Resources::default();
+        let mut req = request(&placement, &resources);
+        req.socket_gate = Some(SocketGate {
+            project_slug: "infra-agent".into(),
+            control_plane_grants: false,
+        });
+        let error = scheduler()
+            .schedule(&[control(), granting.clone(), other.clone()], &req)
+            .expect_err("the only granting host is blocked");
+        assert_eq!(error.reason(), "DockerSocketNotSchedulable");
+        let message = error.to_string();
+        assert!(message.contains("node 1 (granting)"), "{message}");
+        assert!(!message.contains("node 2 (other)"), "{message}");
+
+        // When no granting host is blocked, the generic reason stays.
+        granting.block = None;
+        granting.status = "inactive".to_string();
+        let error = scheduler()
+            .schedule(&[control(), granting, other], &req)
+            .expect_err("the granting host is inactive");
+        assert!(!error.to_string().contains("node 2 (other)"), "{error}");
     }
 
     #[test]
