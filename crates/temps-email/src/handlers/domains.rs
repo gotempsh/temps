@@ -34,6 +34,20 @@ use super::types::{
 use crate::errors::EmailError;
 use crate::services::{CreateDomainRequest, ImportDomainRequest};
 
+/// Turn a domain-service failure into its Problem Details, logging a caller
+/// mistake (a missing provider or domain, rejected credentials) as a warning
+/// and only a real server fault as an error.
+fn domain_operation_problem(operation: &str, error: EmailError) -> Problem {
+    let message = error.to_string();
+    let problem = Problem::from(error);
+    if problem.status_code.is_server_error() {
+        error!("Failed to {operation}: {message}");
+    } else {
+        warn!("Refused to {operation}: {message}");
+    }
+    problem
+}
+
 /// Map every EmailError variant to its correct HTTP status + real error message.
 ///
 /// Previously every email-domain handler did a manual `map_err` that collapsed every
@@ -551,6 +565,11 @@ pub async fn import_email_domain(
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Email provider not found"),
+        (status = 409, description = "Domain already exists"),
+        (status = 422, description = "The email provider rejected its credentials"),
+        (status = 502, description = "Email provider unreachable"),
+        (status = 504, description = "Email provider timed out"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -572,12 +591,7 @@ pub async fn create_email_domain(
         .domain_service
         .create(create_request)
         .await
-        .map_err(|e| {
-            error!("Failed to create email domain: {}", e);
-            internal_server_error()
-                .detail(format!("Failed to create domain: {}", e))
-                .build()
-        })?;
+        .map_err(|e| domain_operation_problem("create email domain", e))?;
 
     // Create audit log
     let audit = EmailDomainCreatedAudit {
@@ -871,12 +885,11 @@ pub async fn verify_domain(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsWrite);
 
-    let result = state.domain_service.verify(id).await.map_err(|e| {
-        error!("Failed to verify email domain: {}", e);
-        internal_server_error()
-            .detail(format!("Failed to verify domain: {}", e))
-            .build()
-    })?;
+    let result = state
+        .domain_service
+        .verify(id)
+        .await
+        .map_err(|e| domain_operation_problem(&format!("verify email domain {id}"), e))?;
 
     // Create audit log
     let audit = EmailDomainVerifiedAudit {
