@@ -67,9 +67,13 @@ impl ScopedResourceGuard {
     /// without their side effects: a plugin-delegated call is never told,
     /// since recording which projects it entered belongs to the handler.
     async fn may_learn_project_exists(&self, auth: &AuthContext, project_id: i32) -> bool {
-        if !auth.is_scoped_to_project(project_id)
-            || auth.is_plugin_delegated()
-            || !auth.has_permission(&Permission::ProjectsRead)
+        // First: `is_scoped_to_project` records the project as entered on a
+        // delegated call, and only the handler, after its own permission
+        // check, may do that.
+        if auth.is_plugin_delegated() {
+            return false;
+        }
+        if !auth.is_scoped_to_project(project_id) || !auth.has_permission(&Permission::ProjectsRead)
         {
             return false;
         }
@@ -310,6 +314,27 @@ mod tests {
             .check(ScopedResource::Project(MISSING), &signed_in(admin()))
             .await
             .is_some());
+    }
+
+    /// A plugin's call is left to the handler without the guard marking the
+    /// project as entered: only the handler, after its own permission check,
+    /// may record that.
+    #[tokio::test]
+    async fn a_plugin_delegated_call_is_left_to_the_handler_and_enters_no_project() {
+        let guard = ScopedResourceGuard::new(db_answering([]));
+        let (delegated, delegation) = admin().delegated_to_plugin(
+            [Permission::ProjectsRead],
+            [(Permission::ProjectsRead, temps_auth::GrantedProjects::All)],
+        );
+        assert!(guard
+            .check(ScopedResource::Project(MISSING), &signed_in(delegated))
+            .await
+            .is_none());
+        assert!(
+            delegation.projects().is_empty(),
+            "the guard recorded {:?} as entered",
+            delegation.projects()
+        );
     }
 
     #[tokio::test]
