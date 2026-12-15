@@ -19,7 +19,12 @@
 //! A failover recovery redeploy is left to [`super::FailoverRecoveryAlarms`],
 //! which raises its own critical alarm for it. A later successful deployment
 //! of the environment closes either alarm (see
-//! [`super::FailoverRecoveryAlarms::on_deployment_succeeded`]).
+//! [`super::FailoverRecoveryAlarms::on_deployment_succeeded`]). This listener
+//! closes the alarms it raised itself too, after the failures queued before
+//! the success: the failover listener runs on its own, and could handle the
+//! success while this one is still writing (or retrying) an earlier
+//! failure's alarm, which would then stay open after the environment
+//! recovered.
 //!
 //! Event-driven, like the failover listener: two lookups and one preference
 //! read per failed deployment. Database failures are retried a few times with
@@ -30,7 +35,7 @@ use std::sync::Arc;
 
 use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
 use temps_core::retry::RetryConfig;
-use temps_core::{DeploymentFailedJob, Job, JobQueue, QueueError};
+use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
 use temps_entities::{deployments, projects};
 use temps_monitoring::alarm_service::{
     AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
@@ -74,6 +79,18 @@ pub enum DeploymentFailureAlarmError {
         #[source]
         source: AlarmError,
     },
+
+    #[error(
+        "Failed to close the failed-deployment alarms of environment {environment_id} \
+         (project {project_id}) after deployment {deployment_id} succeeded: {source}"
+    )]
+    Resolve {
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+        #[source]
+        source: AlarmError,
+    },
 }
 
 impl DeploymentFailureAlarmError {
@@ -85,7 +102,9 @@ impl DeploymentFailureAlarmError {
             Self::Preferences { source, .. } => {
                 matches!(source, NotificationPreferencesError::Database { .. })
             }
-            Self::Fire { source, .. } => matches!(source, AlarmError::Database { .. }),
+            Self::Fire { source, .. } | Self::Resolve { source, .. } => {
+                matches!(source, AlarmError::Database { .. })
+            }
         }
     }
 }
@@ -243,24 +262,56 @@ impl DeploymentFailureAlarms {
             .await
     }
 
-    /// Listen for failed deployments for as long as the process runs.
+    /// [`Self::on_deployment_succeeded`], retrying transient failures.
+    pub async fn on_deployment_succeeded_retrying(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<usize, DeploymentFailureAlarmError> {
+        self.retry
+            .retry_if(
+                || self.on_deployment_succeeded(event),
+                DeploymentFailureAlarmError::is_transient,
+            )
+            .await
+    }
+
+    /// Handle one job from the queue, in the order the queue delivers them:
+    /// a success is handled only after every failure queued before it has
+    /// raised its alarm, so it closes that alarm.
+    pub async fn on_job(&self, job: &Job) {
+        match job {
+            Job::DeploymentFailed(event) => {
+                if let Err(e) = self.on_deployment_failed_retrying(event).await {
+                    error!(
+                        deployment_id = event.deployment_id,
+                        project_id = event.project_id,
+                        environment_id = event.environment_id,
+                        "{e}"
+                    );
+                }
+            }
+            Job::DeploymentSucceeded(event) => {
+                if let Err(e) = self.on_deployment_succeeded_retrying(event).await {
+                    warn!(
+                        deployment_id = event.deployment_id,
+                        project_id = event.project_id,
+                        environment_id = event.environment_id,
+                        "{e}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Listen for deployment outcomes for as long as the process runs.
     pub fn spawn(self: Arc<Self>, queue: Arc<dyn JobQueue>) -> tokio::task::JoinHandle<()> {
         let mut receiver = queue.subscribe();
         tokio::spawn(async move {
-            debug!("Deployment failure alarms are listening for failed deployments");
+            debug!("Deployment failure alarms are listening for deployment outcomes");
             loop {
                 match receiver.recv().await {
-                    Ok(Job::DeploymentFailed(event)) => {
-                        if let Err(e) = self.on_deployment_failed_retrying(&event).await {
-                            error!(
-                                deployment_id = event.deployment_id,
-                                project_id = event.project_id,
-                                environment_id = event.environment_id,
-                                "{e}"
-                            );
-                        }
-                    }
-                    Ok(_) => {}
+                    Ok(job) => self.on_job(&job).await,
                     Err(QueueError::ChannelClosed) => {
                         info!("Job queue closed; deployment failure alarms stopped listening");
                         return;
@@ -353,6 +404,38 @@ impl DeploymentFailureAlarms {
             "Deployment failed; alarm raised"
         );
         Ok(DeploymentFailureAlarmOutcome::Raised)
+    }
+
+    /// A successful deployment of the environment closes its open
+    /// failed-deployment alarms: it runs again. Returns how many it closed.
+    pub async fn on_deployment_succeeded(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<usize, DeploymentFailureAlarmError> {
+        let closed = self
+            .alarm_service
+            .resolve_environment_alarms(
+                event.project_id,
+                event.environment_id,
+                AlarmType::DeploymentFailed,
+            )
+            .await
+            .map_err(|source| DeploymentFailureAlarmError::Resolve {
+                project_id: event.project_id,
+                environment_id: event.environment_id,
+                deployment_id: event.deployment_id,
+                source,
+            })?;
+        if !closed.is_empty() {
+            info!(
+                project_id = event.project_id,
+                environment_id = event.environment_id,
+                deployment_id = event.deployment_id,
+                closed = closed.len(),
+                "Environment deployed successfully; closed its failed-deployment alarms"
+            );
+        }
+        Ok(closed.len())
     }
 }
 
@@ -1008,5 +1091,59 @@ mod tests {
             "{}",
             notification.message
         );
+    }
+    /// The failover listener handles events on its own, so it can close the
+    /// environment's alarms for a success before this listener has written
+    /// (or finished retrying) the alarm of a failure queued before it. This
+    /// listener handles the success itself, after that failure, and closes
+    /// the alarm.
+    #[tokio::test]
+    async fn a_success_closes_the_alarm_of_a_failure_queued_before_it() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, failed) = failed_deployment_in(&db).await;
+        let listener = listener(
+            db.clone(),
+            Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingQueue::default()),
+        );
+        let alarm_of_failed = || async {
+            alarms::Entity::find()
+                .filter(alarms::Column::DeploymentId.eq(failed.id))
+                .one(db.as_ref())
+                .await
+                .expect("alarm query")
+                .expect("the alarm row")
+        };
+
+        // The failover listener already handled the success: there was no
+        // alarm to close yet. This listener then gets both, in order.
+        listener
+            .on_job(&Job::DeploymentFailed(DeploymentFailedJob {
+                deployment_id: failed.id,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+            }))
+            .await;
+        assert_eq!(alarm_of_failed().await.status, "firing");
+
+        listener
+            .on_job(&Job::DeploymentSucceeded(DeploymentSucceededJob {
+                deployment_id: failed.id + 1,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            }))
+            .await;
+        assert_eq!(alarm_of_failed().await.status, "resolved");
     }
 }
