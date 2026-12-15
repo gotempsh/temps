@@ -176,7 +176,8 @@ pub struct TrackingEvent {
     pub session_utm_term: Option<String>,
     pub session_channel: Option<String>,
     // ── First-visit attribution ─────────────────────────────────────────────
-    /// Stored ONLY when the visitor is NEW (ON CONFLICT does not overwrite these).
+    /// Stored when the visitor is new, or fills a row another writer created
+    /// without attribution; a recorded attribution is never overwritten.
     pub attribution: FirstVisitAttribution,
 }
 
@@ -525,8 +526,8 @@ impl ProxyLogBatchWriter {
         }
 
         // Step 2: Upsert each unique visitor.
-        // ON CONFLICT (visitor_id, project_id) → only update last_seen.
-        // first_* attribution columns are never touched on conflict.
+        // ON CONFLICT (visitor_id, project_id) → widen first_seen/last_seen and
+        // fill only the attribution columns another writer left NULL.
         for event in visitor_map.values() {
             let ip_id = visitor_ip_ids.get(&event.visitor_uuid).copied().flatten();
             match self.upsert_visitor(event, ip_id).await {
@@ -560,6 +561,17 @@ impl ProxyLogBatchWriter {
     }
 
     /// Upsert a visitor row. Returns the DB `id` (i32).
+    ///
+    /// Three writers create or touch a visitor row (this batch flush, the
+    /// event ingest and session-replay init), each with its own clock: this
+    /// one stamps the request's own time and flushes it later, the others
+    /// stamp processing time. On conflict `first_seen` only moves earlier and
+    /// `last_seen` only moves later, so a late flush of an older request
+    /// cannot leave `last_seen` before `first_seen` (#2459). The location
+    /// fills only a NULL, and the first-touch attribution is taken as a whole
+    /// only when the row has none yet (`first_channel` is NULL: session-replay
+    /// init knows neither). Every SET expression reads the row as it was, so
+    /// a recorded attribution is never overwritten or mixed with a later one.
     async fn upsert_visitor(
         &self,
         event: &TrackingEvent,
@@ -578,7 +590,21 @@ impl ProxyLogBatchWriter {
                 $10, $11, $12, $13, $14, $15
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
-                last_seen = EXCLUDED.last_seen
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen),
+                ip_address_id = COALESCE(visitor.ip_address_id, EXCLUDED.ip_address_id),
+                first_referrer = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer ELSE visitor.first_referrer END,
+                first_referrer_hostname = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_referrer_hostname ELSE visitor.first_referrer_hostname END,
+                first_channel = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_channel ELSE visitor.first_channel END,
+                first_utm_source = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_source ELSE visitor.first_utm_source END,
+                first_utm_medium = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_medium ELSE visitor.first_utm_medium END,
+                first_utm_campaign = CASE WHEN visitor.first_channel IS NULL
+                    THEN EXCLUDED.first_utm_campaign ELSE visitor.first_utm_campaign END
             RETURNING id"#,
             [
                 event.visitor_uuid.clone().into(),
@@ -2012,6 +2038,246 @@ mod tests {
                 Some("Organic Search"),
                 "first_channel must NOT be overwritten"
             );
+        }
+    }
+
+    /// Issue #2459: the visitor row has three writers with different clocks.
+    /// A batch flushed after another writer created the row carries an older
+    /// request time, and must not move `last_seen` backwards. Real Postgres;
+    /// skips when no container runtime is available.
+    mod visitor_clock_integration {
+        use super::*;
+        use chrono::SubsecRound;
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::{projects, visitor};
+        use temps_test_utils::TestDatabase;
+
+        struct Fixture {
+            _database: TestDatabase,
+            db: Arc<DatabaseConnection>,
+            ip_service: Arc<temps_geo::IpAddressService>,
+            writer: ProxyLogBatchWriter,
+            project_id: i32,
+        }
+
+        async fn fixture() -> Option<Fixture> {
+            let database = match TestDatabase::with_migrations().await {
+                Ok(database) => database,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    eprintln!("Skipping visitor clock test: Docker runtime unavailable");
+                    return None;
+                }
+                Err(error) => panic!("Could not create isolated test database: {error}"),
+            };
+            let db = database.connection_arc().clone();
+            let geoip = Arc::new(temps_geo::GeoIpService::Mock(
+                temps_geo::MockGeoIpService::new(),
+            ));
+            let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+            let storage = Arc::new(crate::storage::TimescaleDbProxyLogStore::new(
+                db.clone(),
+                ip_service.clone(),
+            ));
+            let (_, _, writer) = ProxyLogBatchWriter::new(db.clone(), ip_service.clone(), storage);
+            let project = projects::ActiveModel {
+                name: Set("Visitor Clock Test".to_string()),
+                slug: Set("visitor-clock-test".to_string()),
+                repo_name: Set("repo".to_string()),
+                repo_owner: Set("owner".to_string()),
+                directory: Set(".".to_string()),
+                main_branch: Set("main".to_string()),
+                preset: Set(temps_entities::preset::Preset::Nixpacks),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("insert project");
+            Some(Fixture {
+                _database: database,
+                db,
+                ip_service,
+                writer,
+                project_id: project.id,
+            })
+        }
+
+        fn event(
+            visitor_uuid: &str,
+            project_id: i32,
+            at: chrono::DateTime<Utc>,
+            attribution: FirstVisitAttribution,
+        ) -> TrackingEvent {
+            TrackingEvent {
+                visitor_uuid: visitor_uuid.to_string(),
+                session_uuid: uuid::Uuid::new_v4().to_string(),
+                project_id,
+                environment_id: None,
+                last_seen: at,
+                client_ip: None,
+                user_agent: None,
+                is_crawler: false,
+                crawler_name: None,
+                is_new_session: true,
+                session_referrer: None,
+                session_referrer_hostname: None,
+                session_utm_source: None,
+                session_utm_medium: None,
+                session_utm_campaign: None,
+                session_utm_content: None,
+                session_utm_term: None,
+                session_channel: None,
+                attribution,
+            }
+        }
+
+        fn search_attribution() -> FirstVisitAttribution {
+            FirstVisitAttribution {
+                referrer: Some("https://search.example.com/?q=temps".to_string()),
+                referrer_hostname: Some("search.example.com".to_string()),
+                channel: Some("Organic Search".to_string()),
+                utm_source: Some("newsletter".to_string()),
+                utm_medium: None,
+                utm_campaign: None,
+            }
+        }
+
+        async fn load(db: &DatabaseConnection, visitor_uuid: &str) -> visitor::Model {
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq(visitor_uuid))
+                .one(db)
+                .await
+                .expect("query visitor")
+                .expect("visitor row must exist")
+        }
+
+        #[tokio::test]
+        async fn a_late_flush_of_an_older_request_does_not_move_last_seen_back() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            // Postgres stores microseconds; compare at that precision.
+            let created = Utc::now().trunc_subsecs(6);
+            let older_request = created - chrono::Duration::milliseconds(150);
+
+            // Another writer created the row at processing time first...
+            f.writer
+                .upsert_visitor(
+                    &event(&visitor_uuid, f.project_id, created, search_attribution()),
+                    None,
+                )
+                .await
+                .expect("first upsert");
+            // ...then this batch flushes the page request, stamped earlier.
+            f.writer
+                .upsert_visitor(
+                    &event(
+                        &visitor_uuid,
+                        f.project_id,
+                        older_request,
+                        search_attribution(),
+                    ),
+                    None,
+                )
+                .await
+                .expect("late upsert");
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.last_seen, created, "last_seen must not move backwards");
+            assert_eq!(
+                row.first_seen, older_request,
+                "first_seen takes the earliest"
+            );
+            assert!(row.last_seen >= row.first_seen);
+        }
+
+        /// Session-replay init creates the row with no location or
+        /// attribution; the next writer to touch it fills them in.
+        #[tokio::test]
+        async fn a_row_without_attribution_is_filled_but_never_overwritten() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let now = Utc::now().trunc_subsecs(6);
+            visitor::ActiveModel {
+                visitor_id: Set(visitor_uuid.clone()),
+                project_id: Set(f.project_id),
+                first_seen: Set(now),
+                last_seen: Set(now),
+                is_crawler: Set(false),
+                has_activity: Set(false),
+                ..Default::default()
+            }
+            .insert(f.db.as_ref())
+            .await
+            .expect("insert replay-created visitor");
+            let ip = f
+                .ip_service
+                .get_or_create_ip("127.0.0.1")
+                .await
+                .expect("mock geolocation");
+
+            f.writer
+                .upsert_visitor(
+                    &event(&visitor_uuid, f.project_id, now, search_attribution()),
+                    Some(ip.id),
+                )
+                .await
+                .expect("fill upsert");
+            let social = FirstVisitAttribution {
+                referrer: Some("https://social.example.com/post/1".to_string()),
+                referrer_hostname: Some("social.example.com".to_string()),
+                channel: Some("Organic Social".to_string()),
+                utm_source: None,
+                utm_medium: Some("social".to_string()),
+                utm_campaign: None,
+            };
+            f.writer
+                .upsert_visitor(&event(&visitor_uuid, f.project_id, now, social), None)
+                .await
+                .expect("later upsert");
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.ip_address_id, Some(ip.id));
+            assert_eq!(row.first_channel.as_deref(), Some("Organic Search"));
+            assert_eq!(
+                row.first_referrer_hostname.as_deref(),
+                Some("search.example.com")
+            );
+            assert_eq!(row.first_utm_source.as_deref(), Some("newsletter"));
+            assert_eq!(row.first_utm_medium, None, "attribution is never mixed");
+        }
+
+        /// A direct first visit has a channel and no referrer. A later visit
+        /// from elsewhere must not give it that visit's referrer.
+        #[tokio::test]
+        async fn a_direct_visitor_does_not_take_a_later_referrer() {
+            let Some(f) = fixture().await else { return };
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let now = Utc::now().trunc_subsecs(6);
+            let direct = FirstVisitAttribution {
+                referrer: None,
+                referrer_hostname: None,
+                channel: Some("Direct".to_string()),
+                utm_source: None,
+                utm_medium: None,
+                utm_campaign: None,
+            };
+            f.writer
+                .upsert_visitor(&event(&visitor_uuid, f.project_id, now, direct), None)
+                .await
+                .expect("direct upsert");
+            f.writer
+                .upsert_visitor(
+                    &event(&visitor_uuid, f.project_id, now, search_attribution()),
+                    None,
+                )
+                .await
+                .expect("later upsert");
+
+            let row = load(&f.db, &visitor_uuid).await;
+            assert_eq!(row.first_channel.as_deref(), Some("Direct"));
+            assert_eq!(row.first_referrer, None);
+            assert_eq!(row.first_utm_source, None);
         }
     }
 
