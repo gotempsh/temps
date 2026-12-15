@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::backup_restore_sql::{self, BackupRowCheck, RestoreTarget};
+use super::backup_restore_summary;
 
 /// `server_config_encryption` written by servers before F-009: AES-256-GCM keyed by
 /// an unsalted SHA-256 of the S3 secret. Still accepted so old recovery sets restore.
@@ -710,26 +711,93 @@ impl BackupCommand {
             &metadata,
             &encryption_key,
         ))?;
-        if !restored_mode.is_stateless() && !bootstrap_stateless {
+        let secrets = if !restored_mode.is_stateless() && !bootstrap_stateless {
             Self::install_recovery_secrets(&data_dir, &encryption_key, &auth_secret)?;
+            backup_restore_summary::SecretsOutcome::InstalledInto(data_dir.clone())
+        } else {
+            backup_restore_summary::SecretsOutcome::Injected
+        };
+
+        let report = rt.block_on(Self::restore_report(
+            &restored_db,
+            &metadata,
+            &data_dir,
+            &encryption_key,
+            restored_mode.is_stateless(),
+            secrets,
+        ));
+        println!();
+        let rendered = report.render();
+        if report.is_complete() {
+            println!("{}", rendered.bright_green());
+        } else {
+            println!("{}", rendered.bright_yellow());
         }
 
-        println!();
-        println!(
-            "{}",
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-        );
-        println!(
-            "{}",
-            "   ✅ Backup restored successfully!".bright_green().bold()
-        );
-        println!(
-            "{}",
-            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_green()
-        );
-        println!();
-
         Ok(())
+    }
+
+    /// Check what the restore could not bring back and build the closing
+    /// summary. Each check degrades to an item asking for a manual check.
+    async fn restore_report(
+        restored_db: &sea_orm::DatabaseConnection,
+        metadata: &BackupMetadata,
+        data_dir: &Path,
+        encryption_key: &str,
+        stateless: bool,
+        secrets: backup_restore_summary::SecretsOutcome,
+    ) -> backup_restore_summary::RestoreReport {
+        use backup_restore_summary::{
+            check_addresses, check_apps, check_gateway, reconcile_cloud_link_state,
+            services_without_data, AppsCheck, CloudLinkOutcome, GatewayCheck,
+        };
+
+        let restored_ids: Vec<i32> = metadata
+            .external_service_backups
+            .iter()
+            .map(|backup| backup.service_id)
+            .collect();
+        let restored_services = metadata
+            .external_service_backups
+            .iter()
+            .map(|backup| {
+                format!(
+                    "{} ({})",
+                    backup.metadata.service_name, backup.metadata.service_type
+                )
+            })
+            .collect();
+        let services_without_data = match services_without_data(restored_db, &restored_ids).await {
+            Ok(services) => services,
+            Err(error) => vec![format!("(the list could not be read: {error})")],
+        };
+        let (apps, gateway) = match bollard::Docker::connect_with_local_defaults() {
+            Ok(docker) => (
+                check_apps(restored_db, &docker).await,
+                check_gateway(restored_db, &docker).await,
+            ),
+            Err(error) => {
+                let reason = format!("Docker is not reachable: {error}");
+                (
+                    AppsCheck::Failed(reason.clone()),
+                    GatewayCheck::Failed(reason),
+                )
+            }
+        };
+        let cloud_link = if stateless {
+            CloudLinkOutcome::InDatabase
+        } else {
+            reconcile_cloud_link_state(data_dir, encryption_key)
+        };
+        backup_restore_summary::RestoreReport {
+            restored_services,
+            services_without_data,
+            secrets,
+            apps,
+            gateway,
+            cloud_link,
+            addresses: check_addresses(restored_db).await,
+        }
     }
 
     /// The key of the recovery index under `bucket_path`, which is the S3

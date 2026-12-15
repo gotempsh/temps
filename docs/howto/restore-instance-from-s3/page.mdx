@@ -189,6 +189,21 @@ The command then:
 
 If either secret file already exists with a different value, the command preserves it beside the replacement as `<name>.pre-restore-<timestamp>-<uuid>`. These copies are rollback aids and remain owner-readable only.
 
+If the target data directory holds a Temps Cloud link state (`cloud-link/state.json`) that the restored encryption key cannot read, the command moves it aside the same way, as `state.json.pre-restore-<timestamp>-<uuid>`. Otherwise the restored server would report the link unreadable and refuse every Cloud link change. Reconnect from **Settings > Temps Cloud** if this server should be linked.
+
+### Read the restore summary
+
+The command ends with what it restored and what it could not. It prints `Backup restored successfully!` only when nothing is left; otherwise it prints `Backup restored, but N things still need you before this server is ready` followed by a numbered list. The list can contain:
+
+- **Apps to redeploy**, by project and environment, with the containers that are missing on this host. The restore never redeploys them itself: stop the old server first if it may still be running, so the two do not serve the same apps and run the same schedules.
+- **Apps to check** that it cannot verify from here: containers on worker nodes, and static sites, whose files are not part of a backup.
+- **Managed services without data** in this recovery set, which you restore with `temps backup restore-service`.
+- **The preview gateway**, when a container under the restored name on this Docker host was created by another Temps install. If it is left over from this host's earlier install, restart the gateway from **Sandboxes > Settings > Preview** or with `temps preview-gateway restart`. If another Temps instance uses it, set a different container name and host port there instead.
+- **Temps Cloud**, when the link state was moved aside.
+- **Addresses**: the restored `external_url` and `preview_domain`, which name the old server until its DNS points at this host. Change them in **Settings** if this server answers elsewhere.
+
+The exit status is 0 in both cases; the list is what remains to do before you return traffic.
+
 ---
 
 ## Start and verify Temps {{ anchor: true, id: 'start-and-verify-temps' }}
@@ -227,7 +242,7 @@ sudo systemctl start temps-proxy
 
 ## Recover application workloads {{ anchor: true, id: 'recover-application-workloads' }}
 
-The restored deployment rows describe what was running, but restoring the control plane does not recreate missing application containers. Recover each production environment using its original source:
+The restored deployment rows describe what was running, but restoring the control plane does not recreate missing application containers. The restore summary lists the environments whose containers are missing on this host. Recover each one using its original source:
 
 ### Git-backed applications
 
