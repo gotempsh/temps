@@ -4,7 +4,8 @@
 //! Webhook event listener that subscribes to deployment events from the job queue.
 
 use crate::events::{
-    BackupPayload, DeploymentPayload, WebhookEvent, WebhookEventType, WebhookPayload,
+    BackupPayload, DeploymentPayload, InboundEmailAttachmentPayload, InboundEmailPayload,
+    WebhookEvent, WebhookEventType, WebhookPayload,
 };
 use crate::service::WebhookService;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -457,6 +458,23 @@ impl WebhookEventListener {
                 )
                 .await?;
             }
+            Job::EmailReceived(event) => {
+                debug!(
+                    "Processing EmailReceived event for message {} (project {})",
+                    event.message_id, event.project_id
+                );
+                let webhook_event = email_received_event(event);
+                let results = webhook_service.trigger_event(webhook_event).await?;
+                if !results.is_empty() {
+                    info!(
+                        "Triggered {} email.received webhooks for message {} (project {}), {} succeeded",
+                        results.len(),
+                        event.message_id,
+                        event.project_id,
+                        results.iter().filter(|r| r.success).count()
+                    );
+                }
+            }
             _ => {
                 // Ignore other job types
                 return Ok(());
@@ -666,9 +684,90 @@ impl Drop for WebhookEventListener {
     }
 }
 
+/// The `email.received` event for a stored message. The body is not
+/// included; the payload points at the API path that serves it.
+fn email_received_event(job: &temps_core::EmailReceivedJob) -> WebhookEvent {
+    let payload = WebhookPayload::InboundEmail(InboundEmailPayload {
+        message_id: job.message_id.clone(),
+        inbound_domain_id: job.inbound_domain_id,
+        address_id: job.address_id,
+        recipient: job.recipient.clone(),
+        plus_tag: job.plus_tag.clone(),
+        from_address: job.from_address.clone(),
+        from_name: job.from_name.clone(),
+        to: job.to.clone(),
+        cc: job.cc.clone(),
+        subject: job.subject.clone(),
+        spam_verdict: job.spam_verdict.clone(),
+        virus_verdict: job.virus_verdict.clone(),
+        spf_verdict: job.spf_verdict.clone(),
+        dkim_verdict: job.dkim_verdict.clone(),
+        dmarc_verdict: job.dmarc_verdict.clone(),
+        attachments: job
+            .attachments
+            .iter()
+            .map(|a| InboundEmailAttachmentPayload {
+                filename: a.filename.clone(),
+                content_type: a.content_type.clone(),
+                size_bytes: a.size_bytes,
+            })
+            .collect(),
+        message_path: job.message_path.clone(),
+        received_at: job.received_at,
+    });
+    WebhookEvent::new(
+        WebhookEventType::EmailReceived,
+        Some(job.project_id),
+        payload,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn email_received_job_becomes_a_project_scoped_event_without_a_body() {
+        let job = temps_core::EmailReceivedJob {
+            project_id: 9,
+            message_id: "0b6d3c1e-0000-4000-8000-000000000001".into(),
+            inbound_domain_id: 3,
+            address_id: Some(4),
+            recipient: "support+signup@in.example.com".into(),
+            plus_tag: Some("signup".into()),
+            from_address: "sender@sender.example.net".into(),
+            from_name: Some("Sender".into()),
+            to: vec!["support+signup@in.example.com".into()],
+            cc: vec![],
+            subject: Some("Your code".into()),
+            spam_verdict: Some("PASS".into()),
+            virus_verdict: Some("PASS".into()),
+            spf_verdict: Some("PASS".into()),
+            dkim_verdict: Some("PASS".into()),
+            dmarc_verdict: Some("PASS".into()),
+            attachments: vec![temps_core::EmailReceivedAttachment {
+                filename: Some("a.pdf".into()),
+                content_type: "application/pdf".into(),
+                size_bytes: 12,
+            }],
+            message_path: "/api/email-inbound/messages/0b6d3c1e-0000-4000-8000-000000000001".into(),
+            received_at: chrono::Utc::now(),
+        };
+        let event = email_received_event(&job);
+        assert_eq!(event.event_type, WebhookEventType::EmailReceived);
+        assert_eq!(event.project_id, Some(9));
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["event_type"], "email.received");
+        assert_eq!(
+            json["payload"]["recipient"],
+            "support+signup@in.example.com"
+        );
+        assert_eq!(json["payload"]["attachments"][0]["filename"], "a.pdf");
+        assert!(json["payload"].get("text_body").is_none());
+        // The stored delivery payload must parse back as the same event.
+        let parsed: WebhookEvent = serde_json::from_value(json).unwrap();
+        assert!(matches!(parsed.payload, WebhookPayload::InboundEmail(_)));
+    }
 
     /// Helper to create a test listener with mock services
     async fn create_test_listener() -> WebhookEventListener {

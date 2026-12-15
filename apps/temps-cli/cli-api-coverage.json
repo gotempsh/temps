@@ -106,6 +106,12 @@
       ]
     },
     {
+      "reason": "Amazon SNS delivery of received mail and of the subscription confirmation: AWS calls it for a receiving domain's topic and each request is verified by its SNS signature, never by a Temps credential. Operators read received mail through `temps email-inbound messages`.",
+      "entries": [
+        "POST /t/webhook/ses-inbound"
+      ]
+    },
+    {
       "reason": "Browser sign-in redirects (OIDC login start, cloud login and callback, email verification link): each answers with a redirect that only a browser following it can complete.",
       "entries": [
         "GET /auth/oidc/callback",

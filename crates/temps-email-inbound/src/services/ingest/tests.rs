@@ -1,0 +1,363 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Ingest against a fake AWS and a real (Docker) database.
+
+use std::sync::Arc;
+
+use sea_orm::{EntityTrait, PaginatorTrait};
+
+use super::*;
+use crate::mime::fixtures::multipart_message;
+use crate::notification::fixtures::receipt_json;
+use crate::services::test_support::{
+    database, fixture, FakeAws, FakeFactory, FakeMx, Fixture, RecordingQueue,
+};
+use crate::services::{AddressInput, MailboxService, SetupService};
+
+const WEBHOOK: &str = "https://temps.example.com/api/t/webhook/ses-inbound";
+
+struct Harness {
+    _db: temps_test_utils::TestDatabase,
+    db: Arc<DatabaseConnection>,
+    fx: Fixture,
+    aws: FakeAws,
+    jobs: RecordingQueue,
+    ingest: IngestService,
+    mailbox: MailboxService,
+    domain: email_inbound_domains::Model,
+}
+
+impl Harness {
+    async fn new() -> Option<Self> {
+        let test_db = database().await?;
+        let db = test_db.db.clone();
+        let fx = fixture(&db, None).await;
+        let aws = FakeAws::default();
+        let factory = Arc::new(FakeFactory(aws.clone()));
+        let setup = SetupService::new(
+            db.clone(),
+            fx.provider_service.clone(),
+            factory.clone(),
+            Arc::new(FakeMx::default()),
+        );
+        let domain = setup
+            .apply(fx.email_domain.id, None, WEBHOOK)
+            .await
+            .unwrap()
+            .domain;
+        let jobs = RecordingQueue::default();
+        let ingest = IngestService::new(
+            db.clone(),
+            fx.provider_service.clone(),
+            factory.clone(),
+            Arc::new(jobs.clone()),
+        );
+        let mailbox = MailboxService::new(db.clone(), fx.provider_service.clone(), factory);
+        Some(Self {
+            _db: test_db,
+            db,
+            fx,
+            aws,
+            jobs,
+            ingest,
+            mailbox,
+            domain,
+        })
+    }
+
+    fn topic(&self) -> String {
+        self.domain.topic_arn.clone().unwrap()
+    }
+
+    fn bucket(&self) -> String {
+        self.domain.bucket.clone().unwrap()
+    }
+
+    async fn address(
+        &self,
+        local: &str,
+        deliver_suspicious: bool,
+    ) -> email_inbound_addresses::Model {
+        self.mailbox
+            .create_address(AddressInput {
+                inbound_domain_id: self.domain.id,
+                project_id: self.fx.project_id,
+                local_part: local.into(),
+                name: None,
+                deliver_suspicious,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Put a message in the bucket and return its notification body.
+    fn deliver(&self, message_id: &str, recipients: &[&str]) -> String {
+        let key = format!("mail/{message_id}");
+        self.aws
+            .put_object(&self.bucket(), &key, &multipart_message(recipients[0]));
+        receipt_json(message_id, recipients, &self.bucket(), &key, &self.topic())
+    }
+}
+
+#[tokio::test]
+async fn routed_mail_is_stored_once_and_announced_once() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let support = h.address("support", false).await;
+    let body = h.deliver(
+        "ses-msg-1",
+        &["support+signup@in.example.com", "sales@in.example.com"],
+    );
+
+    let outcome = h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(
+        outcome,
+        IngestOutcome::Processed {
+            stored: 1,
+            duplicates: 0,
+            unrouted: 1,
+            probes: 0
+        }
+    );
+
+    let (messages, total) = h
+        .mailbox
+        .list_messages(
+            crate::services::MessageFilter {
+                project_id: Some(h.fx.project_id),
+                ..Default::default()
+            },
+            1,
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    let summary = &messages[0];
+    assert_eq!(summary.recipient, "support+signup@in.example.com");
+    assert_eq!(summary.plus_tag.as_deref(), Some("signup"));
+    assert_eq!(summary.address_id, Some(support.id));
+    assert_eq!(summary.from_address, "sender@sender.example.net");
+
+    let full = h
+        .mailbox
+        .get_message(summary.id, Some(h.fx.project_id))
+        .await
+        .unwrap();
+    assert!(full
+        .message
+        .text_body
+        .as_deref()
+        .unwrap()
+        .contains("424242"));
+    assert_eq!(full.message.spam_verdict.as_deref(), Some("PASS"));
+    assert_eq!(full.attachments.len(), 1);
+    // Another project cannot read it.
+    assert!(matches!(
+        h.mailbox
+            .get_message(summary.id, Some(h.fx.project_id + 1000))
+            .await,
+        Err(InboundError::MessageNotFound { .. })
+    ));
+    // The attachment is read back from the raw message in S3.
+    let (bytes, content_type, name) = h
+        .mailbox
+        .attachment(summary.id, full.attachments[0].id)
+        .await
+        .unwrap();
+    assert!(bytes.starts_with(b"%PDF"));
+    assert_eq!(content_type, "application/pdf");
+    assert_eq!(name.as_deref(), Some("invoice.pdf"));
+
+    let jobs = h.jobs.received();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].project_id, h.fx.project_id);
+    assert_eq!(jobs[0].message_id, summary.id.to_string());
+    assert_eq!(
+        jobs[0].attachments[0].filename.as_deref(),
+        Some("invoice.pdf")
+    );
+
+    // The routed message's object is kept (attachments are read from it).
+    assert!(h.aws.has_object(&h.bucket(), "mail/ses-msg-1"));
+
+    // SNS redelivers: nothing is stored, logged or announced twice.
+    let again = h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(
+        again,
+        IngestOutcome::Processed {
+            stored: 0,
+            duplicates: 1,
+            unrouted: 0,
+            probes: 0
+        }
+    );
+    assert_eq!(h.jobs.received().len(), 1);
+    let unrouted = email_inbound_unrouted::Entity::find()
+        .count(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(unrouted, 1);
+
+    let (log, _) = h.mailbox.list_unrouted(h.domain.id, 1, 20).await.unwrap();
+    assert_eq!(log[0].recipient, "sales@in.example.com");
+    assert_eq!(log[0].subject.as_deref(), Some("Your verification code"));
+}
+
+#[tokio::test]
+async fn unrouted_only_mail_is_logged_and_its_body_discarded() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let body = h.deliver("ses-msg-2", &["nobody@in.example.com"]);
+    let outcome = h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(
+        outcome,
+        IngestOutcome::Processed {
+            stored: 0,
+            duplicates: 0,
+            unrouted: 1,
+            probes: 0
+        }
+    );
+    assert!(!h.aws.has_object(&h.bucket(), "mail/ses-msg-2"));
+    assert!(!h.aws.calls().iter().any(|c| c == "s3:GetObject"));
+    assert!(h.jobs.received().is_empty());
+    let row = email_inbound_domains::Entity::find_by_id(h.domain.id)
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.last_received_at.is_some());
+}
+
+#[tokio::test]
+async fn suspicious_mail_is_stored_but_announced_only_when_allowed() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("strict", false).await;
+    h.address("open", true).await;
+
+    let verdict = |body: String, field: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        value["receipt"][field]["status"] = "FAIL".into();
+        value.to_string()
+    };
+
+    let spam = verdict(
+        h.deliver("spam-1", &["strict@in.example.com", "open@in.example.com"]),
+        "spamVerdict",
+    );
+    h.ingest.ingest(&h.topic(), &spam).await.unwrap();
+    let jobs = h.jobs.received();
+    assert_eq!(jobs.len(), 1, "only the opted-in address is announced");
+    assert_eq!(jobs[0].recipient, "open@in.example.com");
+
+    let virus = verdict(
+        h.deliver("virus-1", &["open@in.example.com"]),
+        "virusVerdict",
+    );
+    let outcome = h.ingest.ingest(&h.topic(), &virus).await.unwrap();
+    assert!(matches!(
+        outcome,
+        IngestOutcome::Processed { stored: 1, .. }
+    ));
+    assert_eq!(h.jobs.received().len(), 1, "a virus is never announced");
+}
+
+#[tokio::test]
+async fn probes_are_stamped_and_never_stored() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let probe_id = Uuid::new_v4();
+    email_inbound_probes::ActiveModel {
+        id: Set(probe_id),
+        inbound_domain_id: Set(h.domain.id),
+        recipient: Set(format!("temps-probe-{}@in.example.com", probe_id.simple())),
+        sent_at: Set(Some(chrono::Utc::now())),
+        ..Default::default()
+    }
+    .insert(h.db.as_ref())
+    .await
+    .unwrap();
+
+    let recipient = format!("temps-probe-{}@in.example.com", probe_id.simple());
+    let body = h.deliver("probe-1", &[recipient.as_str()]);
+    let outcome = h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(
+        outcome,
+        IngestOutcome::Processed {
+            stored: 0,
+            duplicates: 0,
+            unrouted: 0,
+            probes: 1
+        }
+    );
+    let probe = email_inbound_probes::Entity::find_by_id(probe_id)
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(probe.received_at.is_some());
+    assert!(h.jobs.received().is_empty());
+    assert!(!h.aws.has_object(&h.bucket(), "mail/probe-1"));
+}
+
+#[tokio::test]
+async fn notifications_for_another_topic_or_bucket_are_rejected() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let body = h.deliver("ses-msg-3", &["a@in.example.com"]);
+
+    let error = h
+        .ingest
+        .ingest("arn:aws:sns:us-east-1:123456789012:other", &body)
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("arrived on arn:aws:sns:us-east-1:123456789012:other"));
+
+    let foreign = receipt_json(
+        "ses-msg-4",
+        &["a@in.example.com"],
+        "someone-elses-bucket",
+        "mail/ses-msg-4",
+        &h.topic(),
+    );
+    let error = h.ingest.ingest(&h.topic(), &foreign).await.unwrap_err();
+    assert!(
+        error.to_string().contains("someone-elses-bucket"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_object_is_a_fetch_error_naming_the_object() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let body = receipt_json(
+        "gone-1",
+        &["support@in.example.com"],
+        &h.bucket(),
+        "mail/gone-1",
+        &h.topic(),
+    );
+    let error = h.ingest.ingest(&h.topic(), &body).await.unwrap_err();
+    assert!(matches!(error, InboundError::MessageFetch { ref key, .. } if key == "mail/gone-1"));
+
+    h.ingest.record_failure(&h.topic(), &error).await;
+    let row = email_inbound_domains::Entity::find_by_id(h.domain.id)
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.last_error.unwrap().contains("mail/gone-1"));
+}

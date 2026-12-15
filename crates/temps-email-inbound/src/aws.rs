@@ -1,0 +1,733 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The AWS calls receiving needs, behind one trait.
+//!
+//! Setup, ingest and the health check talk to [`InboundAws`], never to an SDK
+//! client directly. The SDK implementation ([`SdkInboundAws`]) is built from
+//! the SES provider's stored credentials; tests swap in a fake to exercise
+//! the orchestration (an existing active rule set, AccessDenied on one step)
+//! that LocalStack cannot emulate.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use aws_config::BehaviorVersion;
+use aws_sdk_ses::error::ProvideErrorMetadata;
+use bytes::Bytes;
+use temps_email::providers::SesCredentials;
+
+/// A failed AWS call: which operation, AWS's error code and its message,
+/// kept verbatim because the operator needs the real reason to act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwsCallError {
+    pub operation: &'static str,
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl AwsCallError {
+    pub fn new(operation: &'static str, code: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            operation,
+            code: code.map(str::to_string),
+            message: message.into(),
+        }
+    }
+
+    /// AWS refused the call for lack of an IAM permission.
+    pub fn is_access_denied(&self) -> bool {
+        matches!(
+            self.code.as_deref(),
+            Some("AccessDenied" | "AccessDeniedException" | "AuthorizationError")
+        ) || self.message.contains("not authorized to perform")
+    }
+
+    fn has_code(&self, codes: &[&str]) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| codes.contains(&code))
+    }
+}
+
+impl fmt::Display for AwsCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.code {
+            Some(code) => write!(f, "{} failed ({code}): {}", self.operation, self.message),
+            None => write!(f, "{} failed: {}", self.operation, self.message),
+        }
+    }
+}
+
+impl std::error::Error for AwsCallError {}
+
+/// Codes meaning a rule set or rule with that name already exists: SES's
+/// own, and the ones SES-compatible endpoints (LocalStack) answer with.
+const ALREADY_EXISTS: &[&str] = &[
+    "AlreadyExists",
+    "AlreadyExistsException",
+    "RuleSetNameAlreadyExists",
+    "RuleAlreadyExists",
+];
+
+fn sdk_error<E>(operation: &'static str, error: E) -> AwsCallError
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let code = error.code().map(str::to_string);
+    let message = error
+        .message()
+        .map(str::to_string)
+        .unwrap_or_else(|| aws_sdk_ses::error::DisplayErrorContext(&error).to_string());
+    AwsCallError {
+        operation,
+        code,
+        message,
+    }
+}
+
+/// One rule in a receipt rule set, reduced to what Temps shows and checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptRuleSummary {
+    pub name: String,
+    pub enabled: bool,
+    pub recipients: Vec<String>,
+    /// `(bucket, object_key_prefix, topic_arn)` of each S3 action.
+    pub s3_actions: Vec<S3ActionSummary>,
+    /// Kinds of the rule's actions, e.g. `S3`, `Lambda`, `Stop`, in order.
+    pub action_kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3ActionSummary {
+    pub bucket: String,
+    pub object_key_prefix: Option<String>,
+    pub topic_arn: Option<String>,
+}
+
+/// The account's active receipt rule set for the region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRuleSet {
+    pub name: String,
+    pub rules: Vec<ReceiptRuleSummary>,
+}
+
+/// The rule Temps adds: one catch-all rule per receiving domain that stores
+/// each message in S3 and notifies the topic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSpec {
+    pub name: String,
+    pub domain: String,
+    pub bucket: String,
+    pub object_key_prefix: String,
+    pub topic_arn: String,
+}
+
+/// State of the HTTP(S) subscription for an endpoint on a topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionState {
+    Missing,
+    PendingConfirmation,
+    Confirmed,
+}
+
+/// An object in the inbound bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectSummary {
+    pub key: String,
+    pub last_modified_unix: Option<i64>,
+}
+
+/// SES account facts for the sending checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SesAccountState {
+    pub production_access: bool,
+    pub max_24_hour_send: Option<f64>,
+    pub sent_last_24_hours: Option<f64>,
+}
+
+#[async_trait]
+pub trait InboundAws: Send + Sync {
+    /// Account ID of the credentials (STS GetCallerIdentity).
+    async fn account_id(&self) -> Result<String, AwsCallError>;
+    /// The active receipt rule set, `None` if no set is active. An error here
+    /// also means the region does not receive mail at all.
+    async fn active_rule_set(&self) -> Result<Option<ActiveRuleSet>, AwsCallError>;
+    /// Create a rule set; succeeds if it already exists.
+    async fn create_rule_set(&self, name: &str) -> Result<(), AwsCallError>;
+    async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError>;
+    async fn describe_rule(
+        &self,
+        rule_set: &str,
+        rule_name: &str,
+    ) -> Result<Option<ReceiptRuleSummary>, AwsCallError>;
+    /// Create the rule, or update it in place if one with its name exists.
+    async fn put_rule(&self, rule_set: &str, rule: &RuleSpec) -> Result<(), AwsCallError>;
+    async fn delete_rule(&self, rule_set: &str, rule_name: &str) -> Result<(), AwsCallError>;
+
+    /// Create the bucket; succeeds if this account already owns it.
+    async fn ensure_bucket(&self, bucket: &str) -> Result<(), AwsCallError>;
+    async fn put_bucket_policy(&self, bucket: &str, policy: &str) -> Result<(), AwsCallError>;
+    async fn bucket_policy(&self, bucket: &str) -> Result<Option<String>, AwsCallError>;
+    async fn put_bucket_expiration(&self, bucket: &str, days: i32) -> Result<(), AwsCallError>;
+    /// Read an object, refusing one larger than `max_bytes`.
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, AwsCallError>;
+    async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AwsCallError>;
+    /// Up to `limit` objects under `prefix`.
+    async fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        limit: i32,
+    ) -> Result<Vec<ObjectSummary>, AwsCallError>;
+
+    /// Create the topic (idempotent) and return its ARN.
+    async fn create_topic(&self, name: &str) -> Result<String, AwsCallError>;
+    async fn set_topic_policy(&self, topic_arn: &str, policy: &str) -> Result<(), AwsCallError>;
+    async fn subscribe(
+        &self,
+        topic_arn: &str,
+        protocol: &str,
+        endpoint: &str,
+    ) -> Result<(), AwsCallError>;
+    async fn subscription_state(
+        &self,
+        topic_arn: &str,
+        endpoint: &str,
+    ) -> Result<SubscriptionState, AwsCallError>;
+
+    /// SESv2 GetAccount: sandbox and quota.
+    async fn ses_account(&self) -> Result<SesAccountState, AwsCallError>;
+}
+
+/// [`InboundAws`] over the AWS SDK, for one provider's credentials and region.
+pub struct SdkInboundAws {
+    ses: aws_sdk_ses::Client,
+    sesv2: aws_sdk_sesv2::Client,
+    s3: aws_sdk_s3::Client,
+    sns: aws_sdk_sns::Client,
+    sts: aws_sdk_sts::Client,
+    region: String,
+}
+
+impl SdkInboundAws {
+    pub async fn new(credentials: &SesCredentials, region: &str) -> Self {
+        let creds = aws_sdk_ses::config::Credentials::new(
+            &credentials.access_key_id,
+            &credentials.secret_access_key,
+            None,
+            None,
+            "temps-email-inbound",
+        );
+        let mut loader = aws_config::defaults(BehaviorVersion::latest())
+            .region(aws_config::Region::new(region.to_string()))
+            .credentials_provider(creds);
+        if let Some(endpoint) = &credentials.endpoint_url {
+            loader = loader.endpoint_url(endpoint);
+        }
+        let config = loader.load().await;
+        // A custom endpoint (LocalStack, MinIO-style gateways) is addressed by
+        // IP or a single host name, so buckets must be in the path.
+        let s3_config = aws_sdk_s3::config::Builder::from(&config)
+            .force_path_style(credentials.endpoint_url.is_some())
+            .build();
+        Self {
+            ses: aws_sdk_ses::Client::new(&config),
+            sesv2: aws_sdk_sesv2::Client::new(&config),
+            s3: aws_sdk_s3::Client::from_conf(s3_config),
+            sns: aws_sdk_sns::Client::new(&config),
+            sts: aws_sdk_sts::Client::new(&config),
+            region: region.to_string(),
+        }
+    }
+}
+
+fn rule_summary(rule: &aws_sdk_ses::types::ReceiptRule) -> ReceiptRuleSummary {
+    let mut s3_actions = Vec::new();
+    let mut action_kinds = Vec::new();
+    for action in rule.actions() {
+        if let Some(s3) = action.s3_action() {
+            action_kinds.push("S3".to_string());
+            s3_actions.push(S3ActionSummary {
+                bucket: s3.bucket_name().to_string(),
+                object_key_prefix: s3.object_key_prefix().map(str::to_string),
+                topic_arn: s3.topic_arn().map(str::to_string),
+            });
+        } else if action.lambda_action().is_some() {
+            action_kinds.push("Lambda".to_string());
+        } else if action.sns_action().is_some() {
+            action_kinds.push("SNS".to_string());
+        } else if action.stop_action().is_some() {
+            action_kinds.push("Stop".to_string());
+        } else if action.bounce_action().is_some() {
+            action_kinds.push("Bounce".to_string());
+        } else if action.workmail_action().is_some() {
+            action_kinds.push("WorkMail".to_string());
+        } else if action.add_header_action().is_some() {
+            action_kinds.push("AddHeader".to_string());
+        } else {
+            action_kinds.push("Other".to_string());
+        }
+    }
+    ReceiptRuleSummary {
+        name: rule.name().to_string(),
+        enabled: rule.enabled(),
+        recipients: rule.recipients().to_vec(),
+        s3_actions,
+        action_kinds,
+    }
+}
+
+fn build_rule(spec: &RuleSpec) -> Result<aws_sdk_ses::types::ReceiptRule, AwsCallError> {
+    use aws_sdk_ses::types::{ReceiptAction, ReceiptRule, S3Action, TlsPolicy};
+    let s3 = S3Action::builder()
+        .bucket_name(&spec.bucket)
+        .object_key_prefix(&spec.object_key_prefix)
+        .topic_arn(&spec.topic_arn)
+        .build()
+        .map_err(|e| AwsCallError::new("BuildReceiptRule", None, e.to_string()))?;
+    ReceiptRule::builder()
+        .name(&spec.name)
+        .enabled(true)
+        // Optional rather than Require: requiring TLS makes SES reject mail
+        // from the (few) senders that still deliver in clear text, which the
+        // user would only learn about from those senders' bounces.
+        .tls_policy(TlsPolicy::Optional)
+        .scan_enabled(true)
+        .recipients(&spec.domain)
+        .actions(ReceiptAction::builder().s3_action(s3).build())
+        .build()
+        .map_err(|e| AwsCallError::new("BuildReceiptRule", None, e.to_string()))
+}
+
+#[async_trait]
+impl InboundAws for SdkInboundAws {
+    async fn account_id(&self) -> Result<String, AwsCallError> {
+        let out = self
+            .sts
+            .get_caller_identity()
+            .send()
+            .await
+            .map_err(|e| sdk_error("sts:GetCallerIdentity", e))?;
+        out.account().map(str::to_string).ok_or_else(|| {
+            AwsCallError::new("sts:GetCallerIdentity", None, "AWS returned no account ID")
+        })
+    }
+
+    async fn active_rule_set(&self) -> Result<Option<ActiveRuleSet>, AwsCallError> {
+        let out = self
+            .ses
+            .describe_active_receipt_rule_set()
+            .send()
+            .await
+            .map_err(|e| sdk_error("ses:DescribeActiveReceiptRuleSet", e))?;
+        Ok(out.metadata().and_then(|meta| {
+            meta.name().map(|name| ActiveRuleSet {
+                name: name.to_string(),
+                rules: out.rules().iter().map(rule_summary).collect(),
+            })
+        }))
+    }
+
+    async fn create_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
+        match self
+            .ses
+            .create_receipt_rule_set()
+            .rule_set_name(name)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let error = sdk_error("ses:CreateReceiptRuleSet", e);
+                if error.has_code(ALREADY_EXISTS) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
+        self.ses
+            .set_active_receipt_rule_set()
+            .rule_set_name(name)
+            .send()
+            .await
+            .map_err(|e| sdk_error("ses:SetActiveReceiptRuleSet", e))?;
+        Ok(())
+    }
+
+    async fn describe_rule(
+        &self,
+        rule_set: &str,
+        rule_name: &str,
+    ) -> Result<Option<ReceiptRuleSummary>, AwsCallError> {
+        match self
+            .ses
+            .describe_receipt_rule()
+            .rule_set_name(rule_set)
+            .rule_name(rule_name)
+            .send()
+            .await
+        {
+            Ok(out) => Ok(out.rule().map(rule_summary)),
+            Err(e) => {
+                let error = sdk_error("ses:DescribeReceiptRule", e);
+                if error.has_code(&["RuleDoesNotExist", "RuleDoesNotExistException"]) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn put_rule(&self, rule_set: &str, rule: &RuleSpec) -> Result<(), AwsCallError> {
+        let built = build_rule(rule)?;
+        // Look the rule up by name first: SES refuses a second rule with the
+        // same name, but some SES-compatible endpoints only refuse an
+        // identical one and would append a duplicate.
+        if self.describe_rule(rule_set, &rule.name).await?.is_none() {
+            match self
+                .ses
+                .create_receipt_rule()
+                .rule_set_name(rule_set)
+                .rule(built.clone())
+                .send()
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    // Created concurrently since the lookup: update it.
+                    let error = sdk_error("ses:CreateReceiptRule", e);
+                    if !error.has_code(ALREADY_EXISTS) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        self.ses
+            .update_receipt_rule()
+            .rule_set_name(rule_set)
+            .rule(built)
+            .send()
+            .await
+            .map_err(|e| sdk_error("ses:UpdateReceiptRule", e))?;
+        Ok(())
+    }
+
+    async fn delete_rule(&self, rule_set: &str, rule_name: &str) -> Result<(), AwsCallError> {
+        self.ses
+            .delete_receipt_rule()
+            .rule_set_name(rule_set)
+            .rule_name(rule_name)
+            .send()
+            .await
+            .map_err(|e| sdk_error("ses:DeleteReceiptRule", e))?;
+        Ok(())
+    }
+
+    async fn ensure_bucket(&self, bucket: &str) -> Result<(), AwsCallError> {
+        use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration};
+        let mut request = self.s3.create_bucket().bucket(bucket);
+        // us-east-1 is the default location and must not be named.
+        if self.region != "us-east-1" {
+            request = request.create_bucket_configuration(
+                CreateBucketConfiguration::builder()
+                    .location_constraint(BucketLocationConstraint::from(self.region.as_str()))
+                    .build(),
+            );
+        }
+        match request.send().await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let error = sdk_error("s3:CreateBucket", e);
+                if error.has_code(&["BucketAlreadyOwnedByYou"]) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn put_bucket_policy(&self, bucket: &str, policy: &str) -> Result<(), AwsCallError> {
+        self.s3
+            .put_bucket_policy()
+            .bucket(bucket)
+            .policy(policy)
+            .send()
+            .await
+            .map_err(|e| sdk_error("s3:PutBucketPolicy", e))?;
+        Ok(())
+    }
+
+    async fn bucket_policy(&self, bucket: &str) -> Result<Option<String>, AwsCallError> {
+        match self.s3.get_bucket_policy().bucket(bucket).send().await {
+            Ok(out) => Ok(out.policy().map(str::to_string)),
+            Err(e) => {
+                let error = sdk_error("s3:GetBucketPolicy", e);
+                if error.has_code(&["NoSuchBucketPolicy"]) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn put_bucket_expiration(&self, bucket: &str, days: i32) -> Result<(), AwsCallError> {
+        use aws_sdk_s3::types::{
+            BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule,
+            LifecycleRuleFilter,
+        };
+        let rule = LifecycleRule::builder()
+            .id("temps-inbound-retention")
+            .status(ExpirationStatus::Enabled)
+            .filter(LifecycleRuleFilter::builder().prefix("").build())
+            .expiration(LifecycleExpiration::builder().days(days).build())
+            .build()
+            .map_err(|e| AwsCallError::new("s3:PutLifecycleConfiguration", None, e.to_string()))?;
+        let configuration = BucketLifecycleConfiguration::builder()
+            .rules(rule)
+            .build()
+            .map_err(|e| AwsCallError::new("s3:PutLifecycleConfiguration", None, e.to_string()))?;
+        self.s3
+            .put_bucket_lifecycle_configuration()
+            .bucket(bucket)
+            .lifecycle_configuration(configuration)
+            .send()
+            .await
+            .map_err(|e| sdk_error("s3:PutLifecycleConfiguration", e))?;
+        Ok(())
+    }
+
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<Bytes, AwsCallError> {
+        let out = self
+            .s3
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| sdk_error("s3:GetObject", e))?;
+        if out
+            .content_length()
+            .is_some_and(|length| length > 0 && length as u64 > max_bytes)
+        {
+            return Err(AwsCallError::new(
+                "s3:GetObject",
+                Some("TooLarge"),
+                format!("object s3://{bucket}/{key} is larger than the {max_bytes}-byte limit"),
+            ));
+        }
+        let mut body = out.body;
+        let mut buffer = bytes::BytesMut::new();
+        while let Some(chunk) = body
+            .try_next()
+            .await
+            .map_err(|e| AwsCallError::new("s3:GetObject", None, e.to_string()))?
+        {
+            if (buffer.len() + chunk.len()) as u64 > max_bytes {
+                return Err(AwsCallError::new(
+                    "s3:GetObject",
+                    Some("TooLarge"),
+                    format!("object s3://{bucket}/{key} is larger than the {max_bytes}-byte limit"),
+                ));
+            }
+            buffer.extend_from_slice(&chunk);
+        }
+        Ok(buffer.freeze())
+    }
+
+    async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AwsCallError> {
+        self.s3
+            .delete_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| sdk_error("s3:DeleteObject", e))?;
+        Ok(())
+    }
+
+    async fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        limit: i32,
+    ) -> Result<Vec<ObjectSummary>, AwsCallError> {
+        let out = self
+            .s3
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(prefix)
+            .max_keys(limit)
+            .send()
+            .await
+            .map_err(|e| sdk_error("s3:ListBucket", e))?;
+        Ok(out
+            .contents()
+            .iter()
+            .filter_map(|object| {
+                object.key().map(|key| ObjectSummary {
+                    key: key.to_string(),
+                    last_modified_unix: object.last_modified().map(|t| t.secs()),
+                })
+            })
+            .collect())
+    }
+
+    async fn create_topic(&self, name: &str) -> Result<String, AwsCallError> {
+        let out = self
+            .sns
+            .create_topic()
+            .name(name)
+            .send()
+            .await
+            .map_err(|e| sdk_error("sns:CreateTopic", e))?;
+        out.topic_arn()
+            .map(str::to_string)
+            .ok_or_else(|| AwsCallError::new("sns:CreateTopic", None, "AWS returned no topic ARN"))
+    }
+
+    async fn set_topic_policy(&self, topic_arn: &str, policy: &str) -> Result<(), AwsCallError> {
+        self.sns
+            .set_topic_attributes()
+            .topic_arn(topic_arn)
+            .attribute_name("Policy")
+            .attribute_value(policy)
+            .send()
+            .await
+            .map_err(|e| sdk_error("sns:SetTopicAttributes", e))?;
+        Ok(())
+    }
+
+    async fn subscribe(
+        &self,
+        topic_arn: &str,
+        protocol: &str,
+        endpoint: &str,
+    ) -> Result<(), AwsCallError> {
+        self.sns
+            .subscribe()
+            .topic_arn(topic_arn)
+            .protocol(protocol)
+            .endpoint(endpoint)
+            .send()
+            .await
+            .map_err(|e| sdk_error("sns:Subscribe", e))?;
+        Ok(())
+    }
+
+    async fn subscription_state(
+        &self,
+        topic_arn: &str,
+        endpoint: &str,
+    ) -> Result<SubscriptionState, AwsCallError> {
+        let out = self
+            .sns
+            .list_subscriptions_by_topic()
+            .topic_arn(topic_arn)
+            .send()
+            .await
+            .map_err(|e| sdk_error("sns:ListSubscriptionsByTopic", e))?;
+        let mut state = SubscriptionState::Missing;
+        for subscription in out.subscriptions() {
+            if subscription.endpoint() != Some(endpoint) {
+                continue;
+            }
+            match subscription.subscription_arn() {
+                Some("PendingConfirmation") | None => {
+                    state = SubscriptionState::PendingConfirmation;
+                }
+                Some(_) => return Ok(SubscriptionState::Confirmed),
+            }
+        }
+        Ok(state)
+    }
+
+    async fn ses_account(&self) -> Result<SesAccountState, AwsCallError> {
+        let out = self
+            .sesv2
+            .get_account()
+            .send()
+            .await
+            .map_err(|e| sdk_error("ses:GetAccount", e))?;
+        Ok(SesAccountState {
+            production_access: out.production_access_enabled(),
+            max_24_hour_send: out.send_quota().map(|q| q.max24_hour_send()),
+            sent_last_24_hours: out.send_quota().map(|q| q.sent_last24_hours()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_denied_is_recognised_by_code_and_message() {
+        assert!(
+            AwsCallError::new("s3:CreateBucket", Some("AccessDenied"), "nope").is_access_denied()
+        );
+        assert!(AwsCallError::new(
+            "sns:CreateTopic",
+            Some("AuthorizationError"),
+            "User is not authorized"
+        )
+        .is_access_denied());
+        assert!(AwsCallError::new(
+            "ses:CreateReceiptRule",
+            None,
+            "user/x is not authorized to perform: ses:CreateReceiptRule"
+        )
+        .is_access_denied());
+        assert!(
+            !AwsCallError::new("s3:CreateBucket", Some("BucketAlreadyExists"), "taken")
+                .is_access_denied()
+        );
+    }
+
+    #[test]
+    fn display_keeps_operation_code_and_message() {
+        let error = AwsCallError::new("sns:Subscribe", Some("InvalidParameter"), "bad endpoint");
+        assert_eq!(
+            error.to_string(),
+            "sns:Subscribe failed (InvalidParameter): bad endpoint"
+        );
+    }
+
+    #[test]
+    fn rule_is_a_catch_all_for_the_domain_with_scanning_on() {
+        let rule = build_rule(&RuleSpec {
+            name: "temps-inbound-7".into(),
+            domain: "in.example.com".into(),
+            bucket: "temps-inbound-123456789012-us-east-1".into(),
+            object_key_prefix: "in.example.com/".into(),
+            topic_arn: "arn:aws:sns:us-east-1:123456789012:temps-email-inbound-7".into(),
+        })
+        .unwrap();
+        assert_eq!(rule.recipients(), ["in.example.com"]);
+        assert!(rule.enabled());
+        assert!(rule.scan_enabled());
+        let summary = rule_summary(&rule);
+        assert_eq!(summary.action_kinds, ["S3"]);
+        assert_eq!(
+            summary.s3_actions[0].topic_arn.as_deref(),
+            Some("arn:aws:sns:us-east-1:123456789012:temps-email-inbound-7")
+        );
+    }
+}

@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-email-inbound"
+version.workspace = true
+edition.workspace = true
+description = "Receiving email through AWS SES: guided receipt-rule setup, S3/SNS ingest, stored mail, the email.received event and a receiving health check"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+temps-authz = { path = "../temps-authz" }
+temps-config = { path = "../temps-config" }
+temps-core = { path = "../temps-core" }
+temps-email = { path = "../temps-email" }
+temps-email-tracking = { path = "../temps-email-tracking" }
+temps-entities = { path = "../temps-entities" }
+
+tokio = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sea-orm = { workspace = true }
+axum = { workspace = true }
+utoipa = { workspace = true, features = ["chrono", "uuid"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+bytes = { workspace = true }
+url = { workspace = true }
+
+# AWS: SES v1 for receipt rules, S3 for the stored raw message, SNS for the
+# notification topic, SESv2 for the account (sandbox) check. All share the
+# feature set the rest of the workspace uses.
+aws-config = { workspace = true }
+aws-sdk-ses = { workspace = true }
+aws-sdk-sesv2 = { workspace = true }
+aws-sdk-s3 = { workspace = true }
+aws-sdk-sns = { workspace = true }
+aws-sdk-sts = { workspace = true }
+
+mail-parser = { workspace = true }
+hickory-resolver = { workspace = true }
+
+[dev-dependencies]
+temps-test-containers = { path = "../temps-test-containers" }
+temps-test-utils = { path = "../temps-test-utils" }
+testcontainers = { workspace = true }
+tower = { workspace = true }
+http-body-util = { workspace = true }
+
+[lints]
+workspace = true
