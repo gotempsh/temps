@@ -536,6 +536,14 @@ pub struct UpdateEnvironmentSettingsRequest {
     /// Enable/disable session recording
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_recording_enabled: Option<bool>,
+    /// Allow or refuse running commands and opening a terminal in this
+    /// environment's containers (`.../containers/{container_id}/exec` and
+    /// `.../terminal`). Off by default. Changing it requires the
+    /// `containers:exec` permission as well as `environments:write`, and is
+    /// audit-logged. Absent leaves it unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(example = true)]
+    pub container_exec_enabled: Option<bool>,
     /// Security configuration for this environment (overrides project-level settings)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<temps_entities::deployment_config::SecurityConfig>,
