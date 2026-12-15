@@ -939,11 +939,12 @@ impl temps_core::telemetry::TelemetryReporter for RecordingTelemetry {
 }
 
 /// `POST /domains/{domain}/provision` for an HTTP-01 domain, then the domain
-/// as the API shows it. `None` without Docker.
+/// and its ACME order as the API shows them. `None` without Docker.
 async fn provision_http01(
     reachable: bool,
 ) -> Option<(
     StatusCode,
+    serde_json::Value,
     serde_json::Value,
     serde_json::Value,
     Vec<String>,
@@ -963,17 +964,16 @@ async fn provision_http01(
         encryption.clone(),
     ));
     let provider = Arc::new(Http01Provider { reachable });
-    let domain_service = Arc::new(DomainService::new(
-        db.clone(),
-        provider.clone(),
-        repository.clone(),
-        encryption,
-    ));
+    let telemetry = Arc::new(RecordingTelemetry::default());
+    // Wired as the plugin wires it: both report to the same telemetry.
+    let domain_service = Arc::new(
+        DomainService::new(db.clone(), provider.clone(), repository.clone(), encryption)
+            .with_telemetry(telemetry.clone()),
+    );
     domain_service
         .create_domain("app.example.com", "http-01")
         .await
         .expect("create domain");
-    let telemetry = Arc::new(RecordingTelemetry::default());
     let state = Arc::new(DomainAppState {
         tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
         repository,
@@ -1001,20 +1001,24 @@ async fn provision_http01(
             let response = router.oneshot(request).await.unwrap();
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            (status, serde_json::from_slice(&body).unwrap())
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
         }
     };
     let (status, body) = call(Method::POST, "/domains/app.example.com/provision").await;
     let (_, domain) = call(Method::GET, "/domains/by-host/app.example.com").await;
+    let (_, order) = call(Method::GET, &format!("/domains/{}/order", domain["id"])).await;
     let events = std::mem::take(&mut *telemetry.0.lock().unwrap());
-    Some((status, body, domain, events))
+    Some((status, body, domain, order, events))
 }
 
 /// #2507: a challenge that was started is pending, not a failure with a
 /// success status.
 #[tokio::test]
 async fn a_started_http01_challenge_answers_202_pending() {
-    let Some((status, body, domain, events)) = provision_http01(true).await else {
+    let Some((status, body, domain, order, events)) = provision_http01(true).await else {
         return;
     };
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -1024,22 +1028,28 @@ async fn a_started_http01_challenge_answers_202_pending() {
             "type": "pending",
             "domain": "app.example.com",
             "txt_records": [],
-            "status": "pending_http",
+            "status": "challenge_requested",
         })
     );
     assert!(
         events.is_empty(),
         "nothing failed or was issued: {events:?}"
     );
-    // The URLs kept for the validation are not shown as the domain's error.
-    assert_eq!(domain["status"], "pending_http", "{domain}");
+    assert_eq!(domain["status"], "challenge_requested", "{domain}");
     assert_eq!(domain["last_error"], serde_json::Value::Null, "{domain}");
     assert_eq!(domain["last_error_type"], serde_json::Value::Null);
+    // The order is stored, so finalizing it (what the CLI and the console
+    // offer next) finds it.
+    assert_eq!(
+        order["order"]["order_url"], "https://acme.test/order/1",
+        "{order}"
+    );
+    assert_eq!(order["order"]["status"], "pending", "{order}");
 }
 
 #[tokio::test]
 async fn an_http01_order_that_cannot_be_placed_is_still_a_failure() {
-    let Some((status, body, _, events)) = provision_http01(false).await else {
+    let Some((status, body, _, _, events)) = provision_http01(false).await else {
         return;
     };
     assert_eq!(status, StatusCode::OK);
