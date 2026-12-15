@@ -388,6 +388,8 @@ pub struct DomainService {
     /// DNS-01 automation for orders console requests create; set with
     /// [`Self::with_dns01_automation`].
     dns01_wiring: Option<dns01::Dns01Wiring>,
+    /// Challenge requests for one domain take turns (see `challenge_locks`).
+    challenge_locks: Arc<challenge_locks::ChallengeLocks>,
 }
 
 /// How a challenge operation finds its `domains` row.
@@ -424,6 +426,7 @@ impl DomainService {
             dns_preflight: false,
             dns01_propagation: Arc::new(dns01::PublicResolvers),
             dns01_wiring: None,
+            challenge_locks: Arc::default(),
         }
     }
 
@@ -772,11 +775,14 @@ impl DomainService {
             ));
         }
 
-        // Find the domain
-        let mut domain = self.find_domain(target).await?;
+        // Find the domain, then wait for any other challenge request for it
+        // and read it again: that request may have replaced its order.
+        let domain_id = self.find_domain(target).await?.id;
+        let challenge_lock = self.challenge_locks.for_domain(domain_id);
+        let _one_request_at_a_time = challenge_lock.lock().await;
+        let mut domain = self.find_domain(DomainLookup::Id(domain_id)).await?;
         let domain_name_owned = domain.domain.clone();
         let domain_name = domain_name_owned.as_str();
-        let domain_id = domain.id;
 
         // The order this request replaces (important for renewals: always start
         // fresh with a new challenge). It is deleted only once its replacement
@@ -2739,6 +2745,7 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+mod challenge_locks;
 mod dns01;
 mod dns01_provider;
 #[cfg(test)]
