@@ -408,10 +408,11 @@ impl CustomDomainService {
                     "Redirect URL must have a valid host".to_string(),
                 )
             })?
+            .trim_end_matches('.')
             .to_lowercase();
 
         // Prevent self-redirect (domain redirecting to itself)
-        if domain.to_lowercase() == redirect_host {
+        if domain.trim_end_matches('.').to_lowercase() == redirect_host {
             return Err(CustomDomainError::CircularRedirect(format!(
                 "Domain '{}' cannot redirect to itself",
                 domain
@@ -518,26 +519,30 @@ impl CustomDomainService {
         if host == original_domain {
             return Ok(Some(ChainRow::BeingSaved));
         }
-        if let Some(row) = self.stored_row(host, exclude_id).await? {
-            return Ok(Some(ChainRow::Stored(Box::new(row))));
-        }
-        // Spelled the way the route table keys it (no trailing dot, lower
-        // case), and only while its environment exists: a deleted one serves
-        // nothing. An environment not deployed yet still ends the chain, so
-        // domains can be set up before the first deploy; until it is
-        // deployed the route table drops a redirect that would loop through
-        // its address.
+        // An environment address answers before any custom-domain row: the
+        // route table skips a row whose name one holds. Spelled the way the
+        // route table keys it (no trailing dot, lower case). A live
+        // environment ends the chain there, even one not deployed yet, so
+        // domains can be set up before the first deploy; until it is deployed
+        // the route table drops a redirect that would loop through its
+        // address. A deleted environment serves nothing, so the wildcard
+        // answers its address.
         let environment_address = temps_entities::environment_domains::Entity::find()
-            .inner_join(temps_entities::environments::Entity)
-            .filter(temps_entities::environments::Column::DeletedAt.is_null())
             .filter(sea_orm::sea_query::Expr::cust_with_values(
                 "LOWER(RTRIM(environment_domains.domain, '.')) = $1",
                 [host],
             ))
+            .find_also_related(temps_entities::environments::Entity)
             .one(self.db.as_ref())
             .await?;
-        if environment_address.is_some() {
-            return Ok(None);
+        match environment_address {
+            Some((_, Some(environment))) if environment.deleted_at.is_none() => return Ok(None),
+            Some(_) => {}
+            None => {
+                if let Some(row) = self.stored_row(host, exclude_id).await? {
+                    return Ok(Some(ChainRow::Stored(Box::new(row))));
+                }
+            }
         }
         let Some(pattern) = host
             .split_once('.')
@@ -560,7 +565,10 @@ impl CustomDomainService {
         domain: &str,
         exclude_id: Option<i32>,
     ) -> Result<Option<project_custom_domains::Model>, CustomDomainError> {
+        // A deleted environment's rows route nothing until they are removed.
         let mut query = project_custom_domains::Entity::find()
+            .inner_join(temps_entities::environments::Entity)
+            .filter(temps_entities::environments::Column::DeletedAt.is_null())
             .filter(project_custom_domains::Column::Domain.eq(domain));
         // Exclude the domain being updated: its stored row is being replaced.
         if let Some(id) = exclude_id {
@@ -3650,6 +3658,66 @@ mod tests {
             matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
             "{refused:?}"
         );
+
+        // A trailing dot on the target names the same host.
+        create("*.iota.example.com", "https://span.example.net")
+            .await
+            .expect("a wildcard");
+        let refused = create("span.example.net", "https://shop.iota.example.com./").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
+            "{refused:?}"
+        );
+
+        // An environment address answers before a custom-domain row of the
+        // same name, which the route table skips.
+        create("shop.example.org", "https://host.kappa.example.com")
+            .await
+            .expect("a redirect");
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("shop.example.org".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.kappa.example.com", "https://shop.example.org")
+            .await
+            .expect("a chain that ends at the environment holding the name");
+
+        // A deleted environment's custom domains route nothing.
+        let staging = environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set("staging".to_string()),
+            slug: Set("staging".to_string()),
+            subdomain: Set("staging-env".to_string()),
+            host: Set("staging-env.temps.dev".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        service
+            .create_custom_domain(
+                project_id,
+                staging.id,
+                "*.lambda.example.com".to_string(),
+                Some("https://pass.example.net".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a wildcard on staging");
+        let mut removed: environments::ActiveModel = staging.into();
+        removed.deleted_at = Set(Some(chrono::Utc::now()));
+        removed.update(test_db.db.as_ref()).await.unwrap();
+        create("pass.example.net", "https://shop.lambda.example.com")
+            .await
+            .expect("a chain through a deleted environment's wildcard");
     }
 
     /// #2103: `service_name` routes to a Compose service; other projects have
