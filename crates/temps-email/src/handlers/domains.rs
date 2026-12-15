@@ -100,6 +100,13 @@ impl From<EmailError> for Problem {
                 .with_title("Provider Unreachable")
                 .with_detail(error.to_string()),
 
+            // Temps gave up waiting on the provider. 504 says the upstream did
+            // not answer in time, which is what happened -- distinct from a
+            // 502 "could not reach it at all".
+            EmailError::ProviderTimeout { .. } => problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
+                .with_title("Provider Timed Out")
+                .with_detail(error.to_string()),
+
             // The domain's Temps-side record is already gone by the time this
             // is returned — 502 signals "the request mostly succeeded, but an
             // upstream cleanup step failed" rather than "nothing happened".

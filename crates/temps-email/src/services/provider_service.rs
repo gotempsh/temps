@@ -20,6 +20,14 @@ use crate::providers::{
     SmtpCredentials, SmtpProvider,
 };
 
+/// Ceiling on one "Send test email" provider call.
+///
+/// Deliberately a little above `SMTP_OPERATION_TIMEOUT_SECONDS` so an SMTP
+/// relay reports its own, more specific endpoint error rather than being cut
+/// off by this outer guard; the guard exists for the providers that bring
+/// their own HTTP client.
+const TEST_EMAIL_TIMEOUT_SECONDS: u64 = 35;
+
 /// Service for managing email providers
 #[derive(Clone)]
 pub struct ProviderService {
@@ -649,8 +657,28 @@ impl ProviderService {
             headers: None,
         };
 
-        // Try to send the email
-        match provider_instance.send(&test_request).await {
+        // Try to send the email. Every provider gets the same ceiling here:
+        // SmtpProvider enforces its own, but an SDK or HTTP client whose
+        // timeouts are mis-set must not be able to hold the request open
+        // either -- a "Send test" button that never answers is the worst
+        // possible result of a connectivity check.
+        let attempt = tokio::time::timeout(
+            std::time::Duration::from_secs(TEST_EMAIL_TIMEOUT_SECONDS),
+            provider_instance.send(&test_request),
+        )
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(EmailError::ProviderTimeout {
+                provider: provider.provider_type.clone(),
+                operation: format!(
+                    "sending a test email through provider {} ('{}')",
+                    provider.id, provider.name
+                ),
+                timeout_secs: TEST_EMAIL_TIMEOUT_SECONDS,
+            })
+        });
+
+        match attempt {
             Ok(response) => {
                 debug!(
                     "Test email sent successfully, message_id: {}",
