@@ -1118,16 +1118,20 @@ impl PluginManager {
         admin_router = apply_route_overrides(admin_router, admin_overrides);
         public_router = apply_route_overrides(public_router, public_overrides);
 
-        // A NUL in a JSON string cannot be stored in PostgreSQL `text` or
-        // `jsonb`; refuse it once for every management route (overrides
-        // included) instead of letting each handler fail with a 500 carrying
-        // the database error. Layered before the plugin middleware, so it
-        // runs after authentication: an unauthenticated caller still gets
-        // its 401 first. Public ingest routes are not covered; they carry
-        // client payloads with their own sanitising.
-        admin_router = admin_router.layer(axum::middleware::from_fn(
-            crate::json_body_guard::reject_nul_in_json_body,
-        ));
+        // A NUL in a JSON string, URL path segment, or query parameter cannot
+        // be stored in PostgreSQL `text` or `jsonb`; refuse it once for every
+        // management route (overrides included) instead of letting each handler
+        // fail with a 500 carrying the database error. Layered before the
+        // plugin middleware, so it runs after authentication: an
+        // unauthenticated caller still gets its 401 first. Public ingest routes
+        // are not covered; they carry client payloads with their own sanitising.
+        admin_router = admin_router
+            .layer(axum::middleware::from_fn(
+                crate::json_body_guard::reject_nul_in_json_body,
+            ))
+            .layer(axum::middleware::from_fn(
+                crate::json_body_guard::reject_nul_in_url,
+            ));
 
         // A route under `/projects/{id}` or `/nodes/{id}` answers 404 for an
         // id that does not exist, whatever its handler would have done with
@@ -1844,6 +1848,33 @@ mod split_application_tests {
             probe_status(split.public.clone(), "/projects/404/public-items").await,
             axum::http::StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn admin_routes_refuse_a_nul_in_url_path_or_query_before_the_handler() {
+        use tower::ServiceExt;
+        let mut manager = PluginManager::default();
+        manager.register_plugin(Box::new(JsonEchoPlugin));
+        let split = manager.build_split_application().unwrap();
+
+        let response = split
+            .admin
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/teams?search=a%00b")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"name":"ok"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["field"], "search");
     }
 
     /// Plugin used to verify that shared middleware (`apply_to_public = true`)

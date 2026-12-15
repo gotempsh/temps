@@ -850,6 +850,40 @@ async fn an_imported_project_is_deployed_only_when_it_is_started() {
     }
 }
 
+#[tokio::test]
+async fn deferred_git_deployment_preserves_admin_authority_without_granting_it_by_default() {
+    use temps_core::docker_socket_grant::{DeployCaller, DockerSocketGrant};
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let queue = Arc::new(MockJobQueue::new());
+    let mut service = create_test_services(test_db.db.clone(), queue.clone()).await;
+    let project = service
+        .create_imported_project(imported_project_request("Deferred service"), false)
+        .await
+        .unwrap();
+    service.docker_socket_grant = DockerSocketGrant::parse(Some(&project.slug));
+    assert!(matches!(
+        service.queue_initial_deployment(project.id).await,
+        Err(ProjectError::DockerSocketDeployRequiresAdmin { .. })
+    ));
+    service
+        .queue_initial_deployment_as(project.id, DeployCaller::InstanceAdmin)
+        .await
+        .unwrap();
+    let callers: Vec<_> = queue
+        .get_jobs()
+        .await
+        .into_iter()
+        .filter_map(|job| match job {
+            Job::GitPushEvent(push) => Some(push.effective_deploy_caller()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callers, vec![DeployCaller::InstanceAdmin]);
+}
+
 fn template_service_request(name: &str, slug: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
