@@ -521,8 +521,19 @@ impl CustomDomainService {
         if let Some(row) = self.stored_row(host, exclude_id).await? {
             return Ok(Some(ChainRow::Stored(Box::new(row))));
         }
+        // Spelled the way the route table keys it (no trailing dot, lower
+        // case), and only while its environment exists: a deleted one serves
+        // nothing. An environment not deployed yet still ends the chain, so
+        // domains can be set up before the first deploy; until it is
+        // deployed the route table drops a redirect that would loop through
+        // its address.
         let environment_address = temps_entities::environment_domains::Entity::find()
-            .filter(temps_entities::environment_domains::Column::Domain.eq(host))
+            .inner_join(temps_entities::environments::Entity)
+            .filter(temps_entities::environments::Column::DeletedAt.is_null())
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "LOWER(RTRIM(environment_domains.domain, '.')) = $1",
+                [host],
+            ))
             .one(self.db.as_ref())
             .await?;
         if environment_address.is_some() {
@@ -3589,6 +3600,56 @@ mod tests {
         create("*.zeta.example.com", "https://relay.example.org")
             .await
             .expect("a wildcard whose chain ends at an environment address");
+
+        // Stored with capitals and a trailing dot, it is the same address.
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(env_id),
+            domain: Set("Shop.Eta.Example.com.".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.eta.example.com", "https://link.example.net")
+            .await
+            .expect("a wildcard");
+        create("link.example.net", "https://shop.eta.example.com")
+            .await
+            .expect("a chain that ends at an address stored as it was typed");
+
+        // A deleted environment serves nothing, so the wildcard answers its
+        // address and the chain comes back.
+        let deleted = environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set("removed".to_string()),
+            slug: Set("removed".to_string()),
+            subdomain: Set("removed-env".to_string()),
+            host: Set("removed-env.temps.dev".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            deleted_at: Set(Some(chrono::Utc::now())),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        temps_entities::environment_domains::ActiveModel {
+            environment_id: Set(deleted.id),
+            domain: Set("shop.theta.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        create("*.theta.example.com", "https://hop.example.net")
+            .await
+            .expect("a wildcard");
+        let refused = create("hop.example.net", "https://shop.theta.example.com").await;
+        assert!(
+            matches!(&refused, Err(CustomDomainError::CircularRedirect(_))),
+            "{refused:?}"
+        );
     }
 
     /// #2103: `service_name` routes to a Compose service; other projects have
