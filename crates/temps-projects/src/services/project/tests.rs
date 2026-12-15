@@ -530,6 +530,103 @@ async fn failed_github_webhook_reinstall_keeps_the_existing_hook() {
     assert_eq!(stored.github_webhook_signing_token, Some(old_secret));
 }
 
+/// #2465: deleting a project removes the repository webhook it registered on
+/// GitHub. Another project deploying from the same repository has a hook of
+/// its own, which stays.
+#[tokio::test]
+async fn deleting_a_project_removes_its_github_webhook_and_only_its_own() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let mut server = mockito::Server::new_async().await;
+    let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
+    let project = insert_project_with_github_hook(
+        db.as_ref(),
+        "delete-removes-hook",
+        connection_id,
+        11,
+        test_db_encrypt("secret"),
+    )
+    .await;
+    let neighbour = insert_project_with_github_hook(
+        db.as_ref(),
+        "delete-keeps-neighbour-hook",
+        connection_id,
+        12,
+        test_db_encrypt("neighbour-secret"),
+    )
+    .await;
+    let removal = server
+        .mock("DELETE", "/repos/example-owner/example-repository/hooks/11")
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+    let neighbour_removal = server
+        .mock("DELETE", "/repos/example-owner/example-repository/hooks/12")
+        .expect(0)
+        .create_async()
+        .await;
+
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+
+    removal.assert_async().await;
+    neighbour_removal.assert_async().await;
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    let neighbour = projects::Entity::find_by_id(neighbour.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the neighbour project survives");
+    assert_eq!(neighbour.github_webhook_id, Some(12));
+}
+
+/// A hook GitHub refuses to delete (revoked token, hook already removed)
+/// does not keep the project from being deleted.
+#[tokio::test]
+async fn a_github_webhook_that_cannot_be_removed_does_not_block_the_project_delete() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let mut server = mockito::Server::new_async().await;
+    let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
+    let project = insert_project_with_github_hook(
+        db.as_ref(),
+        "delete-hook-refused",
+        connection_id,
+        11,
+        test_db_encrypt("secret"),
+    )
+    .await;
+    let removal = server
+        .mock("DELETE", "/repos/example-owner/example-repository/hooks/11")
+        .with_status(403)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"message":"Must have admin rights to Repository."}"#)
+        .expect_at_least(1)
+        .create_async()
+        .await;
+
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+
+    removal.assert_async().await;
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+}
+
 /// A Git settings save resends the connection ID with every edit. Only a
 /// change of repository replaces the hook: a branch change keeps it.
 #[tokio::test]
