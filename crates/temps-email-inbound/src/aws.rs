@@ -262,13 +262,68 @@ impl SdkInboundAws {
 /// while it changes the bucket's expiration) indefinitely.
 const CALL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Limit on one AWS call including the SDK's retries.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limit on reading an object's body once S3 answered: 40 MB (SES' limit)
+/// takes seconds on any link that can receive mail.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn sdk_timeouts() -> aws_config::timeout::TimeoutConfig {
     aws_config::timeout::TimeoutConfig::builder()
         .operation_attempt_timeout(CALL_ATTEMPT_TIMEOUT)
         .operation_timeout(CALL_TIMEOUT)
         .build()
+}
+
+/// Where an object's body comes from, chunk by chunk.
+trait BodyChunks {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, String>;
+}
+
+impl BodyChunks for aws_sdk_s3::primitives::ByteStream {
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, String> {
+        self.try_next().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Read a whole object body, at most `max_bytes`, within `deadline`.
+async fn read_body(
+    mut body: impl BodyChunks,
+    deadline: Duration,
+    max_bytes: u64,
+    bucket: &str,
+    key: &str,
+) -> Result<Bytes, AwsCallError> {
+    let too_large = || {
+        AwsCallError::new(
+            "s3:GetObject",
+            Some("TooLarge"),
+            format!("object s3://{bucket}/{key} is larger than the {max_bytes}-byte limit"),
+        )
+    };
+    let read = async {
+        let mut buffer = bytes::BytesMut::new();
+        while let Some(chunk) = body
+            .next_chunk()
+            .await
+            .map_err(|e| AwsCallError::new("s3:GetObject", None, e))?
+        {
+            if (buffer.len() + chunk.len()) as u64 > max_bytes {
+                return Err(too_large());
+            }
+            buffer.extend_from_slice(&chunk);
+        }
+        Ok(buffer.freeze())
+    };
+    tokio::time::timeout(deadline, read).await.map_err(|_| {
+        AwsCallError::new(
+            "s3:GetObject",
+            Some("Timeout"),
+            format!(
+                "reading s3://{bucket}/{key} took longer than {} seconds",
+                deadline.as_secs()
+            ),
+        )
+    })?
 }
 
 fn rule_set_created_at(
@@ -589,23 +644,10 @@ impl InboundAws for SdkInboundAws {
                 format!("object s3://{bucket}/{key} is larger than the {max_bytes}-byte limit"),
             ));
         }
-        let mut body = out.body;
-        let mut buffer = bytes::BytesMut::new();
-        while let Some(chunk) = body
-            .try_next()
-            .await
-            .map_err(|e| AwsCallError::new("s3:GetObject", None, e.to_string()))?
-        {
-            if (buffer.len() + chunk.len()) as u64 > max_bytes {
-                return Err(AwsCallError::new(
-                    "s3:GetObject",
-                    Some("TooLarge"),
-                    format!("object s3://{bucket}/{key} is larger than the {max_bytes}-byte limit"),
-                ));
-            }
-            buffer.extend_from_slice(&chunk);
-        }
-        Ok(buffer.freeze())
+        // The SDK's timeouts end when the response headers arrive; the body
+        // gets its own deadline, so a body that trickles or stalls fails the
+        // pass instead of holding the single ingest worker.
+        read_body(out.body, BODY_READ_TIMEOUT, max_bytes, bucket, key).await
     }
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AwsCallError> {
@@ -785,5 +827,27 @@ mod tests {
             summary.s3_actions[0].topic_arn.as_deref(),
             Some("arn:aws:sns:us-east-1:123456789012:temps-email-inbound-7")
         );
+    }
+
+    /// A body that sends one chunk and then nothing.
+    struct Stalls(bool);
+
+    impl BodyChunks for Stalls {
+        async fn next_chunk(&mut self) -> Result<Option<Bytes>, String> {
+            if !self.0 {
+                self.0 = true;
+                return Ok(Some(Bytes::from_static(b"Subject: hi\r\n")));
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_stalls_fails_within_the_deadline() {
+        let error = read_body(Stalls(false), Duration::from_millis(50), 1024, "b", "k")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("Timeout"));
+        assert!(error.to_string().contains("s3://b/k"), "{error}");
     }
 }

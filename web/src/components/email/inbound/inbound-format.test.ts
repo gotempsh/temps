@@ -37,6 +37,7 @@ test('health and domain status tones', () => {
   expect(healthTone('unknown')).toBe('muted')
   expect(domainStatusTone('active')).toBe('ok')
   expect(domainStatusTone('awaiting_rule')).toBe('warn')
+  expect(domainStatusTone('rule_blocked')).toBe('warn')
   expect(domainStatusTone('pending')).toBe('muted')
 })
 

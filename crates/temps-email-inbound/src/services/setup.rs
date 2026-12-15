@@ -538,7 +538,12 @@ impl SetupService {
             .await
             .map_err(|e| InboundError::aws("allow SES to write to the S3 bucket", domain, e))?;
         let row = self
-            .apply_retention(row.id, Some((aws, &bucket)), retention_days, domain)
+            .apply_retention(
+                row.id,
+                RetentionTarget::Bucket(aws, &bucket),
+                retention_days,
+                domain,
+            )
             .await?;
 
         // 3. The receipt rule.
@@ -580,7 +585,15 @@ impl SetupService {
                             })?;
                             RuleTarget::TempsSet
                         }
-                        Some(set) if set.name == TEMPS_RULE_SET => RuleTarget::TempsSet,
+                        // Temps' set, unless it was replaced under the same
+                        // name since: then the rule went into the deleted set
+                        // and the active one is the user's.
+                        Some(set)
+                            if set.name == TEMPS_RULE_SET
+                                && self.owns_rule_set(&account, region, &set).await? =>
+                        {
+                            RuleTarget::TempsSet
+                        }
                         Some(set) => RuleTarget::UserSet(set),
                     }
                 }
@@ -595,31 +608,64 @@ impl SetupService {
                 }
                 Some(set) => RuleTarget::UserSet(set),
             };
-        let mut active = row.clone().into_active_model();
-        let manual_rule = match target {
+        // Whether mail reaches the rule depends on every rule before it, so
+        // the outcome comes from the set as AWS has it now.
+        let (set, owned) = match target {
             RuleTarget::TempsSet => {
-                active.rule_set_name = Set(Some(TEMPS_RULE_SET.to_string()));
-                active.rule_set_owned_by_temps = Set(true);
+                let set = aws
+                    .describe_rule_set(TEMPS_RULE_SET)
+                    .await
+                    .map_err(|e| InboundError::aws("read the receipt rule set", domain, e))?
+                    .ok_or_else(|| {
+                        InboundError::aws(
+                            "read the receipt rule set",
+                            domain,
+                            crate::aws::AwsCallError::new(
+                                "ses:DescribeReceiptRuleSet",
+                                None,
+                                format!("'{TEMPS_RULE_SET}' no longer exists"),
+                            ),
+                        )
+                    })?;
+                (set, true)
+            }
+            RuleTarget::UserSet(set) => (set, false),
+        };
+        let mut active = row.clone().into_active_model();
+        active.rule_set_name = Set(Some(set.name.clone()));
+        active.rule_set_owned_by_temps = Set(owned);
+        active.last_error = Set(None);
+        let manual_rule = match rule_outcome(&set, domain, &bucket, &topic_arn, region) {
+            RuleOutcome::Stored => {
                 active.status = Set(status::ACTIVE.to_string());
                 None
             }
-            RuleTarget::UserSet(set) => {
-                let present = matches!(
-                    rule_reach(&set.rules, domain, &bucket, &topic_arn),
-                    RuleReach::Stored { .. }
-                );
-                active.rule_set_name = Set(Some(set.name.clone()));
-                active.rule_set_owned_by_temps = Set(false);
-                if present {
-                    active.status = Set(status::ACTIVE.to_string());
-                    None
-                } else {
-                    active.status = Set(status::AWAITING_RULE.to_string());
-                    Some(manual_rule(&set.name, &spec, region))
-                }
+            RuleOutcome::Blocked(reason) => {
+                // Kept on the row: the rule exists, so the add-a-rule
+                // command would be refused; the fix is its position.
+                active.status = Set(status::RULE_BLOCKED.to_string());
+                active.last_error = Set(Some(reason));
+                None
+            }
+            RuleOutcome::Needed if owned => {
+                return Err(InboundError::aws(
+                    "create the receipt rule",
+                    domain,
+                    crate::aws::AwsCallError::new(
+                        "ses:DescribeReceiptRuleSet",
+                        None,
+                        format!(
+                            "the rule was written to '{TEMPS_RULE_SET}' but the set has no \
+                             enabled rule storing mail for {domain}"
+                        ),
+                    ),
+                ));
+            }
+            RuleOutcome::Needed => {
+                active.status = Set(status::AWAITING_RULE.to_string());
+                Some(manual_rule(&set.name, &spec, region))
             }
         };
-        active.last_error = Set(None);
         let row = active.update(self.db.as_ref()).await?;
         info!(
             inbound_domain_id = row.id,
@@ -685,12 +731,45 @@ impl SetupService {
                         provider_id: row.provider_id,
                     })?;
                 let aws = self.aws.for_provider(&provider, &row.region).await?;
-                if let Err(error) = aws.delete_rule(&rule_set, &row.rule_name).await {
-                    warn!(inbound_domain_id = id, %error, "Could not remove Temps' receipt rule");
-                    left_in_aws.push(format!(
-                        "Receipt rule '{}' in rule set '{rule_set}' (removing it failed: {error})",
+                // The flag describes the set setup saw; the set may have
+                // been replaced under the same name since. Only the set
+                // Temps created and recorded is changed.
+                match self
+                    .still_temps_set(aws.as_ref(), &row.region, &rule_set, &row.domain)
+                    .await
+                {
+                    Ok(true) => {
+                        if let Err(error) = aws.delete_rule(&rule_set, &row.rule_name).await {
+                            warn!(
+                                inbound_domain_id = id,
+                                %error,
+                                "Could not remove Temps' receipt rule"
+                            );
+                            left_in_aws.push(format!(
+                                "Receipt rule '{}' in rule set '{rule_set}' (removing it failed: \
+                                 {error})",
+                                row.rule_name
+                            ));
+                        }
+                    }
+                    Ok(false) => left_in_aws.push(format!(
+                        "Receipt rule '{}' in rule set '{rule_set}': the set is no longer the one \
+                         Temps created, so Temps did not change it; remove the rule yourself if \
+                         it is there",
                         row.rule_name
-                    ));
+                    )),
+                    Err(error) => {
+                        warn!(
+                            inbound_domain_id = id,
+                            %error,
+                            "Could not confirm Temps' receipt rule set before removing its rule"
+                        );
+                        left_in_aws.push(format!(
+                            "Receipt rule '{}' in rule set '{rule_set}': Temps could not confirm \
+                             the set is the one it created ({error}), so it did not change it",
+                            row.rule_name
+                        ));
+                    }
                 }
             } else {
                 left_in_aws.push(format!(
@@ -727,11 +806,6 @@ impl SetupService {
             });
         }
         let row = self.get(id).await?;
-        let Some(bucket) = row.bucket.clone() else {
-            return self
-                .apply_retention(id, None, retention_days, &row.domain)
-                .await;
-        };
         let provider = self
             .provider_service
             .get(row.provider_id)
@@ -740,9 +814,11 @@ impl SetupService {
                 provider_id: row.provider_id,
             })?;
         let aws = self.aws.for_provider(&provider, &row.region).await?;
+        // The bucket is read from the locked row: setup may create it
+        // between this read and the lock.
         self.apply_retention(
             id,
-            Some((aws.as_ref(), &bucket)),
+            RetentionTarget::RowBucket(aws.as_ref()),
             retention_days,
             &row.domain,
         )
@@ -756,15 +832,19 @@ impl SetupService {
     /// expiration rule changes first. The domain row stays locked from
     /// reading the old value to committing the new one, so concurrent
     /// changes (Apply and a retention update) apply one after the other and
-    /// S3 ends with the value the database records. If the database write
-    /// fails after S3 changed, the old expiration is put back (best effort,
-    /// logged when it fails too). The lock is held across the S3 call, which
-    /// the client bounds with a per-call timeout (`aws::CALL_TIMEOUT`); this
-    /// is a rare, operator-driven write.
+    /// S3 ends with the value the database records. The lock is held across
+    /// the S3 call, which the client bounds with a per-call timeout
+    /// (`aws::CALL_TIMEOUT`); this is a rare, operator-driven write.
+    ///
+    /// When the change fails after S3 was asked for a value the database
+    /// does not keep, the database value is put back right away (best
+    /// effort), and the domain is marked for [`Self::reconcile_retention`]:
+    /// a request that timed out on this side can still reach S3 after the
+    /// put-back, and only writing the database value again later undoes it.
     async fn apply_retention(
         &self,
         id: i32,
-        bucket: Option<(&dyn InboundAws, &str)>,
+        target: RetentionTarget<'_>,
         retention_days: i32,
         domain: &str,
     ) -> Result<email_inbound_domains::Model, InboundError> {
@@ -774,13 +854,17 @@ impl SetupService {
             .one(&txn)
             .await?
             .ok_or(InboundError::DomainNotFound { id })?;
-        let previous = row.bucket.is_some().then_some(row.retention_days);
-        if let Some((aws, bucket)) = bucket {
+        let kept = row.retention_days;
+        let (aws, bucket) = match target {
+            RetentionTarget::Bucket(aws, bucket) => (aws, Some(bucket.to_string())),
+            RetentionTarget::RowBucket(aws) => (aws, row.bucket.clone()),
+        };
+        if let Some(bucket) = &bucket {
             if let Err(error) = aws.put_bucket_expiration(bucket, retention_days).await {
-                // A call that timed out may still have changed the bucket:
-                // put the value the database keeps back.
-                if let Some(previous) = previous.filter(|p| *p != retention_days) {
-                    revert_expiration(aws, bucket, previous, id).await;
+                drop(txn);
+                if kept != retention_days {
+                    revert_expiration(aws, bucket, kept, id).await;
+                    self.schedule_reconcile(id).await;
                 }
                 return Err(InboundError::aws(
                     "set the S3 bucket expiration",
@@ -791,8 +875,8 @@ impl SetupService {
         }
         let mut active = row.into_active_model();
         active.retention_days = Set(retention_days);
-        if let Some((_, bucket)) = bucket {
-            active.bucket = Set(Some(bucket.to_string()));
+        if bucket.is_some() {
+            active.bucket = Set(bucket.clone());
         }
         let written = match active.update(&txn).await {
             Ok(updated) => txn.commit().await.map(|()| updated),
@@ -801,14 +885,117 @@ impl SetupService {
         match written {
             Ok(updated) => Ok(updated),
             Err(error) => {
-                if let (Some((aws, bucket)), Some(previous)) = (bucket, previous) {
-                    if previous != retention_days {
-                        revert_expiration(aws, bucket, previous, id).await;
+                if let Some(bucket) = &bucket {
+                    if kept != retention_days {
+                        revert_expiration(aws, bucket, kept, id).await;
+                        self.schedule_reconcile(id).await;
                     }
                 }
                 Err(error.into())
             }
         }
+    }
+
+    /// Mark a domain's bucket expiration to be written again from the
+    /// database once any request still in flight has landed. Best effort:
+    /// logged when it fails.
+    async fn schedule_reconcile(&self, id: i32) {
+        use sea_orm::sea_query::Expr;
+        let at = chrono::Utc::now() + chrono::Duration::seconds(RECONCILE_DELAY_SECS);
+        if let Err(error) = email_inbound_domains::Entity::update_many()
+            .col_expr(
+                email_inbound_domains::Column::RetentionReconcileAt,
+                Expr::value(Some(at)),
+            )
+            .filter(email_inbound_domains::Column::Id.eq(id))
+            .exec(self.db.as_ref())
+            .await
+        {
+            warn!(
+                inbound_domain_id = id,
+                %error,
+                "Could not schedule writing the bucket's expiration again; S3 and Temps may \
+                 disagree until the next retention change"
+            );
+        }
+    }
+
+    /// Write the database's retention to the bucket of every domain marked
+    /// by a failed change whose delay has passed, and clear the mark. A
+    /// domain whose write fails stays marked and is tried again later.
+    /// Returns how many buckets were written.
+    pub async fn reconcile_retention(&self) -> Result<usize, InboundError> {
+        use sea_orm::{QueryOrder, QuerySelect};
+        let now = chrono::Utc::now();
+        let due: Vec<i32> = email_inbound_domains::Entity::find()
+            .select_only()
+            .column(email_inbound_domains::Column::Id)
+            .filter(email_inbound_domains::Column::RetentionReconcileAt.lte(now))
+            .order_by_asc(email_inbound_domains::Column::RetentionReconcileAt)
+            .limit(RECONCILE_BATCH)
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
+        let mut written = 0;
+        for id in due {
+            match self.reconcile_one(id).await {
+                Ok(true) => written += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(
+                        inbound_domain_id = id,
+                        %error,
+                        "Could not write the bucket's expiration again; retrying later"
+                    );
+                    self.schedule_reconcile(id).await;
+                }
+            }
+        }
+        Ok(written)
+    }
+
+    async fn reconcile_one(&self, id: i32) -> Result<bool, InboundError> {
+        let txn = self.db.begin().await?;
+        let Some(row) = email_inbound_domains::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if row
+            .retention_reconcile_at
+            .is_none_or(|at| at > chrono::Utc::now())
+        {
+            return Ok(false);
+        }
+        let wrote = if let Some(bucket) = &row.bucket {
+            let provider = self
+                .provider_service
+                .get(row.provider_id)
+                .await
+                .map_err(|_| InboundError::ProviderNotFound {
+                    provider_id: row.provider_id,
+                })?;
+            let aws = self.aws.for_provider(&provider, &row.region).await?;
+            aws.put_bucket_expiration(bucket, row.retention_days)
+                .await
+                .map_err(|e| InboundError::aws("set the S3 bucket expiration", &row.domain, e))?;
+            info!(
+                inbound_domain_id = id,
+                bucket,
+                retention_days = row.retention_days,
+                "Wrote the bucket's expiration again after a failed retention change"
+            );
+            true
+        } else {
+            false
+        };
+        let mut active = row.into_active_model();
+        active.retention_reconcile_at = Set(None);
+        active.update(&txn).await?;
+        txn.commit().await?;
+        Ok(wrote)
     }
 
     async fn rule_set_record(
@@ -851,6 +1038,30 @@ impl SetupService {
         }
     }
 
+    /// Whether the set named `name` is, right now, the one Temps created
+    /// and recorded. Read-only: an unrecorded set is never adopted here.
+    async fn still_temps_set(
+        &self,
+        aws: &dyn InboundAws,
+        region: &str,
+        name: &str,
+        domain: &str,
+    ) -> Result<bool, InboundError> {
+        let account = aws
+            .account_id()
+            .await
+            .map_err(|e| InboundError::aws("read the AWS account", domain, e))?;
+        let Some(set) = aws
+            .describe_rule_set(name)
+            .await
+            .map_err(|e| InboundError::aws("read the receipt rule set", domain, e))?
+        else {
+            return Ok(false);
+        };
+        let record = self.rule_set_record(&account, region, name).await?;
+        Ok(set_ownership(record.as_ref(), &set) == SetOwnership::Recorded)
+    }
+
     /// Make sure Temps' rule set exists and is the one Temps created:
     /// create it when it does not exist. `false` when a set with that name
     /// exists and is not Temps'.
@@ -873,10 +1084,28 @@ impl SetupService {
         // whose outcome is lost (a crash, a failed write right after) is
         // recognised by the next run instead of looking like someone else's.
         self.claim_rule_set(account, region, TEMPS_RULE_SET).await?;
-        let created = aws
-            .create_rule_set(TEMPS_RULE_SET)
-            .await
-            .map_err(|e| InboundError::aws("create the receipt rule set", domain, e))?;
+        let created = match aws.create_rule_set(TEMPS_RULE_SET).await {
+            Ok(created) => created,
+            Err(error) => {
+                // AWS answered, so it created nothing: the claim must not
+                // vouch for a set someone creates later. Without an answer
+                // (a timeout) the set may exist, and the claim stays.
+                if error.code.is_some() {
+                    self.drop_claim(account, region, TEMPS_RULE_SET).await?;
+                }
+                return Err(InboundError::aws(
+                    "create the receipt rule set",
+                    domain,
+                    error,
+                ));
+            }
+        };
+        if !created {
+            // Someone created a set with this name since the lookup: not
+            // Temps', whatever it holds.
+            self.drop_claim(account, region, TEMPS_RULE_SET).await?;
+            return Ok(false);
+        }
         let set = aws
             .describe_rule_set(TEMPS_RULE_SET)
             .await
@@ -892,12 +1121,39 @@ impl SetupService {
                     ),
                 )
             })?;
-        if created {
-            self.confirm_rule_set(account, region, &set).await?;
-            return Ok(true);
+        if set.created_at.is_none() {
+            // Nothing would tell this set from one created later under the
+            // same name, so it is not recorded as Temps' or used.
+            return Err(InboundError::Precondition {
+                domain: domain.to_string(),
+                reason: format!(
+                    "AWS created the receipt rule set '{TEMPS_RULE_SET}' in {region} but did not \
+                     report when, so Temps cannot tell it apart from a set created later under \
+                     the same name. Temps left it unchanged and inactive; delete it or activate \
+                     your own rule set and run setup again"
+                ),
+            });
         }
-        // Created concurrently since the lookup: Temps' only if it matches.
-        self.owns_rule_set(account, region, &set).await
+        self.confirm_rule_set(account, region, &set).await?;
+        Ok(true)
+    }
+
+    /// Forget a claim whose creation attempt is known to have created
+    /// nothing, unless it was confirmed meanwhile.
+    async fn drop_claim(
+        &self,
+        account: &str,
+        region: &str,
+        name: &str,
+    ) -> Result<(), InboundError> {
+        email_inbound_rule_sets::Entity::delete_many()
+            .filter(email_inbound_rule_sets::Column::AccountId.eq(account))
+            .filter(email_inbound_rule_sets::Column::Region.eq(region))
+            .filter(email_inbound_rule_sets::Column::Name.eq(name))
+            .filter(email_inbound_rule_sets::Column::ConfirmedAt.is_null())
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
     }
 
     /// Record that Temps is about to create `name`. Called only when no set
@@ -986,6 +1242,21 @@ impl SetupService {
     }
 }
 
+/// Which bucket a retention change writes to.
+enum RetentionTarget<'a> {
+    /// Setup provisions this bucket.
+    Bucket(&'a dyn InboundAws, &'a str),
+    /// A retention update: the bucket the locked row has, if any.
+    RowBucket(&'a dyn InboundAws),
+}
+
+/// How long after a failed retention change the bucket's expiration is
+/// written again: well past any request still in flight (each AWS call
+/// gives up after `aws::CALL_TIMEOUT`).
+const RECONCILE_DELAY_SECS: i64 = 600;
+/// Domains reconciled per pass.
+const RECONCILE_BATCH: u64 = 20;
+
 /// Put a bucket's expiration back to the value the database keeps, after a
 /// retention change failed part-way. Best effort: logged when it fails.
 async fn revert_expiration(aws: &dyn InboundAws, bucket: &str, previous: i32, id: i32) {
@@ -1030,10 +1301,11 @@ fn set_ownership(
         return SetOwnership::NotTemps;
     };
     if record.confirmed_at.is_some() {
-        return if record.aws_created_at == set.created_at {
-            SetOwnership::Recorded
-        } else {
-            SetOwnership::NotTemps
+        // Both creation times must be known: two sets that report none
+        // cannot be told apart.
+        return match (record.aws_created_at, set.created_at) {
+            (Some(recorded), Some(current)) if recorded == current => SetOwnership::Recorded,
+            _ => SetOwnership::NotTemps,
         };
     }
     let Some(created) = set.created_at else {
@@ -1109,6 +1381,48 @@ fn covers_domain(rule: &ReceiptRuleSummary, domain: &str) -> bool {
             recipient == domain
                 || (recipient.starts_with('.') && domain.ends_with(recipient.as_str()))
         })
+}
+
+/// What a rule set does with a domain's mail, for the domain's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuleOutcome {
+    /// A rule stores it in Temps' bucket and notifies the topic.
+    Stored,
+    /// A rule that would store it exists, but an earlier rule stops
+    /// evaluation first; the reason says which, and how to fix it.
+    Blocked(String),
+    /// No rule stores it: the user adds Temps' rule. SES puts a rule
+    /// created without a position first, so it runs before any Stop.
+    Needed,
+}
+
+fn rule_outcome(
+    set: &ActiveRuleSet,
+    domain: &str,
+    bucket: &str,
+    topic_arn: &str,
+    region: &str,
+) -> RuleOutcome {
+    match rule_reach(&set.rules, domain, bucket, topic_arn) {
+        RuleReach::Stored { .. } => RuleOutcome::Stored,
+        RuleReach::StoppedBy { rule: blocker } => match set
+            .rules
+            .iter()
+            .find(|rule| rule_matches(rule, domain, bucket, topic_arn))
+        {
+            Some(storing) => RuleOutcome::Blocked(format!(
+                "Rule '{blocker}' in rule set '{set_name}' stops rule evaluation for {domain} \
+                 before rule '{storing}' stores the mail, so no mail reaches Temps. Move \
+                 '{storing}' first (aws ses set-receipt-rule-position --region {region} \
+                 --rule-set-name {set_name} --rule-name {storing}) or remove the Stop action \
+                 from '{blocker}', then run setup again",
+                set_name = set.name,
+                storing = storing.name,
+            )),
+            None => RuleOutcome::Needed,
+        },
+        RuleReach::Missing => RuleOutcome::Needed,
+    }
 }
 
 /// Where Temps' rule ends up.
@@ -1196,7 +1510,8 @@ fn rule_set_plan(
 }
 
 /// Whether `rule` delivers `domain`'s mail to Temps' bucket and topic: it
-/// is enabled, covers the domain, and its S3 action runs before any Stop
+/// is enabled, covers every address of the domain (as SES matches
+/// recipients), and its S3 action runs before any Stop
 /// action (SES evaluates actions in order and a Stop ends evaluation).
 pub(crate) fn rule_matches(
     rule: &ReceiptRuleSummary,
@@ -1204,12 +1519,7 @@ pub(crate) fn rule_matches(
     bucket: &str,
     topic_arn: &str,
 ) -> bool {
-    if !rule.enabled
-        || !rule
-            .recipients
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(domain))
-    {
+    if !rule.enabled || !covers_domain(rule, domain) {
         return false;
     }
     let mut s3_actions = rule.s3_actions.iter();

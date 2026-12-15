@@ -253,8 +253,13 @@ pub struct InboundDomainResponse {
     pub provider_id: i32,
     pub domain: String,
     pub region: String,
-    /// `pending`, `awaiting_rule` (add the rule to your rule set) or `active`.
+    /// `pending`, `awaiting_rule` (add the rule to your rule set),
+    /// `rule_blocked` (the rule exists but an earlier rule stops evaluation
+    /// before it; `last_error` says which rule and how to fix it) or
+    /// `active`.
     pub status: String,
+    /// Why the last setup step failed, or, while `rule_blocked`, which rule
+    /// keeps mail from Temps' rule and how to fix it.
     pub last_error: Option<String>,
     pub rule_set_name: Option<String>,
     pub rule_name: String,

@@ -49,6 +49,21 @@ pub struct FakeState {
     /// Operation that makes its change and then fails, like a call that
     /// times out after AWS applied it. Applies once.
     pub fail_after_change: Option<&'static str>,
+    /// Operation that fails without effect, its change landing only when
+    /// [`FakeAws::land_late_writes`] runs: a request that timed out here and
+    /// reaches AWS later. Applies once.
+    pub land_late: Option<&'static str>,
+    pub late_writes: Vec<(String, i32)>,
+    /// After the next rule write, delete this set and create it again under
+    /// the same name (empty, new identity), and activate it.
+    pub replace_after_put_rule: Option<String>,
+    /// Someone creates this set right before the next create call.
+    pub created_by_someone_on_create: Option<String>,
+    /// Report no creation time for rule sets (some SES-compatible endpoints).
+    pub omit_created_at: bool,
+    /// Run this SQL when the next client is built: something that happens
+    /// between a service's first read and its locked read.
+    pub on_client_built: Option<(Arc<DatabaseConnection>, String)>,
     /// When each rule set was created, as AWS reports it.
     pub created: HashMap<String, chrono::DateTime<chrono::Utc>>,
     /// Sets created so far: keeps two sets' creation times apart.
@@ -77,7 +92,11 @@ impl FakeState {
     fn rule_set(&self, name: &str) -> Option<ActiveRuleSet> {
         self.rule_sets.get(name).map(|rules| ActiveRuleSet {
             name: name.to_string(),
-            created_at: self.created.get(name).copied(),
+            created_at: if self.omit_created_at {
+                None
+            } else {
+                self.created.get(name).copied()
+            },
             rules: rules.clone(),
         })
     }
@@ -108,6 +127,15 @@ impl FakeAws {
             state.active = Some(name.to_string());
         }
         fake
+    }
+
+    /// Apply the requests that timed out earlier, now, after anything
+    /// written since.
+    pub fn land_late_writes(&self) {
+        let mut state = self.state.lock().unwrap();
+        for (bucket, days) in std::mem::take(&mut state.late_writes) {
+            state.buckets.entry(bucket).or_default().1 = Some(days);
+        }
     }
 
     pub fn calls(&self) -> Vec<String> {
@@ -182,6 +210,10 @@ impl InboundAws for FakeAws {
     async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
         self.record("ses:CreateReceiptRuleSet")?;
         let mut state = self.state.lock().unwrap();
+        if state.created_by_someone_on_create.as_deref() == Some(name) {
+            state.created_by_someone_on_create = None;
+            state.make_rule_set(name);
+        }
         if state.rule_sets.contains_key(name) {
             return Ok(false);
         }
@@ -223,8 +255,16 @@ impl InboundAws for FakeAws {
             state.active = Some(name);
         }
         let rules = state.rule_sets.entry(rule_set.to_string()).or_default();
-        rules.retain(|r| r.name != rule.name);
-        rules.push(summary(rule));
+        // As SES: an update keeps the rule's place; a new rule created
+        // without a position goes first.
+        match rules.iter_mut().find(|r| r.name == rule.name) {
+            Some(existing) => *existing = summary(rule),
+            None => rules.insert(0, summary(rule)),
+        }
+        if let Some(name) = state.replace_after_put_rule.take() {
+            state.recreate_rule_set(&name);
+            state.active = Some(name);
+        }
         Ok(())
     }
 
@@ -274,6 +314,15 @@ impl InboundAws for FakeAws {
     async fn put_bucket_expiration(&self, bucket: &str, days: i32) -> Result<(), AwsCallError> {
         self.record("s3:PutLifecycleConfiguration")?;
         let mut state = self.state.lock().unwrap();
+        if state.land_late == Some("s3:PutLifecycleConfiguration") {
+            state.land_late = None;
+            state.late_writes.push((bucket.to_string(), days));
+            return Err(AwsCallError::new(
+                "s3:PutLifecycleConfiguration",
+                None,
+                "operation timeout exceeded",
+            ));
+        }
         state.buckets.entry(bucket.to_string()).or_default().1 = Some(days);
         if state.fail_after_change == Some("s3:PutLifecycleConfiguration") {
             state.fail_after_change = None;
@@ -409,12 +458,16 @@ impl AwsFactory for FakeFactory {
         _provider: &email_providers::Model,
         region: &str,
     ) -> Result<Arc<dyn InboundAws>, InboundError> {
-        self.0
-            .state
-            .lock()
-            .unwrap()
-            .regions
-            .push(region.to_string());
+        let hook = {
+            let mut state = self.0.state.lock().unwrap();
+            state.regions.push(region.to_string());
+            state.on_client_built.take()
+        };
+        if let Some((db, sql)) = hook {
+            db.execute(Statement::from_string(sea_orm::DbBackend::Postgres, sql))
+                .await
+                .unwrap();
+        }
         Ok(Arc::new(self.0.clone()))
     }
 }

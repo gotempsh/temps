@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS email_inbound_domains (
     topic_arn TEXT,
     subscription_confirmed_at TIMESTAMPTZ,
     retention_days INTEGER NOT NULL DEFAULT 30 CHECK (retention_days BETWEEN 1 AND 365),
+    -- From this time on, write retention_days to the bucket again: a
+    -- retention change failed after asking S3 for another value.
+    retention_reconcile_at TIMESTAMPTZ,
     last_received_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -58,6 +61,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_domains_domain_key
     ON email_inbound_domains (lower(domain));
 CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_domains_topic_arn_key
     ON email_inbound_domains (topic_arn) WHERE topic_arn IS NOT NULL;
+CREATE INDEX IF NOT EXISTS email_inbound_domains_reconcile_idx
+    ON email_inbound_domains (retention_reconcile_at)
+    WHERE retention_reconcile_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS email_inbound_addresses (
     id SERIAL PRIMARY KEY,

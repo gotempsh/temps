@@ -23178,6 +23178,10 @@ export type InboundDomainResponse = {
     domain: string;
     email_domain_id: number;
     id: number;
+    /**
+     * Why the last setup step failed, or, while `rule_blocked`, which rule
+     * keeps mail from Temps' rule and how to fix it.
+     */
     last_error?: string | null;
     last_received_at?: string | null;
     manual_rule?: ManualRuleResponse | null;
@@ -23192,7 +23196,10 @@ export type InboundDomainResponse = {
     rule_set_name?: string | null;
     rule_set_owned_by_temps: boolean;
     /**
-     * `pending`, `awaiting_rule` (add the rule to your rule set) or `active`.
+     * `pending`, `awaiting_rule` (add the rule to your rule set),
+     * `rule_blocked` (the rule exists but an earlier rule stops evaluation
+     * before it; `last_error` says which rule and how to fix it) or
+     * `active`.
      */
     status: string;
     subscription_confirmed_at?: string | null;

@@ -30,6 +30,9 @@ const PLUGIN_NAME: &str = "email-inbound";
 /// How often expired received mail, unrouted log entries and probes are
 /// deleted.
 const RETENTION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often buckets marked by a failed retention change are written again
+/// (one indexed query when none is marked).
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Receiving email through AWS SES. Must be registered after the email
 /// plugin, whose `ProviderService` it uses.
@@ -105,6 +108,20 @@ impl TempsPlugin for EmailInboundPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            let setup = context.require_service::<SetupService>();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    if let Err(error) = setup.reconcile_retention().await {
+                        warn!(
+                            %error,
+                            "Inbound bucket expiration reconcile failed; retrying next interval"
+                        );
+                    }
+                }
+            });
             let retention = context.require_service::<RetentionService>();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(RETENTION_INTERVAL);

@@ -245,6 +245,9 @@ pub fn inbound_webhook_url(public_url: &str) -> String {
 pub mod status {
     pub const PENDING: &str = "pending";
     pub const AWAITING_RULE: &str = "awaiting_rule";
+    /// The rule exists but an earlier rule stops evaluation before it;
+    /// `last_error` says which rule and how to fix it.
+    pub const RULE_BLOCKED: &str = "rule_blocked";
     pub const ACTIVE: &str = "active";
 }
 

@@ -218,3 +218,27 @@ test('a domain waiting for the user’s rule shows the command and checks again'
   fireEvent.click(view.getByRole('button', { name: 'Check again' }))
   await waitFor(() => expect(rechecked).toBe(true))
 })
+
+test('a domain whose rule is blocked shows which rule and no create command', async () => {
+  const { view } = renderInbound({
+    'GET /email-inbound/domains': () =>
+      jsonResponse({
+        data: [
+          receivingDomain({
+            status: 'rule_blocked',
+            rule_set_name: 'my-rules',
+            rule_set_owned_by_temps: false,
+            last_error:
+              "Rule 'quarantine' in rule set 'my-rules' stops rule evaluation for in.example.com before rule 'temps-inbound-7' stores the mail",
+            manual_rule: null,
+          }),
+        ],
+      }),
+  })
+  await waitFor(() => expect(view.getByText('Rule blocked')).toBeTruthy())
+  expect(
+    view.getByText('Another rule stops this mail before it reaches Temps')
+  ).toBeTruthy()
+  expect(view.getByText(/'quarantine'/)).toBeTruthy()
+  expect(view.queryByText(/aws ses create-receipt-rule/)).toBeNull()
+})

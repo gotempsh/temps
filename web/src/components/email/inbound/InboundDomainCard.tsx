@@ -160,7 +160,11 @@ export function InboundDomainCard({
       {domain.last_error && (
         <Alert variant="destructive">
           <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Last setup step failed</AlertTitle>
+          <AlertTitle>
+            {domain.status === 'rule_blocked'
+              ? 'Another rule stops this mail before it reaches Temps'
+              : 'Last setup step failed'}
+          </AlertTitle>
           <AlertDescription className="[overflow-wrap:anywhere]">
             {domain.last_error}
           </AlertDescription>

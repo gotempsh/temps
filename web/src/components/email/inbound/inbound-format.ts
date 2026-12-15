@@ -51,12 +51,13 @@ export function healthTone(status: string): Tone {
 export const DOMAIN_STATUS_LABEL: Record<string, string> = {
   pending: 'Setting up',
   awaiting_rule: 'Rule needed',
+  rule_blocked: 'Rule blocked',
   active: 'Receiving',
 }
 
 export function domainStatusTone(status: string): Tone {
   if (status === 'active') return 'ok'
-  if (status === 'awaiting_rule') return 'warn'
+  if (status === 'awaiting_rule' || status === 'rule_blocked') return 'warn'
   return 'muted'
 }
 

@@ -22,7 +22,9 @@ pub struct Model {
     /// AWS region of the provider when setup ran; the MX target depends on it.
     pub region: String,
     /// `pending` (setup not run or failed), `awaiting_rule` (an active rule
-    /// set the user owns needs Temps' rule added by hand) or `active`.
+    /// set the user owns needs Temps' rule added by hand), `rule_blocked`
+    /// (the rule exists but an earlier rule stops evaluation before it;
+    /// `last_error` says which) or `active`.
     pub status: String,
     /// Why the last setup step failed, with the step's name.
     pub last_error: Option<String>,
@@ -40,6 +42,10 @@ pub struct Model {
     /// Days to keep received mail (rows here, objects in the bucket through
     /// its lifecycle rule). Default 30.
     pub retention_days: i32,
+    /// Set when a retention change failed after asking S3 for another
+    /// value: from this time on, the bucket's expiration is written again
+    /// from `retention_days`, then this is cleared.
+    pub retention_reconcile_at: Option<DBDateTime>,
     pub last_received_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
