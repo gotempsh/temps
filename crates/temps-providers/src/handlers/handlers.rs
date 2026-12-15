@@ -1004,6 +1004,7 @@ async fn create_service(
     let target_project_id = request.project_id;
     let engine = crate::externalsvc::ServiceType::from(request.service_type.clone()).to_string();
 
+    let service_name = request.name.clone();
     let service_config = crate::services::CreateExternalServiceRequest {
         name: request.name.clone(),
         service_type: request.service_type.into(),
@@ -1021,9 +1022,45 @@ async fn create_service(
             .collect(),
     };
 
+    // The creation and everything that follows it (the project link, the
+    // audit entry, monitoring) run in a task of their own: a client that goes
+    // away -- a closed page, a dropped connection, a client timeout -- cancels
+    // only this wait, never a service half created or created but unlinked
+    // and unaudited (#2503).
+    let creation = tokio::spawn(create_service_and_follow_up(
+        app_state.clone(),
+        auth.user_id(),
+        metadata,
+        engine,
+        target_project_id,
+        service_config,
+    ));
+    match creation.await {
+        Ok(result) => result,
+        Err(join_error) => Err(internal_server_error()
+            .detail(format!(
+                "Creating service '{}' stopped before it finished: {join_error}",
+                service_name
+            ))
+            .build()),
+    }
+}
+
+/// Create a service and do what its creation request asked for afterwards:
+/// link it to `target_project_id`, audit it, set up its monitoring. Runs in a
+/// task of its own (see [`create_service`]), so it finishes even when the
+/// request that started it goes away.
+async fn create_service_and_follow_up(
+    app_state: Arc<AppState>,
+    user_id: i32,
+    metadata: RequestMetadata,
+    engine: String,
+    target_project_id: Option<i32>,
+    service_config: crate::services::CreateExternalServiceRequest,
+) -> Result<(StatusCode, Json<crate::services::ExternalServiceInfo>), Problem> {
     match app_state
         .external_service_manager
-        .create_service_for_user(service_config, auth.user_id())
+        .create_service_for_user(service_config, user_id)
         .await
     {
         Ok(service) => {
@@ -1042,7 +1079,7 @@ async fn create_service(
                         &app_state,
                         &service,
                         AuditContext {
-                            user_id: auth.user_id(),
+                            user_id,
                             ip_address: Some(metadata.ip_address.clone()),
                             user_agent: metadata.user_agent.clone(),
                         },
@@ -1079,7 +1116,7 @@ async fn create_service(
                         &app_state,
                         &service,
                         AuditContext {
-                            user_id: auth.user_id(),
+                            user_id,
                             ip_address: Some(metadata.ip_address.clone()),
                             user_agent: metadata.user_agent.clone(),
                         },
@@ -1094,7 +1131,7 @@ async fn create_service(
             // Create audit log with metadata
             let audit = ExternalServiceCreatedAudit {
                 context: AuditContext {
-                    user_id: auth.user_id(),
+                    user_id,
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
@@ -1136,9 +1173,7 @@ async fn create_service(
                     .await
                 {
                     crate::handlers::metrics_handlers::provision_otlp_ingest_key(
-                        &app_state,
-                        &model,
-                        auth.user_id(),
+                        &app_state, &model, user_id,
                     )
                     .await;
                 }

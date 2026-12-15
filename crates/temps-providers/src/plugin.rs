@@ -26,15 +26,27 @@ impl ProvidersPlugin {
     }
 }
 
-/// Settle what a previous run of this process left unfinished, before routes
-/// serve so nothing this process starts is mistaken for it: data imports
-/// still `running` (stopped and marked interrupted in the background), and
-/// managed services still `pending` from a creation that never finished
-/// (#2503), marked failed with what the operator can do and never deleted.
-async fn settle_work_interrupted_by_a_restart(
+/// Mark the managed services a previous run left `pending`, from a creation
+/// it never finished (#2503), as failed with what the operator can do; never
+/// deleted. Before routes serve, so no creation of this process is among
+/// them. Database only, so it runs on every profile: a control plane creates
+/// services on workers too.
+async fn fail_interrupted_creations(external_service_manager: &ExternalServiceManager) {
+    if let Err(error) = external_service_manager.fail_interrupted_creations().await {
+        tracing::error!(
+            error = %error,
+            "Could not mark services whose creation was interrupted as failed; they \
+             stay pending until the next start"
+        );
+    }
+}
+
+/// Settle the data imports a previous run of this process left `running`,
+/// before routes serve so nothing this process starts is mistaken for one:
+/// stopped and marked interrupted in the background.
+async fn settle_imports_interrupted_by_a_restart(
     db: &Arc<sea_orm::DatabaseConnection>,
     data_import_service: &Arc<crate::data_import::DataImportService>,
-    external_service_manager: &ExternalServiceManager,
 ) {
     // Imports left `running` by a previous process have no owner any
     // more. Snapshot them now, before this process can start one, so
@@ -72,18 +84,6 @@ async fn settle_work_interrupted_by_a_restart(
             "Could not list data imports interrupted by a restart; they stay running \
              until the next start"
         ),
-    }
-
-    // A service still `pending` was left by a creation a previous run
-    // never finished (#2503). Before routes serve, so no creation of
-    // this process is among them; each is marked failed with what
-    // the operator can do, never deleted.
-    if let Err(error) = external_service_manager.fail_interrupted_creations().await {
-        tracing::error!(
-            error = %error,
-            "Could not mark services whose creation was interrupted as failed; they \
-             stay pending until the next start"
-        );
     }
 }
 
@@ -223,6 +223,8 @@ impl TempsPlugin for ProvidersPlugin {
             healthcheck_defaults.spawn_registry_sync();
             context.register_service(healthcheck_defaults);
 
+            fail_interrupted_creations(&external_service_manager).await;
+
             if !local_workloads.local_workloads_enabled() {
                 tracing::info!(
                     profile = local_workloads.profile(),
@@ -233,14 +235,9 @@ impl TempsPlugin for ProvidersPlugin {
                 return Ok(());
             }
 
-            // Work a previous process left unfinished, settled before
+            // Imports a previous process left unfinished, settled before
             // routes serve (see the function).
-            settle_work_interrupted_by_a_restart(
-                &db,
-                &data_import_service,
-                &external_service_manager,
-            )
-            .await;
+            settle_imports_interrupted_by_a_restart(&db, &data_import_service).await;
 
             // ADR-055 Phase 4: which control-plane databases are created
             // from their workload spec (`enforce`), then the bounded shadow

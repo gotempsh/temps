@@ -36,16 +36,52 @@ pub const INTERRUPTED_CREATION_MESSAGE: &str =
      yet. Nothing was removed. Start the service to finish creating it, or delete it to free \
      its name and remove anything it left behind.";
 
+/// The message an interrupted cluster creation carries. A failed cluster is
+/// resumed with Retry, which Start refuses.
+pub const INTERRUPTED_CLUSTER_CREATION_MESSAGE: &str =
+    "Creating this cluster was interrupted before it finished, so some of its members may \
+     not exist yet. Nothing was removed. Retry to finish creating it, or delete it to free \
+     its name and remove anything it left behind.";
+
+/// The topology whose interrupted creation is resumed with Retry.
+const CLUSTER_TOPOLOGY: &str = "cluster";
+
 /// Mark every service still `pending` that was created before `cutoff` as
-/// `failed`, with [`INTERRUPTED_CREATION_MESSAGE`]. Returns how many rows
-/// were marked.
+/// `failed`, with [`INTERRUPTED_CREATION_MESSAGE`], or
+/// [`INTERRUPTED_CLUSTER_CREATION_MESSAGE`] for a cluster. Returns how many
+/// rows were marked.
 ///
-/// One `UPDATE`, whatever the number of rows. `cutoff` must be a time no
+/// Two `UPDATE`s, whatever the number of rows. `cutoff` must be a time no
 /// creation of this process started before: rows inserted after it belong
 /// to a creation that may still be running.
 pub async fn fail_interrupted_creations(
     db: &DatabaseConnection,
     cutoff: DateTime<Utc>,
+) -> Result<u64, sea_orm::DbErr> {
+    let standalone = mark_failed(
+        db,
+        cutoff,
+        external_services::Column::Topology.ne(CLUSTER_TOPOLOGY),
+        INTERRUPTED_CREATION_MESSAGE,
+    )
+    .await?;
+    let clusters = mark_failed(
+        db,
+        cutoff,
+        external_services::Column::Topology.eq(CLUSTER_TOPOLOGY),
+        INTERRUPTED_CLUSTER_CREATION_MESSAGE,
+    )
+    .await?;
+    Ok(standalone + clusters)
+}
+
+/// One `UPDATE` marking the unfinished creations `topology` selects failed
+/// with `message`.
+async fn mark_failed(
+    db: &DatabaseConnection,
+    cutoff: DateTime<Utc>,
+    topology: sea_orm::sea_query::SimpleExpr,
+    message: &str,
 ) -> Result<u64, sea_orm::DbErr> {
     let result = external_services::Entity::update_many()
         .col_expr(
@@ -54,7 +90,7 @@ pub async fn fail_interrupted_creations(
         )
         .col_expr(
             external_services::Column::ErrorMessage,
-            Expr::value(INTERRUPTED_CREATION_MESSAGE),
+            Expr::value(message),
         )
         .col_expr(
             external_services::Column::UpdatedAt,
@@ -62,6 +98,7 @@ pub async fn fail_interrupted_creations(
         )
         .filter(external_services::Column::Status.eq(PENDING_STATUS))
         .filter(external_services::Column::CreatedAt.lt(cutoff))
+        .filter(topology)
         .exec(db)
         .await?;
     Ok(result.rows_affected)
@@ -111,11 +148,21 @@ mod tests {
         status: &str,
         created_at: DateTime<Utc>,
     ) -> external_services::Model {
+        insert_with_topology(db, name, status, created_at, "standalone").await
+    }
+
+    async fn insert_with_topology(
+        db: &DatabaseConnection,
+        name: &str,
+        status: &str,
+        created_at: DateTime<Utc>,
+        topology: &str,
+    ) -> external_services::Model {
         external_services::ActiveModel {
             name: Set(name.to_string()),
             service_type: Set("redis".to_string()),
             status: Set(status.to_string()),
-            topology: Set("standalone".to_string()),
+            topology: Set(topology.to_string()),
             created_at: Set(created_at),
             updated_at: Set(created_at),
             ..Default::default()
@@ -165,6 +212,37 @@ mod tests {
         assert!(
             message.contains("Start the service") && message.contains("delete it"),
             "the message names both ways out: {message}"
+        );
+    }
+
+    /// A cluster whose creation was cut off before it reached `creating` is
+    /// resumed with Retry, which Start refuses, so its message says Retry.
+    #[tokio::test]
+    async fn an_interrupted_cluster_creation_points_to_retry() {
+        let Some(test_db) = test_database("an_interrupted_cluster_creation_points_to_retry").await
+        else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let started = Utc::now();
+        let earlier = started - Duration::minutes(3);
+        let cluster = insert_with_topology(&db, "stuck-ha", "pending", earlier, "cluster").await;
+        let standalone = insert_service(&db, "stuck-cache", "pending", earlier).await;
+
+        let marked = fail_interrupted_creations(&db, started)
+            .await
+            .expect("the sweep runs");
+
+        assert_eq!(marked, 2);
+        let cluster = reload(&db, cluster.id).await;
+        assert_eq!(cluster.status, "failed");
+        assert_eq!(
+            cluster.error_message.as_deref(),
+            Some(INTERRUPTED_CLUSTER_CREATION_MESSAGE)
+        );
+        assert_eq!(
+            reload(&db, standalone.id).await.error_message.as_deref(),
+            Some(INTERRUPTED_CREATION_MESSAGE)
         );
     }
 
