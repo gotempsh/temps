@@ -35,13 +35,25 @@ pub(super) enum SecretsOutcome {
     Injected,
 }
 
-/// One application environment whose current deployment has no container on
-/// this host.
+/// One application environment whose current deployment has a container on
+/// this host that is missing or stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AppToRedeploy {
     pub project: String,
     pub environment: String,
     pub missing_containers: Vec<String>,
+    pub stopped_containers: Vec<String>,
+}
+
+/// What this host's Docker holds under a deployment's container name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContainerPresence {
+    /// Running, or paused (Docker reports a paused container as running).
+    Running,
+    /// Exists but is not running. Nothing starts it again on its own: a
+    /// restart policy only applies when the Docker daemon starts.
+    Stopped,
+    Missing,
 }
 
 /// One application environment the restore could not verify from here.
@@ -130,16 +142,31 @@ impl RestoreReport {
                 to_check,
             } => {
                 if !to_redeploy.is_empty() {
+                    let any_stopped = to_redeploy
+                        .iter()
+                        .any(|app| !app.stopped_containers.is_empty());
                     let mut lines = vec![format!(
-                        "Redeploy {}. Their projects and settings were restored, but their containers do not exist on this host:",
-                        count(to_redeploy.len(), "app", "apps")
+                        "Redeploy {}. Their projects and settings were restored, but their containers {} on this host:",
+                        count(to_redeploy.len(), "app", "apps"),
+                        if any_stopped {
+                            "are missing or stopped"
+                        } else {
+                            "do not exist"
+                        }
                     )];
                     for app in to_redeploy {
+                        let mut detail = Vec::new();
+                        if !app.missing_containers.is_empty() {
+                            detail.push(format!("missing: {}", app.missing_containers.join(", ")));
+                        }
+                        if !app.stopped_containers.is_empty() {
+                            detail.push(format!("stopped: {}", app.stopped_containers.join(", ")));
+                        }
                         lines.push(format!(
-                            "    - {} / {} (missing: {})",
+                            "    - {} / {} ({})",
                             app.project,
                             app.environment,
-                            app.missing_containers.join(", ")
+                            detail.join("; ")
                         ));
                     }
                     lines.push(
@@ -192,23 +219,35 @@ impl RestoreReport {
         }
 
         if !self.services_without_data.is_empty() {
-            items.push(vec![
-                format!(
-                    "Restore the data of {}: {}.",
-                    count(
-                        self.services_without_data.len(),
-                        "managed service",
-                        "managed services"
-                    ),
-                    self.services_without_data.join(", ")
+            let one = self.services_without_data.len() == 1;
+            let mut lines = vec![format!(
+                "Restore the data of {}. {} in the restored control plane, but this backup holds none of {} data:",
+                count(
+                    self.services_without_data.len(),
+                    "managed service",
+                    "managed services"
                 ),
-                if self.services_without_data.len() == 1 {
-                    "  It is in the restored control plane, but this backup holds none of its data. Restore it from a backup of its own with `temps backup restore-service`, if one exists."
+                if one { "It is" } else { "They are" },
+                if one { "its" } else { "their" },
+            )];
+            lines.extend(
+                self.services_without_data
+                    .iter()
+                    .map(|service| format!("    - {service}")),
+            );
+            lines.push(
+                if one {
+                    "  Start Temps, then restore it from one of its own backups on its Restore page, if it has any."
                 } else {
-                    "  They are in the restored control plane, but this backup holds none of their data. Restore each from a backup of its own with `temps backup restore-service`, if one exists."
+                    "  Start Temps, then restore each from one of its own backups on its Restore page, if it has any."
                 }
                 .to_string(),
-            ]);
+            );
+            lines.push(
+                "  `temps backup restore-service` can also restore a service, but only from a scheduled recovery set that includes it."
+                    .to_string(),
+            );
+            items.push(lines);
         }
 
         match &self.gateway {
@@ -217,7 +256,7 @@ impl RestoreReport {
                 format!(
                     "Preview gateway: the container {container_name} on this Docker host was created by another Temps install, so the restored server will leave it running and serve no previews."
                 ),
-                "  If it is left over from this host's earlier install, start Temps and restart the gateway: Sandboxes > Settings > Preview (/sandboxes/settings/preview) > Restart, or `temps preview-gateway restart`."
+                "  If it is left over from this host's earlier install, start Temps and restart the gateway: Sandboxes > Settings > Preview (/sandboxes/settings/preview) > Restart, or `bunx @temps-sdk/cli preview-gateway restart`."
                     .to_string(),
                 "  If another Temps instance on this host uses it, set a different container name and host port on that page instead."
                     .to_string(),
@@ -410,7 +449,7 @@ async fn classify_apps<F, Fut>(
 ) -> Result<(Vec<AppToRedeploy>, Vec<AppToCheck>), String>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<bool, String>>,
+    Fut: std::future::Future<Output = Result<ContainerPresence, String>>,
 {
     type Key = (String, String);
     let mut grouped: BTreeMap<Key, Vec<CurrentDeploymentRow>> = BTreeMap::new();
@@ -442,6 +481,7 @@ where
         remote_nodes.sort_unstable();
         remote_nodes.dedup();
         let mut missing = Vec::new();
+        let mut stopped = Vec::new();
         for row in containers.iter().filter(|row| row.node_id.is_none()) {
             let name = row
                 .container_name
@@ -449,15 +489,18 @@ where
                 .filter(|name| !name.is_empty())
                 .or_else(|| row.container_id.clone())
                 .unwrap_or_default();
-            if !exists(name.clone()).await? {
-                missing.push(name);
+            match exists(name.clone()).await? {
+                ContainerPresence::Running => {}
+                ContainerPresence::Stopped => stopped.push(name),
+                ContainerPresence::Missing => missing.push(name),
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() || !stopped.is_empty() {
             to_redeploy.push(AppToRedeploy {
                 project: project.clone(),
                 environment: environment.clone(),
                 missing_containers: missing,
+                stopped_containers: stopped,
             });
         }
         if !remote_nodes.is_empty() {
@@ -471,7 +514,10 @@ where
     Ok((to_redeploy, to_check))
 }
 
-async fn container_exists(docker: &bollard::Docker, name: String) -> Result<bool, String> {
+async fn container_presence(
+    docker: &bollard::Docker,
+    name: String,
+) -> Result<ContainerPresence, String> {
     match docker
         .inspect_container(
             &name,
@@ -479,10 +525,20 @@ async fn container_exists(docker: &bollard::Docker, name: String) -> Result<bool
         )
         .await
     {
-        Ok(_) => Ok(true),
+        Ok(container) => {
+            let running = container
+                .state
+                .and_then(|state| state.running)
+                .unwrap_or(false);
+            Ok(if running {
+                ContainerPresence::Running
+            } else {
+                ContainerPresence::Stopped
+            })
+        }
         Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
-        }) => Ok(false),
+        }) => Ok(ContainerPresence::Missing),
         Err(error) => Err(format!("inspecting container {name}: {error}")),
     }
 }
@@ -500,7 +556,7 @@ pub(super) async fn check_apps(db: &DatabaseConnection, docker: &bollard::Docker
             return AppsCheck::Failed(format!("reading deployments: {error}"));
         }
     };
-    match classify_apps(rows, |name| container_exists(docker, name)).await {
+    match classify_apps(rows, |name| container_presence(docker, name)).await {
         Ok((to_redeploy, to_check)) => AppsCheck::Checked {
             to_redeploy,
             to_check,
@@ -574,7 +630,7 @@ struct ServiceRow {
 }
 
 /// Managed services in the restored control plane that the recovery set
-/// holds no backup of, as `name (type)`.
+/// holds no backup of, as `name (type), Restore page: /storage/<id>/restore`.
 pub(super) async fn services_without_data(
     db: &DatabaseConnection,
     restored_service_ids: &[i32],
@@ -589,7 +645,12 @@ pub(super) async fn services_without_data(
     Ok(rows
         .into_iter()
         .filter(|row| !restored_service_ids.contains(&row.id))
-        .map(|row| format!("{} ({})", row.name, row.service_type))
+        .map(|row| {
+            format!(
+                "{} ({}), Restore page: /storage/{}/restore",
+                row.name, row.service_type, row.id
+            )
+        })
         .collect())
 }
 
@@ -666,24 +727,59 @@ mod tests {
         );
     }
 
+    /// A container that exists but is stopped does not run the app either,
+    /// and nothing starts it again, so the restore is not complete.
+    #[test]
+    fn a_stopped_app_container_needs_a_redeploy() {
+        let report = RestoreReport {
+            apps: AppsCheck::Checked {
+                to_redeploy: vec![AppToRedeploy {
+                    project: "shop".to_string(),
+                    environment: "production".to_string(),
+                    missing_containers: vec![],
+                    stopped_containers: vec!["shop-3".to_string()],
+                }],
+                to_check: vec![],
+            },
+            ..report()
+        };
+        assert!(!report.is_complete());
+        let text = report.render();
+        assert!(!text.contains("restored successfully"), "{text}");
+        assert!(
+            text.contains(
+                "1. Redeploy 1 app. Their projects and settings were restored, but their containers are missing or stopped on this host:"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("    - shop / production (stopped: shop-3)"),
+            "{text}"
+        );
+    }
+
     /// #2485: apps without containers, a gateway created by the target
     /// host's own install, an unreadable Cloud link and addresses of the old
     /// server are all listed, and the restore never claims plain success.
     #[test]
     fn every_remaining_gap_is_listed_and_success_is_not_claimed() {
         let report = RestoreReport {
-            services_without_data: vec!["orders-db (postgres)".to_string()],
+            services_without_data: vec![
+                "orders-db (postgres), Restore page: /storage/12/restore".to_string()
+            ],
             apps: AppsCheck::Checked {
                 to_redeploy: vec![
                     AppToRedeploy {
                         project: "blog".to_string(),
                         environment: "production".to_string(),
                         missing_containers: vec!["blog-3".to_string()],
+                        stopped_containers: vec![],
                     },
                     AppToRedeploy {
                         project: "shop".to_string(),
                         environment: "production".to_string(),
                         missing_containers: vec!["shop-3".to_string()],
+                        stopped_containers: vec![],
                     },
                 ],
                 to_check: vec![AppToCheck {
@@ -728,20 +824,31 @@ mod tests {
         assert!(text.contains("  2. Check 1 app"), "{text}");
         assert!(text.contains("docs / production (static site"), "{text}");
         assert!(
-            text.contains("  3. Restore the data of 1 managed service: orders-db (postgres)."),
+            text.contains(
+                "  3. Restore the data of 1 managed service. It is in the restored control plane, but this backup holds none of its data:"
+            ),
             "{text}"
         );
         assert!(
-            text.contains(
-                "It is in the restored control plane, but this backup holds none of its data."
-            ),
+            text.contains("    - orders-db (postgres), Restore page: /storage/12/restore"),
+            "{text}"
+        );
+        assert!(
+            text.contains("restore it from one of its own backups on its Restore page"),
+            "{text}"
+        );
+        assert!(
+            text.contains("only from a scheduled recovery set that includes it"),
             "{text}"
         );
         assert!(
             text.contains("  4. Preview gateway: the container temps-preview-gateway"),
             "{text}"
         );
-        assert!(text.contains("`temps preview-gateway restart`"), "{text}");
+        assert!(
+            text.contains("`bunx @temps-sdk/cli preview-gateway restart`"),
+            "{text}"
+        );
         assert!(
             text.contains("It was moved to /var/lib/temps/cloud-link/state.json.pre-restore-1."),
             "{text}"
@@ -830,6 +937,7 @@ mod tests {
     async fn apps_missing_local_containers_need_a_redeploy() {
         let rows = vec![
             row("shop", Some("shop-3"), None),
+            row("shop", Some("shop-4"), None),
             row("blog", Some("blog-3"), None),
             row("blog", Some("blog-4"), None),
             row("api", Some("api-1"), Some(7)),
@@ -840,10 +948,13 @@ mod tests {
             // A deployment with no containers and no files: nothing to say.
             row("empty", None, None),
         ];
-        let present = ["blog-4".to_string()];
         let (to_redeploy, to_check) = classify_apps(rows, |name| {
-            let found = present.contains(&name);
-            async move { Ok(found) }
+            let presence = match name.as_str() {
+                "blog-4" => ContainerPresence::Running,
+                "shop-4" => ContainerPresence::Stopped,
+                _ => ContainerPresence::Missing,
+            };
+            async move { Ok(presence) }
         })
         .await
         .expect("classified");
@@ -854,11 +965,13 @@ mod tests {
                     project: "blog".to_string(),
                     environment: "production".to_string(),
                     missing_containers: vec!["blog-3".to_string()],
+                    stopped_containers: vec![],
                 },
                 AppToRedeploy {
                     project: "shop".to_string(),
                     environment: "production".to_string(),
                     missing_containers: vec!["shop-3".to_string()],
+                    stopped_containers: vec!["shop-4".to_string()],
                 },
             ]
         );

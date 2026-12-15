@@ -298,14 +298,21 @@ impl EnrollmentState {
                     reason: format!("unsupported encrypted state version {}", envelope.version),
                 });
             }
-            return match Self::from_encrypted_ciphertext(
-                &envelope.ciphertext,
-                encryption,
-                &path.display().to_string(),
-            ) {
-                Ok(_) => Ok(Some(true)),
-                Err(StateError::Encryption { .. }) => Ok(Some(false)),
-                Err(error) => Err(error),
+            // Only a failed authentication check means another key. A
+            // ciphertext that is not base64, or too short to hold a nonce,
+            // is a damaged file, whatever key reads it.
+            return match encryption.decrypt(&envelope.ciphertext) {
+                Err(temps_core::EncryptionError::Decrypt) => Ok(Some(false)),
+                Err(error) => Err(StateError::Corrupt {
+                    path: path.display().to_string(),
+                    reason: format!("encrypted state is malformed: {error}"),
+                }),
+                Ok(plaintext) => serde_json::from_slice::<Self>(&plaintext)
+                    .map(|_| Some(true))
+                    .map_err(|error| StateError::Corrupt {
+                        path: path.display().to_string(),
+                        reason: format!("decrypted state is invalid: {error}"),
+                    }),
             };
         }
         serde_json::from_str::<Self>(&raw)
@@ -729,5 +736,22 @@ mod tests {
             EnrollmentState::decrypts_with(&path, &restored_key),
             Err(StateError::Corrupt { .. })
         ));
+
+        // So is an envelope whose ciphertext no key could ever open: not
+        // base64, or too short to hold a nonce.
+        for ciphertext in ["!", "AAAA"] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"version":{ENCRYPTED_STATE_VERSION},"ciphertext":"{ciphertext}"}}"#),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    EnrollmentState::decrypts_with(&path, &restored_key),
+                    Err(StateError::Corrupt { .. })
+                ),
+                "ciphertext {ciphertext:?}"
+            );
+        }
     }
 }
