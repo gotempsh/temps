@@ -1302,3 +1302,63 @@ fn a_relay_left_on_the_sandbox_image_is_replaced_by_the_gateway_relay() {
     ));
     assert!(!ingress_config_matches(None, &expected));
 }
+
+/// After `temps backup restore`, a gateway container left by the target
+/// host's own install carries that install's secret, not the restored one;
+/// the restore must report it, since the restored server will not use it.
+#[test]
+fn restored_gateway_state_reports_a_container_with_another_secret() {
+    use super::{classify_restored_gateway, RestoredGatewayState};
+    let settings = temps_config::PreviewGatewaySettings {
+        enabled: true,
+        container_name: "restored-gateway".to_string(),
+        shared_secret: "restored-secret".to_string(),
+        ..Default::default()
+    };
+    let name = || "restored-gateway".to_string();
+
+    assert_eq!(
+        classify_restored_gateway(&settings, Some(Some("target-host-secret"))),
+        RestoredGatewayState::OtherSecret {
+            container_name: name()
+        }
+    );
+    assert_eq!(
+        classify_restored_gateway(&settings, Some(Some("restored-secret"))),
+        RestoredGatewayState::Matches {
+            container_name: name()
+        }
+    );
+    // A container without a secret is adopted, as the server does.
+    assert_eq!(
+        classify_restored_gateway(&settings, Some(None)),
+        RestoredGatewayState::Matches {
+            container_name: name()
+        }
+    );
+    assert_eq!(
+        classify_restored_gateway(&settings, None),
+        RestoredGatewayState::Absent {
+            container_name: name()
+        }
+    );
+    let disabled = temps_config::PreviewGatewaySettings {
+        enabled: false,
+        ..settings.clone()
+    };
+    assert_eq!(
+        classify_restored_gateway(&disabled, Some(Some("target-host-secret"))),
+        RestoredGatewayState::Disabled
+    );
+    // An empty configured name means the default container.
+    let default_name = temps_config::PreviewGatewaySettings {
+        container_name: String::new(),
+        ..settings
+    };
+    assert_eq!(
+        classify_restored_gateway(&default_name, None),
+        RestoredGatewayState::Absent {
+            container_name: super::PREVIEW_GATEWAY_CONTAINER.to_string()
+        }
+    );
+}
