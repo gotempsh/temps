@@ -181,6 +181,10 @@ pub struct TrackingEvent {
     pub attribution: FirstVisitAttribution,
 }
 
+/// A visitor row's identity: its UUID and the project it belongs to
+/// (`0` when the request resolved to no project, as [`TrackingEvent`] has it).
+type VisitorKey = (String, i32);
+
 /// One visitor's share of a tracking batch. A batch can hold several
 /// requests from the same visitor: the latest gives `last_seen` and the
 /// request details (user agent, IP), the earliest gives `first_seen` and the
@@ -297,8 +301,9 @@ pub struct ProxyLogBatchWriter {
     receiver: mpsc::Receiver<CreateProxyLogRequest>,
     /// Receiver for visitor/session tracking events.
     tracking_receiver: mpsc::Receiver<TrackingEvent>,
-    /// visitor_uuid → visitor i32 id
-    visitor_id_cache: Cache<String, i32>,
+    /// (visitor_uuid, project_id) → visitor i32 id. The visitor cookie is
+    /// not bound to a project, so one UUID can have a row in several.
+    visitor_id_cache: Cache<VisitorKey, i32>,
     /// session_uuid → session i32 id
     session_id_cache: Cache<String, i32>,
     /// Counters for batch-write retries and drops, sampled by
@@ -508,12 +513,14 @@ impl ProxyLogBatchWriter {
             return;
         }
 
-        // Deduplicate by visitor_uuid: the latest request gives last_seen and
-        // the request details, the earliest gives first_seen and first touch.
-        let mut visitor_map: HashMap<String, BatchVisitor> = HashMap::new();
+        // Deduplicate by visitor row (UUID and project): the latest request
+        // gives last_seen and the request details, the earliest gives
+        // first_seen and first touch. The same UUID in another project is
+        // another row and is never folded in.
+        let mut visitor_map: HashMap<VisitorKey, BatchVisitor> = HashMap::new();
         for event in batch.iter() {
             visitor_map
-                .entry(event.visitor_uuid.clone())
+                .entry((event.visitor_uuid.clone(), event.project_id))
                 .and_modify(|existing| existing.add(event))
                 .or_insert_with(|| BatchVisitor::new(event));
         }
@@ -539,8 +546,11 @@ impl ProxyLogBatchWriter {
 
         // Step 1: Resolve geo-IP for each unique visitor (off hot path).
         // We collect ip_address_id here so the upsert SQL can include it.
-        let mut visitor_ip_ids: HashMap<String, Option<i32>> = HashMap::new();
-        for event in visitor_map.values().map(|visitor| &visitor.latest) {
+        let mut visitor_ip_ids: HashMap<&VisitorKey, Option<i32>> = HashMap::new();
+        for (key, event) in visitor_map
+            .iter()
+            .map(|(key, visitor)| (key, &visitor.latest))
+        {
             let ip_id = if let Some(ref ip) = event.client_ip {
                 match self.ip_service.get_or_create_ip(ip).await {
                     Ok(geo) => Some(geo.id),
@@ -552,30 +562,35 @@ impl ProxyLogBatchWriter {
             } else {
                 None
             };
-            visitor_ip_ids.insert(event.visitor_uuid.clone(), ip_id);
+            visitor_ip_ids.insert(key, ip_id);
         }
 
         // Step 2: Upsert each unique visitor.
         // ON CONFLICT (visitor_id, project_id) → widen first_seen/last_seen and
         // fill only the attribution columns another writer left NULL.
-        for visitor in visitor_map.values() {
-            let visitor_uuid = &visitor.latest.visitor_uuid;
-            let ip_id = visitor_ip_ids.get(visitor_uuid).copied().flatten();
+        for (key, visitor) in &visitor_map {
+            let ip_id = visitor_ip_ids.get(key).copied().flatten();
             match self.upsert_visitor(visitor, ip_id).await {
                 Ok(visitor_db_id) => {
                     self.visitor_id_cache
-                        .insert(visitor_uuid.clone(), visitor_db_id)
+                        .insert(key.clone(), visitor_db_id)
                         .await;
                 }
                 Err(e) => {
-                    error!("Failed to upsert visitor {}: {:?}", visitor_uuid, e);
+                    error!(
+                        "Failed to upsert visitor {} in project {}: {:?}",
+                        key.0, key.1, e
+                    );
                 }
             }
         }
 
         // Step 3: Upsert each unique session (needs visitor i32 id).
         for event in session_map.values() {
-            let visitor_db_id = self.visitor_id_cache.get(&event.visitor_uuid).await;
+            let visitor_db_id = self
+                .visitor_id_cache
+                .get(&(event.visitor_uuid.clone(), event.project_id))
+                .await;
             match self.upsert_session(event, visitor_db_id).await {
                 Ok(session_db_id) => {
                     self.session_id_cache
@@ -733,7 +748,8 @@ impl ProxyLogBatchWriter {
     async fn resolve_tracking_ids(&self, entry: &mut CreateProxyLogRequest) {
         if entry.visitor_id.is_none() {
             if let Some(ref uuid) = entry.visitor_uuid {
-                if let Some(id) = self.visitor_id_cache.get(uuid).await {
+                let key = (uuid.clone(), entry.project_id.unwrap_or(0));
+                if let Some(id) = self.visitor_id_cache.get(&key).await {
                     entry.visitor_id = Some(id);
                 }
             }
@@ -2126,9 +2142,20 @@ mod tests {
                 ip_service.clone(),
             ));
             let (_, _, writer) = ProxyLogBatchWriter::new(db.clone(), ip_service.clone(), storage);
-            let project = projects::ActiveModel {
-                name: Set("Visitor Clock Test".to_string()),
-                slug: Set("visitor-clock-test".to_string()),
+            let project_id = insert_project(&db, "visitor-clock-test").await;
+            Some(Fixture {
+                _database: database,
+                db,
+                ip_service,
+                writer,
+                project_id,
+            })
+        }
+
+        async fn insert_project(db: &DatabaseConnection, slug: &str) -> i32 {
+            projects::ActiveModel {
+                name: Set(format!("Project {slug}")),
+                slug: Set(slug.to_string()),
                 repo_name: Set("repo".to_string()),
                 repo_owner: Set("owner".to_string()),
                 directory: Set(".".to_string()),
@@ -2136,16 +2163,10 @@ mod tests {
                 preset: Set(temps_entities::preset::Preset::Nixpacks),
                 ..Default::default()
             }
-            .insert(db.as_ref())
+            .insert(db)
             .await
-            .expect("insert project");
-            Some(Fixture {
-                _database: database,
-                db,
-                ip_service,
-                writer,
-                project_id: project.id,
-            })
+            .expect("insert project")
+            .id
         }
 
         fn event(
@@ -2217,6 +2238,20 @@ mod tests {
                 .expect("visitor row must exist")
         }
 
+        async fn load_in(
+            db: &DatabaseConnection,
+            visitor_uuid: &str,
+            project_id: i32,
+        ) -> visitor::Model {
+            visitor::Entity::find()
+                .filter(visitor::Column::VisitorId.eq(visitor_uuid))
+                .filter(visitor::Column::ProjectId.eq(project_id))
+                .one(db)
+                .await
+                .expect("query visitor")
+                .expect("visitor row must exist in the project")
+        }
+
         #[tokio::test]
         async fn a_late_flush_of_an_older_request_does_not_move_last_seen_back() {
             let Some(f) = fixture().await else { return };
@@ -2281,6 +2316,53 @@ mod tests {
                 Some("search.example.com")
             );
             assert_eq!(row.first_utm_source.as_deref(), Some("newsletter"));
+        }
+
+        /// The visitor cookie is not bound to a project, so one UUID can reach
+        /// two projects in the same batch. Each project's row keeps its own
+        /// times and attribution, and a request log links to its own
+        /// project's row.
+        #[tokio::test]
+        async fn the_same_visitor_in_two_projects_keeps_two_separate_rows() {
+            let Some(f) = fixture().await else { return };
+            let other_project_id = insert_project(&f.db, "visitor-clock-other").await;
+            let visitor_uuid = uuid::Uuid::new_v4().to_string();
+            let latest = Utc::now().trunc_subsecs(6);
+            let earlier = latest - chrono::Duration::seconds(30);
+
+            let mut batch = vec![
+                event(&visitor_uuid, f.project_id, earlier, search_attribution()),
+                event(
+                    &visitor_uuid,
+                    other_project_id,
+                    latest,
+                    direct_attribution(),
+                ),
+            ];
+            f.writer.flush_tracking_batch(&mut batch).await;
+
+            let first = load_in(&f.db, &visitor_uuid, f.project_id).await;
+            assert_eq!(first.first_seen, earlier);
+            assert_eq!(first.last_seen, earlier);
+            assert_eq!(first.first_channel.as_deref(), Some("Organic Search"));
+
+            let other = load_in(&f.db, &visitor_uuid, other_project_id).await;
+            assert_eq!(other.first_seen, latest, "nothing of the other project's");
+            assert_eq!(other.last_seen, latest);
+            assert_eq!(other.first_channel.as_deref(), Some("Direct"));
+            assert_eq!(other.first_referrer, None);
+
+            for (project_id, row_id) in [(f.project_id, first.id), (other_project_id, other.id)] {
+                let mut entry = make_test_log_request("/");
+                entry.project_id = Some(project_id);
+                entry.visitor_uuid = Some(visitor_uuid.clone());
+                f.writer.resolve_tracking_ids(&mut entry).await;
+                assert_eq!(
+                    entry.visitor_id,
+                    Some(row_id),
+                    "a log in project {project_id} links to that project's visitor"
+                );
+            }
         }
 
         /// Session-replay init creates the row with no location or
