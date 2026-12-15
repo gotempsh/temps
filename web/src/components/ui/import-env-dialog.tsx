@@ -16,13 +16,14 @@ import {
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
+import {
+  describeImportErrors,
+  parseImportedEnv,
+  type ParsedEnvVariable,
+} from './import-env-parse'
 import { resolveEnvironmentSelection } from './import-env-selection'
 
-export interface ParsedEnvVariable {
-  key: string
-  value: string
-  selected: boolean
-}
+export type { ParsedEnvVariable } from './import-env-parse'
 
 export interface ImportEnvDialogProps {
   /**
@@ -123,52 +124,27 @@ export function ImportEnvDialog({
   const [rawContent, setRawContent] = useState('')
 
   /**
-   * Parse .env file content into key-value pairs
+   * Parse .env content with the raw editor's parser and report what was
+   * found, including any line that could not be imported.
    */
-  const parseEnvFile = (content: string): ParsedEnvVariable[] => {
-    const lines = content.split('\n')
-    const variables: ParsedEnvVariable[] = []
+  const readEnvContent = (content: string, emptyMessage: string) => {
+    const { variables, errors } = parseImportedEnv(content, existingKeys)
+    setParsedVariables(variables)
 
-    for (const line of lines) {
-      const trimmedLine = line.trim()
-
-      // Skip empty lines and comments
-      if (!trimmedLine || trimmedLine.startsWith('#')) {
-        continue
-      }
-
-      // Parse KEY=VALUE format
-      const equalIndex = trimmedLine.indexOf('=')
-      if (equalIndex > 0) {
-        const key = trimmedLine.substring(0, equalIndex).trim()
-        let value = trimmedLine.substring(equalIndex + 1).trim()
-
-        // Remove surrounding quotes and unescape sequences.
-        // Mirrors apps/temps-cli/src/lib/env-file.ts so CLI and UI imports
-        // agree on multiline values like NPM_RC.
-        if (
-          (value.startsWith('"') && value.endsWith('"')) ||
-          (value.startsWith("'") && value.endsWith("'"))
-        ) {
-          value = value
-            .substring(1, value.length - 1)
-            .replace(/\\n/g, '\n')
-            .replace(/\\"/g, '"')
-            .replace(/\\'/g, "'")
-        }
-
-        // Check if key already exists
-        const alreadyExists = existingKeys?.has(key) ?? false
-
-        variables.push({
-          key,
-          value,
-          selected: !alreadyExists, // Auto-select only new variables
-        })
-      }
+    if (variables.length === 0) {
+      toast.error(emptyMessage, {
+        description: describeImportErrors(errors) || undefined,
+      })
+    } else if (errors.length > 0) {
+      toast.warning(
+        `Found ${variables.length} environment variable${variables.length !== 1 ? 's' : ''}; ${errors.length} line${errors.length !== 1 ? 's were' : ' was'} skipped`,
+        { description: describeImportErrors(errors) }
+      )
+    } else {
+      toast.success(
+        `Found ${variables.length} environment variable${variables.length !== 1 ? 's' : ''}`
+      )
     }
-
-    return variables
   }
 
   /**
@@ -182,16 +158,10 @@ export function ImportEnvDialog({
     reader.onload = (e) => {
       const content = e.target?.result as string
       setRawContent(content)
-      const parsed = parseEnvFile(content)
-      setParsedVariables(parsed)
-
-      if (parsed.length === 0) {
-        toast.error('No valid environment variables found in the file')
-      } else {
-        toast.success(
-          `Found ${parsed.length} environment variable${parsed.length !== 1 ? 's' : ''}`
-        )
-      }
+      readEnvContent(
+        content,
+        'No valid environment variables found in the file'
+      )
     }
     reader.readAsText(file)
   }
@@ -204,16 +174,7 @@ export function ImportEnvDialog({
       toast.error('Please paste or upload .env file content')
       return
     }
-    const parsed = parseEnvFile(rawContent)
-    setParsedVariables(parsed)
-
-    if (parsed.length === 0) {
-      toast.error('No valid environment variables found')
-    } else {
-      toast.success(
-        `Found ${parsed.length} environment variable${parsed.length !== 1 ? 's' : ''}`
-      )
-    }
+    readEnvContent(rawContent, 'No valid environment variables found')
   }
 
   /**
