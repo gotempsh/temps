@@ -13,7 +13,6 @@ use bytes::Bytes;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, Statement};
 use temps_core::EncryptionService;
 use temps_email::providers::{EmailProviderType, SesCredentials};
-use temps_email::services::{CreateProviderRequest, ProviderCredentials};
 use temps_email::ProviderService;
 use temps_entities::{email_domains, email_providers};
 use temps_test_utils::TestDatabase;
@@ -533,19 +532,26 @@ pub async fn fixture_for_domain(
     domain: &str,
 ) -> Fixture {
     let provider_service = Arc::new(ProviderService::new(db.clone(), encryption()));
-    let provider = provider_service
-        .create(CreateProviderRequest {
-            name: "SES".into(),
-            provider_type: EmailProviderType::Ses,
-            region: "us-east-1".into(),
-            credentials: ProviderCredentials::Ses(SesCredentials {
-                access_key_id: "test".into(),
-                secret_access_key: "test".into(),
-                endpoint_url,
-            }),
-        })
-        .await
-        .unwrap();
+    // Stored directly, as `ProviderService::create` would store it: creating
+    // a provider through the service checks its credentials against AWS,
+    // which these fake credentials must never reach.
+    let credentials = serde_json::to_string(&SesCredentials {
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        endpoint_url,
+    })
+    .unwrap();
+    let provider = email_providers::ActiveModel {
+        name: Set("SES".into()),
+        provider_type: Set(EmailProviderType::Ses.to_string()),
+        region: Set("us-east-1".into()),
+        credentials: Set(encryption().encrypt_string(&credentials).unwrap()),
+        is_active: Set(true),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
     let email_domain = email_domains::ActiveModel {
         provider_id: Set(provider.id),
         domain: Set(domain.to_string()),
