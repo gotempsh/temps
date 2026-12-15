@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use sea_orm::{ConnectionTrait, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
+use temps_entities::{deployments, funnel_steps, funnels};
 
 use super::service::SavedInsightService;
 use super::types::*;
@@ -23,6 +24,48 @@ fn what_changed(name: &str) -> CreateSavedInsightRequest {
             window_hours: Some(12),
             goal_id: None,
             limit: None,
+        },
+    }
+}
+
+/// A funnel of `steps` steps in the project.
+async fn create_funnel(db: &DatabaseConnection, project_id: i32, steps: i32) -> i32 {
+    let now = Utc::now();
+    let funnel = funnels::ActiveModel {
+        project_id: Set(project_id),
+        name: Set("Signup".into()),
+        is_active: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("funnel");
+    for order in 1..=steps {
+        funnel_steps::ActiveModel {
+            funnel_id: Set(funnel.id),
+            step_order: Set(order),
+            event_name: Set(format!("step_{order}")),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("step");
+    }
+    funnel.id
+}
+
+fn funnel_drop_off(name: &str, funnel_id: i32, step: u32) -> CreateSavedInsightRequest {
+    CreateSavedInsightRequest {
+        name: name.into(),
+        description: None,
+        definition: SavedInsightDefinition::FunnelDropOff {
+            funnel_id,
+            step,
+            window_days: None,
+            environment_id: None,
         },
     }
 }
@@ -118,7 +161,7 @@ async fn saved_insights_are_kept_per_project_with_unique_names() {
                 name: Some("Visitor moves".into()),
                 description: Some(String::new()),
                 definition: Some(SavedInsightDefinition::FunnelDropOff {
-                    funnel_id: 9,
+                    funnel_id: create_funnel(db.as_ref(), project_id, 2).await,
                     step: 1,
                     window_days: Some(7),
                     environment_id: None,
@@ -262,4 +305,121 @@ async fn concurrent_creates_never_keep_more_than_the_cap() {
         .try_get::<i64>("", "n")
         .expect("n");
     assert_eq!(kept as u64, MAX_SAVED_INSIGHTS_PER_PROJECT);
+}
+
+/// #2491: a definition naming a funnel or change that is not there, or a
+/// step the funnel does not have, is refused when it is saved, with the
+/// answer running it would give, not stored to fail on every run.
+#[tokio::test]
+async fn a_definition_that_cannot_run_is_refused_when_saved() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, environment_id) = create_project(db.as_ref(), "saved-refs-a").await;
+    let (other_project, _) = create_project(db.as_ref(), "saved-refs-b").await;
+    let funnel = create_funnel(db.as_ref(), project_id, 2).await;
+    let service = SavedInsightService::new(db.clone());
+    let now = Utc::now();
+
+    // Another project's funnel is not found here.
+    let error = service
+        .create(other_project, funnel_drop_off("x", funnel, 1), None, now)
+        .await
+        .expect_err("another project's funnel");
+    assert!(
+        matches!(&error, InsightsError::ResourceNotFound { resource: "Funnel", id, .. } if *id == funnel.to_string()),
+        "{error}"
+    );
+    // A step with no next step to drop off before.
+    let error = service
+        .create(project_id, funnel_drop_off("y", funnel, 9), None, now)
+        .await
+        .expect_err("step out of range");
+    assert!(
+        matches!(&error, InsightsError::Validation { .. })
+            && error.to_string().contains("step must be between 1 and 1"),
+        "{error}"
+    );
+    let error = service
+        .create(other_project, funnel_drop_off("z", 424_242, 1), None, now)
+        .await
+        .expect_err("no such funnel");
+    assert!(error.to_string().contains("424242"), "{error}");
+    let missing_deployment = CreateSavedInsightRequest {
+        name: "i".into(),
+        description: None,
+        definition: serde_json::from_str(
+            r#"{"kind":"impact","change_kind":"deployment","change_id":99999}"#,
+        )
+        .expect("impact definition"),
+    };
+    let error = service
+        .create(other_project, missing_deployment, None, now)
+        .await
+        .expect_err("no such deployment");
+    assert!(
+        matches!(&error, InsightsError::ResourceNotFound { resource: "Deployment", id, .. } if id == "99999"),
+        "{error}"
+    );
+
+    // An edit is held to the same rule.
+    let saved = service
+        .create(project_id, funnel_drop_off("ok", funnel, 1), None, now)
+        .await
+        .expect("a runnable drop-off");
+    let error = service
+        .update(
+            project_id,
+            saved.id,
+            UpdateSavedInsightRequest {
+                name: None,
+                description: None,
+                definition: Some(funnel_drop_off("ok", funnel, 2).definition),
+            },
+            now,
+        )
+        .await
+        .expect_err("edit to the last step");
+    assert!(
+        matches!(&error, InsightsError::Validation { .. }),
+        "{error}"
+    );
+
+    let deployment = deployments::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(environment_id),
+        slug: Set("saved-refs-deployment".to_string()),
+        state: Set("completed".to_string()),
+        metadata: Set(Some(deployments::DeploymentMetadata::default())),
+        ready_at: Set(Some(now)),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("deployment");
+    service
+        .create(
+            project_id,
+            CreateSavedInsightRequest {
+                name: "deploy".into(),
+                description: None,
+                definition: serde_json::from_str(&format!(
+                    r#"{{"kind":"impact","change_kind":"deployment","change_id":{}}}"#,
+                    deployment.id
+                ))
+                .expect("impact definition"),
+            },
+            None,
+            now,
+        )
+        .await
+        .expect("a deployment in the project");
+    let kept = service
+        .list(other_project, &list_query(None), now)
+        .await
+        .expect("list");
+    assert_eq!(kept.total, 0, "nothing refused was stored");
 }
