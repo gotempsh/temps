@@ -63,34 +63,32 @@ const STARTUP_GRACE_PERIOD: Duration = Duration::from_secs(20);
 /// probed every active monitor once a minute.
 const SCHEDULER_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
-/// How far past a sweep's clock reading a monitor may still be due and be
-/// probed by that sweep.
+/// How far past a sweep's instant a monitor may still be due and be probed
+/// by that sweep.
 ///
-/// Monitors are only ever probed on a sweep tick. A sweep reads the clock
-/// once, at `T + δ` where `T` is its tick and `δ` the few milliseconds the
-/// runtime took to start it, and the claim stamps `next_check_at = T + δ +
-/// interval`. The sweep `interval` seconds later reads `T + interval + δ'`,
-/// and whenever `δ' < δ` a strict `next_check_at <= now` comparison misses the
-/// row by those milliseconds and leaves it a whole [`SCHEDULER_SWEEP_INTERVAL`]
-/// longer. That jitter, and the claim loop's own cost before every sweep read
-/// its clock once, is why a 30s monitor probed every 45s and a 60s one every
-/// 75s.
+/// Monitors are only ever probed on a sweep tick. A sweep's instant is its
+/// tick's *scheduled* time ([`HealthCheckService::scheduled_wall_time`]), and
+/// a claim stamps `next_check_at = instant + interval`, so for an interval
+/// that is a multiple of the sweep the stamp lands exactly on a later tick.
+/// Reading the clock when the sweep happened to start instead put the stamp a
+/// few milliseconds (or, on a busy host, seconds) past that tick, and a strict
+/// `next_check_at <= now` then left the row a whole
+/// [`SCHEDULER_SWEEP_INTERVAL`] longer: a 30s monitor probed every 45s and a
+/// 60s one every 75s.
 ///
-/// The tolerance absorbs that start-up jitter and nothing more. It is kept
-/// far below a sweep on purpose: a larger grace (half a sweep, say) would
-/// round an interval that is not a multiple of the sweep to the *nearest*
-/// tick, so a 35s monitor would be probed every 30s and a 50s one every 45s,
-/// faster than the operator configured. With this tolerance an interval that
-/// is a multiple of the sweep runs exactly on it, any other runs at the next
-/// tick after it, and no monitor runs earlier than its interval by more than
-/// this second.
-const SCHEDULER_DUE_TOLERANCE_MS: i64 = 1_000;
+/// What is left to absorb is only the drift between the wall clock and the
+/// monotonic clock the ticks run on (an NTP slew, at most milliseconds over a
+/// few minutes). The tolerance stays below one second on purpose:
+/// `check_interval_seconds` is whole seconds, so an interval that is not a
+/// multiple of the sweep (31s, 46s) always falls at least a second away from
+/// the tick before it and is never pulled onto it. Multiples of the sweep run
+/// exactly on it; any other interval runs at the next tick after it, never an
+/// earlier one.
+const SCHEDULER_DUE_TOLERANCE_MS: i64 = 500;
 
-// Jitter-sized, never a fraction of a sweep: see the doc above.
-const _: () = assert!(
-    SCHEDULER_DUE_TOLERANCE_MS > 0
-        && SCHEDULER_DUE_TOLERANCE_MS * 10 <= SCHEDULER_SWEEP_INTERVAL.as_millis() as i64
-);
+// Above zero for clock drift, below the one-second granularity of
+// `check_interval_seconds`: see the doc above.
+const _: () = assert!(SCHEDULER_DUE_TOLERANCE_MS > 0 && SCHEDULER_DUE_TOLERANCE_MS < 1_000);
 
 const MAX_RETRIES: u32 = 3;
 const INITIAL_DELAY_MS: u64 = 100;
@@ -1009,8 +1007,8 @@ impl HealthCheckService {
 
     /// The newest `next_check_at` a sweep at `now` still counts as due.
     ///
-    /// See [`SCHEDULER_DUE_TOLERANCE_MS`]: without it, sweep start-up jitter
-    /// probed a monitor one whole sweep later than its configured interval.
+    /// See [`SCHEDULER_DUE_TOLERANCE_MS`]: it absorbs clock drift between a
+    /// sweep's instant and the stamps earlier sweeps wrote, nothing more.
     fn due_cutoff(now: temps_core::UtcDateTime) -> temps_core::UtcDateTime {
         now + chrono::Duration::milliseconds(SCHEDULER_DUE_TOLERANCE_MS)
     }
@@ -1144,19 +1142,42 @@ impl HealthCheckService {
         }
     }
 
-    /// Run health checks for every monitor that is currently due
+    /// Run health checks for every monitor that is due now.
+    ///
+    /// The scheduler calls [`run_checks_due_at`](Self::run_checks_due_at)
+    /// with its tick's scheduled time instead; this is for one-off sweeps.
     pub async fn run_all_checks(&self) -> Result<(), StatusPageError> {
+        self.run_checks_due_at(Utc::now()).await
+    }
+
+    /// The wall-clock time `tick` was scheduled for.
+    ///
+    /// `tokio::time::Interval::tick` returns the instant the tick was due,
+    /// on a fixed grid, however late the task got to run. Measuring every
+    /// sweep from that grid rather than from whenever it started keeps the
+    /// stamps it writes aligned with later ticks, so start-up jitter (or a
+    /// busy host) cannot push a monitor a whole sweep late. See
+    /// [`SCHEDULER_DUE_TOLERANCE_MS`].
+    fn scheduled_wall_time(tick: tokio::time::Instant) -> temps_core::UtcDateTime {
+        let late_by = tokio::time::Instant::now().saturating_duration_since(tick);
+        Utc::now() - chrono::Duration::from_std(late_by).unwrap_or_default()
+    }
+
+    /// Run health checks for every monitor due at `sweep_now`.
+    ///
+    /// `sweep_now` is the one instant the whole sweep uses: the due query and
+    /// every claim it makes must agree on it, otherwise each claim stamps the
+    /// time its own `UPDATE` ran and the monitor drifts a sweep later on every
+    /// cycle (see [`SCHEDULER_DUE_TOLERANCE_MS`]).
+    pub(crate) async fn run_checks_due_at(
+        &self,
+        sweep_now: temps_core::UtcDateTime,
+    ) -> Result<(), StatusPageError> {
         debug!("Starting health check cycle");
 
         // Single query: join monitors with environments to skip on-demand ones.
         // Health checks go through the proxy, which resets the idle timer and
         // would prevent scale-to-zero from ever triggering.
-        // One clock reading for the whole sweep: the due query and every
-        // claim it makes must agree on "now", otherwise each claim stamps the
-        // time its own `UPDATE` ran and the monitor drifts a sweep later on
-        // every cycle (see `SCHEDULER_DUE_TOLERANCE_MS`).
-        let sweep_now = Utc::now();
-
         let monitors_with_envs = Self::due_monitors_query(sweep_now)
             .find_also_related(environments::Entity)
             .all(self.db.as_ref())
@@ -2401,12 +2422,14 @@ impl HealthCheckService {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(SCHEDULER_SWEEP_INTERVAL);
             loop {
-                interval.tick().await;
+                let tick = interval.tick().await;
+                // The tick's scheduled time, not when this task woke up.
+                let sweep_now = Self::scheduled_wall_time(tick);
                 let service = service_for_interval.clone();
                 tokio::spawn(async move {
                     // A failing sweep (database unreachable) repeats every
                     // SCHEDULER_SWEEP_INTERVAL; log it once per outage.
-                    match service.run_all_checks().await {
+                    match service.run_checks_due_at(sweep_now).await {
                         Ok(()) => {
                             if let Some(failures) = SWEEP_FAILURES.record_success() {
                                 info!(
@@ -6007,14 +6030,39 @@ mod tests {
         );
     }
 
+    /// A sweep that starts late still measures from the time its tick was
+    /// scheduled, so the stamps it writes stay on the grid.
+    #[tokio::test]
+    async fn a_late_sweep_is_measured_from_its_scheduled_tick() {
+        let tick = tokio::time::Instant::now() - Duration::from_secs(2);
+        let before = Utc::now();
+        let scheduled = HealthCheckService::scheduled_wall_time(tick);
+        let after = Utc::now();
+
+        assert!(
+            scheduled <= before - chrono::Duration::seconds(2) + chrono::Duration::milliseconds(50),
+            "a tick 2s late must be dated 2s back: {scheduled} vs {before}"
+        );
+        assert!(
+            scheduled >= after - chrono::Duration::seconds(2) - chrono::Duration::milliseconds(50),
+            "and not further: {scheduled} vs {after}"
+        );
+
+        // A tick not yet late is dated now.
+        let on_time = HealthCheckService::scheduled_wall_time(tokio::time::Instant::now());
+        assert!((Utc::now() - on_time).num_milliseconds().abs() < 50);
+    }
+
     /// The cadence over several sweeps, which is what the issue measured:
     /// consecutive probes of a 30s monitor are 30s apart, not 45s. Walks a
-    /// logical sweep grid rather than waiting three real minutes, and starts
-    /// each sweep a varying few hundred milliseconds after its tick, as a
-    /// loaded runtime does: that jitter alone slipped monitors a sweep.
+    /// logical sweep grid rather than waiting three real minutes. Each sweep's
+    /// instant is off the exact grid by a few milliseconds, as the wall clock
+    /// drifts from the monotonic one the ticks run on; a strict comparison
+    /// slipped a monitor a whole sweep on that alone.
     ///
     /// An interval that is not a multiple of the sweep runs at the next tick
-    /// after it (35s every 45s, 50s every 60s), never at an earlier one.
+    /// after it (31s and 35s every 45s, 46s and 50s every 60s, 61s every
+    /// 75s), never on the tick before it.
     #[tokio::test]
     async fn consecutive_sweeps_probe_a_monitor_at_its_configured_interval() {
         let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
@@ -6027,12 +6075,12 @@ mod tests {
         let sweep_secs = i64::try_from(SCHEDULER_SWEEP_INTERVAL.as_secs())
             .expect("the sweep interval fits in an i64 of seconds");
 
-        // Start-up delay of each sweep after its tick, cycling. A later sweep
-        // starting sooner after its tick than the one that claimed the row is
-        // the case a strict `next_check_at <= now` comparison missed.
-        let jitter_ms = [400_i64, 20, 250, 0, 120];
+        // Offset of each sweep's instant from the exact grid, cycling. A later
+        // sweep landing earlier than the one that claimed the row is the case
+        // a strict `next_check_at <= now` comparison missed.
+        let jitter_ms = [40_i64, 2, 25, 0, 12];
 
-        for interval in [30_i32, 45, 60, 35, 50] {
+        for interval in [30_i32, 45, 60, 31, 35, 46, 50, 61] {
             let monitor = status_monitors::ActiveModel {
                 project_id: Set(project.id),
                 environment_id: Set(Some(environment.id)),
