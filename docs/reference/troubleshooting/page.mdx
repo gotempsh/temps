@@ -455,6 +455,8 @@ Certificates renew automatically within 30 days of expiry. Temps checks at start
 
 If certificates are issued but browsers do not trust them, check **Settings > Certificates > Environment** (`letsencrypt.environment`). Any value other than `production` makes Temps use the Let's Encrypt staging environment. The `LETSENCRYPT_MODE` environment variable is deprecated: on startup Temps copies it into that setting once (when the setting is still `production`) and ignores it afterwards.
 
+An address on `sslip.io` can be written with dots (`my-app.203.0.113.7.sslip.io`) or dashes (`my-app.203-0-113-7.sslip.io`). Both reach your server, but Temps serves your apps on the one it was installed with, which is the dashed one unless you chose another. Opening an app on the other one redirects to it. Over HTTPS the other one needs its own certificate, so its first request fails like that of any new hostname. If the app's name ends in a number, such as `my-app-1`, only the dashed address reaches your server.
+
 With on-demand TLS, the first HTTPS request to a new hostname fails while the certificate is issued in the background. Plain HTTP requests in the meantime get `TLS certificate provisioning in progress. Retry in a few seconds.`
 
 On-demand TLS is turned on and configured in the console under **Settings > On-demand TLS** (the **Certificates** page links there when no attempt has been recorded). The switch, zone and limits are read when Temps starts, so restart Temps after changing them; the per-deployment URL mode applies immediately. With the switch on, the page lists anything that still stops issuance: an external URL on a loopback address, no zone (none set and the external URL is not a `*.sslip.io` address), or no Let's Encrypt contact email.

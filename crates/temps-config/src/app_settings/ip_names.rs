@@ -1,0 +1,215 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The two spellings of a hostname on a service that answers with the IPv4
+//! address written in the name.
+//!
+//! `app.203-0-113-7.sslip.io` and `app.203.0.113.7.sslip.io` are different
+//! names with the same address, so both reach this server, but an install
+//! configures only one of them as its domain: the installer writes the dashed
+//! one. Someone who builds the address from the server's IP types the dotted
+//! one, and everything that compares hostnames then treats it as a stranger's
+//! (no certificate for it, no route, so the console answered for the app).
+
+use std::net::Ipv4Addr;
+
+use crate::onboarding::ip_name_service;
+
+/// `host` as it is spelled under `zone`, when it names the same place with the
+/// address written the other way: `app.203.0.113.7.sslip.io` under the zone
+/// `203-0-113-7.sslip.io` is `app.203-0-113-7.sslip.io`, and the reverse.
+///
+/// `None` for everything else: a host already spelled like the zone, a zone
+/// that spells no address, another address, and a dotted name whose last
+/// label before the address is itself a number. The services read the
+/// leftmost address, so `app-1.203.0.113.7.sslip.io` is `1.203.0.113`, some
+/// other machine.
+pub fn respelled_in_zone(zone: &str, host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.');
+    // Almost every host ends here, so nothing is allocated before it.
+    if !SERVICE_TLDS
+        .iter()
+        .any(|tld| ends_with_ignore_case(host, tld))
+    {
+        return None;
+    }
+
+    let zone = zone
+        .trim()
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let service = ip_name_service(&zone)?;
+    let spelled = zone.strip_suffix(service)?.strip_suffix('.')?;
+    let (parent, address, dashed) = trailing_address(spelled)?;
+
+    let dotted = address.to_string();
+    let other = if dashed {
+        dotted
+    } else {
+        dotted.replace('.', "-")
+    };
+    let host = host.to_ascii_lowercase();
+    let parent_and_app = host
+        .strip_suffix(service)?
+        .strip_suffix('.')?
+        .strip_suffix(other.as_str())?
+        .strip_suffix('.')?;
+    let app = if parent.is_empty() {
+        parent_and_app
+    } else {
+        parent_and_app.strip_suffix(parent)?.strip_suffix('.')?
+    };
+    if app.is_empty() {
+        return None;
+    }
+    let read_into_the_address = dashed
+        && parent_and_app
+            .rsplit(['.', '-'])
+            .next()
+            .is_some_and(|last| last.parse::<u8>().is_ok());
+    (!read_into_the_address).then(|| format!("{app}.{zone}"))
+}
+
+/// How the names of the services end.
+const SERVICE_TLDS: [&str; 2] = [".io", ".me"];
+
+fn ends_with_ignore_case(text: &str, suffix: &str) -> bool {
+    text.len()
+        .checked_sub(suffix.len())
+        .and_then(|start| text.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+/// The address `name` ends with, what precedes it, and whether it is written
+/// with dashes.
+fn trailing_address(name: &str) -> Option<(&str, Ipv4Addr, bool)> {
+    let (parent, label) = name.rsplit_once('.').unwrap_or(("", name));
+    if label.contains('-') {
+        return Some((parent, label.replace('-', ".").parse().ok()?, true));
+    }
+    let start = name
+        .rmatch_indices('.')
+        .nth(3)
+        .map_or(0, |(index, _)| index + 1);
+    let address = name.get(start..)?.parse().ok()?;
+    let parent = name.get(..start)?.trim_end_matches('.');
+    Some((parent, address, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::respelled_in_zone;
+
+    const DASHED: &str = "203-0-113-7.sslip.io";
+    const DOTTED: &str = "203.0.113.7.sslip.io";
+
+    #[test]
+    fn a_name_spelled_the_other_way_is_the_zones_own() {
+        for (zone, host, expected) in [
+            (
+                DASHED,
+                "console.203.0.113.7.sslip.io",
+                "console.203-0-113-7.sslip.io",
+            ),
+            (
+                DASHED,
+                "my-app-production.203.0.113.7.sslip.io",
+                "my-app-production.203-0-113-7.sslip.io",
+            ),
+            (
+                DASHED,
+                "App.203.0.113.7.SSLIP.io.",
+                "app.203-0-113-7.sslip.io",
+            ),
+            (
+                "*.203-0-113-7.sslip.io",
+                "app.203.0.113.7.sslip.io",
+                "app.203-0-113-7.sslip.io",
+            ),
+            (
+                DASHED,
+                "a.b.203.0.113.7.sslip.io",
+                "a.b.203-0-113-7.sslip.io",
+            ),
+            (
+                DOTTED,
+                "console.203-0-113-7.sslip.io",
+                "console.203.0.113.7.sslip.io",
+            ),
+            (
+                "203-0-113-7.nip.io",
+                "app.203.0.113.7.nip.io",
+                "app.203-0-113-7.nip.io",
+            ),
+            (
+                "apps.203-0-113-7.sslip.io",
+                "shop.apps.203.0.113.7.sslip.io",
+                "shop.apps.203-0-113-7.sslip.io",
+            ),
+            (
+                "apps.203.0.113.7.sslip.io",
+                "shop.apps.203-0-113-7.sslip.io",
+                "shop.apps.203.0.113.7.sslip.io",
+            ),
+        ] {
+            assert_eq!(
+                respelled_in_zone(zone, host).as_deref(),
+                Some(expected),
+                "{host} under {zone}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_names_are_left_alone() {
+        for (zone, host) in [
+            // Already spelled like the zone.
+            (DASHED, "app.203-0-113-7.sslip.io"),
+            (DOTTED, "app.203.0.113.7.sslip.io"),
+            // The zone itself: no application, and the console is elsewhere.
+            (DASHED, DOTTED),
+            // Another address, another service, another parent.
+            (DASHED, "app.203.0.113.8.sslip.io"),
+            (DASHED, "app.203.0.113.7.nip.io"),
+            ("apps.203-0-113-7.sslip.io", "shop.203.0.113.7.sslip.io"),
+            (DASHED, "203.0.113.7.sslip.io.example.com"),
+            (DASHED, "app203.0.113.7.sslip.io"),
+            // Not a zone that spells an address.
+            ("apps.example.com", "app.203.0.113.7.sslip.io"),
+            ("sslip.io", "app.203.0.113.7.sslip.io"),
+            ("1-2-3.sslip.io", "app.1.2.3.sslip.io"),
+            ("999-0-113-7.sslip.io", "app.999.0.113.7.sslip.io"),
+            ("", "app.203.0.113.7.sslip.io"),
+            // Not names at all.
+            (DASHED, ""),
+            (DASHED, "203.0.113.7"),
+            (DASHED, "ñandú.io"),
+        ] {
+            assert_eq!(respelled_in_zone(zone, host), None, "{host} under {zone}");
+        }
+    }
+
+    /// `app-1.203.0.113.7.sslip.io` is the address 1.203.0.113, so no order may be
+    /// sent for it and no visitor of this server asked for it.
+    #[test]
+    fn a_number_before_a_dotted_address_belongs_to_the_address() {
+        for host in [
+            "app-1.203.0.113.7.sslip.io",
+            "pr-42.203.0.113.7.sslip.io",
+            "42.203.0.113.7.sslip.io",
+        ] {
+            assert_eq!(respelled_in_zone(DASHED, host), None, "{host}");
+        }
+        // Not an octet, so the address is still the server's.
+        assert_eq!(
+            respelled_in_zone(DASHED, "app-2024.203.0.113.7.sslip.io").as_deref(),
+            Some("app-2024.203-0-113-7.sslip.io")
+        );
+        // The dashed spelling keeps the number out of the address.
+        assert_eq!(
+            respelled_in_zone(DOTTED, "app-1.203-0-113-7.sslip.io").as_deref(),
+            Some("app-1.203.0.113.7.sslip.io")
+        );
+    }
+}
