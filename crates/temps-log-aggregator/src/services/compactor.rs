@@ -51,10 +51,56 @@ const CONTAINERS_PER_RUN: u32 = 200;
 /// Tombstones processed per GC run.
 const GC_BATCH: u32 = 500;
 
-/// Rough uncompressed-bytes estimate for a manifest whose object we have not
-/// read yet: the writer stores compressed size; logs compress ~10×.
-fn estimated_raw_bytes(m: &Manifest) -> usize {
-    (m.compressed_size_bytes as usize).saturating_mul(10)
+/// Memory a decoded line occupies while a merge holds it: the line itself,
+/// the [`LogLine`] it becomes (both exist while it is converted), its text,
+/// its parsed fields and the per-line copies of the chunk's identity.
+fn resident_bytes(line: &DecodedLine, identity: &ChunkIdentity) -> usize {
+    std::mem::size_of::<DecodedLine>()
+        + std::mem::size_of::<LogLine>()
+        + line.message.len()
+        + line.fields.as_ref().map_or(0, value_bytes)
+        + identity.container_id.len()
+        + identity.service.len()
+        + identity.env.len()
+        + identity.node_name.as_ref().map_or(0, String::len)
+}
+
+/// Approximate heap size of a parsed JSON value.
+fn value_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+            Value::String(s) => s.len(),
+            Value::Array(items) => items.iter().map(value_bytes).sum(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, item)| key.len() + value_bytes(item))
+                .sum(),
+        }
+}
+
+/// The identity a merged chunk is written under: its first source's labels.
+fn identity_of(m: &Manifest) -> ChunkIdentity {
+    ChunkIdentity {
+        project_id: m.labels.project_id,
+        external_service_id: m.labels.external_service_id,
+        env: m.labels.env.clone(),
+        service: m.labels.service.clone(),
+        container_id: m.labels.container_id.clone(),
+        deploy_id: m.labels.deploy_id,
+        node_id: m.labels.node_id,
+        node_name: m.labels.node_name.clone(),
+    }
+}
+
+/// Consecutive chunks of one container being gathered into one merge, with
+/// their decoded lines.
+struct MergeGroup {
+    identity: ChunkIdentity,
+    sources: Vec<Manifest>,
+    lines: Vec<DecodedLine>,
+    resident: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -65,6 +111,16 @@ pub struct CompactionReport {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub failed: u64,
+}
+
+impl CompactionReport {
+    /// Add one merge's chunk and byte counts to a container's totals.
+    fn add(&mut self, merged: &CompactionReport) {
+        self.chunks_in += merged.chunks_in;
+        self.chunks_out += merged.chunks_out;
+        self.bytes_in += merged.bytes_in;
+        self.bytes_out += merged.bytes_out;
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -89,6 +145,8 @@ pub struct CompactorService {
     /// line index; merged chunks are indexed by the reindexer (they are
     /// inserted with `indexed_at IS NULL`).
     line_index: Arc<dyn LineIndexSink>,
+    /// Most decoded-line memory one merge may hold ([`MAX_COMPACTED_BYTES`]).
+    max_merge_bytes: usize,
 }
 
 /// Read every line of a chunk from `storage`, oldest first, bypassing the
@@ -160,7 +218,15 @@ impl CompactorService {
             storage,
             cache,
             line_index: Arc::new(NoLineIndex::default()),
+            max_merge_bytes: MAX_COMPACTED_BYTES,
         }
+    }
+
+    /// A smaller merge cap, so tests can split groups with a few lines.
+    #[cfg(test)]
+    fn with_max_merge_bytes(mut self, bytes: usize) -> Self {
+        self.max_merge_bytes = bytes;
+        self
     }
 
     pub fn with_line_index(mut self, line_index: Arc<dyn LineIndexSink>) -> Self {
@@ -279,29 +345,30 @@ impl CompactorService {
             return Ok(report);
         }
 
-        // Group consecutive chunks into runs that fit the compaction cap.
-        let mut runs: Vec<Vec<Manifest>> = Vec::new();
-        let mut current: Vec<Manifest> = Vec::new();
-        let mut current_bytes = 0usize;
+        // Group consecutive chunks by the memory their decoded lines take,
+        // measured as each chunk is read, and merge a group as soon as the
+        // next chunk would take it over the cap. Only one group's lines (and
+        // the chunk being read) are ever held.
+        let mut group: Option<MergeGroup> = None;
         for m in chunks {
-            let est = estimated_raw_bytes(&m);
-            if !current.is_empty() && current_bytes + est > MAX_COMPACTED_BYTES {
-                runs.push(std::mem::take(&mut current));
-                current_bytes = 0;
+            let lines = self.read_all(&m).await?;
+            let identity = identity_of(&m);
+            let resident: usize = lines.iter().map(|l| resident_bytes(l, &identity)).sum();
+            if let Some(g) = group.take_if(|g| g.resident + resident > self.max_merge_bytes) {
+                report.add(&self.merge_group(g).await?);
             }
-            current_bytes += est;
-            current.push(m);
+            let g = group.get_or_insert_with(|| MergeGroup {
+                identity,
+                sources: Vec::new(),
+                lines: Vec::new(),
+                resident: 0,
+            });
+            g.resident += resident;
+            g.lines.extend(lines);
+            g.sources.push(m);
         }
-        if !current.is_empty() {
-            runs.push(current);
-        }
-
-        for run in runs.into_iter().filter(|r| r.len() >= 2) {
-            let r = self.merge_run(run).await?;
-            report.chunks_in += r.chunks_in;
-            report.chunks_out += r.chunks_out;
-            report.bytes_in += r.bytes_in;
-            report.bytes_out += r.bytes_out;
+        if let Some(g) = group {
+            report.add(&self.merge_group(g).await?);
         }
         Ok(report)
     }
@@ -311,28 +378,19 @@ impl CompactorService {
         read_all_lines(self.storage.as_ref(), m).await
     }
 
-    async fn merge_run(&self, run: Vec<Manifest>) -> Result<CompactionReport, LogAggregatorError> {
-        let first = &run[0];
-        let identity = ChunkIdentity {
-            project_id: first.labels.project_id,
-            external_service_id: first.labels.external_service_id,
-            env: first.labels.env.clone(),
-            service: first.labels.service.clone(),
-            container_id: first.labels.container_id.clone(),
-            deploy_id: first.labels.deploy_id,
-            node_id: first.labels.node_id,
-            node_name: first.labels.node_name.clone(),
-        };
-
-        let mut lines: Vec<DecodedLine> = Vec::new();
-        let mut bytes_in = 0u64;
-        for m in &run {
-            lines.extend(self.read_all(m).await?);
-            bytes_in += u64::from(m.compressed_size_bytes);
-        }
-        if lines.is_empty() {
+    /// Merge one group into a single chunk. A group of one chunk is left as
+    /// it is: there is nothing to merge it with.
+    async fn merge_group(&self, group: MergeGroup) -> Result<CompactionReport, LogAggregatorError> {
+        let MergeGroup {
+            identity,
+            sources: run,
+            mut lines,
+            ..
+        } = group;
+        if run.len() < 2 || lines.is_empty() {
             return Ok(CompactionReport::default());
         }
+        let bytes_in: u64 = run.iter().map(|m| u64::from(m.compressed_size_bytes)).sum();
         // Chunks of one container are already ordered; a stable sort only
         // repairs boundary overlap from out-of-order event times.
         lines.sort_by_key(|l| l.ts);
@@ -905,6 +963,102 @@ mod tests {
         assert!(
             ctx[2].key().chunk_position().map(|(s, _)| s) == Some(merged[0].seq),
             "relocated into the merged chunk"
+        );
+    }
+
+    /// A day of repetitive container logs compresses far better than the
+    /// old fixed ratio assumed, so grouping by compressed size merged far
+    /// more decoded lines at once than the cap allows. Groups are measured
+    /// on the decoded lines: no merge holds more than the cap, and every
+    /// line survives the split.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn compaction_caps_each_merge_by_decoded_size_not_compressed_size() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(_) => {
+                println!("Docker/DB not available, skipping test");
+                return;
+            }
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        let writer = crate::services::ChunkWriterService::open_with_index(
+            storage.clone(),
+            manifests.clone(),
+            Some(tmp.path().join("wal")),
+            None,
+            Arc::new(NoLineIndex::default()),
+        )
+        .await
+        .unwrap();
+
+        // Six sealed chunks of one container, 50 long and nearly identical
+        // lines each: tiny once compressed, large once decoded.
+        let container = "compact-big-000000000002";
+        let (start, end) = CompactorService::previous_day(Utc::now());
+        let mut ts = start + chrono::Duration::hours(2);
+        let mut n = 0usize;
+        for _ in 0..6 {
+            for _ in 0..50 {
+                ts += chrono::Duration::milliseconds(3);
+                n += 1;
+                let mut l = line(container, ts, n);
+                l.msg = format!("{} request {n} done", "GET /api/items ".repeat(120));
+                writer.write_line(l).await.unwrap();
+            }
+            writer.flush_all().await;
+        }
+        let sources = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 6);
+
+        // The cap fits two chunks' decoded lines but not three.
+        let compactor = CompactorService::new(manifests.clone(), storage.clone(), None);
+        let mut per_chunk = Vec::new();
+        for m in &sources {
+            let identity = identity_of(m);
+            let lines = compactor.read_all(m).await.unwrap();
+            per_chunk.push(
+                lines
+                    .iter()
+                    .map(|l| resident_bytes(l, &identity))
+                    .sum::<usize>(),
+            );
+        }
+        let largest = *per_chunk.iter().max().unwrap();
+        let cap = 2 * largest + largest / 2;
+        let compressed: usize = sources
+            .iter()
+            .map(|m| m.compressed_size_bytes as usize)
+            .sum();
+        assert!(
+            compressed * 10 < cap,
+            "the old estimate ({} bytes) would have merged all six chunks under a cap of {cap}",
+            compressed * 10
+        );
+
+        let report = compactor
+            .with_max_merge_bytes(cap)
+            .compact_window(start, end)
+            .await;
+        assert_eq!(
+            (report.chunks_in, report.chunks_out, report.failed),
+            (6, 3, 0),
+            "{report:?}"
+        );
+        let merged = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.iter().map(|m| m.line_count).collect::<Vec<_>>(),
+            [100, 100, 100],
+            "three merges of two chunks each, no line lost"
         );
     }
 
