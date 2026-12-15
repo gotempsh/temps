@@ -41,6 +41,50 @@ const SES_CREDENTIAL_REJECTION_CODES: &[&str] = &[
     "ExpiredTokenException",
 ];
 
+/// Ceiling on one SES API operation, retries included.
+///
+/// The SDK's default behaviour bounds the TCP connect only, so an endpoint
+/// that accepts the connection and then never answers would hold the caller
+/// (a provider save, a domain setup, a test email) open forever.
+pub(crate) const SES_OPERATION_TIMEOUT_SECONDS: u64 = 30;
+
+/// Ceiling on establishing the connection to the SES endpoint.
+const SES_CONNECT_TIMEOUT_SECONDS: u64 = 10;
+
+/// Build the SDK configuration every SES client in this crate uses, with an
+/// explicit operation deadline.
+async fn load_ses_config(
+    credentials: &SesCredentials,
+    region: &str,
+    credentials_source: &'static str,
+    operation_timeout: std::time::Duration,
+) -> aws_config::SdkConfig {
+    let creds = Credentials::new(
+        &credentials.access_key_id,
+        &credentials.secret_access_key,
+        None,
+        None,
+        credentials_source,
+    );
+
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .connect_timeout(std::time::Duration::from_secs(SES_CONNECT_TIMEOUT_SECONDS))
+        .operation_timeout(operation_timeout)
+        .build();
+
+    let mut config_builder = aws_config::defaults(BehaviorVersion::latest())
+        .region(Region::new(region.to_string()))
+        .credentials_provider(creds)
+        .timeout_config(timeouts);
+
+    // A custom endpoint URL (e.g. LocalStack or another AWS-compatible service).
+    if let Some(ref endpoint_url) = credentials.endpoint_url {
+        config_builder = config_builder.endpoint_url(endpoint_url);
+    }
+
+    config_builder.load().await
+}
+
 /// Whether an AWS error code means "these credentials are wrong".
 fn is_ses_credential_rejection(code: &str) -> bool {
     SES_CREDENTIAL_REJECTION_CODES.contains(&code)
@@ -58,6 +102,14 @@ fn map_ses_api_error<E>(operation: &str, error: &aws_sdk_sesv2::error::SdkError<
 where
     E: std::fmt::Display + std::fmt::Debug + ProvideErrorMetadata,
 {
+    if matches!(error, aws_sdk_sesv2::error::SdkError::TimeoutError(_)) {
+        return EmailError::ProviderTimeout {
+            provider: "ses".to_string(),
+            operation: operation.to_string(),
+            timeout_secs: SES_OPERATION_TIMEOUT_SECONDS,
+        };
+    }
+
     let code = error.code().unwrap_or_default();
     let details = extract_ses_error_details(error);
 
@@ -251,32 +303,32 @@ pub struct SesCredentials {
 /// valid, it simply lacks this particular permission. Narrowly-scoped SES
 /// policies (send-only) frequently omit `ses:GetAccount`.
 ///
-/// `SdkError::DispatchFailure` and `SdkError::TimeoutError` become
-/// `EmailError::ProviderUnreachable` to distinguish network failures from
-/// credential rejections.
+/// `SdkError::DispatchFailure` becomes `EmailError::ProviderUnreachable` and
+/// `SdkError::TimeoutError` becomes `EmailError::ProviderTimeout`, to tell
+/// network failures apart from credential rejections.
 pub(crate) async fn verify_ses_credentials(
     credentials: &SesCredentials,
     region: &str,
 ) -> Result<(), EmailError> {
+    verify_ses_credentials_within(
+        credentials,
+        region,
+        std::time::Duration::from_secs(SES_OPERATION_TIMEOUT_SECONDS),
+    )
+    .await
+}
+
+/// `verify_ses_credentials` with an explicit operation deadline, so tests can
+/// exercise the timeout path without waiting the production budget.
+async fn verify_ses_credentials_within(
+    credentials: &SesCredentials,
+    region: &str,
+    operation_timeout: std::time::Duration,
+) -> Result<(), EmailError> {
     use aws_sdk_sesv2::error::SdkError;
 
-    let creds = Credentials::new(
-        &credentials.access_key_id,
-        &credentials.secret_access_key,
-        None,
-        None,
-        "temps-email-verify",
-    );
-
-    let mut config_builder = aws_config::defaults(BehaviorVersion::latest())
-        .region(Region::new(region.to_string()))
-        .credentials_provider(creds);
-
-    if let Some(ref endpoint_url) = credentials.endpoint_url {
-        config_builder = config_builder.endpoint_url(endpoint_url);
-    }
-
-    let config = config_builder.load().await;
+    let config =
+        load_ses_config(credentials, region, "temps-email-verify", operation_timeout).await;
     let client = Client::new(&config);
 
     match client.get_account().send().await {
@@ -289,13 +341,13 @@ pub(crate) async fn verify_ses_credentials(
                 region, e
             ),
         }),
-        Err(SdkError::TimeoutError(e)) => Err(EmailError::ProviderUnreachable {
-            provider_type: "ses".to_string(),
-            reason: format!(
-                "connection to AWS SES in region '{}' timed out. \
-                 Verify that the Temps server can reach the AWS SES endpoint: {:?}",
-                region, e
+        Err(SdkError::TimeoutError(_)) => Err(EmailError::ProviderTimeout {
+            provider: "ses".to_string(),
+            operation: format!(
+                "checking the credentials against AWS SES in region '{region}'; \
+                 verify that the Temps server can reach the AWS SES endpoint"
             ),
+            timeout_secs: operation_timeout.as_secs(),
         }),
         Err(SdkError::ServiceError(service_err)) => {
             let code = service_err.err().meta().code().unwrap_or_default();
@@ -340,24 +392,13 @@ pub struct SesProvider {
 impl SesProvider {
     /// Create a new SES provider with the given credentials
     pub async fn new(credentials: &SesCredentials, region: &str) -> Result<Self, EmailError> {
-        let creds = Credentials::new(
-            &credentials.access_key_id,
-            &credentials.secret_access_key,
-            None,
-            None,
+        let config = load_ses_config(
+            credentials,
+            region,
             "temps-email",
-        );
-
-        let mut config_builder = aws_config::defaults(BehaviorVersion::latest())
-            .region(Region::new(region.to_string()))
-            .credentials_provider(creds);
-
-        // If a custom endpoint URL is provided (e.g., for LocalStack), use it
-        if let Some(ref endpoint_url) = credentials.endpoint_url {
-            config_builder = config_builder.endpoint_url(endpoint_url);
-        }
-
-        let config = config_builder.load().await;
+            std::time::Duration::from_secs(SES_OPERATION_TIMEOUT_SECONDS),
+        )
+        .await;
 
         let client = Client::new(&config);
 
@@ -962,6 +1003,82 @@ mod tests {
             }
             other => panic!("expected a typed SES error, got {other:?}"),
         }
+    }
+
+    /// An SES endpoint that accepts the connection and never answers must not
+    /// hold a provider save open: the check gives up with a typed timeout that
+    /// names what it was doing.
+    #[tokio::test]
+    async fn credential_check_times_out_when_ses_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                // Keep every connection open without ever replying.
+                held.push(stream);
+            }
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            verify_ses_credentials_within(
+                &SesCredentials {
+                    access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                    secret_access_key: "secret".to_string(),
+                    endpoint_url: Some(format!("http://127.0.0.1:{port}")),
+                },
+                "eu-west-1",
+                std::time::Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("the credential check must return on its own, not hang until the guard fires");
+        server.abort();
+
+        match outcome {
+            Err(EmailError::ProviderTimeout {
+                ref provider,
+                ref operation,
+                timeout_secs,
+            }) => {
+                assert_eq!(provider, "ses");
+                assert_eq!(timeout_secs, 1);
+                assert!(
+                    operation.contains("eu-west-1"),
+                    "the timeout must name the region it waited on, got {operation:?}"
+                );
+            }
+            other => panic!("expected a typed SES timeout, got {other:?}"),
+        }
+    }
+
+    /// The production client carries an explicit operation deadline; the SDK
+    /// default bounds the connect only.
+    #[tokio::test]
+    async fn ses_clients_are_built_with_an_operation_deadline() {
+        let config = load_ses_config(
+            &SesCredentials {
+                access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                secret_access_key: "secret".to_string(),
+                endpoint_url: Some("http://127.0.0.1:9".to_string()),
+            },
+            "eu-west-1",
+            "temps-email-test",
+            std::time::Duration::from_secs(SES_OPERATION_TIMEOUT_SECONDS),
+        )
+        .await;
+        let timeouts = config
+            .timeout_config()
+            .expect("the SES config must carry a timeout configuration");
+        assert_eq!(
+            timeouts.operation_timeout(),
+            Some(std::time::Duration::from_secs(
+                SES_OPERATION_TIMEOUT_SECONDS
+            ))
+        );
     }
 
     /// A key that reaches AWS and is merely denied this one read-only call is

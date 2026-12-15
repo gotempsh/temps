@@ -78,6 +78,8 @@ pub struct SmtpProvider {
     host: String,
     /// `host:port`, kept so a timeout can name the endpoint it gave up on.
     endpoint: String,
+    /// Deadline for one whole SMTP session (`SMTP_OPERATION_TIMEOUT_SECONDS`).
+    session_timeout: std::time::Duration,
 }
 
 impl SmtpProvider {
@@ -138,6 +140,7 @@ impl SmtpProvider {
             transport,
             host,
             endpoint,
+            session_timeout,
         })
     }
 
@@ -365,26 +368,24 @@ impl EmailProvider for SmtpProvider {
             .map(|s| s.trim_matches(|c: char| c == '<' || c == '>').to_string())
             .unwrap_or_else(|| format!("smtp-{}", uuid::Uuid::new_v4()));
 
-        let session = tokio::time::timeout(
-            std::time::Duration::from_secs(SMTP_OPERATION_TIMEOUT_SECONDS),
-            self.transport.send(message),
-        )
-        .await
-        .map_err(|_elapsed| {
-            error!(
-                endpoint = %self.endpoint,
-                timeout_secs = SMTP_OPERATION_TIMEOUT_SECONDS,
-                "SMTP session exceeded its deadline; giving up and closing the connection"
-            );
-            EmailError::ProviderTimeout {
-                provider: "smtp".to_string(),
-                operation: format!(
-                    "sending a message through the SMTP relay {}; the relay accepted the                      connection but did not reply in time — check the port and the TLS mode",
-                    self.endpoint
-                ),
-                timeout_secs: SMTP_OPERATION_TIMEOUT_SECONDS,
-            }
-        })?;
+        let session = tokio::time::timeout(self.session_timeout, self.transport.send(message))
+            .await
+            .map_err(|_elapsed| {
+                error!(
+                    endpoint = %self.endpoint,
+                    timeout_secs = self.session_timeout.as_secs(),
+                    "SMTP session exceeded its deadline; giving up and closing the connection"
+                );
+                EmailError::ProviderTimeout {
+                    provider: "smtp".to_string(),
+                    operation: format!(
+                        "sending a message through the SMTP relay {}; the relay accepted the \
+                         connection but did not reply in time, check the port and the TLS mode",
+                        self.endpoint
+                    ),
+                    timeout_secs: self.session_timeout.as_secs(),
+                }
+            })?;
         session.map_err(|e| {
             error!("Failed to send email via SMTP: {}", e);
             classify_smtp_send_error(&e)
@@ -635,7 +636,7 @@ mod tests {
             drop(stream);
         });
 
-        let provider = SmtpProvider::new(&SmtpCredentials {
+        let mut provider = SmtpProvider::new(&SmtpCredentials {
             host: "127.0.0.1".to_string(),
             port,
             username: None,
@@ -644,6 +645,14 @@ mod tests {
             accept_invalid_certs: true,
         })
         .expect("build the SMTP transport");
+        assert_eq!(
+            provider.session_timeout.as_secs(),
+            SMTP_OPERATION_TIMEOUT_SECONDS,
+            "a provider built from stored credentials must carry the session deadline"
+        );
+        // Shorten the deadline so the test does not wait the full production
+        // budget; the code path is the same.
+        provider.session_timeout = std::time::Duration::from_secs(1);
 
         let request = SendEmailRequest {
             from: "sender@example.com".to_string(),
@@ -661,7 +670,7 @@ mod tests {
         // Generous guard: the provider's own ceiling is far below this, so a
         // provider that honours it returns long before the guard fires.
         let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(SMTP_OPERATION_TIMEOUT_SECONDS + 30),
+            std::time::Duration::from_secs(30),
             provider.send(&request),
         )
         .await
@@ -674,7 +683,7 @@ mod tests {
                 timeout_secs,
             }) => {
                 assert_eq!(provider_name, "smtp");
-                assert_eq!(timeout_secs, SMTP_OPERATION_TIMEOUT_SECONDS);
+                assert_eq!(timeout_secs, 1);
                 assert!(
                     operation.contains("127.0.0.1") && operation.contains(&port.to_string()),
                     "the timeout must name the host and port it gave up on, got {operation:?}"
