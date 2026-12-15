@@ -328,7 +328,22 @@ impl DeployImageJob {
                 container_port,
             )
             .await?;
+        let container_name = self.replica_container_name(replica_index);
         let mut labels = replica_labels(context, &self.config.service_name);
+        // What lets a later cleanup prove this container is this install's
+        // when the deployment is interrupted before recording it.
+        if let (Some(db), Some(config_service)) =
+            (self.failed_container_db.as_ref(), &self.config_service)
+        {
+            labels.extend(
+                crate::services::container_ownership::ownership_labels(
+                    db.as_ref(),
+                    &config_service.data_dir(),
+                    &container_name,
+                )
+                .await,
+            );
+        }
         self.steer_replica_egress(
             image_tag,
             context,
@@ -340,7 +355,7 @@ impl DeployImageJob {
 
         let request = DeployRequest {
             image_name: image_tag.to_string(),
-            container_name: self.replica_container_name(replica_index),
+            container_name,
             environment_vars,
             secrets: self.config.secrets.clone(),
             port_mappings,
@@ -3286,5 +3301,67 @@ mod tests {
             "{:?}",
             requests[0].restart_policy
         );
+        // Without a database there is no owner ID: the replica still starts,
+        // and the cleanup of interrupted deployments never matches it.
+        assert!(!requests[0]
+            .labels
+            .contains_key(crate::services::container_ownership::CONTAINER_INSTANCE_LABEL));
+    }
+
+    /// #2446: a replica carries this install's owner ID and the name it was
+    /// created with, which is what lets a later cleanup prove it is this
+    /// install's when its deployment is interrupted before recording it.
+    #[tokio::test]
+    async fn a_replica_carries_the_proof_that_this_install_created_it() {
+        use crate::services::container_ownership::{
+            CONTAINER_INSTANCE_LABEL, CONTAINER_NAME_LABEL,
+        };
+        if !temps_test_utils::docker_available().await {
+            eprintln!("SKIPPED replica ownership label test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let db = test_db.connection_arc();
+        let data_dir = tempfile::tempdir().expect("data directory");
+        let mut server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://test:test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .expect("server config");
+        server_config.data_dir = data_dir.path().to_path_buf();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .failed_container_retention(db.clone(), 7)
+            .config_service(config_service)
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("a replica with no health path is ready once running");
+
+        let owner = temps_docker_housekeeping::services::image_ownership::load_image_owner_id(
+            db.as_ref(),
+            data_dir.path(),
+        )
+        .await
+        .expect("owner ID readable")
+        .expect("creating the replica created the owner ID");
+        let requests = deployer.requests.lock().unwrap();
+        assert_eq!(requests[0].labels[CONTAINER_INSTANCE_LABEL], owner);
+        assert_eq!(
+            requests[0].labels[CONTAINER_NAME_LABEL],
+            requests[0].container_name
+        );
+        assert_eq!(requests[0].labels["sh.temps.deploy_id"], "7");
     }
 }

@@ -39,8 +39,11 @@ use crate::services::failure_classifier::{
     classify_failure_reason, compose_security_check, FAILURE_CLASSIFIER_VERSION,
 };
 
+mod abandoned_cleanup;
 mod job_registry;
 mod superseded_cleanup;
+
+pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
 pub use superseded_cleanup::{
     SupersededCleanupPass, MAX_ENVIRONMENTS_PER_PASS, SUPERSEDED_CLEANUP_SETTLE_SECS,
 };
@@ -3043,6 +3046,7 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 
 #[cfg(test)]
 mod tests {
+    mod abandoned_cleanup;
     mod ci_build_output;
 
     #[test]
