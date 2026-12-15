@@ -271,68 +271,95 @@ impl ExternalServiceManager {
             // Return immediately with "creating" status
             self.get_service_info(service.id).await
         } else {
-            // Standalone: initialize synchronously. The flag says whether
-            // initialization got past the check that none of the service's
-            // container and volume names were in use, so that whatever a
-            // failure leaves under those names was created by this call.
-            let init_result = match self
-                .ensure_new_local_service_resources_unused(&service)
-                .await
-            {
-                Err(error) => Err((error, false)),
-                Ok(()) => {
-                    // Before its first container, which looks the name up.
-                    self.claim_healthcheck_container(service.id).await;
-                    self.initialize_service(service.id)
-                        .await
-                        .map_err(|error| (error, true))
-                }
+            // Standalone: initialize in a task of its own and wait for it
+            // here. The task, not this request, owns the creation: a client
+            // that goes away (a closed page, a dropped connection, a client
+            // timeout) cancels only the wait, so the service still ends
+            // `running`, or rolled back like any other failed initialization
+            // -- never `pending` with nobody working on it (#2503).
+            let manager = self.clone();
+            let service_id = service.id;
+            let creation =
+                tokio::spawn(async move { manager.finish_standalone_creation(service).await });
+            match creation.await {
+                Ok(result) => result,
+                Err(join_error) => Err(ExternalServiceError::InitializationFailed {
+                    id: service_id,
+                    reason: format!("the creation task stopped before it finished: {join_error}"),
+                }),
+            }
+        }
+    }
+
+    /// Initialize a newly inserted standalone service, rolling it back when
+    /// initialization fails. Runs in its own task (see the caller): every
+    /// await below, the rollback included, completes even when the request
+    /// that started the creation is cancelled.
+    async fn finish_standalone_creation(
+        &self,
+        service: external_services::Model,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        // The flag says whether
+        // initialization got past the check that none of the service's
+        // container and volume names were in use, so that whatever a
+        // failure leaves under those names was created by this call.
+        let init_result = match self
+            .ensure_new_local_service_resources_unused(&service)
+            .await
+        {
+            Err(error) => Err((error, false)),
+            Ok(()) => {
+                // Before its first container, which looks the name up.
+                self.claim_healthcheck_container(service.id).await;
+                self.initialize_service(service.id)
+                    .await
+                    .map_err(|error| (error, true))
+            }
+        };
+
+        if let Err((e, created_resources)) = init_result {
+            error!(
+                "Service initialization failed for service {}: {}. Rolling back database record.",
+                service.id, e
+            );
+
+            // A start that failed after `init()` leaves the container
+            // (and its volumes) behind, and a retry under the same name
+            // would meet it. Removed while the row still holds the
+            // parameters the engine needs to name them. Local only: a
+            // remote service's resources are its worker's.
+            let leftover = if created_resources && service.node_id.is_none() {
+                self.remove_unstarted_service_resources(&service)
+                    .await
+                    .err()
+            } else {
+                None
             };
 
-            if let Err((e, created_resources)) = init_result {
+            if let Err(delete_err) = external_services::Entity::delete_by_id(service.id)
+                .exec(self.db.as_ref())
+                .await
+            {
                 error!(
-                    "Service initialization failed for service {}: {}. Rolling back database record.",
-                    service.id, e
+                    "Failed to clean up service {} after initialization failure: {}",
+                    service.id, delete_err
                 );
-
-                // A start that failed after `init()` leaves the container
-                // (and its volumes) behind, and a retry under the same name
-                // would meet it. Removed while the row still holds the
-                // parameters the engine needs to name them. Local only: a
-                // remote service's resources are its worker's.
-                let leftover = if created_resources && service.node_id.is_none() {
-                    self.remove_unstarted_service_resources(&service)
-                        .await
-                        .err()
-                } else {
-                    None
-                };
-
-                if let Err(delete_err) = external_services::Entity::delete_by_id(service.id)
-                    .exec(self.db.as_ref())
-                    .await
-                {
-                    error!(
-                        "Failed to clean up service {} after initialization failure: {}",
-                        service.id, delete_err
-                    );
-                }
-
-                let failure = Self::creation_failure(service.id, e);
-                if let Some((container, cleanup_error)) = leftover {
-                    return Err(ExternalServiceError::InitializationFailed {
-                        id: service.id,
-                        reason: format!(
-                            "{failure}; removing its container '{container}' and volumes failed too ({cleanup_error}), so remove them before creating service '{}' again",
-                            service.name
-                        ),
-                    });
-                }
-                return Err(failure);
             }
 
-            self.get_service_info(service.id).await
+            let failure = Self::creation_failure(service.id, e);
+            if let Some((container, cleanup_error)) = leftover {
+                return Err(ExternalServiceError::InitializationFailed {
+                    id: service.id,
+                    reason: format!(
+                        "{failure}; removing its container '{container}' and volumes failed too ({cleanup_error}), so remove them before creating service '{}' again",
+                        service.name
+                    ),
+                });
+            }
+            return Err(failure);
         }
+
+        self.get_service_info(service.id).await
     }
 
     /// Refuse a standalone service that would run on this server when this

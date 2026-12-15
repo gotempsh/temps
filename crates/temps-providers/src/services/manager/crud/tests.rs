@@ -59,6 +59,114 @@ async fn an_image_change_of_a_worker_service_is_refused_naming_its_node() {
     assert!(rendered.contains("Nothing was changed"), "{rendered}");
 }
 
+/// A Docker daemon that holds every request until `release` turns true,
+/// then refuses it, so a creation is parked inside its initialization for as
+/// long as the test needs, then fails.
+async fn held_then_refusing_daemon(release: tokio::sync::watch::Receiver<bool>) -> bollard::Docker {
+    let app = axum::Router::new().fallback(move || {
+        let mut release = release.clone();
+        async move {
+            // A closed sender releases too: the test is over either way.
+            let _ = release.wait_for(|released| *released).await;
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"message":"refused by the test daemon"}"#,
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the test daemon");
+    let address = listener.local_addr().expect("the test daemon's address");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    bollard::Docker::connect_with_http(
+        &format!("http://{address}"),
+        30,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .expect("an HTTP Docker client for the test daemon")
+}
+
+/// The reported bug (#2503): a standalone creation ran inside the request,
+/// so a client that went away (a reloaded page, a client timeout) cancelled
+/// it halfway, after the row was inserted `pending` and before either the
+/// success or the rollback: the row stayed `pending` forever with its name
+/// taken. The creation now belongs to a task of its own, so dropping the
+/// request only stops the wait, and the creation still ends -- here in the
+/// rollback, because the daemon refuses it.
+#[tokio::test]
+async fn a_creation_whose_request_is_cancelled_still_finishes() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping a_creation_whose_request_is_cancelled_still_finishes: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let (release, released) = tokio::sync::watch::channel(false);
+    let docker = held_then_refusing_daemon(released).await;
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "cancelled-creation-test",
+        )),
+        Arc::new(docker),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+    let name = "cancelled-cache";
+    let row_named = |db: Arc<sea_orm::DatabaseConnection>| async move {
+        external_services::Entity::find()
+            .filter(external_services::Column::Name.eq(name))
+            .one(db.as_ref())
+            .await
+            .expect("query the service row")
+    };
+
+    // The request goes away once its row exists and its initialization is
+    // waiting on the daemon: the select drops the creation future.
+    let request = CreateExternalServiceRequest {
+        name: name.to_string(),
+        service_type: ServiceType::Redis,
+        version: None,
+        parameters: HashMap::new(),
+        node_id: None,
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    };
+    tokio::select! {
+        result = manager.create_service(request) => {
+            panic!("the creation cannot finish while the daemon holds it: {result:?}")
+        }
+        () = async {
+            while row_named(db.clone()).await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Let the initialization reach the daemon.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        } => {}
+    }
+    let pending = row_named(db.clone())
+        .await
+        .expect("the row of the cancelled creation");
+    assert_eq!(pending.status, "pending");
+
+    // The daemon now refuses: the creation, still running, rolls back.
+    release.send_replace(true);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match row_named(db.clone()).await {
+            None => break,
+            Some(row) if tokio::time::Instant::now() >= deadline => panic!(
+                "the cancelled creation was abandoned: service {} is still '{}'",
+                row.id, row.status
+            ),
+            Some(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}
+
 #[test]
 fn generated_schedule_is_disabled_only_after_its_last_target_is_deleted() {
     assert!(generated_schedule_loses_last_target(
