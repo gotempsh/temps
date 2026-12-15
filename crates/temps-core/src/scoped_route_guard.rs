@@ -47,7 +47,8 @@ impl ScopedResource {
     /// (AI tools, plugins) build their own. A second segment that is not an
     /// `i32` (`/projects/by-slug/...`, `/nodes/metrics/...`) is not an id and
     /// yields `None`; so does an id too large for `i32`, which the handler's
-    /// own `Path` extractor already rejects with a 400.
+    /// own `Path` extractor already rejects with a 400. The id is
+    /// percent-decoded first, as `Path` decodes it, so `%39%39` is id `99`.
     pub fn from_path(path: &str) -> Option<Self> {
         let path = path
             .strip_prefix("/api")
@@ -55,13 +56,37 @@ impl ScopedResource {
             .unwrap_or(path);
         let mut segments = path.strip_prefix('/')?.split('/');
         let collection = segments.next()?;
-        let id = segments.next()?.parse::<i32>().ok()?;
+        let id = percent_decoded(segments.next()?)?.parse::<i32>().ok()?;
         match collection {
             "projects" => Some(Self::Project(id)),
             "nodes" => Some(Self::Node(id)),
             _ => None,
         }
     }
+}
+
+/// `segment` with its `%XX` escapes decoded, or `None` when an escape is
+/// malformed or the result is not UTF-8 (the handler's `Path` refuses those).
+fn percent_decoded(segment: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !segment.contains('%') {
+        return Some(std::borrow::Cow::Borrowed(segment));
+    }
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = segment
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok().map(std::borrow::Cow::Owned)
 }
 
 /// Decides whether a request addressed to a [`ScopedResource`] may reach its
@@ -121,6 +146,27 @@ mod tests {
             ScopedResource::from_path("/api/nodes/12/metrics"),
             Some(ScopedResource::Node(12))
         );
+    }
+
+    #[test]
+    fn a_percent_encoded_id_is_decoded_as_the_handler_decodes_it() {
+        assert_eq!(
+            ScopedResource::from_path("/projects/%39%39%39%39%39%39/surveys"),
+            Some(ScopedResource::Project(999_999))
+        );
+        assert_eq!(
+            ScopedResource::from_path("/api/nodes/4%32/metrics"),
+            Some(ScopedResource::Node(42))
+        );
+        // Malformed escapes and non-numbers are left to the handler.
+        for path in [
+            "/projects/%3/x",
+            "/projects/%zz1/x",
+            "/projects/%+1/x",
+            "/projects/%FF/x",
+        ] {
+            assert_eq!(ScopedResource::from_path(path), None, "{path}");
+        }
     }
 
     #[test]

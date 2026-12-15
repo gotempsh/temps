@@ -9,12 +9,15 @@
 //! missing project with `200` and an empty list, or a create with a `500`
 //! carrying the foreign-key error.
 //!
-//! Who is told: only an authenticated caller the route could have served. An
-//! anonymous request reaches its handler and gets the `401`; a credential
-//! confined to another project, or a deployment token on a node route, gets
-//! the handler's `403`. Neither learns which ids exist.
+//! Who is told: only a caller who could already learn whether the id exists.
+//! For a project that is one with `ProjectsRead`, allowed into the project by
+//! its credential's scope, by a plugin grant and by team membership (an
+//! instance administrator always is); for a node, one with `SettingsRead`,
+//! who can list the nodes. Anyone else reaches the handler and gets its
+//! `401` or `403`, the same answer for an id that exists and one that does
+//! not, so nobody learns which ids exist.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use axum::http::{Extensions, StatusCode};
@@ -22,6 +25,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, Paginator
 use temps_auth::{AuthContext, Permission};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::scoped_route_guard::{ScopedResource, ScopedRouteGuard};
+use temps_core::ProjectAccessChecker;
 use temps_entities::projects;
 use tracing::warn;
 
@@ -36,11 +40,55 @@ pub async fn project_exists<C: ConnectionTrait>(db: &C, project_id: i32) -> Resu
 /// Looks up the project or node a request names; see the module docs.
 pub struct ScopedResourceGuard {
     db: Arc<DatabaseConnection>,
+    /// The team-membership check `project_access_guard!` applies, when a
+    /// plugin registers one. Set once every plugin has registered its
+    /// services ([`Self::set_access_checker`]); unset means membership does
+    /// not restrict anyone, as for the handlers.
+    access_checker: OnceLock<Arc<dyn ProjectAccessChecker>>,
 }
 
 impl ScopedResourceGuard {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+        Self {
+            db,
+            access_checker: OnceLock::new(),
+        }
+    }
+
+    /// Use the same team-membership check the handlers use. Only the first
+    /// call takes effect.
+    pub fn set_access_checker(&self, checker: Arc<dyn ProjectAccessChecker>) {
+        let _ = self.access_checker.set(checker);
+    }
+
+    /// Whether `auth` could learn that `project_id` exists from the project's
+    /// own endpoints, so a 404 tells it nothing new. Mirrors
+    /// `project_scope_guard!`, `project_access_guard!` and `ProjectsRead`
+    /// without their side effects: a plugin-delegated call is never told,
+    /// since recording which projects it entered belongs to the handler.
+    async fn may_learn_project_exists(&self, auth: &AuthContext, project_id: i32) -> bool {
+        if !auth.is_scoped_to_project(project_id)
+            || auth.is_plugin_delegated()
+            || !auth.has_permission(&Permission::ProjectsRead)
+        {
+            return false;
+        }
+        if auth.is_deployment_token() || auth.bypasses_project_membership() {
+            return true;
+        }
+        let Some(checker) = self.access_checker.get() else {
+            return true;
+        };
+        let Some(user_id) = auth.user_id_opt() else {
+            return false;
+        };
+        // A missing project has no members, so this is `false` for it and
+        // the handler's 403 answers, as it does for a project the user may
+        // not see. An error is a denial, as in `project_access_guard!`.
+        matches!(
+            checker.user_can_access_project(user_id, project_id).await,
+            Ok(true)
+        )
     }
 }
 
@@ -50,14 +98,15 @@ impl ScopedRouteGuard for ScopedResourceGuard {
         let auth = extensions.get::<AuthContext>()?;
         let exists = match resource {
             ScopedResource::Project(project_id) => {
-                if !auth.is_scoped_to_project(project_id) {
+                if !self.may_learn_project_exists(auth, project_id).await {
                     return None;
                 }
                 project_exists(self.db.as_ref(), project_id).await
             }
             ScopedResource::Node(node_id) => {
                 // Node routes are instance settings: a deployment token, or a
-                // caller who may not read settings, gets the handler's 403.
+                // caller who may not read settings (and so cannot list the
+                // nodes), gets the handler's 403.
                 if auth.is_deployment_token() || !auth.has_permission(&Permission::SettingsRead) {
                     return None;
                 }
@@ -205,6 +254,62 @@ mod tests {
             .check(ScopedResource::Node(MISSING), &signed_in(token))
             .await
             .is_none());
+    }
+
+    /// Team membership: project 3 is the only one user 1 may see.
+    struct OnlyProjectThree;
+
+    #[async_trait]
+    impl ProjectAccessChecker for OnlyProjectThree {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(project_id == 3)
+        }
+    }
+
+    /// A caller who cannot read projects, or whose team membership does not
+    /// reach the id, is answered by the handler (403) whether or not the
+    /// project exists, so the guard tells them nothing; no lookup runs.
+    #[tokio::test]
+    async fn callers_who_cannot_see_the_project_are_not_told_whether_it_exists() {
+        let no_project_read = AuthContext::new_session(user(), Role::MetricsIngest);
+        assert!(!no_project_read.has_permission(&Permission::ProjectsRead));
+        let guard = ScopedResourceGuard::new(db_answering([]));
+        assert!(guard
+            .check(
+                ScopedResource::Project(MISSING),
+                &signed_in(no_project_read)
+            )
+            .await
+            .is_none());
+
+        let member = AuthContext::new_session(user(), Role::User);
+        let guard = ScopedResourceGuard::new(db_answering([0]));
+        guard.set_access_checker(Arc::new(OnlyProjectThree));
+        assert!(
+            guard
+                .check(ScopedResource::Project(MISSING), &signed_in(member.clone()))
+                .await
+                .is_none(),
+            "a project outside the user's teams is left to the handler's 403"
+        );
+        // Inside the user's teams the lookup runs and a missing row is a 404.
+        let problem = guard
+            .check(ScopedResource::Project(3), &signed_in(member))
+            .await
+            .expect("a project the user may see and that is gone is a 404");
+        assert_eq!(problem.status_code, StatusCode::NOT_FOUND);
+
+        // An instance administrator is not restricted by team membership.
+        let guard = ScopedResourceGuard::new(db_answering([0]));
+        guard.set_access_checker(Arc::new(OnlyProjectThree));
+        assert!(guard
+            .check(ScopedResource::Project(MISSING), &signed_in(admin()))
+            .await
+            .is_some());
     }
 
     #[tokio::test]
