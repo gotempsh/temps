@@ -16,7 +16,7 @@ use temps_email::{EmailProviderType, ProviderService};
 use temps_entities::{email_domains, email_inbound_domains};
 use tokio::sync::Mutex;
 
-use super::setup::{rule_matches, SetupService};
+use super::setup::{rule_reach, RuleReach, SetupService};
 use super::{ses_inbound_mx_host, status, unreachable_reason, AwsFactory, MxResolver};
 use crate::aws::{InboundAws, SubscriptionState};
 use crate::error::InboundError;
@@ -408,20 +408,30 @@ async fn rule_check(aws: &dyn InboundAws, domain: &email_inbound_domains::Model)
             format!("No receipt rule set is active in {}", domain.region),
         )
         .fix("Run setup again; it creates and activates Temps' rule set when none is active"),
-        Ok(Some(set)) => {
-            if set
-                .rules
-                .iter()
-                .any(|rule| rule_matches(rule, &domain.domain, bucket, topic))
-            {
-                HealthCheck::new(
-                    KEY,
-                    TITLE,
-                    CheckStatus::Pass,
-                    format!("Rule {} is enabled in the active set '{}'", domain.rule_name, set.name),
-                )
-            } else {
-                let mut check = HealthCheck::new(
+        Ok(Some(set)) => match rule_reach(&set.rules, &domain.domain, bucket, topic) {
+            RuleReach::Stored { rule } => HealthCheck::new(
+                KEY,
+                TITLE,
+                CheckStatus::Pass,
+                format!("Rule {rule} is enabled in the active set '{}'", set.name),
+            ),
+            RuleReach::StoppedBy { rule } => HealthCheck::new(
+                KEY,
+                TITLE,
+                CheckStatus::Fail,
+                format!(
+                    "Rule '{rule}' in the active set '{}' stops rule evaluation for {} before \
+                     any rule stores the mail in {bucket}, so the mail never reaches Temps",
+                    set.name, domain.domain
+                ),
+            )
+            .fix(format!(
+                "Move the rule that stores mail for {} above '{rule}' in '{}', or remove the \
+                 Stop action from '{rule}'",
+                domain.domain, set.name
+            )),
+            RuleReach::Missing => {
+                let check = HealthCheck::new(
                     KEY,
                     TITLE,
                     CheckStatus::Fail,
@@ -434,15 +444,14 @@ async fn rule_check(aws: &dyn InboundAws, domain: &email_inbound_domains::Model)
                 pending.status = status::AWAITING_RULE.to_string();
                 pending.rule_set_owned_by_temps = false;
                 pending.rule_set_name = Some(set.name.clone());
-                check = match SetupService::manual_rule_for(&pending) {
+                match SetupService::manual_rule_for(&pending) {
                     Some(rule) if set.name != super::TEMPS_RULE_SET => {
                         check.fix(format!("Add the rule to your rule set: {}", rule.cli_command))
                     }
                     _ => check.fix("Run setup again to recreate the rule"),
-                };
-                check
+                }
             }
-        }
+        },
     }
 }
 
@@ -577,5 +586,56 @@ mod tests {
             overall(&[section(&[CheckStatus::Unknown])]),
             CheckStatus::Unknown
         );
+    }
+
+    #[tokio::test]
+    async fn an_earlier_stop_rule_fails_the_receipt_rule_check() {
+        use crate::aws::ReceiptRuleSummary;
+        use crate::services::test_support::{database, fixture, FakeAws, FakeFactory, FakeMx};
+
+        let Some(test_db) = database().await else {
+            return;
+        };
+        let db = test_db.db.clone();
+        let fx = fixture(&db, None).await;
+        let aws = FakeAws::default();
+        let setup = SetupService::new(
+            db.clone(),
+            fx.provider_service.clone(),
+            Arc::new(FakeFactory(aws.clone())),
+            Arc::new(FakeMx::default()),
+        );
+        let domain = setup
+            .apply(
+                fx.email_domain.id,
+                None,
+                "https://temps.example.com/api/t/webhook/ses-inbound",
+            )
+            .await
+            .unwrap()
+            .domain;
+        let check = rule_check(&aws, &domain).await;
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.reason);
+
+        // A catch-all rule that stops evaluation, ahead of Temps' rule.
+        aws.state
+            .lock()
+            .unwrap()
+            .rule_sets
+            .get_mut(super::super::TEMPS_RULE_SET)
+            .unwrap()
+            .insert(
+                0,
+                ReceiptRuleSummary {
+                    name: "drop-everything".into(),
+                    enabled: true,
+                    recipients: vec![],
+                    s3_actions: vec![],
+                    action_kinds: vec!["Stop".into()],
+                },
+            );
+        let check = rule_check(&aws, &domain).await;
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.reason.contains("drop-everything"), "{}", check.reason);
     }
 }

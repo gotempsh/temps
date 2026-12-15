@@ -38,6 +38,9 @@ use crate::error::InboundError;
 /// Rule set Temps creates (and owns) when the account has none active.
 pub const TEMPS_RULE_SET: &str = "temps-inbound";
 
+/// Start of every receipt rule name Temps writes (see [`ResourceNames`]).
+pub const RULE_NAME_PREFIX: &str = "temps-inbound-";
+
 /// Local-part prefix of round-trip probe addresses. Mail to these is never
 /// stored, logged as unrouted or announced.
 pub const PROBE_PREFIX: &str = "temps-probe-";
@@ -135,7 +138,7 @@ impl ResourceNames {
         let tag = domain_tag(domain);
         Self {
             topic: format!("temps-email-inbound-{email_domain_id}-{tag}"),
-            rule: format!("temps-inbound-{email_domain_id}-{tag}"),
+            rule: format!("{RULE_NAME_PREFIX}{email_domain_id}-{tag}"),
         }
     }
 

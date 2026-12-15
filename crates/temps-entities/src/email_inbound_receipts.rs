@@ -23,8 +23,12 @@ pub struct Model {
     /// The SNS `Message`: the SES receipt notification JSON.
     #[sea_orm(column_type = "Text")]
     pub body: String,
-    /// Processing attempts so far; the worker stops retrying at a limit.
+    /// Processing passes started so far, including one cut short by a
+    /// restart.
     pub attempts: i32,
+    /// Passes that ended with an error; the worker stops retrying at a
+    /// limit.
+    pub failures: i32,
     pub last_error: Option<String>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,

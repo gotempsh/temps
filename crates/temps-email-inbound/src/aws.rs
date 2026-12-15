@@ -10,6 +10,7 @@
 //! that LocalStack cannot emulate.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -105,10 +106,14 @@ pub struct S3ActionSummary {
     pub topic_arn: Option<String>,
 }
 
-/// The account's active receipt rule set for the region.
+/// A receipt rule set: the region's active one, or one looked up by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveRuleSet {
     pub name: String,
+    /// When AWS created the set. With the name, this identifies the set: a
+    /// set deleted and created again under the same name has a new one.
+    /// `None` only from SES-compatible endpoints that do not report it.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub rules: Vec<ReceiptRuleSummary>,
 }
 
@@ -157,6 +162,8 @@ pub trait InboundAws: Send + Sync {
     /// when a set with that name already existed (whoever made it).
     async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError>;
     async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError>;
+    /// The rule set named `name`, `None` if it does not exist.
+    async fn describe_rule_set(&self, name: &str) -> Result<Option<ActiveRuleSet>, AwsCallError>;
     async fn describe_rule(
         &self,
         rule_set: &str,
@@ -227,7 +234,8 @@ impl SdkInboundAws {
         );
         let mut loader = aws_config::defaults(BehaviorVersion::latest())
             .region(aws_config::Region::new(region.to_string()))
-            .credentials_provider(creds);
+            .credentials_provider(creds)
+            .timeout_config(sdk_timeouts());
         if let Some(endpoint) = &credentials.endpoint_url {
             loader = loader.endpoint_url(endpoint);
         }
@@ -246,6 +254,28 @@ impl SdkInboundAws {
             region: region.to_string(),
         }
     }
+}
+
+/// Per-attempt limit on one AWS call. The SDK's defaults bound only the
+/// connection, so a service that accepts the connection and never answers
+/// would hold whatever the caller holds (setup keeps the domain row locked
+/// while it changes the bucket's expiration) indefinitely.
+const CALL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Limit on one AWS call including the SDK's retries.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn sdk_timeouts() -> aws_config::timeout::TimeoutConfig {
+    aws_config::timeout::TimeoutConfig::builder()
+        .operation_attempt_timeout(CALL_ATTEMPT_TIMEOUT)
+        .operation_timeout(CALL_TIMEOUT)
+        .build()
+}
+
+fn rule_set_created_at(
+    meta: &aws_sdk_ses::types::ReceiptRuleSetMetadata,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let millis = meta.created_timestamp()?.to_millis().ok()?;
+    chrono::DateTime::from_timestamp_millis(millis)
 }
 
 fn rule_summary(rule: &aws_sdk_ses::types::ReceiptRule) -> ReceiptRuleSummary {
@@ -330,6 +360,7 @@ impl InboundAws for SdkInboundAws {
         Ok(out.metadata().and_then(|meta| {
             meta.name().map(|name| ActiveRuleSet {
                 name: name.to_string(),
+                created_at: rule_set_created_at(meta),
                 rules: out.rules().iter().map(rule_summary).collect(),
             })
         }))
@@ -363,6 +394,30 @@ impl InboundAws for SdkInboundAws {
             .await
             .map_err(|e| sdk_error("ses:SetActiveReceiptRuleSet", e))?;
         Ok(())
+    }
+
+    async fn describe_rule_set(&self, name: &str) -> Result<Option<ActiveRuleSet>, AwsCallError> {
+        match self
+            .ses
+            .describe_receipt_rule_set()
+            .rule_set_name(name)
+            .send()
+            .await
+        {
+            Ok(out) => Ok(Some(ActiveRuleSet {
+                name: name.to_string(),
+                created_at: out.metadata().and_then(rule_set_created_at),
+                rules: out.rules().iter().map(rule_summary).collect(),
+            })),
+            Err(e) => {
+                let error = sdk_error("ses:DescribeReceiptRuleSet", e);
+                if error.has_code(&["RuleSetDoesNotExist", "RuleSetDoesNotExistException"]) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     async fn describe_rule(

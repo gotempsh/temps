@@ -46,6 +46,41 @@ pub struct FakeState {
     /// Activate this set when a rule is next written: an operator
     /// activating their own set while setup runs.
     pub activate_during_put_rule: Option<String>,
+    /// Operation that makes its change and then fails, like a call that
+    /// times out after AWS applied it. Applies once.
+    pub fail_after_change: Option<&'static str>,
+    /// When each rule set was created, as AWS reports it.
+    pub created: HashMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Sets created so far: keeps two sets' creation times apart.
+    pub sets_created: i64,
+}
+
+impl FakeState {
+    /// Create `name` (if missing) and give it a creation time.
+    pub fn make_rule_set(&mut self, name: &str) {
+        self.rule_sets.entry(name.to_string()).or_default();
+        if !self.created.contains_key(name) {
+            self.sets_created += 1;
+            let now = chrono::Utc::now().timestamp_millis() + self.sets_created;
+            let at = chrono::DateTime::from_timestamp_millis(now).unwrap();
+            self.created.insert(name.to_string(), at);
+        }
+    }
+
+    /// Delete `name` and create it again: same name, new identity.
+    pub fn recreate_rule_set(&mut self, name: &str) {
+        self.rule_sets.remove(name);
+        self.created.remove(name);
+        self.make_rule_set(name);
+    }
+
+    fn rule_set(&self, name: &str) -> Option<ActiveRuleSet> {
+        self.rule_sets.get(name).map(|rules| ActiveRuleSet {
+            name: name.to_string(),
+            created_at: self.created.get(name).copied(),
+            rules: rules.clone(),
+        })
+    }
 }
 
 /// In-memory [`InboundAws`] that records every call.
@@ -59,6 +94,7 @@ impl FakeAws {
         let fake = Self::default();
         {
             let mut state = fake.state.lock().unwrap();
+            state.make_rule_set(name);
             state.rule_sets.insert(
                 name.to_string(),
                 vec![ReceiptRuleSummary {
@@ -134,9 +170,12 @@ impl InboundAws for FakeAws {
         if let Some(error) = &state.active_error {
             return Err(error.clone());
         }
-        Ok(state.active.as_ref().map(|name| ActiveRuleSet {
-            name: name.clone(),
-            rules: state.rule_sets.get(name).cloned().unwrap_or_default(),
+        Ok(state.active.as_ref().map(|name| {
+            state.rule_set(name).unwrap_or_else(|| ActiveRuleSet {
+                name: name.clone(),
+                created_at: None,
+                rules: Vec::new(),
+            })
         }))
     }
 
@@ -146,8 +185,13 @@ impl InboundAws for FakeAws {
         if state.rule_sets.contains_key(name) {
             return Ok(false);
         }
-        state.rule_sets.insert(name.to_string(), Vec::new());
+        state.make_rule_set(name);
         Ok(true)
+    }
+
+    async fn describe_rule_set(&self, name: &str) -> Result<Option<ActiveRuleSet>, AwsCallError> {
+        self.record("ses:DescribeReceiptRuleSet")?;
+        Ok(self.state.lock().unwrap().rule_set(name))
     }
 
     async fn activate_rule_set(&self, name: &str) -> Result<(), AwsCallError> {
@@ -175,7 +219,7 @@ impl InboundAws for FakeAws {
         self.record("ses:CreateReceiptRule")?;
         let mut state = self.state.lock().unwrap();
         if let Some(name) = state.activate_during_put_rule.take() {
-            state.rule_sets.entry(name.clone()).or_default();
+            state.make_rule_set(&name);
             state.active = Some(name);
         }
         let rules = state.rule_sets.entry(rule_set.to_string()).or_default();
@@ -229,13 +273,16 @@ impl InboundAws for FakeAws {
 
     async fn put_bucket_expiration(&self, bucket: &str, days: i32) -> Result<(), AwsCallError> {
         self.record("s3:PutLifecycleConfiguration")?;
-        self.state
-            .lock()
-            .unwrap()
-            .buckets
-            .entry(bucket.to_string())
-            .or_default()
-            .1 = Some(days);
+        let mut state = self.state.lock().unwrap();
+        state.buckets.entry(bucket.to_string()).or_default().1 = Some(days);
+        if state.fail_after_change == Some("s3:PutLifecycleConfiguration") {
+            state.fail_after_change = None;
+            return Err(AwsCallError::new(
+                "s3:PutLifecycleConfiguration",
+                None,
+                "operation timeout exceeded",
+            ));
+        }
         Ok(())
     }
 

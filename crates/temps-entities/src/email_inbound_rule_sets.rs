@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A receipt rule set Temps created in an AWS account and region. Only a set
-//! recorded here is Temps' to change or activate; a set with the same name
-//! that Temps did not create belongs to the user.
+//! A receipt rule set Temps created in an AWS account and region. Only the
+//! set recorded here (same name and AWS creation time) is Temps' to change
+//! or activate; a set with the same name that Temps did not create, or that
+//! replaced Temps' set, belongs to the user.
 
 use async_trait::async_trait;
 use sea_orm::entity::prelude::*;
@@ -19,6 +20,13 @@ pub struct Model {
     pub account_id: String,
     pub region: String,
     pub name: String,
+    /// The set's creation time as AWS reports it: with the name, what
+    /// identifies the set Temps created.
+    pub aws_created_at: Option<DBDateTime>,
+    /// When the creation was recorded; `None` while Temps is creating the
+    /// set (or was interrupted doing so).
+    pub confirmed_at: Option<DBDateTime>,
+    /// When Temps started creating the set.
     pub created_at: DBDateTime,
 }
 

@@ -498,11 +498,62 @@ async fn a_receipt_that_can_never_be_processed_is_not_retried() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(receipt.attempts, MAX_RECEIPT_ATTEMPTS);
+    assert_eq!(receipt.attempts, 1);
+    assert_eq!(receipt.failures, MAX_RECEIPT_ATTEMPTS);
     assert!(receipt.last_error.unwrap().contains("not bound"));
     h.db.execute(Statement::from_string(
         sea_orm::DbBackend::Postgres,
         "UPDATE email_inbound_receipts SET updated_at = now() - interval '10 minutes'",
+    ))
+    .await
+    .unwrap();
+    assert!(h.ingest.unfinished_receipts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_final_pass_cut_short_by_a_restart_is_picked_up_again() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let body = h.deliver("ses-final", &["support@in.example.com"]);
+    let id = h
+        .ingest
+        .accept(&h.topic(), "sns-final", &body)
+        .await
+        .unwrap()
+        .unwrap();
+    // Four passes failed; the fifth started and the process stopped
+    // before it finished.
+    h.db.execute(Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        format!(
+            "UPDATE email_inbound_receipts SET attempts = {MAX_RECEIPT_ATTEMPTS}, failures = {}, \
+             updated_at = now() - interval '10 minutes' WHERE id = {id}",
+            MAX_RECEIPT_ATTEMPTS - 1
+        ),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(h.ingest.unfinished_receipts().await.unwrap(), vec![id]);
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 1);
+
+    // A receipt whose passes never finish (it takes the process down each
+    // time) is still given up on.
+    let body = h.deliver("ses-loop", &["support@in.example.com"]);
+    let looping = h
+        .ingest
+        .accept(&h.topic(), "sns-loop", &body)
+        .await
+        .unwrap()
+        .unwrap();
+    h.db.execute(Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        format!(
+            "UPDATE email_inbound_receipts SET attempts = {MAX_RECEIPT_PASSES}, \
+             updated_at = now() - interval '10 minutes' WHERE id = {looping}"
+        ),
     ))
     .await
     .unwrap();

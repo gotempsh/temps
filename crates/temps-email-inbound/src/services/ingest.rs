@@ -9,7 +9,9 @@
 //! message from S3, parses it, stores one row per recipient address,
 //! publishes `email.received` and deletes the receipt. A receipt that is
 //! not finished (the process stopped, the hand-off was full, processing
-//! failed) is picked up again by a sweep, up to [`MAX_RECEIPT_ATTEMPTS`].
+//! failed) is picked up again by a sweep, until [`MAX_RECEIPT_ATTEMPTS`]
+//! passes ended with an error. A pass cut short by a restart is not one of
+//! them; [`MAX_RECEIPT_PASSES`] still bounds a receipt that never finishes.
 //!
 //! Every write is idempotent on (SES message ID, recipient), and each
 //! recipient keeps the outcome it got first (stored or unrouted), so a
@@ -49,8 +51,11 @@ use crate::notification::{parse_notification, ParsedNotification, ReceivedMail};
 /// Receipt IDs waiting for the worker. A full hand-off drops the ID, not
 /// the receipt: the sweep picks it up.
 pub const QUEUE_CAPACITY: usize = 128;
-/// Attempts before a receipt is left for diagnosis instead of retried.
+/// Failed passes before a receipt is left for diagnosis instead of retried.
 pub const MAX_RECEIPT_ATTEMPTS: i32 = 5;
+/// Passes started before a receipt is given up on even though none of them
+/// recorded a failure: one that takes the process down every time.
+pub const MAX_RECEIPT_PASSES: i32 = 2 * MAX_RECEIPT_ATTEMPTS;
 /// Receipts the sweep hands to the worker per pass.
 pub const SWEEP_BATCH: u64 = 50;
 /// How often unfinished receipts are looked for.
@@ -534,6 +539,7 @@ impl IngestService {
                 sns_message_id: Set(sns_message_id.to_string()),
                 body: Set(body.to_string()),
                 attempts: Set(0),
+                failures: Set(0),
                 ..Default::default()
             })
             .on_conflict(
@@ -559,12 +565,15 @@ impl IngestService {
         else {
             return Ok(());
         };
-        if receipt.attempts >= MAX_RECEIPT_ATTEMPTS {
+        if receipt.failures >= MAX_RECEIPT_ATTEMPTS || receipt.attempts >= MAX_RECEIPT_PASSES {
             return Ok(());
         }
-        let attempts = receipt.attempts + 1;
+        // Count the pass as started (and touch `updated_at`, so the sweep
+        // leaves it alone while it runs). Only a pass that ends with an
+        // error counts against the retry limit: one cut short by a restart
+        // is picked up again.
         let mut active = receipt.clone().into_active_model();
-        active.attempts = Set(attempts);
+        active.attempts = Set(receipt.attempts + 1);
         active.update(self.db.as_ref()).await?;
 
         let retry = temps_core::retry::RetryConfig::new(3)
@@ -586,21 +595,22 @@ impl IngestService {
             Err(error) => {
                 // A notification that cannot be processed now never will
                 // be (malformed, for an unknown topic): stop retrying it.
-                let attempts = if is_transient(&error) {
-                    attempts
+                let failures = if is_transient(&error) {
+                    receipt.failures + 1
                 } else {
                     MAX_RECEIPT_ATTEMPTS
                 };
-                let mut active = receipt.into_active_model();
-                active.attempts = Set(attempts);
+                let mut active = receipt.clone().into_active_model();
+                active.attempts = Set(receipt.attempts + 1);
+                active.failures = Set(failures);
                 active.last_error = Set(Some(error.to_string()));
                 if let Err(db_error) = active.update(self.db.as_ref()).await {
                     error!(receipt_id, %db_error, "Could not record a receipt failure");
                 }
-                if attempts >= MAX_RECEIPT_ATTEMPTS {
+                if failures >= MAX_RECEIPT_ATTEMPTS {
                     error!(
                         receipt_id,
-                        attempts,
+                        failures,
                         %error,
                         "Received message could not be stored; giving up on this receipt"
                     );
@@ -613,9 +623,14 @@ impl IngestService {
     /// Receipts that are not in flight and have attempts left, oldest
     /// first. Also deletes receipts that ran out of attempts long ago.
     pub async fn unfinished_receipts(&self) -> Result<Vec<i64>, InboundError> {
+        use sea_orm::Condition;
         let now = chrono::Utc::now();
         email_inbound_receipts::Entity::delete_many()
-            .filter(email_inbound_receipts::Column::Attempts.gte(MAX_RECEIPT_ATTEMPTS))
+            .filter(
+                Condition::any()
+                    .add(email_inbound_receipts::Column::Failures.gte(MAX_RECEIPT_ATTEMPTS))
+                    .add(email_inbound_receipts::Column::Attempts.gte(MAX_RECEIPT_PASSES)),
+            )
             .filter(
                 email_inbound_receipts::Column::UpdatedAt
                     .lt(now - chrono::Duration::days(DEAD_RECEIPT_DAYS)),
@@ -625,7 +640,8 @@ impl IngestService {
         Ok(email_inbound_receipts::Entity::find()
             .select_only()
             .column(email_inbound_receipts::Column::Id)
-            .filter(email_inbound_receipts::Column::Attempts.lt(MAX_RECEIPT_ATTEMPTS))
+            .filter(email_inbound_receipts::Column::Failures.lt(MAX_RECEIPT_ATTEMPTS))
+            .filter(email_inbound_receipts::Column::Attempts.lt(MAX_RECEIPT_PASSES))
             .filter(
                 email_inbound_receipts::Column::UpdatedAt
                     .lt(now - chrono::Duration::seconds(STALE_AFTER_SECS)),

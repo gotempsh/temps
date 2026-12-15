@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 use super::{
     is_active, ses_inbound_mx_host, status, unreachable_reason, AwsFactory, MxResolver,
-    ResourceNames, OBJECT_PREFIX, TEMPS_RULE_SET,
+    ResourceNames, OBJECT_PREFIX, RULE_NAME_PREFIX, TEMPS_RULE_SET,
 };
 use crate::aws::{ActiveRuleSet, InboundAws, ReceiptRuleSummary, RuleSpec};
 use crate::error::InboundError;
@@ -253,7 +253,7 @@ impl SetupService {
                 .aws
                 .for_provider(&ctx.provider, &ctx.provider.region)
                 .await?;
-            let mut owns_temps_set = false;
+            let mut temps_set_record = None;
             match aws.account_id().await {
                 Ok(account) => {
                     bucket.get_or_insert_with(|| {
@@ -264,8 +264,8 @@ impl SetupService {
                             &ctx.domain,
                         )
                     });
-                    owns_temps_set = self
-                        .owns_rule_set(&account, &ctx.provider.region, TEMPS_RULE_SET)
+                    temps_set_record = self
+                        .rule_set_record(&account, &ctx.provider.region, TEMPS_RULE_SET)
                         .await?;
                 }
                 Err(error) => blockers.push(format!(
@@ -275,6 +275,28 @@ impl SetupService {
             }
             match aws.active_rule_set().await {
                 Ok(active) => {
+                    let owns_temps_set = active.as_ref().is_some_and(|set| {
+                        set.name == TEMPS_RULE_SET
+                            && set_ownership(temps_set_record.as_ref(), set)
+                                != SetOwnership::NotTemps
+                    });
+                    if active.is_none() {
+                        // Setup creates Temps' set; a set already there under
+                        // that name must be the one Temps made.
+                        match aws.describe_rule_set(TEMPS_RULE_SET).await {
+                            Ok(Some(set))
+                                if set_ownership(temps_set_record.as_ref(), &set)
+                                    == SetOwnership::NotTemps =>
+                            {
+                                blockers.push(not_temps_set_reason(&ctx.provider.region));
+                            }
+                            Ok(_) => {}
+                            Err(error) => warnings.push(format!(
+                                "Could not read the receipt rule set '{TEMPS_RULE_SET}' \
+                                 ({error}); setup checks it again before creating it"
+                            )),
+                        }
+                    }
                     rule_set = rule_set_plan(
                         active,
                         owns_temps_set,
@@ -531,26 +553,16 @@ impl SetupService {
             .active_rule_set()
             .await
             .map_err(|e| InboundError::aws("read the active receipt rule set", domain, e))?;
-        let owns_temps_set = self.owns_rule_set(&account, region, TEMPS_RULE_SET).await?;
         let target =
             match active_set {
                 None => {
-                    let created = aws
-                        .create_rule_set(TEMPS_RULE_SET)
-                        .await
-                        .map_err(|e| InboundError::aws("create the receipt rule set", domain, e))?;
-                    if created {
-                        self.record_rule_set(&account, region, TEMPS_RULE_SET)
-                            .await?;
-                    } else if !owns_temps_set {
+                    if !self
+                        .ensure_temps_rule_set(aws, &account, region, domain)
+                        .await?
+                    {
                         return Err(InboundError::Precondition {
                             domain: domain.to_string(),
-                            reason: format!(
-                                "A receipt rule set named '{TEMPS_RULE_SET}' already exists in \
-                             {region}, and Temps did not create it, so Temps will not change or \
-                             activate it. Rename or delete that set, or activate your own rule \
-                             set and run setup again to get the rule to add to it"
-                            ),
+                            reason: not_temps_set_reason(region),
                         });
                     }
                     aws.put_rule(TEMPS_RULE_SET, &spec)
@@ -572,7 +584,10 @@ impl SetupService {
                         Some(set) => RuleTarget::UserSet(set),
                     }
                 }
-                Some(set) if set.name == TEMPS_RULE_SET && owns_temps_set => {
+                Some(set)
+                    if set.name == TEMPS_RULE_SET
+                        && self.owns_rule_set(&account, region, &set).await? =>
+                {
                     aws.put_rule(TEMPS_RULE_SET, &spec)
                         .await
                         .map_err(|e| InboundError::aws("create the receipt rule", domain, e))?;
@@ -589,10 +604,10 @@ impl SetupService {
                 None
             }
             RuleTarget::UserSet(set) => {
-                let present = set
-                    .rules
-                    .iter()
-                    .any(|rule| rule_matches(rule, domain, &bucket, &topic_arn));
+                let present = matches!(
+                    rule_reach(&set.rules, domain, &bucket, &topic_arn),
+                    RuleReach::Stored { .. }
+                );
                 active.rule_set_name = Set(Some(set.name.clone()));
                 active.rule_set_owned_by_temps = Set(false);
                 if present {
@@ -743,8 +758,9 @@ impl SetupService {
     /// changes (Apply and a retention update) apply one after the other and
     /// S3 ends with the value the database records. If the database write
     /// fails after S3 changed, the old expiration is put back (best effort,
-    /// logged when it fails too). Holding the lock across the S3 call is
-    /// bounded by the SDK's timeouts; this is a rare, operator-driven write.
+    /// logged when it fails too). The lock is held across the S3 call, which
+    /// the client bounds with a per-call timeout (`aws::CALL_TIMEOUT`); this
+    /// is a rare, operator-driven write.
     async fn apply_retention(
         &self,
         id: i32,
@@ -760,9 +776,18 @@ impl SetupService {
             .ok_or(InboundError::DomainNotFound { id })?;
         let previous = row.bucket.is_some().then_some(row.retention_days);
         if let Some((aws, bucket)) = bucket {
-            aws.put_bucket_expiration(bucket, retention_days)
-                .await
-                .map_err(|e| InboundError::aws("set the S3 bucket expiration", domain, e))?;
+            if let Err(error) = aws.put_bucket_expiration(bucket, retention_days).await {
+                // A call that timed out may still have changed the bucket:
+                // put the value the database keeps back.
+                if let Some(previous) = previous.filter(|p| *p != retention_days) {
+                    revert_expiration(aws, bucket, previous, id).await;
+                }
+                return Err(InboundError::aws(
+                    "set the S3 bucket expiration",
+                    domain,
+                    error,
+                ));
+            }
         }
         let mut active = row.into_active_model();
         active.retention_days = Set(retention_days);
@@ -778,16 +803,7 @@ impl SetupService {
             Err(error) => {
                 if let (Some((aws, bucket)), Some(previous)) = (bucket, previous) {
                     if previous != retention_days {
-                        if let Err(revert) = aws.put_bucket_expiration(bucket, previous).await {
-                            warn!(
-                                inbound_domain_id = id,
-                                bucket,
-                                previous,
-                                %revert,
-                                "Could not put back the bucket's expiration after the retention \
-                                 change failed; S3 and Temps disagree until the next change"
-                            );
-                        }
+                        revert_expiration(aws, bucket, previous, id).await;
                     }
                 }
                 Err(error.into())
@@ -795,23 +811,98 @@ impl SetupService {
         }
     }
 
-    async fn owns_rule_set(
+    async fn rule_set_record(
         &self,
         account: &str,
         region: &str,
         name: &str,
-    ) -> Result<bool, InboundError> {
+    ) -> Result<Option<email_inbound_rule_sets::Model>, InboundError> {
         Ok(email_inbound_rule_sets::Entity::find()
             .filter(email_inbound_rule_sets::Column::AccountId.eq(account))
             .filter(email_inbound_rule_sets::Column::Region.eq(region))
             .filter(email_inbound_rule_sets::Column::Name.eq(name))
             .one(self.db.as_ref())
-            .await?
-            .is_some())
+            .await?)
     }
 
-    /// Record that Temps created `name`, right after creating it.
-    async fn record_rule_set(
+    /// Whether `set` is the set Temps created under its name. A set whose
+    /// creation Temps did not get to record is recorded now, when it
+    /// matches that attempt.
+    async fn owns_rule_set(
+        &self,
+        account: &str,
+        region: &str,
+        set: &ActiveRuleSet,
+    ) -> Result<bool, InboundError> {
+        let record = self.rule_set_record(account, region, &set.name).await?;
+        match set_ownership(record.as_ref(), set) {
+            SetOwnership::Recorded => Ok(true),
+            SetOwnership::Interrupted => {
+                self.confirm_rule_set(account, region, set).await?;
+                info!(
+                    account,
+                    region,
+                    rule_set = %set.name,
+                    "Recorded the receipt rule set an interrupted setup created"
+                );
+                Ok(true)
+            }
+            SetOwnership::NotTemps => Ok(false),
+        }
+    }
+
+    /// Make sure Temps' rule set exists and is the one Temps created:
+    /// create it when it does not exist. `false` when a set with that name
+    /// exists and is not Temps'.
+    async fn ensure_temps_rule_set(
+        &self,
+        aws: &dyn InboundAws,
+        account: &str,
+        region: &str,
+        domain: &str,
+    ) -> Result<bool, InboundError> {
+        let describe = |error| InboundError::aws("read the receipt rule set", domain, error);
+        if let Some(set) = aws
+            .describe_rule_set(TEMPS_RULE_SET)
+            .await
+            .map_err(describe)?
+        {
+            return self.owns_rule_set(account, region, &set).await;
+        }
+        // Record the attempt before creating, so a set created by a call
+        // whose outcome is lost (a crash, a failed write right after) is
+        // recognised by the next run instead of looking like someone else's.
+        self.claim_rule_set(account, region, TEMPS_RULE_SET).await?;
+        let created = aws
+            .create_rule_set(TEMPS_RULE_SET)
+            .await
+            .map_err(|e| InboundError::aws("create the receipt rule set", domain, e))?;
+        let set = aws
+            .describe_rule_set(TEMPS_RULE_SET)
+            .await
+            .map_err(describe)?
+            .ok_or_else(|| {
+                InboundError::aws(
+                    "read the receipt rule set",
+                    domain,
+                    crate::aws::AwsCallError::new(
+                        "ses:DescribeReceiptRuleSet",
+                        None,
+                        format!("'{TEMPS_RULE_SET}' was created but AWS does not return it"),
+                    ),
+                )
+            })?;
+        if created {
+            self.confirm_rule_set(account, region, &set).await?;
+            return Ok(true);
+        }
+        // Created concurrently since the lookup: Temps' only if it matches.
+        self.owns_rule_set(account, region, &set).await
+    }
+
+    /// Record that Temps is about to create `name`. Called only when no set
+    /// with that name exists, so an earlier record is for a set that is gone.
+    async fn claim_rule_set(
         &self,
         account: &str,
         region: &str,
@@ -821,6 +912,9 @@ impl SetupService {
             account_id: Set(account.to_string()),
             region: Set(region.to_string()),
             name: Set(name.to_string()),
+            created_at: Set(chrono::Utc::now()),
+            aws_created_at: Set(None),
+            confirmed_at: Set(None),
             ..Default::default()
         })
         .on_conflict(
@@ -829,12 +923,40 @@ impl SetupService {
                 email_inbound_rule_sets::Column::Region,
                 email_inbound_rule_sets::Column::Name,
             ])
-            .do_nothing()
+            .update_columns([
+                email_inbound_rule_sets::Column::CreatedAt,
+                email_inbound_rule_sets::Column::AwsCreatedAt,
+                email_inbound_rule_sets::Column::ConfirmedAt,
+            ])
             .to_owned(),
         )
-        .do_nothing()
         .exec(self.db.as_ref())
         .await?;
+        Ok(())
+    }
+
+    /// Record `set` as the one Temps created, by the identity AWS gave it.
+    async fn confirm_rule_set(
+        &self,
+        account: &str,
+        region: &str,
+        set: &ActiveRuleSet,
+    ) -> Result<(), InboundError> {
+        use sea_orm::sea_query::Expr;
+        email_inbound_rule_sets::Entity::update_many()
+            .col_expr(
+                email_inbound_rule_sets::Column::AwsCreatedAt,
+                Expr::value(set.created_at),
+            )
+            .col_expr(
+                email_inbound_rule_sets::Column::ConfirmedAt,
+                Expr::value(Some(chrono::Utc::now())),
+            )
+            .filter(email_inbound_rule_sets::Column::AccountId.eq(account))
+            .filter(email_inbound_rule_sets::Column::Region.eq(region))
+            .filter(email_inbound_rule_sets::Column::Name.eq(&set.name))
+            .exec(self.db.as_ref())
+            .await?;
         Ok(())
     }
 
@@ -862,6 +984,131 @@ impl SetupService {
     pub async fn any_active(&self) -> Result<bool, InboundError> {
         Ok(self.list().await?.iter().any(is_active))
     }
+}
+
+/// Put a bucket's expiration back to the value the database keeps, after a
+/// retention change failed part-way. Best effort: logged when it fails.
+async fn revert_expiration(aws: &dyn InboundAws, bucket: &str, previous: i32, id: i32) {
+    if let Err(revert) = aws.put_bucket_expiration(bucket, previous).await {
+        warn!(
+            inbound_domain_id = id,
+            bucket,
+            previous,
+            %revert,
+            "Could not put back the bucket's expiration after the retention change failed; S3 \
+             and Temps disagree until the next change"
+        );
+    }
+}
+
+/// How far from the moment Temps started creating its rule set a set
+/// with that name may have been created and still be that attempt's:
+/// covers the clock difference between this host and AWS.
+const CLAIM_SKEW_SECS: i64 = 120;
+/// Creating the set follows the claim within seconds; a set created later
+/// than this after it was made by someone else.
+const CLAIM_WINDOW_SECS: i64 = 600;
+
+/// Whose a rule set with Temps' reserved name is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOwnership {
+    /// The set Temps created and recorded (same name and creation time).
+    Recorded,
+    /// Temps started creating a set under this name and did not get to
+    /// record it; this set was created right then and holds only rules
+    /// Temps writes.
+    Interrupted,
+    /// Someone else's, or one that replaced the set Temps created.
+    NotTemps,
+}
+
+fn set_ownership(
+    record: Option<&email_inbound_rule_sets::Model>,
+    set: &ActiveRuleSet,
+) -> SetOwnership {
+    let Some(record) = record else {
+        return SetOwnership::NotTemps;
+    };
+    if record.confirmed_at.is_some() {
+        return if record.aws_created_at == set.created_at {
+            SetOwnership::Recorded
+        } else {
+            SetOwnership::NotTemps
+        };
+    }
+    let Some(created) = set.created_at else {
+        return SetOwnership::NotTemps;
+    };
+    let claimed = record.created_at;
+    let in_window = created >= claimed - chrono::Duration::seconds(CLAIM_SKEW_SECS)
+        && created <= claimed + chrono::Duration::seconds(CLAIM_WINDOW_SECS);
+    let only_temps_rules = set
+        .rules
+        .iter()
+        .all(|rule| rule.name.starts_with(RULE_NAME_PREFIX));
+    if in_window && only_temps_rules {
+        SetOwnership::Interrupted
+    } else {
+        SetOwnership::NotTemps
+    }
+}
+
+fn not_temps_set_reason(region: &str) -> String {
+    format!(
+        "A receipt rule set named '{TEMPS_RULE_SET}' already exists in {region}, and Temps did \
+         not create it, so Temps will not change or activate it. Rename or delete that set, or \
+         activate your own rule set and run setup again to get the rule to add to it"
+    )
+}
+
+/// Where a domain's mail goes in a rule set, evaluated in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RuleReach {
+    /// This rule stores the mail in Temps' bucket and notifies the topic.
+    Stored { rule: String },
+    /// This enabled rule covers the whole domain and stops evaluation
+    /// before any rule that would store it.
+    StoppedBy { rule: String },
+    /// No rule stores it.
+    Missing,
+}
+
+/// Follow `domain`'s mail through `rules` the way SES does: rules in
+/// order, and a Stop action ends the whole rule set.
+pub(crate) fn rule_reach(
+    rules: &[ReceiptRuleSummary],
+    domain: &str,
+    bucket: &str,
+    topic_arn: &str,
+) -> RuleReach {
+    for rule in rules {
+        if rule_matches(rule, domain, bucket, topic_arn) {
+            return RuleReach::Stored {
+                rule: rule.name.clone(),
+            };
+        }
+        if rule.enabled
+            && rule.action_kinds.iter().any(|kind| kind == "Stop")
+            && covers_domain(rule, domain)
+        {
+            return RuleReach::StoppedBy {
+                rule: rule.name.clone(),
+            };
+        }
+    }
+    RuleReach::Missing
+}
+
+/// Whether a rule applies to every address of `domain`: no recipients (all
+/// mail), the domain itself, or a `.parent` entry covering it.
+fn covers_domain(rule: &ReceiptRuleSummary, domain: &str) -> bool {
+    let domain = domain.to_ascii_lowercase();
+    rule.recipients.is_empty()
+        || rule.recipients.iter().any(|recipient| {
+            let recipient = recipient.to_ascii_lowercase();
+            recipient == domain
+                || (recipient.starts_with('.') && domain.ends_with(recipient.as_str()))
+        })
 }
 
 /// Where Temps' rule ends up.
@@ -931,13 +1178,14 @@ fn rule_set_plan(
             RuleSetPlan::AddToTempsSet { name: set.name }
         }
         Some(set) => {
-            let rule_present = set.rules.iter().any(|rule| match existing {
-                Some(row) => match (&row.bucket, &row.topic_arn) {
-                    (Some(bucket), Some(topic)) => rule_matches(rule, domain, bucket, topic),
-                    _ => false,
-                },
-                None => rule.name == rule_name,
-            });
+            let rule_present =
+                match existing.and_then(|row| row.bucket.as_ref().zip(row.topic_arn.as_ref())) {
+                    Some((bucket, topic)) => matches!(
+                        rule_reach(&set.rules, domain, bucket, topic),
+                        RuleReach::Stored { .. }
+                    ),
+                    None => set.rules.iter().any(|rule| rule.name == rule_name),
+                };
             RuleSetPlan::UserOwned {
                 name: set.name,
                 rules: set.rules,
@@ -1066,6 +1314,7 @@ pub const IAM_POLICY: &str = r#"{
         "ses:DescribeActiveReceiptRuleSet",
         "ses:CreateReceiptRuleSet",
         "ses:SetActiveReceiptRuleSet",
+        "ses:DescribeReceiptRuleSet",
         "ses:DescribeReceiptRule",
         "ses:CreateReceiptRule",
         "ses:UpdateReceiptRule",

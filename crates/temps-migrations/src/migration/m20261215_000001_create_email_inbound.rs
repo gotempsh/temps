@@ -156,13 +156,18 @@ CREATE INDEX IF NOT EXISTS email_inbound_probes_domain_idx
     ON email_inbound_probes (inbound_domain_id, created_at DESC);
 
 -- Receipt rule sets Temps created, per AWS account and region. A set is
--- Temps' to change only when it is recorded here: a set with the same name
--- that Temps did not create belongs to the user.
+-- Temps' to change only when it matches the record here by name and by the
+-- creation time AWS reports (aws_created_at): a set with the same name that
+-- Temps did not create, or that replaced Temps' set, belongs to the user.
+-- created_at is when Temps started creating the set; confirmed_at stays NULL
+-- until the creation is recorded, so an interrupted attempt can be finished.
 CREATE TABLE IF NOT EXISTS email_inbound_rule_sets (
     id SERIAL PRIMARY KEY,
     account_id TEXT NOT NULL,
     region TEXT NOT NULL,
     name TEXT NOT NULL,
+    aws_created_at TIMESTAMPTZ,
+    confirmed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_rule_sets_account_region_name_key
@@ -170,13 +175,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_rule_sets_account_region_name_ke
 
 -- SES receipt notifications accepted from SNS and not yet processed. The
 -- webhook answers 200 only after the row is stored; the worker deletes it
--- once the mail is stored, so a restart never loses a receipt.
+-- once the mail is stored, so a restart never loses a receipt. attempts
+-- counts passes started, failures the passes that ended with an error: a
+-- pass cut short by a restart is not a failure and is picked up again.
 CREATE TABLE IF NOT EXISTS email_inbound_receipts (
     id BIGSERIAL PRIMARY KEY,
     topic_arn TEXT NOT NULL,
     sns_message_id TEXT NOT NULL,
     body TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -184,7 +192,7 @@ CREATE TABLE IF NOT EXISTS email_inbound_receipts (
 CREATE UNIQUE INDEX IF NOT EXISTS email_inbound_receipts_sns_message_key
     ON email_inbound_receipts (sns_message_id);
 CREATE INDEX IF NOT EXISTS email_inbound_receipts_pending_idx
-    ON email_inbound_receipts (updated_at) WHERE attempts < 5;
+    ON email_inbound_receipts (updated_at) WHERE failures < 5;
 "#,
             )
             .await?;

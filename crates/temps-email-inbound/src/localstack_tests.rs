@@ -176,8 +176,17 @@ async fn the_sdk_client_works_against_localstack() {
 
     // SES receipt rules: creating the set reports whether this call made
     // it (ownership is recorded only then); create then update the rule.
+    assert_eq!(aws.describe_rule_set(TEMPS_RULE_SET).await.unwrap(), None);
     assert!(aws.create_rule_set(TEMPS_RULE_SET).await.unwrap());
     assert!(!aws.create_rule_set(TEMPS_RULE_SET).await.unwrap());
+    let set = aws
+        .describe_rule_set(TEMPS_RULE_SET)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(set.name, TEMPS_RULE_SET);
+    // Its creation time is what tells Temps' set from a same-named one.
+    assert!(set.created_at.is_some());
     assert_eq!(
         aws.describe_rule(TEMPS_RULE_SET, "temps-inbound-1")
             .await
@@ -238,15 +247,14 @@ impl InboundAws for LocalStackGaps {
         self.inner.account_id().await
     }
     async fn active_rule_set(&self) -> Result<Option<ActiveRuleSet>, AwsCallError> {
-        Ok(self
-            .active
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|name| ActiveRuleSet {
-                name,
-                rules: Vec::new(),
-            }))
+        let active = self.active.lock().unwrap().clone();
+        match active {
+            Some(name) => self.inner.describe_rule_set(&name).await,
+            None => Ok(None),
+        }
+    }
+    async fn describe_rule_set(&self, name: &str) -> Result<Option<ActiveRuleSet>, AwsCallError> {
+        self.inner.describe_rule_set(name).await
     }
     async fn create_rule_set(&self, name: &str) -> Result<bool, AwsCallError> {
         self.inner.create_rule_set(name).await
