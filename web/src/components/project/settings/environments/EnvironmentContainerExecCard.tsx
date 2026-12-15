@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { updateEnvironmentSettings, type EnvironmentResponse } from '@/api/client'
+import {
+  updateEnvironmentSettings,
+  type EnvironmentResponse,
+} from '@/api/client'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Switch } from '@/components/ui/switch'
 import { getErrorMessage } from '@/utils/errorHandling'
@@ -22,7 +25,8 @@ export function EnvironmentContainerExecCard({
 }: {
   projectId: number
   environment: EnvironmentResponse
-  onUpdate: () => void
+  /** Receives the environment the server saved, so the caller can store it. */
+  onUpdate: (updated: EnvironmentResponse) => void
 }) {
   const enabled = environment.deployment_config?.containerExecEnabled ?? false
 
@@ -40,14 +44,11 @@ export function EnvironmentContainerExecCard({
       toast.success(
         now ? 'Container exec allowed' : 'Container exec turned off'
       )
-      onUpdate()
+      onUpdate(updated)
     },
     onError: (error) => {
       toast.error('Failed to change container exec', {
-        description: getErrorMessage(
-          error,
-          'The setting was left as it was.'
-        ),
+        description: getErrorMessage(error, 'The setting was left as it was.'),
       })
     },
   })

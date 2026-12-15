@@ -5,6 +5,8 @@ import { EnvironmentResponse, ProjectResponse } from '@/api/client'
 import {
   deleteEnvironmentMutation,
   getEnvironmentOptions,
+  getEnvironmentQueryKey,
+  getEnvironmentsQueryKey,
   updateEnvironmentSubdomainMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
@@ -16,6 +18,7 @@ import { SettingsSection } from '@/components/ui/settings-section'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useSettings } from '@/hooks/useSettings'
+import { queryKeyPrefix } from '@/lib/refresh'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Globe, Loader2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
@@ -203,6 +206,10 @@ export function EnvironmentDetail({
 
   // Use prop if provided, otherwise use URL param
   const environmentId = propEnvironmentId ?? Number(paramEnvironmentId)
+  const environmentPath = {
+    project_id: project.id,
+    env_id: Number(environmentId),
+  }
 
   // Use the passed initialEnvironment if available, otherwise fetch
   const {
@@ -210,12 +217,7 @@ export function EnvironmentDetail({
     isLoading: isLoadingEnvironment,
     error: environmentError,
   } = useQuery({
-    ...getEnvironmentOptions({
-      path: {
-        project_id: project.id,
-        env_id: Number(environmentId!),
-      },
-    }),
+    ...getEnvironmentOptions({ path: environmentPath }),
     initialData: initialEnvironment,
     staleTime: Infinity, // Keep initial data fresh indefinitely
     gcTime: 1000 * 60 * 10, // 10 minutes - keep in cache
@@ -318,9 +320,20 @@ export function EnvironmentDetail({
         key={`container-exec:${environment.id}`}
         projectId={project.id}
         environment={environment}
-        onUpdate={() => {
-          queryClient.invalidateQueries({ queryKey: ['environment'] })
-          queryClient.invalidateQueries({ queryKey: ['environments'] })
+        onUpdate={(updated) => {
+          // The query above never refetches (it starts from the caller's
+          // environment), so store what the server saved under its own key:
+          // the switch then shows the new value and the next click sends
+          // the opposite one.
+          queryClient.setQueryData(
+            getEnvironmentQueryKey({ path: environmentPath }),
+            updated
+          )
+          queryClient.invalidateQueries({
+            queryKey: queryKeyPrefix(getEnvironmentsQueryKey, {
+              path: { project_id: project.id },
+            }),
+          })
         }}
       />
 
