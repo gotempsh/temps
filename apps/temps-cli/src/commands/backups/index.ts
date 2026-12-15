@@ -1204,6 +1204,10 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
 
   if (!options.json) for (const line of skipped) warning(line)
   if (preview.candidate_backup_ids.length === 0) {
+    if (options.json) {
+      json(initialCleanupReport(preview))
+      return
+    }
     info('No expired backups found')
     return
   }
@@ -1221,16 +1225,7 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     }
   }
 
-  const report: RetentionCleanupReport = {
-    ...preview,
-    dry_run: false,
-    expired: 0,
-    deleted: 0,
-    failed: 0,
-    failures: [],
-    candidate_backup_ids: [],
-    candidate_backup_ids_truncated: false,
-  }
+  const report = initialCleanupReport(preview)
   let batch = preview
   while (batch.candidate_backup_ids.length > 0) {
     const current = batch
@@ -1265,10 +1260,10 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return
   }
   success(`Cleanup finished: ${report.deleted} deleted, ${report.failed} failed`)
-  if (report.failed > 0) {
-    for (const failure of report.failures) {
-      warning(`${failure.backup_id}: ${failure.reason}`)
-    }
+  // The skipped schedules at the start of `failures` were printed before
+  // anything was deleted.
+  for (const failure of report.failures.slice(preview.failures.length)) {
+    warning(`${failure.backup_id}: ${failure.reason}`)
   }
 }
 
@@ -1334,6 +1329,25 @@ export function parseCleanupScheduleId(value?: string): number | undefined {
  */
 export function previewFailureWarnings(preview: RetentionCleanupReport): string[] {
   return preview.failures.map((failure) => `${failure.backup_id}: ${failure.reason}`)
+}
+
+/**
+ * The report a real cleanup starts from: nothing deleted yet, and the
+ * schedules the first preview skipped (kept, never deleted) already listed as
+ * failures. Later previews in the batch loop report the same schedules again
+ * and are not merged.
+ */
+export function initialCleanupReport(preview: RetentionCleanupReport): RetentionCleanupReport {
+  return {
+    ...preview,
+    dry_run: false,
+    expired: 0,
+    deleted: 0,
+    failed: preview.failed,
+    failures: [...preview.failures],
+    candidate_backup_ids: [],
+    candidate_backup_ids_truncated: false,
+  }
 }
 
 /**

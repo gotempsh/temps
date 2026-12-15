@@ -339,3 +339,72 @@ describe('previewFailureWarnings', () => {
     expect(previewFailureWarnings(preview([]))).toEqual([])
   })
 })
+
+describe('backups cleanup keeps the schedules a preview skipped', () => {
+  const skippedSchedule = {
+    backup_id: 'schedule:3',
+    reason: "Backup schedule 'archive' (id 3) was skipped and its backups were kept",
+  }
+  const cleanupRoute = (candidates: string[], deletion: Partial<RetentionCleanupReport>) =>
+    (url: URL): RetentionCleanupReport => {
+      if (url.searchParams.get('dry_run') === 'true') {
+        return {
+          dry_run: true,
+          schedule_id: null,
+          expired: candidates.length,
+          deleted: 0,
+          failed: 1,
+          failures: [skippedSchedule],
+          candidate_backup_ids: candidates,
+          candidate_backup_ids_truncated: false,
+        }
+      }
+      return {
+        dry_run: false,
+        schedule_id: null,
+        expired: candidates.length,
+        deleted: 0,
+        failed: 0,
+        failures: [],
+        candidate_backup_ids: candidates,
+        candidate_backup_ids_truncated: false,
+        ...deletion,
+      }
+    }
+
+  test('--json reports them after deleting', async () => {
+    const run = await runWithApi(registerBackupsCommands, ['backups', 'cleanup', '--json', '--yes'], {
+      'POST /backups/cleanup': cleanupRoute(['b-1'], { deleted: 1 }),
+    })
+    expect(run.error).toBeUndefined()
+    const report = JSON.parse(run.stdout) as RetentionCleanupReport
+    expect(report.dry_run).toBe(false)
+    expect(report.deleted).toBe(1)
+    expect(report.failed).toBe(1)
+    expect(report.failures).toEqual([skippedSchedule])
+  })
+
+  test('--json reports them when nothing has expired', async () => {
+    const run = await runWithApi(registerBackupsCommands, ['backups', 'cleanup', '--json', '--yes'], {
+      'POST /backups/cleanup': cleanupRoute([], {}),
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toHaveLength(1)
+    const report = JSON.parse(run.stdout) as RetentionCleanupReport
+    expect(report.dry_run).toBe(false)
+    expect(report.failures).toEqual([skippedSchedule])
+  })
+
+  test('text output names each one once', async () => {
+    const run = await runWithApi(registerBackupsCommands, ['backups', 'cleanup', '--yes'], {
+      'POST /backups/cleanup': cleanupRoute(['b-1'], {
+        failed: 1,
+        failures: [{ backup_id: 'b-1', reason: 'object storage refused the delete' }],
+      }),
+    })
+    expect(run.error).toBeUndefined()
+    const output = run.stdout + run.stderr
+    expect(output.split('schedule:3').length - 1).toBe(1)
+    expect(output).toContain('b-1: object storage refused the delete')
+  })
+})
