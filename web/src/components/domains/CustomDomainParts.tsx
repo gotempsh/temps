@@ -27,8 +27,7 @@ export function CustomDomainNotes({
       )}
       {domain.redirect_to && (
         <p className="text-muted-foreground">
-          Redirects to {domain.redirect_to}
-          {domain.status_code ? ` (${domain.status_code})` : ''}
+          Redirects to {domain.redirect_to} ({domain.status_code || 301})
         </p>
       )}
       {domain.service_name && (

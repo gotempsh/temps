@@ -475,6 +475,33 @@ mod route_table_tests {
         );
         assert_eq!(route_info.status_code, Some(301));
 
+        // Rows saved without a status, or with one that is not a redirect,
+        // redirect with 301.
+        for (domain, stored, answered) in [
+            ("no-status.example.org", None, 301),
+            ("zero-status.example.org", Some(0), 301),
+            ("temporary.example.org", Some(307), 307),
+        ] {
+            project_custom_domains::ActiveModel {
+                domain: Set(domain.to_string()),
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                status: Set("active".to_string()),
+                redirect_to: Set(Some("https://new-domain.com".to_string())),
+                status_code: Set(stored),
+                ..Default::default()
+            }
+            .insert(test_db.db.as_ref())
+            .await?;
+            route_table.load_routes().await?;
+            let route = route_table.get_route(domain).expect("the domain's route");
+            assert_eq!(
+                route.redirect_for(domain),
+                Some(("https://new-domain.com", answered)),
+                "{domain}"
+            );
+        }
+
         test_db.cleanup().await?;
         Ok(())
     }

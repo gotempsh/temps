@@ -1242,8 +1242,12 @@ impl CachedPeerTable {
 
                         if let Some(ref redirect) = custom_domain.redirect_to {
                             debug!(
-                                "Loaded custom domain with redirect: {} -> {} (status: {:?})",
-                                custom_domain.domain, redirect, custom_domain.status_code
+                                "Loaded custom domain with redirect: {} -> {} (status: {})",
+                                custom_domain.domain,
+                                redirect,
+                                project_custom_domains::effective_redirect_status_code(
+                                    custom_domain.status_code
+                                )
                             );
                         } else {
                             match &backend {

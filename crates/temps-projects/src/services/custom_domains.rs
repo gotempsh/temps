@@ -1128,6 +1128,15 @@ impl CustomDomainService {
                     .await?;
                 active_model.redirect_to = Set(Some(normalized_redirect));
             }
+        } else if let Some(kept) = custom_domain
+            .redirect_to
+            .as_deref()
+            .filter(|_| final_domain != custom_domain.domain)
+        {
+            // A redirect that was fine on the old name can lead back to the
+            // new one.
+            self.validate_redirect_url(final_domain, kept, Some(id))
+                .await?;
         }
         let status_after = match status_code {
             // null or 0 clears the field
@@ -1404,13 +1413,12 @@ impl CustomDomainService {
     }
 }
 
-/// The redirect codes a custom domain can use. Anything else either isn't a
-/// redirect at all or isn't an HTTP status, and only shows up once a visitor is
-/// served it.
-const REDIRECT_STATUS_CODES: [i32; 5] = [301, 302, 303, 307, 308];
-
+/// Refuses a code that would only show up as wrong once a visitor is served it.
 fn validate_redirect_status_code(code: i32) -> Result<(), CustomDomainError> {
-    if REDIRECT_STATUS_CODES.contains(&code) {
+    if project_custom_domains::REDIRECT_STATUS_CODES
+        .iter()
+        .any(|allowed| i32::from(*allowed) == code)
+    {
         return Ok(());
     }
     Err(CustomDomainError::InvalidRedirectStatusCode { code })
@@ -1452,7 +1460,7 @@ mod redirect_status_code_tests {
 
     #[test]
     fn only_redirect_codes_are_accepted() {
-        for code in REDIRECT_STATUS_CODES {
+        for code in project_custom_domains::REDIRECT_STATUS_CODES.map(i32::from) {
             assert!(validate_redirect_status_code(code).is_ok(), "{code}");
         }
         for code in [i32::MIN, -1, 0, 200, 300, 304, 404, 1000, i32::MAX] {
@@ -3369,6 +3377,67 @@ mod tests {
                 Err(CustomDomainError::StatusCodeWithoutRedirect { .. })
             ),
             "{refused:?}"
+        );
+    }
+
+    /// #2505: a redirect that is kept is checked against the new name, so a
+    /// rename cannot make a domain redirect to itself or close a loop.
+    #[tokio::test]
+    async fn a_rename_cannot_turn_a_kept_redirect_into_a_loop() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let service = CustomDomainService::new(test_db.db.clone());
+        let (project_id, env_id) = setup_test_data(&test_db.db).await;
+        let create = |domain: &str, target: &str| {
+            service.create_custom_domain(
+                project_id,
+                env_id,
+                domain.to_string(),
+                Some(target.to_string()),
+                None,
+                None,
+                None,
+            )
+        };
+        let first = create("old.example.com", "https://new.example.com")
+            .await
+            .expect("a redirect without a status code");
+        assert_eq!(first.status_code, None);
+        create("a.example.com", "https://b.example.com")
+            .await
+            .expect("a redirect");
+        let second = create("c.example.com", "https://a.example.com")
+            .await
+            .expect("a chain");
+        let rename = |id: i32, to: &str| {
+            service.update_custom_domain(
+                id,
+                Some(to.to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        for (id, to) in [(first.id, "new.example.com"), (second.id, "b.example.com")] {
+            let refused = rename(id, to).await;
+            assert!(
+                matches!(refused, Err(CustomDomainError::CircularRedirect(_))),
+                "{to}: {refused:?}"
+            );
+        }
+        let renamed = rename(first.id, "older.example.com")
+            .await
+            .expect("a rename that makes no loop");
+        assert_eq!(
+            renamed.redirect_to.as_deref(),
+            Some("https://new.example.com")
         );
     }
 

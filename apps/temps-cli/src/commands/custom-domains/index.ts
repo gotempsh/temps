@@ -92,7 +92,7 @@ export function registerCustomDomainsCommands(program: Command): void {
     .option('--environment-id <id>', 'Environment ID', '0')
     .option('--branch <branch>', 'Branch name')
     .option('--redirect-to <url>', 'Redirect target URL')
-    .option('--status-code <code>', 'HTTP status code for redirects')
+    .option('--status-code <code>', 'HTTP status code for redirects (the server uses 301 when left out)')
     .option('--service <name>', 'Docker Compose service the domain routes to (compose projects only)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createCustomDomainAction)
@@ -297,9 +297,7 @@ async function showCustomDomain(options: ShowOptions): Promise<void> {
   }
   if (domain.redirect_to) {
     keyValue('Redirect To', domain.redirect_to)
-  }
-  if (domain.status_code) {
-    keyValue('Status Code', domain.status_code)
+    keyValue('Status Code', domain.status_code || '301 (default)')
   }
   if (domain.domain_id) {
     keyValue('Linked Domain ID', domain.domain_id)

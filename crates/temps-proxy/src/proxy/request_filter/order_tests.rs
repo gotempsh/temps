@@ -1486,6 +1486,54 @@ async fn a_stored_challenge_answers_before_the_domain_redirect() {
         .assert_answered("redirected", "301");
 }
 
+/// #2505: a redirect saved without a status code redirects with 301 instead
+/// of serving the environment as if there were no redirect.
+#[tokio::test]
+async fn a_redirect_without_a_status_code_answers_301() {
+    let f = fixture();
+    f.routes.insert_route_for_test(
+        HOST,
+        RouteInfo {
+            status_code: None,
+            ..redirect_route()
+        },
+    );
+    let reply = send(&f.lb, &get("/docs?page=2"), CLEAN_IP).await;
+    reply.assert_answered("redirected", "301");
+    assert!(
+        reply
+            .head
+            .to_ascii_lowercase()
+            .contains("location: https://new.example.test/docs?page=2\r\n"),
+        "{}",
+        reply.head
+    );
+}
+
+/// `*.example.test` → `https://www.example.test`: the target's own name
+/// matches the wildcard, and is served instead of redirected to itself.
+#[tokio::test]
+async fn a_wildcard_redirect_does_not_loop_on_its_target() {
+    for status_code in [None, Some(302)] {
+        let f = fixture();
+        f.routes.insert_route_for_test(
+            "*.example.test",
+            RouteInfo {
+                redirect_to: Some("https://www.example.test".to_string()),
+                status_code,
+                ..route_for(ENVIRONMENT, |_, _| {})
+            },
+        );
+        let status = if status_code.is_some() { "302" } else { "301" };
+        send(&f.lb, &get_on("shop.example.test", "/"), CLEAN_IP)
+            .await
+            .assert_answered("redirected", status);
+        send(&f.lb, &get_on("www.example.test", "/"), CLEAN_IP)
+            .await
+            .assert_forwarded("routed");
+    }
+}
+
 struct NeverIssues;
 
 #[async_trait]

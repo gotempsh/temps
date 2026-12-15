@@ -38,7 +38,7 @@ use temps_core::{
 };
 use temps_entities::custom_routes::RouteType;
 use temps_entities::preset::ComposePublicPort;
-use temps_entities::{deployments, environments, nodes, projects};
+use temps_entities::{deployments, environments, nodes, project_custom_domains, projects};
 use tracing::{debug, error, info, warn};
 
 mod load;
@@ -669,7 +669,8 @@ pub struct RouteInfo {
     pub backend: BackendType,
     /// Optional redirect URL for project custom domains
     pub redirect_to: Option<String>,
-    /// Optional status code for redirects
+    /// Stored status code of that redirect; [`RouteInfo::redirect_for`] fills
+    /// in the default for a redirect saved without one.
     pub status_code: Option<i32>,
     /// Cached project model (None for custom_routes without project)
     pub project: Option<Arc<projects::Model>>,
@@ -699,6 +700,24 @@ impl RouteInfo {
         self.project
             .as_ref()
             .is_some_and(|project| project.serves_own_temps_api)
+    }
+
+    /// Where a request for `host` on this route is redirected, and with which
+    /// status. A redirect saved without a status answers 301.
+    ///
+    /// `None` when the redirect leads back to `host` itself, which is how
+    /// `*.example.com` → `https://www.example.com` looks from
+    /// `www.example.com`: that name serves the environment instead of
+    /// redirecting to itself forever.
+    pub fn redirect_for(&self, host: &str) -> Option<(&str, u16)> {
+        let target = self.redirect_to.as_deref()?;
+        if redirect_target_host(target).is_some_and(|name| name.eq_ignore_ascii_case(host)) {
+            return None;
+        }
+        Some((
+            target,
+            project_custom_domains::effective_redirect_status_code(self.status_code),
+        ))
     }
 
     /// Select the next backend (address + container metadata) using round-robin.
@@ -736,6 +755,21 @@ impl RouteInfo {
     /// Get the static directory path if this is a static deployment
     pub fn static_dir(&self) -> Option<&str> {
         self.backend.static_dir()
+    }
+}
+
+/// The host an absolute redirect target leads to. `None` for a target on a
+/// port of its own, which is another address even on the same host.
+fn redirect_target_host(target: &str) -> Option<&str> {
+    let (_, rest) = target.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    match authority.split_once(':') {
+        None => Some(authority),
+        Some((host, "" | "80" | "443")) => Some(host),
+        Some(_) => None,
     }
 }
 
@@ -2364,7 +2398,7 @@ impl CachedPeerTable {
         // environment to carry rules and are deliberately not consulted.
         // A redirecting hostname (e.g. `www` → apex) redirects every path.
         let host_route = snapshot.legacy.get(host)?;
-        if host_route.redirect_to.is_some() {
+        if host_route.redirect_for(host).is_some() {
             return None;
         }
         let environment_id = host_route.environment.as_ref()?.id;
