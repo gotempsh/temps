@@ -2,7 +2,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
+import { serializeEnvText } from '@/lib/raw-env-editor'
 import { describeImportErrors, parseImportedEnv } from './import-env-parse'
+
+/** How `temps envs vars export` writes a value (environments/index.ts). */
+function cliExportLine(key: string, value: string): string {
+  const escaped =
+    value.includes('\n') || value.includes('"')
+      ? `"${value.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`
+      : value.includes(' ') || value.includes('#')
+        ? `"${value}"`
+        : value
+  return `${key}=${escaped}`
+}
+
+function importedValues(content: string): Record<string, string> {
+  const { variables, errors } = parseImportedEnv(content)
+  expect(errors).toEqual([])
+  return Object.fromEntries(variables.map((v) => [v.key, v.value]))
+}
 
 test('an export prefix is not part of the variable name', () => {
   const { variables, errors } = parseImportedEnv(
@@ -89,4 +107,55 @@ test('double-quoted escapes decode only what the CLI exporter writes', () => {
     'tab\\there\\\\double',
     'C:\\temp\\new',
   ])
+})
+
+test("the console's Copy as .env imports every value unchanged", () => {
+  const values = {
+    REGEX: '\\d+\\s',
+    WINDOWS_DIR: 'C:\\Program Files\\tools',
+    LITERAL_ESCAPE: 'a\\nb',
+    MULTI_LINE: 'line1\nline2',
+    TABBED: 'a\tb',
+    QUOTED: 'say "hi" # not a comment',
+  }
+  const copied = serializeEnvText(
+    Object.entries(values).map(([key, value]) => ({ key, value }))
+  )
+  expect(importedValues(copied)).toEqual(values)
+})
+
+test('a temps envs vars export file imports every value unchanged', () => {
+  const values = {
+    WINDOWS_DIR: 'C:\\Program Files\\tools\\release',
+    REGEX: '\\d+\\s',
+    MULTI_LINE: 'line1\nline2',
+    QUOTED: 'say "hi"',
+    HASH: 'a # b',
+  }
+  const exported =
+    Object.entries(values)
+      .map(([key, value]) => cliExportLine(key, value))
+      .join('\n') + '\n'
+  expect(importedValues(exported)).toEqual(values)
+})
+
+test('a quoted value followed by stray text is reported, never offered', () => {
+  const { variables, errors } = parseImportedEnv(
+    'GREETING="hello"suffix\nGOOD=ok\n'
+  )
+  expect(variables.map((v) => v.key)).toEqual(['GOOD'])
+  expect(errors).toEqual([
+    { line: 1, message: 'Unexpected text after the closing " of GREETING' },
+  ])
+})
+
+test('an exported JSON value the parser cannot read is not imported cut short', () => {
+  // The exporter escapes a quote but not the backslash already before it,
+  // so the value appears to close early.
+  const json = JSON.stringify({ message: 'say "hi"' })
+  const { variables, errors } = parseImportedEnv(
+    `${cliExportLine('CONFIG', json)}\nGOOD=ok\n`
+  )
+  expect(variables.map((v) => v.key)).toEqual(['GOOD'])
+  expect(errors.map((e) => e.line)).toEqual([1])
 })

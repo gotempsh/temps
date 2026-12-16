@@ -77,8 +77,14 @@ const DOUBLE_QUOTE_ESCAPES: Record<string, string> = {
  *   reads: only `\n`, `\"` and `\'` are decoded, and `\\n` is a backslash
  *   followed by a newline. The exporter never escapes a backslash, so any
  *   other pair (`C:\tools`) is kept as written.
+ * - `detect`: `editor` for text `serializeEnvText` could have written (the
+ *   console's Copy as .env), `cli-export` for anything else. That function
+ *   double-quotes every value holding a backslash and writes no backslash
+ *   pair but `\n \r \t \" \\`, so a backslash in an unquoted value or any
+ *   other pair in quotes (`"C:\Program Files"`, `"\d+"`) means another
+ *   writer: the CLI, or a file written by hand.
  */
-export type DoubleQuoteEscapes = 'editor' | 'cli-export'
+export type DoubleQuoteEscapes = 'editor' | 'cli-export' | 'detect'
 
 const CLI_EXPORT_ESCAPES: Record<string, string> = {
   n: '\n',
@@ -88,19 +94,22 @@ const CLI_EXPORT_ESCAPES: Record<string, string> = {
 
 /**
  * Reads a double-quoted value starting just after the opening quote.
- * Returns the decoded value and the text after the closing quote, or `null`
- * when the quote is never closed in `source`. A backslash always takes the
- * next character with it, so `\"` never closes the value.
+ * Returns the decoded value, the text after the closing quote and whether a
+ * backslash pair `serializeEnvText` never writes was seen, or `null` when the
+ * quote is never closed in `source`. A backslash always takes the next
+ * character with it, so `\"` never closes the value.
  */
 function readDoubleQuoted(
   source: string,
-  escapes: DoubleQuoteEscapes
-): { value: string; rest: string } | null {
+  escapes: 'editor' | 'cli-export'
+): { value: string; rest: string; foreignEscape: boolean } | null {
   let value = ''
+  let foreignEscape = false
   for (let index = 0; index < source.length; index++) {
     const char = source[index]
     if (char === '\\' && index + 1 < source.length) {
       const next = source[index + 1]
+      if (!(next in DOUBLE_QUOTE_ESCAPES)) foreignEscape = true
       if (escapes === 'cli-export') {
         if (next === '\\' && source[index + 2] === 'n') {
           value += '\\\n'
@@ -116,7 +125,9 @@ function readDoubleQuoted(
       index++
       continue
     }
-    if (char === '"') return { value, rest: source.slice(index + 1) }
+    if (char === '"') {
+      return { value, rest: source.slice(index + 1), foreignEscape }
+    }
     value += char
   }
   return null
@@ -137,12 +148,33 @@ function isOnlyComment(rest: string): boolean {
  *
  * Unlike a loader, it reports every malformed line and duplicate key instead
  * of skipping or overwriting: the result replaces stored variables, so a
- * silently dropped line would delete one.
+ * silently dropped line would delete one. A line with an error is never an
+ * entry, not even the part of it before the error.
  */
 export function parseEnvText(
   text: string,
   escapes: DoubleQuoteEscapes = 'editor'
 ): EnvParseResult {
+  if (escapes !== 'detect') {
+    const { entries, errors } = parseEnvLines(text, escapes)
+    return { entries, errors }
+  }
+  const asEditor = parseEnvLines(text, 'editor')
+  const { entries, errors } = asEditor.foreign
+    ? parseEnvLines(text, 'cli-export')
+    : asEditor
+  return { entries, errors }
+}
+
+/**
+ * `parseEnvText` with one escape rule, plus whether the text holds anything
+ * `serializeEnvText` never writes (see `detect`).
+ */
+function parseEnvLines(
+  text: string,
+  escapes: 'editor' | 'cli-export'
+): EnvParseResult & { foreign: boolean } {
+  let foreign = false
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const entries: EnvEntry[] = []
   const errors: EnvParseError[] = []
@@ -193,13 +225,15 @@ export function parseEnvText(
         })
         break
       }
+      index = lastLine
+      if (parsed.foreignEscape) foreign = true
       if (!isOnlyComment(parsed.rest)) {
         errors.push({
           line: lastLine + 1,
           message: `Unexpected text after the closing " of ${key}`,
         })
+        continue
       }
-      index = lastLine
       value = parsed.value
     } else if (raw.startsWith("'")) {
       const closing = raw.indexOf("'", 1)
@@ -215,11 +249,14 @@ export function parseEnvText(
           line: lineNumber,
           message: `Unexpected text after the closing ' of ${key}`,
         })
+        continue
       }
       value = raw.slice(1, closing)
     } else {
       const comment = raw.search(/\s#/)
       value = (comment < 0 ? raw : raw.slice(0, comment)).trim()
+      // serializeEnvText quotes every value holding a backslash.
+      if (value.includes('\\')) foreign = true
     }
 
     const firstLine = firstLineByKey.get(key)
@@ -234,7 +271,7 @@ export function parseEnvText(
     entries.push({ key, value })
   }
 
-  return { entries, errors }
+  return { entries, errors, foreign }
 }
 
 type Variable = Pick<

@@ -115,11 +115,14 @@ describe('serializeEnvText / parseEnvText', () => {
   })
 
   test('reports text after a closing quote', () => {
-    const parsed = parseEnvText('A="x" y')
+    const parsed = parseEnvText('A="x" y\nB=\'z\' w\nC=ok')
 
     expect(parsed.errors).toEqual([
       { line: 1, message: 'Unexpected text after the closing " of A' },
+      { line: 2, message: "Unexpected text after the closing ' of B" },
     ])
+    // The part before the error is not a value of its own.
+    expect(parsed.entries).toEqual([{ key: 'C', value: 'ok' }])
   })
 })
 
