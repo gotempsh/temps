@@ -22,6 +22,15 @@ use tracing::{info, warn};
 use yaml_serde::Value as YamlValue;
 use yaml_serde::{Mapping, Value};
 
+/// One `environment:` or `build.args` entry as Compose's list form,
+/// `KEY=value`. The list form keeps every name a variable may have: in the
+/// mapping form Compose takes a key starting with `x-` for an extension
+/// field and drops it. `$` is written as `$$` so Compose, which interpolates
+/// every `-f` file, keeps the value literal.
+fn compose_entry(key: &str, value: &str) -> Value {
+    Value::String(format!("{key}={}", value.replace('$', "$$")))
+}
+
 impl ComposeExecutor {
     pub(super) async fn detect_image_owned_init_services(
         &self,
@@ -278,7 +287,12 @@ impl ComposeExecutor {
             // interpolates every `-f` file, generated overrides included, so
             // an unescaped `abc$SUFFIX` would reach the service as `abc` and
             // put `SUFFIX` in a warning in the deployment log.
-            let mut environment = Mapping::new();
+            //
+            // Entries are `KEY=value` strings, never mapping keys: Compose
+            // reads a mapping key starting with `x-` (`x-api-key`) as an
+            // extension field, so that variable would never reach the
+            // service.
+            let mut environment = Vec::new();
             if let Some(service_inline_keys) = inline_keys.get(service) {
                 let mut keys: Vec<&String> = service_inline_keys
                     .iter()
@@ -287,10 +301,7 @@ impl ComposeExecutor {
                 keys.sort();
                 for key in keys {
                     if let Some(value) = project_env_vars.get(key) {
-                        environment.insert(
-                            Value::String(key.clone()),
-                            Value::String(value.replace('$', "$$")),
-                        );
+                        environment.push(compose_entry(key, value));
                     }
                 }
             }
@@ -304,16 +315,13 @@ impl ComposeExecutor {
             override_only.sort();
             for key in override_only {
                 if let Some(value) = project_env_vars.get(key) {
-                    environment.insert(
-                        Value::String(key.clone()),
-                        Value::String(value.replace('$', "$$")),
-                    );
+                    environment.push(compose_entry(key, value));
                 }
             }
             if !environment.is_empty() {
                 service_map.insert(
                     Value::String("environment".to_string()),
-                    Value::Mapping(environment),
+                    Value::Sequence(environment),
                 );
             }
 
@@ -330,19 +338,18 @@ impl ComposeExecutor {
                     .collect();
                 keys.sort();
                 if !keys.is_empty() {
-                    let mut args = Mapping::new();
-                    for key in keys {
-                        if let Some(value) = project_env_vars.get(key) {
-                            // `$$` keeps the value literal: Compose interpolates
-                            // every `-f` file, generated overrides included.
-                            args.insert(
-                                Value::String(key.clone()),
-                                Value::String(value.replace('$', "$$")),
-                            );
-                        }
-                    }
+                    // `KEY=value` entries, as for `environment:` above: an
+                    // `x-` mapping key would be an extension, not an arg.
+                    let args: Vec<Value> = keys
+                        .into_iter()
+                        .filter_map(|key| {
+                            project_env_vars
+                                .get(key)
+                                .map(|value| compose_entry(key, value))
+                        })
+                        .collect();
                     let mut build = Mapping::new();
-                    build.insert(Value::String("args".to_string()), Value::Mapping(args));
+                    build.insert(Value::String("args".to_string()), Value::Sequence(args));
                     service_map.insert(Value::String("build".to_string()), Value::Mapping(build));
                 }
             }
