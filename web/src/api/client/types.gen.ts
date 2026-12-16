@@ -23168,6 +23168,15 @@ export type InboundCheck = {
     reachable?: boolean | null;
 };
 
+export type InboundDailyCountResponse = {
+    /**
+     * Start of the UTC day.
+     */
+    day: string;
+    received: number;
+    suspicious: number;
+};
+
 export type InboundDomainListResponse = {
     data: Array<InboundDomainResponse>;
 };
@@ -23307,6 +23316,7 @@ export type InboundMessageResponse = {
 
 export type InboundMessageSummaryResponse = {
     address_id?: number | null;
+    dkim_verdict?: string | null;
     dmarc_verdict?: string | null;
     from_address: string;
     from_name?: string | null;
@@ -23318,8 +23328,21 @@ export type InboundMessageSummaryResponse = {
     recipient: string;
     size_bytes: number;
     spam_verdict?: string | null;
+    spf_verdict?: string | null;
     subject?: string | null;
     virus_verdict?: string | null;
+};
+
+export type InboundSenderCountResponse = {
+    dkim_fail: number;
+    dmarc_fail: number;
+    /**
+     * The sender address' domain, lowercase.
+     */
+    domain: string;
+    received: number;
+    spf_fail: number;
+    suspicious: number;
 };
 
 export type InboundSetupApplyRequest = {
@@ -23371,6 +23394,49 @@ export type InboundSetupPlanResponse = {
     warnings: Array<string>;
     webhook_url: string;
 };
+
+export type InboundStatsResponse = {
+    /**
+     * One entry per day, oldest first, zero on days without mail.
+     */
+    daily: Array<InboundDailyCountResponse>;
+    days: number;
+    /**
+     * The ten busiest sender domains, most mail first.
+     */
+    senders: Array<InboundSenderCountResponse>;
+    /**
+     * Start of the window: midnight UTC, `days - 1` days before today.
+     */
+    since: string;
+    totals: InboundVerdictCountsResponse;
+    /**
+     * Mail to addresses nobody created, within the window and the 7 days
+     * the unrouted log keeps. `null` when the request filters by project or
+     * address, or the caller may not read receiving domains.
+     */
+    unrouted?: number | null;
+};
+
+/**
+ * Received mail by SES verdict. `suspicious` is mail that failed the spam,
+ * virus or DMARC check.
+ */
+export type InboundVerdictCountsResponse = {
+    dkim_fail: number;
+    dmarc_fail: number;
+    received: number;
+    spam: number;
+    spf_fail: number;
+    suspicious: number;
+    virus: number;
+};
+
+/**
+ * Filter received mail by SES' checks. A check that did not run or was
+ * not reported never counts as failed.
+ */
+export type InboundVerdictFilter = 'suspicious' | 'clean' | 'spam' | 'virus' | 'dmarc_fail' | 'spf_fail' | 'dkim_fail';
 
 export type IncidentBucket = {
     active_incidents: number;
@@ -67070,6 +67136,10 @@ export type ListInboundMessagesData = {
          */
         after?: string | null;
         /**
+         * Only messages with these SES verdicts.
+         */
+        verdict?: InboundVerdictFilter | null;
+        /**
          * Page number, from 1. Default 1.
          */
         page?: number | null;
@@ -67215,6 +67285,41 @@ export type PlanInboundSetupResponses = {
 };
 
 export type PlanInboundSetupResponse = PlanInboundSetupResponses[keyof PlanInboundSetupResponses];
+
+export type GetInboundStatsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: number;
+        inbound_domain_id?: number;
+        address_id?: number;
+        /**
+         * Days to cover, ending today (UTC). Default 30, max 90.
+         */
+        days?: number;
+    };
+    url: '/email-inbound/stats';
+};
+
+export type GetInboundStatsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type GetInboundStatsResponses = {
+    /**
+     * Received-mail counts
+     */
+    200: InboundStatsResponse;
+};
+
+export type GetInboundStatsResponse = GetInboundStatsResponses[keyof GetInboundStatsResponses];
 
 export type ListEmailProvidersData = {
     body?: never;

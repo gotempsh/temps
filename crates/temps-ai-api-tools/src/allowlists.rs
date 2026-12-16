@@ -1069,6 +1069,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_inbound_health",
     "list_inbound_addresses",
     "list_inbound_messages",
+    "get_inbound_stats",
     "list_unrouted_mail",
     "get_round_trip",
     // Cluster and platform

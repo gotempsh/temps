@@ -4,6 +4,7 @@
 import type {
   InboundDomainResponse,
   InboundMessageResponse,
+  InboundVerdictFilter,
 } from '@/api/client'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -36,9 +37,11 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useQuery } from '@tanstack/react-query'
 import { format, formatDistanceToNow } from 'date-fns'
-import { AlertCircle, Download, Inbox, ShieldAlert } from 'lucide-react'
+import { AlertCircle, Download, Inbox } from 'lucide-react'
 import { useState } from 'react'
 import {
+  VERDICT_OPTIONS,
+  failedChecks,
   formatBytes,
   isSuspicious,
   sandboxedHtml,
@@ -46,6 +49,7 @@ import {
   verdictTone,
 } from './inbound-format'
 import { fetchMessage, fetchMessages, inboundKeys } from './inbound-queries'
+import { InboundSummary, STATS_DAYS } from './InboundSummary'
 
 const PAGE_SIZE = 20
 
@@ -56,11 +60,13 @@ export function InboundMessages({
 }) {
   const [domainId, setDomainId] = useState<number>()
   const [from, setFrom] = useState('')
+  const [verdict, setVerdict] = useState<InboundVerdictFilter>()
   const [page, setPage] = useState(1)
   const [openId, setOpenId] = useState<string | null>(null)
   const filters = {
     inbound_domain_id: domainId,
     from: from.trim() || undefined,
+    verdict,
     page,
     page_size: PAGE_SIZE,
   }
@@ -69,23 +75,28 @@ export function InboundMessages({
     queryFn: () => fetchMessages(filters),
   })
   const data = messages.data
-  const filtered = domainId !== undefined || from.trim() !== ''
+  const listFiltered = from.trim() !== '' || verdict !== undefined
+  const filtered = domainId !== undefined || listFiltered
+  const olderMailDeleted = domains.some(
+    (domain) =>
+      (domainId === undefined || domain.id === domainId) &&
+      domain.retention_days < STATS_DAYS
+  )
+  const changeVerdict = (value: InboundVerdictFilter | undefined) => {
+    setVerdict(value)
+    setPage(1)
+  }
+  const clearFilters = () => {
+    setFrom('')
+    setVerdict(undefined)
+    setPage(1)
+  }
 
   return (
     <div className="@container space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h2 className="text-base font-semibold">Received mail</h2>
         <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-          <Input
-            aria-label="Filter by sender"
-            placeholder="Sender contains…"
-            value={from}
-            onChange={(event) => {
-              setFrom(event.target.value)
-              setPage(1)
-            }}
-            className="w-full sm:w-[200px]"
-          />
           {domains.length > 1 && (
             <Select
               value={domainId?.toString() ?? 'all'}
@@ -113,6 +124,53 @@ export function InboundMessages({
         </div>
       </div>
 
+      <InboundSummary
+        domainId={domainId}
+        verdict={verdict}
+        onVerdictChange={changeVerdict}
+        onSenderSelect={(domain) => {
+          setFrom(`@${domain}`)
+          setPage(1)
+        }}
+        olderMailDeleted={olderMailDeleted}
+      />
+
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+        <Input
+          aria-label="Filter by sender"
+          placeholder="Sender contains…"
+          value={from}
+          onChange={(event) => {
+            setFrom(event.target.value)
+            setPage(1)
+          }}
+          className="w-full sm:w-[200px]"
+        />
+        <Select
+          value={verdict ?? 'all'}
+          onValueChange={(value) =>
+            changeVerdict(
+              value === 'all' ? undefined : (value as InboundVerdictFilter)
+            )
+          }
+        >
+          <SelectTrigger
+            aria-label="Filter by check result"
+            className="w-full sm:w-[200px]"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All mail</SelectItem>
+            {VERDICT_OPTIONS.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
       {messages.isPending && (
         <div className="space-y-2">
           {[1, 2, 3].map((i) => (
@@ -132,8 +190,15 @@ export function InboundMessages({
           }
           description={
             filtered
-              ? 'Try another sender or domain.'
-              : 'Send a message to one of your addresses, or run the round-trip test from Health.'
+              ? 'Try another sender, check result or domain.'
+              : 'Send a message to one of your addresses, or run the round-trip test from Health. Daily volume, failed checks and top senders show here once mail arrives.'
+          }
+          action={
+            listFiltered ? (
+              <Button size="sm" variant="outline" onClick={clearFilters}>
+                Clear filters
+              </Button>
+            ) : undefined
           }
         />
       )}
@@ -159,15 +224,10 @@ export function InboundMessages({
                       onClick={() => setOpenId(message.id)}
                     >
                       <span className="flex items-center gap-2">
-                        {isSuspicious(message) && (
-                          <ShieldAlert
-                            className="h-4 w-4 shrink-0 text-destructive"
-                            aria-label="Failed a spam, virus or DMARC check"
-                          />
-                        )}
                         <span className="truncate">
                           {message.subject || '(no subject)'}
                         </span>
+                        <FailedChecksBadge message={message} />
                       </span>
                     </button>
                     <div className="truncate text-xs text-muted-foreground">
@@ -217,6 +277,24 @@ export function InboundMessages({
         onOpenChange={(open) => !open && setOpenId(null)}
       />
     </div>
+  )
+}
+
+/** "Failed DMARC, SPF", red when the message is suspicious. */
+function FailedChecksBadge({
+  message,
+}: {
+  message: Parameters<typeof failedChecks>[0]
+}) {
+  const failed = failedChecks(message)
+  if (failed.length === 0) return null
+  return (
+    <Badge
+      variant={isSuspicious(message) ? 'destructive' : 'outline'}
+      className="shrink-0"
+    >
+      Failed {failed.join(', ')}
+    </Badge>
   )
 }
 

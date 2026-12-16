@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { Command } from 'commander'
-import { registerEmailInboundCommands, roundTripFinished, wholeId } from './index.js'
+import { percentOf, registerEmailInboundCommands, roundTripFinished, verdictOf, wholeId } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
 const PLAN = {
@@ -149,6 +149,62 @@ describe('messages', () => {
     expect(run.stdout).not.toContain('\u001b[2J')
     expect(run.stdout).toContain('Hi there')
     expect(run.stdout).toContain('line two')
+  })
+})
+
+describe('stats', () => {
+  const STATS = {
+    since: '2026-11-17T00:00:00Z',
+    days: 30,
+    totals: { received: 200, suspicious: 12, spam: 9, virus: 1, dmarc_fail: 3, spf_fail: 4, dkim_fail: 1 },
+    daily: [],
+    senders: [
+      { domain: 'bad.example\u001b[2J', received: 10, suspicious: 9, spf_fail: 4, dkim_fail: 0, dmarc_fail: 3 },
+    ],
+    unrouted: 5,
+  }
+
+  test('prints the counts, their share and the sender breakdown', async () => {
+    const run = await runWithApi(
+      registerEmailInboundCommands,
+      ['email-inbound', 'stats', '--domain-id', '3', '--days', '7'],
+      { 'GET /email-inbound/stats': STATS },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['GET /email-inbound/stats?inbound_domain_id=3&days=7'])
+    expect(run.stdout).toContain('12 (6%)')
+    expect(run.stdout).toContain('bad.example')
+    expect(run.stdout).not.toContain('\u001b[2J')
+    expect(run.stdout).toContain('Unrouted')
+  })
+
+  test('an empty window says so', async () => {
+    const run = await runWithApi(
+      registerEmailInboundCommands,
+      ['email-inbound', 'stats'],
+      { 'GET /email-inbound/stats': { ...STATS, totals: { ...STATS.totals, received: 0 }, senders: [], unrouted: null } },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('No mail received in this window')
+  })
+
+  test('--verdict is validated and passed on', async () => {
+    expect(verdictOf('DMARC-fail')).toBe('dmarc_fail')
+    expect(verdictOf(undefined)).toBeUndefined()
+    expect(() => verdictOf('junk')).toThrow('--verdict must be one of')
+    const run = await runWithApi(
+      registerEmailInboundCommands,
+      ['email-inbound', 'messages', 'list', '--verdict', 'suspicious'],
+      { 'GET /email-inbound/messages': { data: [], page: 1, page_size: 20, total: 0, total_pages: 0 } },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests[0]).toContain('verdict=suspicious')
+  })
+
+  test('percentOf rounds and never hides a small share', () => {
+    expect(percentOf(1, 1000)).toBe('<1%')
+    expect(percentOf(0, 0)).toBe('0%')
+    expect(percentOf(1, 3)).toBe('33%')
   })
 })
 

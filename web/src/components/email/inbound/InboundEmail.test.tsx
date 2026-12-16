@@ -65,12 +65,79 @@ function receivingDomain(overrides: Record<string, unknown> = {}) {
 
 const emptyPage = { data: [], page: 1, page_size: 20, total: 0, total_pages: 0 }
 
+function stats(overrides: Record<string, unknown> = {}) {
+  return {
+    since: '2026-11-17T00:00:00Z',
+    days: 30,
+    totals: {
+      received: 0,
+      suspicious: 0,
+      spam: 0,
+      virus: 0,
+      dmarc_fail: 0,
+      spf_fail: 0,
+      dkim_fail: 0,
+    },
+    daily: [],
+    senders: [],
+    unrouted: null,
+    ...overrides,
+  }
+}
+
+const BUSY = stats({
+  totals: {
+    received: 120,
+    suspicious: 6,
+    spam: 4,
+    virus: 0,
+    dmarc_fail: 2,
+    spf_fail: 3,
+    dkim_fail: 1,
+  },
+  daily: [
+    { day: '2026-12-15T00:00:00Z', received: 100, suspicious: 2 },
+    { day: '2026-12-16T00:00:00Z', received: 20, suspicious: 4 },
+  ],
+  senders: [
+    {
+      domain: 'sender.example.net',
+      received: 80,
+      suspicious: 5,
+      spf_fail: 3,
+      dkim_fail: 1,
+      dmarc_fail: 2,
+    },
+  ],
+  unrouted: 7,
+})
+
+const SPF_ONLY = {
+  id: 'm1',
+  inbound_domain_id: 3,
+  address_id: 4,
+  project_id: 5,
+  recipient: 'support@in.example.com',
+  plus_tag: null,
+  from_address: 'someone@sender.example.net',
+  from_name: null,
+  subject: 'Invoice',
+  size_bytes: 120,
+  spam_verdict: 'PASS',
+  virus_verdict: 'PASS',
+  dmarc_verdict: 'PASS',
+  spf_verdict: 'FAIL',
+  dkim_verdict: 'PASS',
+  received_at: '2026-12-16T00:00:00Z',
+}
+
 function renderInbound(routes: Record<string, (request: Request) => Response>) {
   const api = mockApi({
     'GET /email-providers': () => jsonResponse([SES]),
     'GET /email-domains': () => jsonResponse([VERIFIED]),
     'GET /email-inbound/addresses': () => jsonResponse(emptyPage),
     'GET /email-inbound/messages': () => jsonResponse(emptyPage),
+    'GET /email-inbound/stats': () => jsonResponse(stats()),
     'GET /email-inbound/domains/3/unrouted': () =>
       jsonResponse({ ...emptyPage, page_size: 10 }),
     'GET /projects': () =>
@@ -263,4 +330,131 @@ test('an active domain names the addresses an earlier rule stops', async () => {
   )
   expect(view.getByText(/legal@in\.example\.com/)).toBeTruthy()
   expect(view.queryByText('Last setup step failed')).toBeNull()
+})
+
+/** Query strings the console sent to `path`, in order. */
+function queries(requests: URL[], path: string): URLSearchParams[] {
+  return requests
+    .filter((url) => url.pathname === `/api${path}`)
+    .map((url) => url.searchParams)
+}
+
+function lastQuery(requests: URL[], path: string): URLSearchParams | undefined {
+  const all = queries(requests, path)
+  return all[all.length - 1]
+}
+
+function renderWithMail(
+  overrides: Record<string, (request: Request) => Response> = {}
+) {
+  const requests: URL[] = []
+  const record =
+    (body: unknown, status = 200) =>
+    (request: Request) => {
+      requests.push(new URL(request.url))
+      return jsonResponse(body, status)
+    }
+  const rendered = renderInbound({
+    'GET /email-inbound/domains': () =>
+      jsonResponse({ data: [receivingDomain()] }),
+    'GET /email-inbound/stats': record(BUSY),
+    'GET /email-inbound/messages': record({
+      ...emptyPage,
+      data: [SPF_ONLY],
+      total: 1,
+      total_pages: 1,
+    }),
+    ...overrides,
+  })
+  return { ...rendered, requests, record }
+}
+
+test('the summary shows totals, failed checks, unrouted mail and senders', async () => {
+  const { view } = renderWithMail()
+  await waitFor(() => expect(view.getByText('Top sender domains')).toBeTruthy())
+  expect(view.getByText('120')).toBeTruthy()
+  expect(view.getByText('5%')).toBeTruthy()
+  expect(
+    view.getByText(
+      'Last 30 days · 3 failed SPF · 1 failed DKIM · 7 to addresses nobody created (last 7 days)'
+    )
+  ).toBeTruthy()
+  // A row that failed only SPF says why, without being called suspicious.
+  expect(view.getByText('Failed SPF')).toBeTruthy()
+})
+
+test('tiles, the verdict menu and sender domains filter the list', async () => {
+  const { view, requests } = renderWithMail()
+  await waitFor(() => expect(view.getByText('Top sender domains')).toBeTruthy())
+  const suspicious = view.getByRole('button', { name: /Suspicious/ })
+  fireEvent.click(suspicious)
+  await waitFor(() =>
+    expect(lastQuery(requests, '/email-inbound/messages')?.get('verdict')).toBe(
+      'suspicious'
+    )
+  )
+  expect(suspicious.getAttribute('aria-pressed')).toBe('true')
+  expect(lastQuery(requests, '/email-inbound/messages')?.get('page')).toBe('1')
+
+  // A second click clears it; the stats never take the verdict.
+  fireEvent.click(view.getByRole('button', { name: /Suspicious/ }))
+  await waitFor(() =>
+    expect(lastQuery(requests, '/email-inbound/messages')?.has('verdict')).toBe(
+      false
+    )
+  )
+  expect(
+    queries(requests, '/email-inbound/stats').every((q) => !q.has('verdict'))
+  ).toBe(true)
+  // A zero count is not a button.
+  expect(view.queryByRole('button', { name: /Virus/ })).toBeNull()
+
+  fireEvent.click(view.getByRole('button', { name: 'sender.example.net' }))
+  await waitFor(() =>
+    expect(lastQuery(requests, '/email-inbound/messages')?.get('from')).toBe(
+      '@sender.example.net'
+    )
+  )
+})
+
+test('before any mail arrives the summary stays out of the way', async () => {
+  const { view } = renderInbound({
+    'GET /email-inbound/domains': () =>
+      jsonResponse({ data: [receivingDomain()] }),
+  })
+  await waitFor(() =>
+    expect(view.getByText('No mail received yet')).toBeTruthy()
+  )
+  expect(view.queryByText('Top sender domains')).toBeNull()
+  expect(view.queryByText(/Last 30 days/)).toBeNull()
+})
+
+test('mail only to unknown addresses points at the unrouted log', async () => {
+  const { view } = renderInbound({
+    'GET /email-inbound/domains': () =>
+      jsonResponse({ data: [receivingDomain()] }),
+    'GET /email-inbound/stats': () => jsonResponse(stats({ unrouted: 7 })),
+  })
+  await waitFor(() =>
+    expect(
+      view.getByText(/7 messages went to addresses nobody created/)
+    ).toBeTruthy()
+  )
+})
+
+test('a stats failure leaves the list working and can be retried', async () => {
+  let fail = true
+  const { view } = renderWithMail({
+    'GET /email-inbound/stats': () =>
+      fail
+        ? jsonResponse({ title: 'Database Error', detail: 'boom' }, 500)
+        : jsonResponse(BUSY),
+  })
+  await waitFor(() =>
+    expect(view.getByText("Couldn't load received-mail stats")).toBeTruthy()
+  )
+  expect(view.getByText('Invoice')).toBeTruthy()
+  fail = false
+  fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(view.getByText('Top sender domains')).toBeTruthy())
 })

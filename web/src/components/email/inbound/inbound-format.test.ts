@@ -3,7 +3,9 @@
 
 import { expect, test } from 'bun:test'
 import {
+  dailyPoints,
   domainStatusTone,
+  failedChecks,
   formatBytes,
   formatLatency,
   healthTone,
@@ -69,4 +71,25 @@ test('html bodies are wrapped with a policy that blocks remote content and scrip
   expect(doc).toContain('img-src data: cid:')
   expect(doc).not.toContain('script-src')
   expect(doc).toContain('<p>Hi</p>')
+})
+
+test('failedChecks names each failed check in order and ignores the rest', () => {
+  expect(
+    failedChecks({
+      spam_verdict: 'GRAY',
+      virus_verdict: null,
+      dmarc_verdict: 'fail',
+      spf_verdict: 'FAIL',
+      dkim_verdict: 'PROCESSING_FAILED',
+    })
+  ).toEqual(['DMARC', 'SPF'])
+  expect(failedChecks({})).toEqual([])
+})
+
+test('dailyPoints labels each day by its UTC date', () => {
+  // Midnight UTC is the previous evening west of UTC.
+  const [point] = dailyPoints([
+    { day: '2026-12-01T00:00:00Z', received: 3, suspicious: 1 },
+  ])
+  expect(point).toEqual({ label: 'Dec 1', received: 3, suspicious: 1 })
 })

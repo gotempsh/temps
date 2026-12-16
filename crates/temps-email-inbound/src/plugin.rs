@@ -21,8 +21,8 @@ use utoipa::OpenApi as OpenApiTrait;
 
 use crate::handlers::{configure_public_routes, configure_routes, InboundApiDoc, InboundAppState};
 use crate::services::{
-    AwsFactory, DnsMxResolver, HealthService, IngestQueue, IngestService, MailboxService,
-    MxResolver, ProbeService, RetentionService, SdkAwsFactory, SetupService,
+    AwsFactory, DnsMxResolver, HealthService, InboundStatsService, IngestQueue, IngestService,
+    MailboxService, MxResolver, ProbeService, RetentionService, SdkAwsFactory, SetupService,
 };
 
 const PLUGIN_NAME: &str = "email-inbound";
@@ -77,6 +77,7 @@ impl TempsPlugin for EmailInboundPlugin {
                 provider_service.clone(),
                 aws.clone(),
             )));
+            context.register_service(Arc::new(InboundStatsService::new(db.clone())));
             context.register_service(Arc::new(HealthService::new(
                 db.clone(),
                 provider_service.clone(),
@@ -163,6 +164,7 @@ fn app_state(context: &PluginContext) -> Arc<InboundAppState> {
         setup_service: context.require_service::<SetupService>(),
         mailbox_service: context.require_service::<MailboxService>(),
         health_service: context.require_service::<HealthService>(),
+        stats_service: context.require_service::<InboundStatsService>(),
         probe_service: context.require_service::<ProbeService>(),
         ingest_queue: context.require_service::<IngestQueue>(),
         sns_verifier: context.require_service::<InboundSnsVerifier>().0.clone(),

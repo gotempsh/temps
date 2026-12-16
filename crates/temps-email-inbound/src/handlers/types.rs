@@ -15,13 +15,16 @@ use crate::services::{
     CheckStatus, HealthReport, IngestQueue, MailboxService, ManualRule, MessageWithAttachments,
     PlannedChange, ProbeService, ProbeState, ProbeStatus, RuleSetPlan, SetupPlan, SetupService,
 };
-use crate::services::{HealthService, MessageSummary};
+use crate::services::{
+    HealthService, InboundStats, MessageSummary, SenderCount, VerdictCounts, VerdictFilter,
+};
 use temps_entities::{email_inbound_addresses, email_inbound_domains, email_inbound_unrouted};
 
 pub struct InboundAppState {
     pub setup_service: Arc<SetupService>,
     pub mailbox_service: Arc<MailboxService>,
     pub health_service: Arc<HealthService>,
+    pub stats_service: Arc<crate::services::InboundStatsService>,
     pub probe_service: Arc<ProbeService>,
     pub ingest_queue: Arc<IngestQueue>,
     pub sns_verifier: Arc<SnsVerifier>,
@@ -536,10 +539,42 @@ pub struct MessageListQuery {
     /// first. Pass the last message you handled; `page` is ignored. For an
     /// agent that polls, or that missed `email.received` events while down.
     pub after: Option<Uuid>,
+    /// Only messages with these SES verdicts.
+    pub verdict: Option<InboundVerdictFilter>,
     /// Page number, from 1. Default 1.
     pub page: Option<u64>,
     /// Items per page. Default 20, max 100.
     pub page_size: Option<u64>,
+}
+
+/// Filter received mail by SES' checks. A check that did not run or was
+/// not reported never counts as failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundVerdictFilter {
+    /// Failed the spam, virus or DMARC check.
+    Suspicious,
+    /// Failed none of the spam, virus and DMARC checks.
+    Clean,
+    Spam,
+    Virus,
+    DmarcFail,
+    SpfFail,
+    DkimFail,
+}
+
+impl From<InboundVerdictFilter> for VerdictFilter {
+    fn from(filter: InboundVerdictFilter) -> Self {
+        match filter {
+            InboundVerdictFilter::Suspicious => Self::Suspicious,
+            InboundVerdictFilter::Clean => Self::Clean,
+            InboundVerdictFilter::Spam => Self::Spam,
+            InboundVerdictFilter::Virus => Self::Virus,
+            InboundVerdictFilter::DmarcFail => Self::DmarcFail,
+            InboundVerdictFilter::SpfFail => Self::SpfFail,
+            InboundVerdictFilter::DkimFail => Self::DkimFail,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -557,6 +592,8 @@ pub struct InboundMessageSummaryResponse {
     pub spam_verdict: Option<String>,
     pub virus_verdict: Option<String>,
     pub dmarc_verdict: Option<String>,
+    pub spf_verdict: Option<String>,
+    pub dkim_verdict: Option<String>,
     pub received_at: DateTime<Utc>,
 }
 
@@ -576,6 +613,8 @@ impl From<MessageSummary> for InboundMessageSummaryResponse {
             spam_verdict: m.spam_verdict,
             virus_verdict: m.virus_verdict,
             dmarc_verdict: m.dmarc_verdict,
+            spf_verdict: m.spf_verdict,
+            dkim_verdict: m.dkim_verdict,
             received_at: m.received_at,
         }
     }
@@ -731,4 +770,112 @@ pub struct UnroutedMailListResponse {
     pub page_size: u64,
     pub total: u64,
     pub total_pages: u64,
+}
+
+// ── Stats ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct InboundStatsQuery {
+    pub project_id: Option<i32>,
+    pub inbound_domain_id: Option<i32>,
+    pub address_id: Option<i32>,
+    /// Days to cover, ending today (UTC). Default 30, max 90.
+    pub days: Option<u32>,
+}
+
+/// Received mail by SES verdict. `suspicious` is mail that failed the spam,
+/// virus or DMARC check.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct InboundVerdictCountsResponse {
+    pub received: i64,
+    pub suspicious: i64,
+    pub spam: i64,
+    pub virus: i64,
+    pub dmarc_fail: i64,
+    pub spf_fail: i64,
+    pub dkim_fail: i64,
+}
+
+impl From<VerdictCounts> for InboundVerdictCountsResponse {
+    fn from(c: VerdictCounts) -> Self {
+        Self {
+            received: c.received,
+            suspicious: c.suspicious,
+            spam: c.spam,
+            virus: c.virus,
+            dmarc_fail: c.dmarc_fail,
+            spf_fail: c.spf_fail,
+            dkim_fail: c.dkim_fail,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct InboundDailyCountResponse {
+    /// Start of the UTC day.
+    pub day: DateTime<Utc>,
+    pub received: i64,
+    pub suspicious: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct InboundSenderCountResponse {
+    /// The sender address' domain, lowercase.
+    pub domain: String,
+    pub received: i64,
+    pub suspicious: i64,
+    pub spf_fail: i64,
+    pub dkim_fail: i64,
+    pub dmarc_fail: i64,
+}
+
+impl From<SenderCount> for InboundSenderCountResponse {
+    fn from(s: SenderCount) -> Self {
+        Self {
+            domain: s.domain,
+            received: s.received,
+            suspicious: s.suspicious,
+            spf_fail: s.spf_fail,
+            dkim_fail: s.dkim_fail,
+            dmarc_fail: s.dmarc_fail,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct InboundStatsResponse {
+    /// Start of the window: midnight UTC, `days - 1` days before today.
+    pub since: DateTime<Utc>,
+    pub days: u32,
+    pub totals: InboundVerdictCountsResponse,
+    /// One entry per day, oldest first, zero on days without mail.
+    pub daily: Vec<InboundDailyCountResponse>,
+    /// The ten busiest sender domains, most mail first.
+    pub senders: Vec<InboundSenderCountResponse>,
+    /// Mail to addresses nobody created, within the window and the 7 days
+    /// the unrouted log keeps. `null` when the request filters by project or
+    /// address, or the caller may not read receiving domains.
+    pub unrouted: Option<u64>,
+}
+
+impl From<InboundStats> for InboundStatsResponse {
+    fn from(s: InboundStats) -> Self {
+        Self {
+            since: s.since,
+            days: s.days,
+            totals: s.totals.into(),
+            daily: s
+                .daily
+                .into_iter()
+                .map(|d| InboundDailyCountResponse {
+                    day: d.day,
+                    received: d.received,
+                    suspicious: d.suspicious,
+                })
+                .collect(),
+            senders: s.senders.into_iter().map(Into::into).collect(),
+            unrouted: s.unrouted,
+        }
+    }
 }

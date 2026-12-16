@@ -228,6 +228,7 @@ pub fn configure_routes() -> Router<Arc<InboundAppState>> {
             "/email-inbound/messages",
             get(messages::list_inbound_messages),
         )
+        .route("/email-inbound/stats", get(messages::get_inbound_stats))
         .route(
             "/email-inbound/messages/{id}",
             get(messages::get_inbound_message),
@@ -264,6 +265,7 @@ pub fn configure_public_routes() -> Router<Arc<InboundAppState>> {
         addresses::update_inbound_address,
         addresses::delete_inbound_address,
         messages::list_inbound_messages,
+        messages::get_inbound_stats,
         messages::get_inbound_message,
         messages::download_inbound_attachment,
         webhook::ses_inbound_webhook,
@@ -295,6 +297,11 @@ pub fn configure_public_routes() -> Router<Arc<InboundAppState>> {
         types::InboundAddressListResponse,
         types::InboundMessageSummaryResponse,
         types::InboundMessageListResponse,
+        types::InboundVerdictFilter,
+        types::InboundVerdictCountsResponse,
+        types::InboundDailyCountResponse,
+        types::InboundSenderCountResponse,
+        types::InboundStatsResponse,
         types::InboundAttachmentResponse,
         types::InboundMessageResponse,
         types::UnroutedMailResponse,

@@ -20,6 +20,7 @@ import {
   getInboundDomain,
   getInboundHealth,
   getInboundMessage,
+  getInboundStats,
   getRoundTrip,
   listInboundAddresses,
   listInboundDomains,
@@ -36,6 +37,8 @@ import type {
   InboundDomainResponse,
   InboundMessageSummaryResponse,
   InboundSetupPlanResponse,
+  InboundStatsResponse,
+  InboundVerdictFilter,
   RoundTripResponse,
   UnroutedMailResponse,
 } from '../../api/types.gen.js'
@@ -52,6 +55,26 @@ import { filenameFromDisposition, saveDownload } from '../errors/attachments.js'
 /** How long `test` waits for the probe to arrive before reporting it pending. */
 const ROUND_TRIP_WAIT_MS = 3 * 60 * 1000
 const ROUND_TRIP_POLL_MS = 2000
+
+const VERDICTS: readonly InboundVerdictFilter[] = [
+  'suspicious', 'clean', 'spam', 'virus', 'dmarc_fail', 'spf_fail', 'dkim_fail',
+]
+
+/** A `--verdict` value, or an error listing the accepted ones. */
+export function verdictOf(raw: string | undefined): InboundVerdictFilter | undefined {
+  if (raw === undefined) return undefined
+  const value = raw.trim().toLowerCase().replace(/-/g, '_')
+  const match = VERDICTS.find((v) => v === value)
+  if (!match) throw new Error(`--verdict must be one of ${VERDICTS.join(', ')}, got "${raw}"`)
+  return match
+}
+
+/** `part` as a percentage of `whole`, for display. */
+export function percentOf(part: number, whole: number): string {
+  if (whole <= 0) return '0%'
+  const pct = (part / whole) * 100
+  return `${pct > 0 && pct < 1 ? '<1' : Math.round(pct)}%`
+}
 
 /** A positive whole-number flag, or an error naming the flag. */
 export function wholeId(raw: string | undefined, flag: string): number {
@@ -228,10 +251,21 @@ export function registerEmailInboundCommands(program: Command): void {
     .option('--address-id <id>', 'Only this address')
     .option('--from <text>', 'Sender address contains this text')
     .option('--after <message-id>', 'Only mail stored after this message, oldest first (catch up from the last one you handled)')
+    .option('--verdict <verdict>', 'Only mail with this SES verdict: suspicious, clean, spam, virus, dmarc_fail, spf_fail or dkim_fail')
     .option('--page <n>', 'Page number', '1')
     .option('--page-size <n>', 'Results per page (max 100)', '20')
     .option('--json', 'Output in JSON format')
     .action(listMessagesAction)
+
+  inbound
+    .command('stats')
+    .description('How much mail arrived and how much failed spam, virus, SPF, DKIM or DMARC checks')
+    .option('--project-id <id>', 'Only this project')
+    .option('--domain-id <id>', 'Only this receiving domain')
+    .option('--address-id <id>', 'Only this address')
+    .option('--days <n>', 'Days to cover, ending today (max 90)', '30')
+    .option('--json', 'Output in JSON format')
+    .action(statsAction)
 
   messages
     .command('show')
@@ -669,12 +703,14 @@ async function listMessagesAction(options: {
   addressId?: string
   from?: string
   after?: string
+  verdict?: string
   page: string
   pageSize: string
   json?: boolean
 }): Promise<void> {
   const query = {
     after: options.after,
+    verdict: verdictOf(options.verdict),
     project_id: optionalId(options.projectId, '--project-id'),
     inbound_domain_id: optionalId(options.domainId, '--domain-id'),
     address_id: optionalId(options.addressId, '--address-id'),
@@ -712,6 +748,68 @@ async function listMessagesAction(options: {
     return
   }
   info(`Page ${result.page} of ${Math.max(result.total_pages, 1)}`)
+}
+
+async function statsAction(options: {
+  projectId?: string
+  domainId?: string
+  addressId?: string
+  days: string
+  json?: boolean
+}): Promise<void> {
+  const query = {
+    project_id: optionalId(options.projectId, '--project-id'),
+    inbound_domain_id: optionalId(options.domainId, '--domain-id'),
+    address_id: optionalId(options.addressId, '--address-id'),
+    days: wholeId(options.days, '--days'),
+  }
+  await connect()
+  const stats = await withSpinner('Counting received mail...', async () => {
+    const { data, error } = await getInboundStats({ client, query })
+    if (error || !data) throw new Error(getErrorMessage(error))
+    return data
+  })
+  if (options.json) {
+    json(stats)
+    return
+  }
+  printStats(stats)
+}
+
+export function printStats(stats: InboundStatsResponse): void {
+  const t = stats.totals
+  newline()
+  header(`Received mail, last ${stats.days} days`)
+  if (t.received === 0) {
+    info('No mail received in this window')
+    if (stats.unrouted) info(`${stats.unrouted} sent to addresses nobody created: email-inbound domains unrouted <id>`)
+    newline()
+    return
+  }
+  const share = (n: number) => `${n} (${percentOf(n, t.received)})`
+  keyValue('Received', String(t.received))
+  keyValue('Suspicious', share(t.suspicious))
+  keyValue('Spam', share(t.spam))
+  keyValue('Virus', share(t.virus))
+  keyValue('DMARC failed', share(t.dmarc_fail))
+  keyValue('SPF failed', share(t.spf_fail))
+  keyValue('DKIM failed', share(t.dkim_fail))
+  if (stats.unrouted !== null && stats.unrouted !== undefined) {
+    keyValue('Unrouted (last 7 days max)', String(stats.unrouted))
+  }
+  if (stats.senders.length > 0) {
+    newline()
+    header('Top sender domains')
+    printTable(stats.senders.map((s) => ({ ...s, domain: safe(s.domain) })), [
+      { header: 'Domain', key: 'domain' },
+      { header: 'Received', accessor: (s) => String(s.received) },
+      { header: 'Suspicious', accessor: (s) => String(s.suspicious) },
+      { header: 'SPF fail', accessor: (s) => String(s.spf_fail) },
+      { header: 'DKIM fail', accessor: (s) => String(s.dkim_fail) },
+      { header: 'DMARC fail', accessor: (s) => String(s.dmarc_fail) },
+    ], { style: 'minimal' })
+  }
+  newline()
 }
 
 async function showMessageAction(options: { id: string; json?: boolean }): Promise<void> {

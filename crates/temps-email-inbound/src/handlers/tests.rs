@@ -235,6 +235,7 @@ fn build(
             factory.clone(),
             mx,
         )),
+        stats_service: Arc::new(crate::services::InboundStatsService::new(db.clone())),
         probe_service: Arc::new(ProbeService::new(db.clone(), provider_service, factory)),
         ingest_queue: IngestQueue::start(ingest.clone()),
         sns_verifier: Arc::new(SnsVerifier::new().unwrap()),
@@ -308,6 +309,7 @@ const AUTHENTICATED_ROUTES: &[(&str, &str)] = &[
     ("PATCH", "/email-inbound/addresses/1"),
     ("DELETE", "/email-inbound/addresses/1"),
     ("GET", "/email-inbound/messages"),
+    ("GET", "/email-inbound/stats"),
     (
         "GET",
         "/email-inbound/messages/7f1d0a7e-1b1c-4c55-9c0e-2b8c3f6a9d10",
@@ -906,6 +908,67 @@ async fn received_mail_is_readable_only_by_who_reaches_its_project() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unrouted["total"], 1);
     assert_eq!(unrouted["data"][0]["recipient"], "nobody@in.example.com");
+
+    // Stats count only the mail the caller reaches. The unrouted log is
+    // domain-level: counted for whoever reads domains, never when looking at
+    // one project.
+    let (status, _, stats) = live
+        .send("GET", "/email-inbound/stats", None, admin())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["totals"]["received"], 2, "{stats}");
+    assert_eq!(stats["unrouted"], 1, "{stats}");
+    assert_eq!(stats["days"], 30);
+    assert_eq!(stats["daily"].as_array().unwrap().len(), 30);
+    assert!(stats["since"].as_str().unwrap().ends_with('Z'), "{stats}");
+    let (_, _, stats) = live
+        .send("GET", "/email-inbound/stats?days=7", None, member())
+        .await;
+    assert_eq!(stats["totals"]["received"], 1, "{stats}");
+    assert_eq!(stats["daily"].as_array().unwrap().len(), 7);
+    let (status, _, stats) = live
+        .send(
+            "GET",
+            &format!("/email-inbound/stats?project_id={}", live.fx.project_id),
+            None,
+            admin(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["totals"]["received"], 1, "{stats}");
+    assert!(stats["unrouted"].is_null(), "{stats}");
+    let (status, _, _) = live
+        .send(
+            "GET",
+            &format!("/email-inbound/stats?project_id={}", live.other),
+            None,
+            member(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The verdict filter: the delivered mail passed every check.
+    for (verdict, expected) in [("clean", 2), ("suspicious", 0), ("spam", 0)] {
+        let (status, _, list) = live
+            .send(
+                "GET",
+                &format!("/email-inbound/messages?verdict={verdict}"),
+                None,
+                admin(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["total"], expected, "{verdict}: {list}");
+    }
+    let (status, _, _) = live
+        .send(
+            "GET",
+            "/email-inbound/messages?verdict=bogus",
+            None,
+            admin(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

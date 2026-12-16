@@ -9,6 +9,7 @@ import {
   getInboundCapability,
   getInboundHealth,
   getInboundMessage,
+  getInboundStats,
   getRoundTrip,
   listInboundAddresses,
   listInboundDomains,
@@ -29,6 +30,8 @@ import {
   type InboundMessageListResponse,
   type InboundMessageResponse,
   type InboundSetupPlanResponse,
+  type InboundStatsResponse,
+  type InboundVerdictFilter,
   type RoundTripResponse,
   type UnroutedMailListResponse,
   type UpdateInboundAddressRequest,
@@ -48,12 +51,20 @@ export const inboundKeys = {
   messages: (filters: MessageFilters) =>
     ['email-inbound', 'messages', filters] as const,
   message: (id: string) => ['email-inbound', 'message', id] as const,
+  stats: (filters: StatsFilters) =>
+    ['email-inbound', 'stats', filters] as const,
+}
+
+export interface StatsFilters {
+  inbound_domain_id?: number
+  days: number
 }
 
 export interface MessageFilters {
   inbound_domain_id?: number
   address_id?: number
   from?: string
+  verdict?: InboundVerdictFilter
   page: number
   page_size: number
 }
@@ -222,5 +233,14 @@ export async function fetchMessage(
   return unwrap(
     await getInboundMessage({ path: { id } }),
     'Could not load the message'
+  )
+}
+
+export async function fetchInboundStats(
+  filters: StatsFilters
+): Promise<InboundStatsResponse> {
+  return unwrap(
+    await getInboundStats({ query: filters }),
+    'Could not load received-mail stats'
   )
 }

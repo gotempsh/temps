@@ -17,7 +17,7 @@ use temps_entities::{
 };
 use uuid::Uuid;
 
-use super::{AwsFactory, PROBE_PREFIX};
+use super::{AwsFactory, VerdictFilter, PROBE_PREFIX};
 use crate::error::InboundError;
 use crate::mime::{self, MAX_MESSAGE_BYTES};
 
@@ -68,6 +68,8 @@ pub struct MessageFilter {
     /// cursor). Ingest stores messages one at a time, so a message stored
     /// later never becomes visible with an earlier `created_at`.
     pub after: Option<Uuid>,
+    /// Only messages with these SES verdicts.
+    pub verdict: Option<VerdictFilter>,
     /// Projects the caller may not see (team-based access).
     pub exclude_project_ids: Vec<i32>,
 }
@@ -88,6 +90,8 @@ pub struct MessageSummary {
     pub spam_verdict: Option<String>,
     pub virus_verdict: Option<String>,
     pub dmarc_verdict: Option<String>,
+    pub spf_verdict: Option<String>,
+    pub dkim_verdict: Option<String>,
     pub received_at: temps_core::DBDateTime,
 }
 
@@ -295,6 +299,9 @@ impl MailboxService {
         if !filter.exclude_project_ids.is_empty() {
             condition = condition.add(C::ProjectId.is_not_in(filter.exclude_project_ids.clone()));
         }
+        if let Some(verdict) = filter.verdict {
+            condition = condition.add(verdict.condition());
+        }
         if let Some(from) = filter
             .from
             .as_deref()
@@ -346,6 +353,8 @@ impl MailboxService {
             C::SpamVerdict,
             C::VirusVerdict,
             C::DmarcVerdict,
+            C::SpfVerdict,
+            C::DkimVerdict,
             C::ReceivedAt,
         ]);
         rows = if filter.after.is_some() {

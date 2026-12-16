@@ -48645,6 +48645,29 @@
         ],
         "type": "object"
       },
+      "InboundDailyCountResponse": {
+        "properties": {
+          "day": {
+            "description": "Start of the UTC day.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "received": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suspicious": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "day",
+          "received",
+          "suspicious"
+        ],
+        "type": "object"
+      },
       "InboundDomainListResponse": {
         "properties": {
           "data": {
@@ -49105,6 +49128,12 @@
               "null"
             ]
           },
+          "dkim_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "dmarc_verdict": {
             "type": [
               "string",
@@ -49155,6 +49184,12 @@
               "null"
             ]
           },
+          "spf_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "subject": {
             "type": [
               "string",
@@ -49176,6 +49211,43 @@
           "from_address",
           "size_bytes",
           "received_at"
+        ],
+        "type": "object"
+      },
+      "InboundSenderCountResponse": {
+        "properties": {
+          "dkim_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dmarc_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "domain": {
+            "description": "The sender address' domain, lowercase.",
+            "type": "string"
+          },
+          "received": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spf_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suspicious": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "domain",
+          "received",
+          "suspicious",
+          "spf_fail",
+          "dkim_fail",
+          "dmarc_fail"
         ],
         "type": "object"
       },
@@ -49310,6 +49382,110 @@
           "iam_policy"
         ],
         "type": "object"
+      },
+      "InboundStatsResponse": {
+        "properties": {
+          "daily": {
+            "description": "One entry per day, oldest first, zero on days without mail.",
+            "items": {
+              "$ref": "#/components/schemas/InboundDailyCountResponse"
+            },
+            "type": "array"
+          },
+          "days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "senders": {
+            "description": "The ten busiest sender domains, most mail first.",
+            "items": {
+              "$ref": "#/components/schemas/InboundSenderCountResponse"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "Start of the window: midnight UTC, `days - 1` days before today.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/InboundVerdictCountsResponse"
+          },
+          "unrouted": {
+            "description": "Mail to addresses nobody created, within the window and the 7 days\nthe unrouted log keeps. `null` when the request filters by project or\naddress, or the caller may not read receiving domains.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "days",
+          "totals",
+          "daily",
+          "senders"
+        ],
+        "type": "object"
+      },
+      "InboundVerdictCountsResponse": {
+        "description": "Received mail by SES verdict. `suspicious` is mail that failed the spam,\nvirus or DMARC check.",
+        "properties": {
+          "dkim_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dmarc_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "received": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spam": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spf_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suspicious": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "virus": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "received",
+          "suspicious",
+          "spam",
+          "virus",
+          "dmarc_fail",
+          "spf_fail",
+          "dkim_fail"
+        ],
+        "type": "object"
+      },
+      "InboundVerdictFilter": {
+        "description": "Filter received mail by SES' checks. A check that did not run or was\nnot reported never counts as failed.",
+        "enum": [
+          "suspicious",
+          "clean",
+          "spam",
+          "virus",
+          "dmarc_fail",
+          "spf_fail",
+          "dkim_fail"
+        ],
+        "type": "string"
       },
       "IncidentBucket": {
         "properties": {
@@ -134762,6 +134938,22 @@
             }
           },
           {
+            "description": "Only messages with these SES verdicts.",
+            "in": "query",
+            "name": "verdict",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/InboundVerdictFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
             "description": "Page number, from 1. Default 1.",
             "in": "query",
             "name": "page",
@@ -134968,6 +135160,79 @@
           }
         ],
         "summary": "Preview receiving setup for a domain",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/stats": {
+      "get": {
+        "description": "Totals for the last `days` days (default 30): how much mail arrived and\nhow much failed SES' spam, virus, SPF, DKIM and DMARC checks, per day and\nfor the ten busiest sender domains. Includes the unrouted count when the\ncaller may read receiving domains and does not filter by project or\naddress.",
+        "operationId": "get_inbound_stats",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "inbound_domain_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "address_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Days to cover, ending today (UTC). Default 30, max 90.",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundStatsResponse"
+                }
+              }
+            },
+            "description": "Received-mail counts"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Count received mail by day, SES verdict and sender domain",
         "tags": [
           "Email Inbound"
         ]

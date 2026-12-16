@@ -9,6 +9,7 @@ mod mailbox;
 mod probe;
 mod retention;
 mod setup;
+mod stats;
 
 pub use health::{CheckStatus, HealthCheck, HealthReport, HealthSection, HealthService};
 pub use ingest::{IngestOutcome, IngestQueue, IngestService, MAX_RECEIPT_ATTEMPTS};
@@ -23,6 +24,10 @@ pub(crate) use setup::bucket_policy;
 pub use setup::{
     ManualRule, PlannedChange, RuleSetPlan, SetupOutcome, SetupPlan, SetupService,
     DEFAULT_RETENTION_DAYS, IAM_POLICY,
+};
+pub use stats::{
+    DailyCount, InboundStats, InboundStatsService, SenderCount, StatsFilter, VerdictCounts,
+    VerdictFilter, DEFAULT_STATS_DAYS, MAX_STATS_DAYS,
 };
 
 use std::net::IpAddr;

@@ -17,7 +17,7 @@ use uuid::Uuid;
 use super::types::*;
 use super::{hidden_project_ids, total_pages, InboundAppState};
 use crate::error::InboundError;
-use crate::services::{normalize_pagination, MessageFilter};
+use crate::services::{normalize_pagination, MessageFilter, StatsFilter};
 
 /// Whether the caller may read a message owned by `project_id`.
 async fn ensure_visible(
@@ -64,6 +64,7 @@ pub async fn list_inbound_messages(
         address_id: query.address_id,
         from: query.from,
         after: query.after,
+        verdict: query.verdict.map(Into::into),
         exclude_project_ids: hidden_project_ids(&state, &auth).await?,
     };
     let (rows, total) = state
@@ -77,6 +78,54 @@ pub async fn list_inbound_messages(
         total,
         total_pages: total_pages(total, page_size),
     }))
+}
+
+/// Count received mail by day, SES verdict and sender domain
+///
+/// Totals for the last `days` days (default 30): how much mail arrived and
+/// how much failed SES' spam, virus, SPF, DKIM and DMARC checks, per day and
+/// for the ten busiest sender domains. Includes the unrouted count when the
+/// caller may read receiving domains and does not filter by project or
+/// address.
+#[utoipa::path(
+    tag = "Email Inbound",
+    get,
+    path = "/email-inbound/stats",
+    params(InboundStatsQuery),
+    responses(
+        (status = 200, description = "Received-mail counts", body = InboundStatsResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions or no access to the project")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_inbound_stats(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<InboundAppState>>,
+    Query(query): Query<InboundStatsQuery>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, EmailsRead);
+    if let Some(project_id) = query.project_id {
+        project_scope_guard!(auth, project_id);
+        project_access_guard!(auth, project_id, state.project_access_checker);
+    }
+    let project_id = auth.project_id().or(query.project_id);
+    // The unrouted log belongs to no project: only for a caller who may read
+    // receiving domains, looking past any one project or address.
+    let include_unrouted = project_id.is_none()
+        && query.address_id.is_none()
+        && !auth.is_deployment_token()
+        && auth.has_permission(&temps_authz::Permission::EmailDomainsRead);
+    let filter = StatsFilter {
+        project_id,
+        inbound_domain_id: query.inbound_domain_id,
+        address_id: query.address_id,
+        exclude_project_ids: hidden_project_ids(&state, &auth).await?,
+        days: query.days,
+        include_unrouted,
+    };
+    let stats = state.stats_service.stats(filter).await?;
+    Ok(Json(InboundStatsResponse::from(stats)))
 }
 
 /// Get a received message with its bodies and attachment list

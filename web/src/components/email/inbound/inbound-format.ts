@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { EmailDomainResponse, InboundDomainResponse } from '@/api/client'
+import type {
+  EmailDomainResponse,
+  InboundDailyCountResponse,
+  InboundDomainResponse,
+  InboundVerdictFilter,
+} from '@/api/client'
 
 /** Pure display helpers for receiving email. */
 
@@ -33,6 +38,60 @@ export function isSuspicious(message: {
     message.virus_verdict,
     message.dmarc_verdict,
   ].some((verdict) => verdictTone(verdict) === 'bad')
+}
+
+/** The verdict filter's choices, in menu order. */
+export const VERDICT_OPTIONS: { value: InboundVerdictFilter; label: string }[] =
+  [
+    { value: 'suspicious', label: 'Suspicious' },
+    // Not "passed all checks": clean mail can still fail SPF or DKIM.
+    { value: 'clean', label: 'Not suspicious' },
+    { value: 'spam', label: 'Spam' },
+    { value: 'virus', label: 'Virus' },
+    { value: 'dmarc_fail', label: 'DMARC failed' },
+    { value: 'spf_fail', label: 'SPF failed' },
+    { value: 'dkim_fail', label: 'DKIM failed' },
+  ]
+
+/** The checks a message failed, in a fixed order, e.g. `['DMARC', 'SPF']`. */
+export function failedChecks(message: {
+  spam_verdict?: string | null
+  virus_verdict?: string | null
+  dmarc_verdict?: string | null
+  spf_verdict?: string | null
+  dkim_verdict?: string | null
+}): string[] {
+  return (
+    [
+      ['Spam', message.spam_verdict],
+      ['Virus', message.virus_verdict],
+      ['DMARC', message.dmarc_verdict],
+      ['SPF', message.spf_verdict],
+      ['DKIM', message.dkim_verdict],
+    ] as const
+  )
+    .filter(([, verdict]) => verdictTone(verdict) === 'bad')
+    .map(([name]) => name)
+}
+
+/**
+ * Chart points for the daily counts, labelled by their UTC day: a day starts
+ * at midnight UTC, so a local date would show the day before west of UTC.
+ */
+export function dailyPoints(daily: InboundDailyCountResponse[]): {
+  label: string
+  received: number
+  suspicious: number
+}[] {
+  return daily.map((day) => ({
+    label: new Date(day.day).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    }),
+    received: day.received,
+    suspicious: day.suspicious,
+  }))
 }
 
 export function healthTone(status: string): Tone {
