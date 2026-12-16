@@ -25,6 +25,17 @@ export interface EnvImportApi {
   update: (id: number, key: string, value: string) => Promise<SdkOutcome>
 }
 
+/**
+ * The names the server accepts for a project variable: ASCII letters, digits,
+ * `_`, `.` and `-`, not starting with a digit, at most 255 characters.
+ */
+const ENV_VAR_NAME = /^[A-Za-z_.-][A-Za-z0-9_.-]{0,254}$/
+
+/** Whether `key` is a name the server would accept. */
+export function isValidEnvVarName(key: string): boolean {
+  return ENV_VAR_NAME.test(key)
+}
+
 /** The error a call ended with, whether it was thrown or returned. */
 async function callError(call: () => Promise<SdkOutcome>): Promise<unknown> {
   try {
@@ -50,7 +61,16 @@ export async function applyEnvVariables(
 ): Promise<EnvImportCounts> {
   const counts: EnvImportCounts = { created: 0, updated: 0, skipped: 0, failed: 0 }
 
+  let invalidNames = 0
   for (const [key, value] of Object.entries(variables)) {
+    // A line-based .env parser turns each line of a multi-line value into a
+    // "name" holding part of that value (a password in a JSON blob, say).
+    // Such a name is never sent and never printed: the server's refusal would
+    // quote it, and so would our message.
+    if (!isValidEnvVarName(key)) {
+      invalidNames++
+      continue
+    }
     const current = existing.find(v => v.key === key)
     if (current && !overwrite) {
       counts.skipped++
@@ -67,6 +87,15 @@ export async function applyEnvVariables(
     } else {
       counts.created++
     }
+  }
+
+  if (invalidNames > 0) {
+    counts.failed += invalidNames
+    onFailure(
+      `Skipped ${invalidNames} line(s) whose name is not a valid variable name (A-Z, a-z, 0-9, _, ., -). ` +
+        'The names are not shown: they may hold part of a multi-line value. ' +
+        'Write multi-line values on one line, or set them with `temps env set`.',
+    )
   }
 
   return counts

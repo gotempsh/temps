@@ -274,25 +274,42 @@ impl ComposeExecutor {
                 Value::Sequence(vec![Value::String(env_file.to_string())]),
             );
 
+            let mut environment = Mapping::new();
             if let Some(service_inline_keys) = inline_keys.get(service) {
                 let mut keys: Vec<&String> = service_inline_keys
                     .iter()
                     .filter(|key| project_env_vars.contains_key(*key))
                     .collect();
                 keys.sort();
-                if !keys.is_empty() {
-                    let mut overrides = Mapping::new();
-                    for key in keys {
-                        if let Some(value) = project_env_vars.get(key) {
-                            overrides
-                                .insert(Value::String(key.clone()), Value::String(value.clone()));
-                        }
+                for key in keys {
+                    if let Some(value) = project_env_vars.get(key) {
+                        environment
+                            .insert(Value::String(key.clone()), Value::String(value.clone()));
                     }
-                    service_map.insert(
-                        Value::String("environment".to_string()),
-                        Value::Mapping(overrides),
+                }
+            }
+            // A name the env file cannot hold (`discovery.type`) reaches
+            // every service here instead, as the env file would have taken
+            // it. `$$` keeps the value literal: Compose interpolates every
+            // `-f` file, generated overrides included.
+            let mut override_only: Vec<&String> = project_env_vars
+                .keys()
+                .filter(|key| super::files::is_override_only_key(key))
+                .collect();
+            override_only.sort();
+            for key in override_only {
+                if let Some(value) = project_env_vars.get(key) {
+                    environment.insert(
+                        Value::String(key.clone()),
+                        Value::String(value.replace('$', "$$")),
                     );
                 }
+            }
+            if !environment.is_empty() {
+                service_map.insert(
+                    Value::String("environment".to_string()),
+                    Value::Mapping(environment),
+                );
             }
 
             // Project variables reach a `build:` service's Dockerfile `ARG`s,

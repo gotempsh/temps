@@ -1191,3 +1191,46 @@ fn acknowledged_policy_overrides_legacy_sandbox_grants() {
     assert!(app.get("security_opt").is_some());
     assert_eq!(app["init"], Value::Bool(true));
 }
+
+#[test]
+fn a_name_an_env_file_cannot_hold_reaches_every_service_through_environment() {
+    let docker = Docker::connect_with_defaults();
+    if docker.is_err() {
+        return;
+    }
+    let executor = ComposeExecutor::new(Arc::new(docker.unwrap()), PathBuf::from("/tmp/test"));
+
+    let compose = r#"
+services:
+  search:
+    image: opensearch:2
+  web:
+    image: nginx
+"#;
+    let project_vars = HashMap::from([
+        ("discovery.type".to_string(), "single-node".to_string()),
+        ("APP-MODE".to_string(), "costs $5".to_string()),
+        ("NODE_ENV".to_string(), "production".to_string()),
+    ]);
+
+    let override_yaml = executor.generate_env_override(compose, ".env.temps", &project_vars);
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&override_yaml).unwrap();
+    for service in ["search", "web"] {
+        let environment = parsed
+            .get("services")
+            .and_then(|s| s.get(service))
+            .and_then(|s| s.get("environment"))
+            .unwrap_or_else(|| panic!("{service} gets an environment map: {override_yaml}"));
+        assert_eq!(
+            environment.get("discovery.type").and_then(|v| v.as_str()),
+            Some("single-node")
+        );
+        // `$` is escaped so Compose keeps the value literal.
+        assert_eq!(
+            environment.get("APP-MODE").and_then(|v| v.as_str()),
+            Some("costs $$5")
+        );
+        // A name the env file holds is not repeated here.
+        assert!(environment.get("NODE_ENV").is_none(), "{override_yaml}");
+    }
+}
