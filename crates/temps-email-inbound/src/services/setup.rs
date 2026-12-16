@@ -1392,10 +1392,19 @@ enum RetentionTarget<'a> {
     RowBucket(&'a dyn InboundAws),
 }
 
+/// How far S3's clock and a SigV4 request's signing time may differ before
+/// S3 refuses the request (`RequestTimeTooSkewed`).
+const SIGV4_MAX_SKEW_SECS: i64 = 15 * 60;
 /// How long after a failed retention change the bucket's expiration is
-/// written again: well past any request still in flight (each AWS call
-/// gives up after `aws::CALL_TIMEOUT`).
-const RECONCILE_DELAY_SECS: i64 = 600;
+/// written again: past the latest moment a request already sent can still
+/// take effect. Its last attempt is signed within `aws::CALL_TIMEOUT`, and
+/// S3 accepts that signature until 15 minutes after its signing time on
+/// S3's clock. That signing time is at most 15 minutes ahead of S3 (from a
+/// host clock further ahead every request is refused), so nothing sent now
+/// lands more than `CALL_TIMEOUT` plus 30 minutes later. Five minutes more
+/// cover S3 applying an accepted write.
+const RECONCILE_DELAY_SECS: i64 =
+    crate::aws::CALL_TIMEOUT.as_secs() as i64 + 2 * SIGV4_MAX_SKEW_SECS + 5 * 60;
 /// Domains reconciled per pass.
 const RECONCILE_BATCH: u64 = 20;
 

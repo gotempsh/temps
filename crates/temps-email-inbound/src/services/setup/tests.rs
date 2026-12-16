@@ -1601,7 +1601,14 @@ async fn a_late_s3_write_is_undone_by_writing_the_kept_value_again() {
     assert_eq!(aws.state.lock().unwrap().buckets[&bucket].1, Some(7));
     let marked = setup.get(row.id).await.unwrap();
     assert_eq!(marked.retention_days, 30);
-    assert!(marked.retention_reconcile_at.is_some());
+    // Past the latest a request sent now can land: S3 refuses a signature
+    // more than 15 minutes from its clock, and the host's clock can be up to
+    // 15 minutes ahead of it.
+    let repair_at = marked.retention_reconcile_at.unwrap();
+    assert!(
+        repair_at > chrono::Utc::now() + chrono::Duration::minutes(31),
+        "repair at {repair_at} is too soon"
+    );
 
     // Not yet: a request may still be in flight.
     assert_eq!(setup.reconcile_retention().await.unwrap(), 0);
