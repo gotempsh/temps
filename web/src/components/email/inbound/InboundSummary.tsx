@@ -60,7 +60,11 @@ export function InboundSummary({
 
   if (stats.isPending) {
     return (
-      <div className="space-y-3" aria-label="Loading received-mail stats">
+      <div
+        className="space-y-3"
+        role="status"
+        aria-label="Loading received-mail stats"
+      >
         <Skeleton className="h-20 w-full" />
         <Skeleton className="h-40 w-full" />
       </div>
@@ -151,6 +155,7 @@ export function InboundSummary({
       <div className="grid gap-4 @4xl:grid-cols-2">
         <div
           className="space-y-2 rounded-lg border p-4"
+          role="figure"
           aria-label={`Mail per day: ${totals.received} received, ${totals.suspicious} suspicious`}
         >
           <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
