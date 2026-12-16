@@ -301,14 +301,16 @@ impl ProjectService {
         if let Some(env_vars) = request.environment_variables.as_ref() {
             let mut seen_keys = HashSet::with_capacity(env_vars.len());
             for env_var in env_vars {
-                if env_var.key.trim().is_empty() {
-                    return Err(ProjectError::InvalidInput(
-                        "Environment variable names cannot be empty".to_string(),
-                    ));
-                }
+                // A key a container cannot take would fail every deployment.
+                let key = temps_core::names::env_var_key("key", &env_var.key).map_err(|error| {
+                    ProjectError::InvalidInput(format!(
+                        "Environment variable for project '{}': {error}",
+                        request.name
+                    ))
+                })?;
                 // A second value for the same name would only fail once the
                 // project (and any service created for it) exists.
-                if !seen_keys.insert(env_var.key.as_str()) {
+                if !seen_keys.insert(key) {
                     return Err(ProjectError::InvalidInput(format!(
                         "Environment variable '{}' is given more than once for project '{}'",
                         env_var.key, request.name

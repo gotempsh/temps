@@ -70,6 +70,7 @@ import { registerAuditCommands } from './commands/audit/index.js'
 import { registerProxyLogsCommands } from './commands/proxy-logs/index.js'
 import { registerGlobalLogsCommands } from './commands/global-logs/index.js'
 import { registerEmailDomainsCommands } from './commands/email-domains/index.js'
+import { registerEmailInboundCommands } from './commands/email-inbound/index.js'
 import { registerEmailProvidersCommands } from './commands/email-providers/index.js'
 import { registerIncidentsCommands } from './commands/incidents/index.js'
 import { registerStatusPagesCommands } from './commands/status-pages/index.js'
@@ -239,6 +240,7 @@ export function createProgram(): Command {
   registerProxyLogsCommands(program)
   registerGlobalLogsCommands(program)
   registerEmailDomainsCommands(program)
+  registerEmailInboundCommands(program)
   registerEmailProvidersCommands(program)
   registerIncidentsCommands(program)
   registerStatusPagesCommands(program)
