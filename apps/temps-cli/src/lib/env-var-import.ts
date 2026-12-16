@@ -91,25 +91,19 @@ type ExistingMatch =
   | { kind: 'none' }
   | { kind: 'same'; variable: ExistingEnvVar }
   | { kind: 'partial'; variable: ExistingEnvVar }
-  | { kind: 'project-wide'; variable: ExistingEnvVar }
 
 /**
- * How an import of `key` into the selected environments `target` relates to
- * the variables the project already has under that name:
+ * With `--overwrite`, how an import of `key` into the selected environments
+ * `target` relates to the variables the project already has under that name:
  *
  * - `same`: one is linked to exactly the selected environments; it is the
- *   variable to update (or skip without `--overwrite`).
+ *   variable to update.
  * - `partial`: one shares only some of them; ambiguous, so nothing is written.
- * - `project-wide`: one has no environment links. It supplies every selected
- *   non-preview environment, and a selected preview environment only when it
- *   is included in previews (see `projectWideReaches`). Without `--overwrite`
- *   a variable is created for just the selected environments it does not
- *   reach, and nothing if it reaches them all; with it, a variable for all the
- *   selected environments is created next to it. The project-wide value is
- *   never changed and stays for every other environment.
- * - `none`: only variables in other environments, or none at all; a new
- *   variable is created. A production value is never overwritten or
- *   unlinked by a push to staging.
+ * - `none`: only project-wide variables, variables in other environments, or
+ *   none at all; a variable for the selected environments is created next to
+ *   them. A project-wide value is never changed and stays for every other
+ *   environment, and a production value is never overwritten or unlinked by
+ *   a push to staging.
  */
 function matchExisting(
   key: string,
@@ -117,32 +111,46 @@ function matchExisting(
   target: ReadonlySet<number>,
 ): ExistingMatch {
   let partial: ExistingEnvVar | undefined
-  let projectWide: ExistingEnvVar | undefined
   for (const variable of existing) {
     if (variable.key !== key) continue
     const linked = variable.environments.map(environment => environment.id)
-    if (linked.length === 0) {
-      projectWide = variable
-      continue
-    }
     const shared = linked.filter(id => target.has(id)).length
     if (shared === 0) continue
     if (shared === target.size && linked.length === target.size) return { kind: 'same', variable }
     partial = variable
   }
   if (partial) return { kind: 'partial', variable: partial }
-  if (projectWide) return { kind: 'project-wide', variable: projectWide }
   return { kind: 'none' }
 }
 
 /**
- * Whether a project-wide variable (no environment links) is part of
- * `environment`'s configuration. The server gives it to every non-preview
- * environment, and to a preview environment only when it is included in
- * previews.
+ * Whether `variable` is part of `environment`'s configuration, as deployments
+ * resolve it (`select_effective_environment_variables` in temps-deployments):
+ * a variable reaches the environments it is linked to; one without links
+ * reaches every non-preview environment; and a preview environment also gets
+ * every variable included in previews, whichever environments it is linked to.
  */
-function projectWideReaches(variable: ExistingEnvVar, environment: ImportTarget): boolean {
-  return !environment.is_preview || variable.include_in_preview
+function reaches(variable: ExistingEnvVar, environment: ImportTarget): boolean {
+  if (variable.environments.some(linked => linked.id === environment.id)) return true
+  if (environment.is_preview) return variable.include_in_preview
+  return variable.environments.length === 0
+}
+
+/**
+ * The selected environments no variable named `key` reaches yet. Without
+ * `--overwrite` an import adds the value to exactly these, so a value an
+ * environment already has, directly, project-wide or inherited as a preview,
+ * is never replaced or shadowed, and a repeated import changes nothing.
+ */
+function environmentsWithout(
+  key: string,
+  existing: ReadonlyArray<ExistingEnvVar>,
+  environments: ReadonlyArray<ImportTarget>,
+): number[] {
+  const sameKey = existing.filter(variable => variable.key === key)
+  return environments
+    .filter(environment => !sameKey.some(variable => reaches(variable, environment)))
+    .map(environment => environment.id)
 }
 
 /**
@@ -168,9 +176,12 @@ async function callError(call: () => Promise<SdkOutcome>): Promise<unknown> {
 
 /**
  * Create or update each variable in `environments` (at least one), counting
- * a variable as written only when the server accepted it. How an existing
- * variable of the same name is treated is described at `matchExisting`. Each
- * refusal is reported through `onFailure` with the server's reason.
+ * a variable as written only when the server accepted it. Without
+ * `overwrite`, existing variables are never changed: the value is added only
+ * to the selected environments that do not have it yet
+ * (`environmentsWithout`). With it, an existing variable of the same name is
+ * treated as described at `matchExisting`. Each refusal is reported through
+ * `onFailure` with the server's reason.
  */
 export async function applyEnvVariables(
   variables: Record<string, string>,
@@ -187,7 +198,9 @@ export async function applyEnvVariables(
     // non-preview environment inherits; never the result of an empty prompt.
     throw new Error('Select at least one environment to import into')
   }
-  const environmentIds = [...new Set(environments.map(environment => environment.id))]
+  // A name given twice (`-e production,production`) is one environment.
+  const targets = [...new Map(environments.map(environment => [environment.id, environment])).values()]
+  const environmentIds = targets.map(environment => environment.id)
   const target = new Set(environmentIds)
   let invalidNames = 0
   for (const [key, value] of Object.entries(variables)) {
@@ -197,6 +210,21 @@ export async function applyEnvVariables(
     // quote it, and so would our message.
     if (!isValidEnvVarName(key)) {
       invalidNames++
+      continue
+    }
+    if (!overwrite) {
+      const missing = environmentsWithout(key, existing, targets)
+      if (missing.length === 0) {
+        counts.skipped++
+        continue
+      }
+      const error = await callError(() => api.create(key, value, missing))
+      if (error !== undefined) {
+        onFailure(`Failed to create ${key}: ${getErrorMessage(error)}`)
+        counts.failed++
+      } else {
+        counts.created++
+      }
       continue
     }
     const match = matchExisting(key, existing, target)
@@ -209,28 +237,10 @@ export async function applyEnvVariables(
       counts.failed++
       continue
     }
-    let createFor = environmentIds
-    if (match.kind === 'project-wide' && !overwrite) {
-      // Keep the project-wide value where it applies; a selected preview
-      // environment it does not reach would otherwise end up without the
-      // variable while the import reports it as present.
-      const projectWide = match.variable
-      createFor = environments
-        .filter(environment => !projectWideReaches(projectWide, environment))
-        .map(environment => environment.id)
-      if (createFor.length === 0) {
-        counts.skipped++
-        continue
-      }
-    }
     const current = match.kind === 'same' ? match.variable : undefined
-    if (current && !overwrite) {
-      counts.skipped++
-      continue
-    }
     const error = current
       ? await callError(() => api.update(current.id, key, value, environmentIds, current.include_in_preview))
-      : await callError(() => api.create(key, value, createFor))
+      : await callError(() => api.create(key, value, environmentIds))
     if (error !== undefined) {
       onFailure(`Failed to ${current ? 'update' : 'create'} ${key}: ${getErrorMessage(error)}`)
       counts.failed++

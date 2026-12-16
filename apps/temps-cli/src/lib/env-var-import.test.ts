@@ -323,5 +323,79 @@ describe('applyEnvVariables', () => {
     ).toEqual({ created: 0, updated: 0, skipped: 1, failed: 0 })
     expect(client.calls).toEqual([])
   })
-})
 
+  test('repeating a production and preview import changes nothing the second time', async () => {
+    // The first run adds a preview-only variable next to a project-wide one
+    // that previews do not get; the retry finds both covered.
+    const existing = [variable(12, 'CONFIG', [], false)]
+    const first = api()
+    expect(
+      await applyEnvVariables({ CONFIG: 'synthetic' }, existing, false, [PRODUCTION, PREVIEW], first, () => {}),
+    ).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
+    const created = variable(13, 'CONFIG', [PREVIEW], false)
+
+    const failures: string[] = []
+    const retry = api()
+    expect(
+      await applyEnvVariables(
+        { CONFIG: 'synthetic' },
+        [...existing, created],
+        false,
+        [PRODUCTION, PREVIEW],
+        retry,
+        message => failures.push(message),
+      ),
+    ).toEqual({ created: 0, updated: 0, skipped: 1, failed: 0 })
+    expect(retry.calls).toEqual([])
+    expect(failures).toEqual([])
+  })
+
+  test('a value a preview inherits from another environment is never shadowed without --overwrite', async () => {
+    // Previews get a production variable that is included in previews, even
+    // though it is not linked to them.
+    const existing = [variable(12, 'CONFIG', [], false), variable(13, 'CONFIG', [PRODUCTION], true)]
+    const client = api()
+    expect(
+      await applyEnvVariables({ CONFIG: 'synthetic' }, existing, false, [PREVIEW], client, () => {}),
+    ).toEqual({ created: 0, updated: 0, skipped: 1, failed: 0 })
+    expect(client.calls).toEqual([])
+
+    // One not included in previews leaves the preview without it.
+    const excluded = api()
+    await applyEnvVariables(
+      { CONFIG: 'synthetic' },
+      [variable(13, 'CONFIG', [PRODUCTION], false)],
+      false,
+      [PREVIEW],
+      excluded,
+      () => {},
+    )
+    expect(excluded.createdFor).toEqual({ CONFIG: [PREVIEW.id] })
+  })
+
+  test('without --overwrite only the selected environments missing the value get it', async () => {
+    const failures: string[] = []
+    const client = api()
+    expect(
+      await applyEnvVariables(
+        { DB_URL: 'synthetic' },
+        [variable(12, 'DB_URL', [PRODUCTION])],
+        false,
+        [PRODUCTION, STAGING],
+        client,
+        message => failures.push(message),
+      ),
+    ).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
+    expect(client.createdFor).toEqual({ DB_URL: [STAGING.id] })
+    expect(client.calls).toEqual(['create DB_URL'])
+    expect(failures).toEqual([])
+  })
+
+  test('an environment named twice is written once', async () => {
+    for (const overwrite of [false, true]) {
+      const client = api()
+      await applyEnvVariables({ DB_URL: 'synthetic' }, [], overwrite, [PRODUCTION, PRODUCTION], client, () => {})
+      expect(client.createdFor).toEqual({ DB_URL: [PRODUCTION.id] })
+    }
+  })
+})
