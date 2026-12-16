@@ -2582,6 +2582,22 @@ mod tests {
     }
 
     #[test]
+    fn filter_suppressed_recipients_drops_a_suppressed_address_written_with_a_display_name() {
+        let (to, cc, bcc) = filter_suppressed_recipients(
+            vec![
+                "Some One <Blocked@Example.net>".to_string(),
+                "good@example.com".to_string(),
+            ],
+            Some(vec!["Copy <blocked@example.net>".to_string()]),
+            Some(vec!["\"One, Some\" <blocked@example.net>".to_string()]),
+            &["blocked@example.net".to_string()],
+        );
+        assert_eq!(to, vec!["good@example.com"]);
+        assert_eq!(cc, Some(vec![]));
+        assert_eq!(bcc, Some(vec![]));
+    }
+
+    #[test]
     fn filter_suppressed_recipients_empties_to_when_all_suppressed() {
         let (to, _, _) = filter_suppressed_recipients(
             vec!["bad@example.com".to_string()],
