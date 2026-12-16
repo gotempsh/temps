@@ -63,6 +63,7 @@ pub async fn list_inbound_messages(
         inbound_domain_id: query.inbound_domain_id,
         address_id: query.address_id,
         from: query.from,
+        after: query.after,
         exclude_project_ids: hidden_project_ids(&state, &auth).await?,
     };
     let (rows, total) = state

@@ -67064,6 +67064,12 @@ export type ListInboundMessagesData = {
          */
         from?: string | null;
         /**
+         * Catch up from a message: only messages stored after this one, oldest
+         * first. Pass the last message you handled; `page` is ignored. For an
+         * agent that polls, or that missed `email.received` events while down.
+         */
+        after?: string | null;
+        /**
          * Page number, from 1. Default 1.
          */
         page?: number | null;

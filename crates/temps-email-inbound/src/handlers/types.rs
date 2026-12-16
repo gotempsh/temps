@@ -532,6 +532,10 @@ pub struct MessageListQuery {
     pub address_id: Option<i32>,
     /// Substring of the sender address.
     pub from: Option<String>,
+    /// Catch up from a message: only messages stored after this one, oldest
+    /// first. Pass the last message you handled; `page` is ignored. For an
+    /// agent that polls, or that missed `email.received` events while down.
+    pub after: Option<Uuid>,
     /// Page number, from 1. Default 1.
     pub page: Option<u64>,
     /// Items per page. Default 20, max 100.

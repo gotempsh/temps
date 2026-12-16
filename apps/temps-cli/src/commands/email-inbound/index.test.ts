@@ -115,6 +115,22 @@ describe('addresses', () => {
 })
 
 describe('messages', () => {
+  test('list --after catches up from a message and says how to continue', async () => {
+    const summary = (id: string) => ({
+      id, inbound_domain_id: 3, address_id: 4, project_id: 5, recipient: 'support@mail.example.com',
+      plus_tag: null, from_address: 'someone@example.org', from_name: null, subject: 'Hi', size_bytes: 120,
+      spam_verdict: 'PASS', virus_verdict: 'PASS', dmarc_verdict: 'PASS', received_at: '2026-12-01T00:00:00Z',
+    })
+    const run = await runWithApi(
+      registerEmailInboundCommands,
+      ['email-inbound', 'messages', 'list', '--address-id', '4', '--after', 'm1', '--page-size', '1'],
+      { 'GET /email-inbound/messages': { data: [summary('m2')], page: 1, page_size: 1, total: 2, total_pages: 2 } },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['GET /email-inbound/messages?after=m1&address_id=4&page=1&page_size=1'])
+    expect(run.stdout).toContain('--after m2')
+  })
+
   test('show strips terminal control sequences from what a sender wrote', async () => {
     const run = await runWithApi(
       registerEmailInboundCommands,

@@ -180,6 +180,14 @@ async fn routed_mail_is_stored_once_and_announced_once() {
         Some("invoice.pdf")
     );
 
+    // The event is stored with the message, for the webhook outbox to send.
+    let events = outbox(&h).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "email.received");
+    assert_eq!(events[0].project_id, h.fx.project_id);
+    assert_eq!(events[0].payload["message_id"], summary.id.to_string());
+    assert!(events[0].settled_at.is_none());
+
     // The routed message's object is kept (attachments are read from it).
     assert!(h.aws.has_object(&h.bucket(), "mail/ses-msg-1"));
 
@@ -195,6 +203,7 @@ async fn routed_mail_is_stored_once_and_announced_once() {
         }
     );
     assert_eq!(h.jobs.received().len(), 1);
+    assert_eq!(outbox(&h).await.len(), 1);
     let unrouted = email_inbound_unrouted::Entity::find()
         .count(h.db.as_ref())
         .await
@@ -255,6 +264,9 @@ async fn suspicious_mail_is_stored_but_announced_only_when_allowed() {
     let jobs = h.jobs.received();
     assert_eq!(jobs.len(), 1, "only the opted-in address is announced");
     assert_eq!(jobs[0].recipient, "open@in.example.com");
+    let events = outbox(&h).await;
+    assert_eq!(events.len(), 1, "only the opted-in address gets an event");
+    assert_eq!(events[0].payload["recipient"], "open@in.example.com");
 
     let virus = verdict(
         h.deliver("virus-1", &["open@in.example.com"]),
@@ -266,6 +278,80 @@ async fn suspicious_mail_is_stored_but_announced_only_when_allowed() {
         IngestOutcome::Processed { stored: 1, .. }
     ));
     assert_eq!(h.jobs.received().len(), 1, "a virus is never announced");
+    assert_eq!(outbox(&h).await.len(), 1, "a virus is never announced");
+}
+
+async fn outbox(h: &Harness) -> Vec<temps_entities::webhook_outbox::Model> {
+    temps_entities::webhook_outbox::Entity::find()
+        .filter(temps_entities::webhook_outbox::Column::ProjectId.eq(h.fx.project_id))
+        .all(h.db.as_ref())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn after_a_message_lists_the_ones_stored_since_oldest_first() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    for n in 1..=3 {
+        let body = h.deliver(&format!("cursor-{n}"), &["support@in.example.com"]);
+        h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    }
+    let filter = |after| crate::services::MessageFilter {
+        project_id: Some(h.fx.project_id),
+        after,
+        ..Default::default()
+    };
+    // Storing order (every message here has the same `received_at`).
+    let ids: Vec<Uuid> = email_inbound_messages::Entity::find()
+        .filter(email_inbound_messages::Column::ProjectId.eq(h.fx.project_id))
+        .order_by_asc(email_inbound_messages::Column::CreatedAt)
+        .order_by_asc(email_inbound_messages::Column::Id)
+        .all(h.db.as_ref())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+
+    let (since_first, total) = h
+        .mailbox
+        .list_messages(filter(Some(ids[0])), 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(
+        since_first.iter().map(|m| m.id).collect::<Vec<_>>(),
+        ids[1..].to_vec()
+    );
+    // The page size bounds a catch-up; the last id continues it.
+    let (one, _) = h
+        .mailbox
+        .list_messages(filter(Some(ids[0])), 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(one[0].id, ids[1]);
+    let (rest, total) = h
+        .mailbox
+        .list_messages(filter(Some(ids[2])), 1, 20)
+        .await
+        .unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(total, 0);
+
+    // A cursor this caller cannot see is not found, not an empty page.
+    let other_project = crate::services::MessageFilter {
+        project_id: Some(h.fx.project_id + 1000),
+        after: Some(ids[0]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        h.mailbox.list_messages(other_project, 1, 20).await,
+        Err(InboundError::MessageNotFound { id }) if id == ids[0]
+    ));
 }
 
 #[tokio::test]

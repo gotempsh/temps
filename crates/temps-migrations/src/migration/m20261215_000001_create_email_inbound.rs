@@ -122,6 +122,9 @@ CREATE INDEX IF NOT EXISTS email_inbound_messages_address_received_idx
     ON email_inbound_messages (address_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS email_inbound_messages_domain_received_idx
     ON email_inbound_messages (inbound_domain_id, received_at);
+-- The catch-up cursor (`after`) walks messages in storing order.
+CREATE INDEX IF NOT EXISTS email_inbound_messages_created_idx
+    ON email_inbound_messages (created_at, id);
 
 CREATE TABLE IF NOT EXISTS email_inbound_attachments (
     id SERIAL PRIMARY KEY,

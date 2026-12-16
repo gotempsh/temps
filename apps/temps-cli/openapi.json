@@ -134749,6 +134749,19 @@
             }
           },
           {
+            "description": "Catch up from a message: only messages stored after this one, oldest\nfirst. Pass the last message you handled; `page` is ignored. For an\nagent that polls, or that missed `email.received` events while down.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "description": "Page number, from 1. Default 1.",
             "in": "query",
             "name": "page",

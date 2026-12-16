@@ -227,6 +227,7 @@ export function registerEmailInboundCommands(program: Command): void {
     .option('--domain-id <id>', 'Only this receiving domain')
     .option('--address-id <id>', 'Only this address')
     .option('--from <text>', 'Sender address contains this text')
+    .option('--after <message-id>', 'Only mail stored after this message, oldest first (catch up from the last one you handled)')
     .option('--page <n>', 'Page number', '1')
     .option('--page-size <n>', 'Results per page (max 100)', '20')
     .option('--json', 'Output in JSON format')
@@ -667,11 +668,13 @@ async function listMessagesAction(options: {
   domainId?: string
   addressId?: string
   from?: string
+  after?: string
   page: string
   pageSize: string
   json?: boolean
 }): Promise<void> {
   const query = {
+    after: options.after,
     project_id: optionalId(options.projectId, '--project-id'),
     inbound_domain_id: optionalId(options.domainId, '--domain-id'),
     address_id: optionalId(options.addressId, '--address-id'),
@@ -703,6 +706,11 @@ async function listMessagesAction(options: {
     { header: 'From', key: 'from_address' },
     { header: 'Subject', accessor: (m) => m.subject ?? '' },
   ], { style: 'minimal' })
+  if (options.after) {
+    const last = result.data[result.data.length - 1]
+    if (last && result.total > result.data.length) info(`More since then: --after ${last.id}`)
+    return
+  }
   info(`Page ${result.page} of ${Math.max(result.total_pages, 1)}`)
 }
 

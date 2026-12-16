@@ -8576,14 +8576,14 @@ export const listInboundMessagesInfiniteQueryKey = (options?: Options<ListInboun
  * List received mail, newest first
  */
 export const listInboundMessagesInfiniteOptions = (options?: Options<ListInboundMessagesData>) => {
-    const opts = infiniteQueryOptions<ListInboundMessagesResponse, DefaultError, InfiniteData<ListInboundMessagesResponse>, QueryKey<Options<ListInboundMessagesData>>, number | null | Pick<QueryKey<Options<ListInboundMessagesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    const opts = infiniteQueryOptions<ListInboundMessagesResponse, DefaultError, InfiniteData<ListInboundMessagesResponse>, QueryKey<Options<ListInboundMessagesData>>, string | null | Pick<QueryKey<Options<ListInboundMessagesData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
     // @ts-ignore
     {
         queryFn: async ({ pageParam, queryKey, signal }) => {
             // @ts-ignore
             const page: Pick<QueryKey<Options<ListInboundMessagesData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
                 query: {
-                    page: pageParam
+                    after: pageParam
                 }
             };
             const params = createInfiniteParams(queryKey, page);

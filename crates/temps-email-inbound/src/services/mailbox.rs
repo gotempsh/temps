@@ -64,6 +64,10 @@ pub struct MessageFilter {
     pub address_id: Option<i32>,
     /// Case-insensitive substring of the sender address.
     pub from: Option<String>,
+    /// Only messages stored after this one, oldest first (a catch-up
+    /// cursor). Ingest stores messages one at a time, so a message stored
+    /// later never becomes visible with an earlier `created_at`.
+    pub after: Option<Uuid>,
     /// Projects the caller may not see (team-based access).
     pub exclude_project_ids: Vec<i32>,
 }
@@ -306,30 +310,55 @@ impl MailboxService {
             );
             condition = condition.add(C::FromAddress.like(pattern));
         }
-        let base = email_inbound_messages::Entity::find().filter(condition);
+        let mut base = email_inbound_messages::Entity::find().filter(condition.clone());
+        if let Some(after) = filter.after {
+            // The cursor must be a message this caller can see.
+            let cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> =
+                email_inbound_messages::Entity::find()
+                    .filter(condition)
+                    .filter(C::Id.eq(after))
+                    .select_only()
+                    .columns([C::CreatedAt, C::Id])
+                    .into_tuple()
+                    .one(self.db.as_ref())
+                    .await?;
+            let (created_at, id) = cursor.ok_or(InboundError::MessageNotFound { id: after })?;
+            base = base.filter(
+                Condition::any().add(C::CreatedAt.gt(created_at)).add(
+                    Condition::all()
+                        .add(C::CreatedAt.eq(created_at))
+                        .add(C::Id.gt(id)),
+                ),
+            );
+        }
         let total = base.clone().count(self.db.as_ref()).await?;
-        let rows = base
-            .select_only()
-            .columns([
-                C::Id,
-                C::InboundDomainId,
-                C::AddressId,
-                C::ProjectId,
-                C::Recipient,
-                C::PlusTag,
-                C::FromAddress,
-                C::FromName,
-                C::Subject,
-                C::SizeBytes,
-                C::SpamVerdict,
-                C::VirusVerdict,
-                C::DmarcVerdict,
-                C::ReceivedAt,
-            ])
-            .order_by_desc(C::ReceivedAt)
-            .order_by_desc(C::Id)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
+        let mut rows = base.select_only().columns([
+            C::Id,
+            C::InboundDomainId,
+            C::AddressId,
+            C::ProjectId,
+            C::Recipient,
+            C::PlusTag,
+            C::FromAddress,
+            C::FromName,
+            C::Subject,
+            C::SizeBytes,
+            C::SpamVerdict,
+            C::VirusVerdict,
+            C::DmarcVerdict,
+            C::ReceivedAt,
+        ]);
+        rows = if filter.after.is_some() {
+            rows.order_by_asc(C::CreatedAt)
+                .order_by_asc(C::Id)
+                .limit(page_size)
+        } else {
+            rows.order_by_desc(C::ReceivedAt)
+                .order_by_desc(C::Id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+        };
+        let rows = rows
             .into_model::<MessageSummary>()
             .all(self.db.as_ref())
             .await?;

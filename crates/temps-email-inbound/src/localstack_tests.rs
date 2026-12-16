@@ -480,6 +480,7 @@ async fn setup_then_ingest_round_trips_through_localstack() {
     let (messages, total) = mailbox
         .list_messages(
             MessageFilter {
+                after: None,
                 project_id: Some(fx.project_id),
                 ..Default::default()
             },
