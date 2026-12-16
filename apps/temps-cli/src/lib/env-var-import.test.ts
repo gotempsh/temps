@@ -30,15 +30,18 @@ function variable(id: number, key: string, environments = [PRODUCTION], include_
 
 function api(
   overrides: Partial<EnvImportApi> = {},
-): EnvImportApi & { calls: string[]; createdFor: Record<string, number[]> } {
+): EnvImportApi & { calls: string[]; createdFor: Record<string, number[]>; secret: string[] } {
   const calls: string[] = []
   const createdFor: Record<string, number[]> = {}
+  const secret: string[] = []
   return {
     calls,
     createdFor,
-    create: async (key, _value, environmentIds) => {
+    secret,
+    create: async (key, _value, environmentIds, isSecret) => {
       calls.push(`create ${key}`)
       createdFor[key] = [...environmentIds]
+      if (isSecret) secret.push(key)
       return {}
     },
     update: async (id, key, _value, _environmentIds, includeInPreview) => {
@@ -230,13 +233,30 @@ describe('applyEnvVariables', () => {
         return {}
       },
     })
-    await requests.create('DB_PASSWORD', 'synthetic', [PRODUCTION.id])
+    await requests.create('DB_PASSWORD', 'synthetic', [PRODUCTION.id], false)
+    await requests.create('API_TOKEN', 'synthetic', [PRODUCTION.id], true)
     await requests.update(12, 'DB_PASSWORD', 'synthetic', [PRODUCTION.id], false)
     await requests.update(13, 'PUBLIC_URL', 'https://example.com', [PRODUCTION.id], true)
     expect(sent).toEqual([
       {
         path: { project_id: 7 },
-        body: { key: 'DB_PASSWORD', value: 'synthetic', environment_ids: [1], include_in_preview: false },
+        body: {
+          key: 'DB_PASSWORD',
+          value: 'synthetic',
+          environment_ids: [1],
+          include_in_preview: false,
+          is_secret: false,
+        },
+      },
+      {
+        path: { project_id: 7 },
+        body: {
+          key: 'API_TOKEN',
+          value: 'synthetic',
+          environment_ids: [1],
+          include_in_preview: false,
+          is_secret: true,
+        },
       },
       {
         path: { project_id: 7, var_id: 12 },
@@ -397,5 +417,31 @@ describe('applyEnvVariables', () => {
       await applyEnvVariables({ DB_URL: 'synthetic' }, [], overwrite, [PRODUCTION, PRODUCTION], client, () => {})
       expect(client.createdFor).toEqual({ DB_URL: [PRODUCTION.id] })
     }
+  })
+
+  test('a value created next to a write-only secret stays write-only', async () => {
+    const secret = { ...variable(12, 'API_TOKEN', []), is_secret: true }
+    // Rotating a project-wide secret for production creates an override.
+    const rotating = api()
+    await applyEnvVariables({ API_TOKEN: 'rotated' }, [secret], true, [PRODUCTION], rotating, () => {})
+    expect(rotating.createdFor).toEqual({ API_TOKEN: [PRODUCTION.id] })
+    expect(rotating.secret).toEqual(['API_TOKEN'])
+
+    // So does a push to a preview that inherits a production secret.
+    const inherited = { ...variable(13, 'API_TOKEN', [PRODUCTION], true), is_secret: true }
+    const preview = api()
+    await applyEnvVariables({ API_TOKEN: 'rotated' }, [inherited], true, [PREVIEW], preview, () => {})
+    expect(preview.secret).toEqual(['API_TOKEN'])
+
+    // And filling an environment that lacks it, without --overwrite.
+    const filling = api()
+    await applyEnvVariables({ API_TOKEN: 'staging' }, [inherited], false, [STAGING], filling, () => {})
+    expect(filling.secret).toEqual(['API_TOKEN'])
+
+    // A name with no secret is created readable, as before.
+    const plain = api()
+    await applyEnvVariables({ NODE_ENV: 'production' }, [secret], false, [PRODUCTION], plain, () => {})
+    expect(plain.calls).toEqual(['create NODE_ENV'])
+    expect(plain.secret).toEqual([])
   })
 })

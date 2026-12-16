@@ -27,11 +27,17 @@ export interface SdkOutcome {
 /**
  * The writes an import makes. `create` makes a variable linked to
  * `environmentIds` only, not inherited by other preview environments (an
- * import never opts a value into previews). `update` links the variable to
- * `environmentIds`, replaces its value and keeps its own preview setting.
+ * import never opts a value into previews), and write-only when `isSecret`.
+ * `update` links the variable to `environmentIds`, replaces its value and
+ * keeps its own preview setting and secret flag.
  */
 export interface EnvImportApi {
-  create: (key: string, value: string, environmentIds: ReadonlyArray<number>) => Promise<SdkOutcome>
+  create: (
+    key: string,
+    value: string,
+    environmentIds: ReadonlyArray<number>,
+    isSecret: boolean,
+  ) => Promise<SdkOutcome>
   update: (
     id: number,
     key: string,
@@ -60,10 +66,16 @@ export function envImportRequests(
   },
 ): EnvImportApi {
   return {
-    create: (key, value, environmentIds) =>
+    create: (key, value, environmentIds, isSecret) =>
       sdk.create({
         path: { project_id: projectId },
-        body: { key, value, environment_ids: [...environmentIds], include_in_preview: false },
+        body: {
+          key,
+          value,
+          environment_ids: [...environmentIds],
+          include_in_preview: false,
+          is_secret: isSecret,
+        },
       }),
     update: (id, key, value, environmentIds, includeInPreview) =>
       sdk.update({
@@ -79,6 +91,8 @@ export interface ExistingEnvVar {
   key: string
   environments: ReadonlyArray<{ id: number; name: string }>
   include_in_preview: boolean
+  /** Write-only: its value is never returned or exported. */
+  is_secret?: boolean
 }
 
 /** An environment selected for the import. */
@@ -154,6 +168,17 @@ function environmentsWithout(
 }
 
 /**
+ * Whether a variable the import creates for `key` must be write-only: when
+ * any variable of that name is a secret. The new row overrides or sits next
+ * to that credential (a project-wide secret, one a preview inherits), and a
+ * readable copy would let anyone who can reveal ordinary variables export
+ * it, `temps env pull` included.
+ */
+function mustStaySecret(key: string, existing: ReadonlyArray<ExistingEnvVar>): boolean {
+  return existing.some(variable => variable.key === key && variable.is_secret === true)
+}
+
+/**
  * The names the server accepts for a project variable: ASCII letters, digits,
  * `_`, `.` and `-`, not starting with a digit, at most 255 characters.
  */
@@ -218,7 +243,7 @@ export async function applyEnvVariables(
         counts.skipped++
         continue
       }
-      const error = await callError(() => api.create(key, value, missing))
+      const error = await callError(() => api.create(key, value, missing, mustStaySecret(key, existing)))
       if (error !== undefined) {
         onFailure(`Failed to create ${key}: ${getErrorMessage(error)}`)
         counts.failed++
@@ -240,7 +265,7 @@ export async function applyEnvVariables(
     const current = match.kind === 'same' ? match.variable : undefined
     const error = current
       ? await callError(() => api.update(current.id, key, value, environmentIds, current.include_in_preview))
-      : await callError(() => api.create(key, value, environmentIds))
+      : await callError(() => api.create(key, value, environmentIds, mustStaySecret(key, existing)))
     if (error !== undefined) {
       onFailure(`Failed to ${current ? 'update' : 'create'} ${key}: ${getErrorMessage(error)}`)
       counts.failed++
