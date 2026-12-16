@@ -131,6 +131,20 @@ pub struct SnsVerifier {
     http_client: reqwest::Client,
 }
 
+/// The error for a certificate fetch AWS answered with `status`: a 5xx or
+/// 429 may pass (retryable), anything else means the URL does not serve a
+/// certificate.
+fn cert_status_error(url: &str, status: reqwest::StatusCode) -> EmailTrackingError {
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        EmailTrackingError::SnsCertUnavailable {
+            url: url.to_string(),
+            reason: format!("HTTP {status}"),
+        }
+    } else {
+        EmailTrackingError::SnsValidation(format!("Cert fetch returned HTTP {status}"))
+    }
+}
+
 impl SnsVerifier {
     pub fn new() -> Result<Self, EmailTrackingError> {
         let http_client = temps_core::http_client::client_builder()
@@ -254,14 +268,14 @@ impl SnsVerifier {
         Self::validate_signing_cert_url(url)?;
 
         let mut resp = self.http_client.get(url).send().await.map_err(|e| {
-            EmailTrackingError::SnsValidation(format!("Failed to fetch cert: {}", e))
+            EmailTrackingError::SnsCertUnavailable {
+                url: url.to_string(),
+                reason: e.to_string(),
+            }
         })?;
 
         if !resp.status().is_success() {
-            return Err(EmailTrackingError::SnsValidation(format!(
-                "Cert fetch returned HTTP {}",
-                resp.status()
-            )));
+            return Err(cert_status_error(url, resp.status()));
         }
 
         const MAX_CERT_BYTES: usize = 64 * 1024;
@@ -274,9 +288,14 @@ impl SnsVerifier {
             ));
         }
         let mut cert_pem = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| {
-            EmailTrackingError::SnsValidation(format!("Failed to read cert body: {e}"))
-        })? {
+        while let Some(chunk) =
+            resp.chunk()
+                .await
+                .map_err(|e| EmailTrackingError::SnsCertUnavailable {
+                    url: url.to_string(),
+                    reason: format!("reading the body failed: {e}"),
+                })?
+        {
             if cert_pem.len() + chunk.len() > MAX_CERT_BYTES {
                 return Err(EmailTrackingError::SnsValidation(
                     "SNS signing certificate exceeded 64 KiB".to_string(),
@@ -591,6 +610,36 @@ impl SnsVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_certificate_aws_cannot_serve_right_now_is_retryable_not_forged() {
+        let url = "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-abc.pem";
+        for status in [
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            match cert_status_error(url, status) {
+                EmailTrackingError::SnsCertUnavailable { url: got, reason } => {
+                    assert_eq!(got, url);
+                    assert!(reason.contains(status.as_str()), "{reason}");
+                }
+                other => panic!("{status}: expected SnsCertUnavailable, got {other:?}"),
+            }
+        }
+        for status in [
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::FORBIDDEN,
+        ] {
+            assert!(
+                matches!(
+                    cert_status_error(url, status),
+                    EmailTrackingError::SnsValidation(_)
+                ),
+                "{status} means the URL serves no certificate"
+            );
+        }
+    }
 
     // Real self-signed RSA-2048 keypair + cert, generated once with:
     //   openssl genrsa -out key.pem 2048

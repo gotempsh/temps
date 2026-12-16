@@ -85,11 +85,11 @@ const SET_UP = {
   stats: { ...noEmails, total: 1, sent: 1 },
 }
 
-test('one page shows domains before providers, then sent emails, with only the SDK apart', async () => {
+test('one page shows domains before providers, then sent emails, with receiving and the SDK apart', async () => {
   const { view } = renderEmail('/email', SET_UP)
   expect(
     view.getAllByRole('tab').map((tab) => tab.textContent?.trim())
-  ).toEqual(['Overview', 'SDK'])
+  ).toEqual(['Overview', 'Inbound', 'SDK'])
 
   const headings = await view.findAllByRole('heading', { level: 2 })
   const order = headings.map((heading) => heading.textContent)

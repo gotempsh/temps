@@ -1208,6 +1208,8 @@ mod tests {
             "temps-ci-tokens",
             "temps-deployments",
             "temps-email",
+            // Receiving addresses and received mail belong to a project.
+            "temps-email-inbound",
             "temps-environments",
             "temps-error-tracking",
             "temps-flags",
