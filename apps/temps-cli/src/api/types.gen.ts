@@ -34470,9 +34470,10 @@ export type RateLimitConfig = {
      */
     blacklistIps?: Array<string>;
     /**
-     * Whether these rate limits apply. `true` replaces the instance limits,
-     * and a limit left unset uses the instance's number. `false` lifts the
-     * instance limits too; the instance blacklist still applies. When absent,
+     * Whether these rate limits apply. `true` replaces the instance limits;
+     * a limit left unset comes from the project for an environment, and then
+     * from the instance. `false` lifts the instance limits too; the instance
+     * blacklist still applies while instance rate limiting is on. When absent,
      * the older shared `security.enabled` decides if it is set: `true` applies
      * these limits and `false` leaves only the instance's. Otherwise an
      * environment inherits from its project and a project from the instance.
@@ -38562,11 +38563,12 @@ export type SecurityHeadersConfig = {
     /**
      * Whether a project's security headers are added. `true` with no preset
      * and no header of its own uses the instance's headers; `false` adds
-     * none, even when the instance does. When absent, the older shared
-     * `security.enabled` decides if it is set. Otherwise the project inherits
-     * from the instance if `headers` is absent too, gets the headers set
-     * here, and gets none from an empty `headers` object. An environment's
-     * headers are stored but not applied: the proxy uses the project's.
+     * none, even when the instance does, and so does the preset "disabled".
+     * When absent, the older shared `security.enabled: false` adds none, an
+     * empty `headers` object adds none whatever that switch says, a `headers`
+     * object with a preset or a header of its own adds those, and no
+     * `headers` at all inherits from the instance. An environment's headers
+     * are stored but not applied: the proxy uses the project's.
      */
     enabled?: boolean | null;
     /**

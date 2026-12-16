@@ -72777,7 +72777,7 @@
             "type": "array"
           },
           "enabled": {
-            "description": "Whether these rate limits apply. `true` replaces the instance limits,\nand a limit left unset uses the instance's number. `false` lifts the\ninstance limits too; the instance blacklist still applies. When absent,\nthe older shared `security.enabled` decides if it is set: `true` applies\nthese limits and `false` leaves only the instance's. Otherwise an\nenvironment inherits from its project and a project from the instance.",
+            "description": "Whether these rate limits apply. `true` replaces the instance limits;\na limit left unset comes from the project for an environment, and then\nfrom the instance. `false` lifts the instance limits too; the instance\nblacklist still applies while instance rate limiting is on. When absent,\nthe older shared `security.enabled` decides if it is set: `true` applies\nthese limits and `false` leaves only the instance's. Otherwise an\nenvironment inherits from its project and a project from the instance.",
             "type": [
               "boolean",
               "null"
@@ -81717,7 +81717,7 @@
             ]
           },
           "enabled": {
-            "description": "Whether a project's security headers are added. `true` with no preset\nand no header of its own uses the instance's headers; `false` adds\nnone, even when the instance does. When absent, the older shared\n`security.enabled` decides if it is set. Otherwise the project inherits\nfrom the instance if `headers` is absent too, gets the headers set\nhere, and gets none from an empty `headers` object. An environment's\nheaders are stored but not applied: the proxy uses the project's.",
+            "description": "Whether a project's security headers are added. `true` with no preset\nand no header of its own uses the instance's headers; `false` adds\nnone, even when the instance does, and so does the preset \"disabled\".\nWhen absent, the older shared `security.enabled: false` adds none, an\nempty `headers` object adds none whatever that switch says, a `headers`\nobject with a preset or a header of its own adds those, and no\n`headers` at all inherits from the instance. An environment's headers\nare stored but not applied: the proxy uses the project's.",
             "type": [
               "boolean",
               "null"
