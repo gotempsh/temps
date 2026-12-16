@@ -96,7 +96,7 @@ test('double-quoted escapes decode only what the CLI exporter writes', () => {
     [
       'QUOTED="say \\"hi\\" and it\\\'s"',
       'BACKSLASH_NEWLINE="ends with\\\\nnext"',
-      'OTHERS="tab\\there\\\\double"',
+      'OTHERS="tab\\there \\\\double"',
       "SINGLE='C:\\temp\\new'",
     ].join('\n') + '\n'
   )
@@ -104,7 +104,7 @@ test('double-quoted escapes decode only what the CLI exporter writes', () => {
   expect(variables.map((v) => v.value)).toEqual([
     'say "hi" and it\'s',
     'ends with\\\nnext',
-    'tab\\there\\\\double',
+    'tab\\there \\\\double',
     'C:\\temp\\new',
   ])
 })
@@ -158,4 +158,35 @@ test('an exported JSON value the parser cannot read is not imported cut short', 
   )
   expect(variables.map((v) => v.key)).toEqual(['GOOD'])
   expect(errors.map((e) => e.line)).toEqual([1])
+})
+
+test('a CLI export that also reads as a console copy asks where it came from', () => {
+  // `\t` and `\r` are escapes in a console copy and literal in a CLI export,
+  // and the space is why the CLI quoted it: nothing tells them apart.
+  const exported = `${cliExportLine('DIR', 'C:\\temp files\\release')}\n`
+  const unsure = parseImportedEnv(exported)
+  expect(unsure).toEqual({ variables: [], errors: [], needsSource: true })
+
+  expect(parseImportedEnv(exported, undefined, 'cli').variables).toEqual([
+    { key: 'DIR', value: 'C:\\temp files\\release', selected: true },
+  ])
+  expect(
+    parseImportedEnv(exported, undefined, 'console').variables[0].value
+  ).toBe('C:\temp files\release')
+})
+
+test('a console copy the CLI could not have written is read without asking', () => {
+  // The CLI quotes only for a space, `#`, newline or `"`.
+  const copied = serializeEnvText([{ key: 'REGEX', value: '\\d+\\s' }])
+  const { variables, needsSource } = parseImportedEnv(copied)
+  expect(needsSource).toBe(false)
+  expect(variables[0].value).toBe('\\d+\\s')
+})
+
+test('text that reads the same either way is not asked about', () => {
+  const { needsSource, variables } = parseImportedEnv(
+    'A="two words"\nB=plain\n'
+  )
+  expect(needsSource).toBe(false)
+  expect(variables.map((v) => v.value)).toEqual(['two words', 'plain'])
 })

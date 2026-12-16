@@ -77,14 +77,12 @@ const DOUBLE_QUOTE_ESCAPES: Record<string, string> = {
  *   reads: only `\n`, `\"` and `\'` are decoded, and `\\n` is a backslash
  *   followed by a newline. The exporter never escapes a backslash, so any
  *   other pair (`C:\tools`) is kept as written.
- * - `detect`: `editor` for text `serializeEnvText` could have written (the
- *   console's Copy as .env), `cli-export` for anything else. That function
- *   double-quotes every value holding a backslash and writes no backslash
- *   pair but `\n \r \t \" \\`, so a backslash in an unquoted value or any
- *   other pair in quotes (`"C:\Program Files"`, `"\d+"`) means another
- *   writer: the CLI, or a file written by hand.
+ *
+ * The same text can be valid in both with different meanings
+ * (`"C:\temp files"`); `detectEnvTextEscapes` tells which one applies when the
+ * text shows it.
  */
-export type DoubleQuoteEscapes = 'editor' | 'cli-export' | 'detect'
+export type DoubleQuoteEscapes = 'editor' | 'cli-export'
 
 const CLI_EXPORT_ESCAPES: Record<string, string> = {
   n: '\n',
@@ -133,6 +131,14 @@ function readDoubleQuoted(
   return null
 }
 
+/** What makes `temps envs vars export` quote a value. */
+const CLI_QUOTED = /[ #\n"]/
+
+/** A double-quoted value (from after its opening quote) read as the CLI does. */
+function cliReading(source: string): string {
+  return readDoubleQuoted(source, 'cli-export')?.value ?? ''
+}
+
 function isOnlyComment(rest: string): boolean {
   const trimmed = rest.trim()
   return trimmed === '' || trimmed.startsWith('#')
@@ -155,26 +161,50 @@ export function parseEnvText(
   text: string,
   escapes: DoubleQuoteEscapes = 'editor'
 ): EnvParseResult {
-  if (escapes !== 'detect') {
-    const { entries, errors } = parseEnvLines(text, escapes)
-    return { entries, errors }
-  }
-  const asEditor = parseEnvLines(text, 'editor')
-  const { entries, errors } = asEditor.foreign
-    ? parseEnvLines(text, 'cli-export')
-    : asEditor
+  const { entries, errors } = parseEnvLines(text, escapes)
   return { entries, errors }
 }
 
 /**
- * `parseEnvText` with one escape rule, plus whether the text holds anything
- * `serializeEnvText` never writes (see `detect`).
+ * Which escapes `text` was written with, when it shows it:
+ * - `cli-export` when it cannot be the console's Copy as .env:
+ *   `serializeEnvText` double-quotes every value holding a backslash and
+ *   writes no pair but `\n \r \t \" \\`, so a backslash in an unquoted value or
+ *   any other pair in quotes (`"\d+"`, `"C:\Program Files"`) rules it out.
+ * - `editor` when it cannot be `temps envs vars export`, which quotes a value
+ *   only for a space, `#`, newline or `"`: a quoted value with a backslash and
+ *   none of those (`"\\d+\\s"`) was not written by it. Also when both readings
+ *   give the same variables, so the choice changes nothing.
+ * - `ambiguous` otherwise: the text is valid in both with different meanings
+ *   (`"C:\temp files"`), and whoever is importing it has to say which.
+ */
+export function detectEnvTextEscapes(
+  text: string
+): DoubleQuoteEscapes | 'ambiguous' {
+  const asEditor = parseEnvLines(text, 'editor')
+  if (asEditor.notConsole && !asEditor.notCli) return 'cli-export'
+  if (asEditor.notCli && !asEditor.notConsole) return 'editor'
+  const asCli = parseEnvLines(text, 'cli-export')
+  const same =
+    asEditor.entries.length === asCli.entries.length &&
+    asEditor.entries.every(
+      (entry, index) =>
+        entry.key === asCli.entries[index].key &&
+        entry.value === asCli.entries[index].value
+    )
+  return same ? 'editor' : 'ambiguous'
+}
+
+/**
+ * `parseEnvText` with one escape rule, plus what the text shows about its
+ * writer (see `detectEnvTextEscapes`).
  */
 function parseEnvLines(
   text: string,
-  escapes: 'editor' | 'cli-export'
-): EnvParseResult & { foreign: boolean } {
-  let foreign = false
+  escapes: DoubleQuoteEscapes
+): EnvParseResult & { notConsole: boolean; notCli: boolean } {
+  let notConsole = false
+  let notCli = false
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const entries: EnvEntry[] = []
   const errors: EnvParseError[] = []
@@ -226,7 +256,10 @@ function parseEnvLines(
         break
       }
       index = lastLine
-      if (parsed.foreignEscape) foreign = true
+      if (parsed.foreignEscape) notConsole = true
+      if (source.includes('\\') && !CLI_QUOTED.test(cliReading(source))) {
+        notCli = true
+      }
       if (!isOnlyComment(parsed.rest)) {
         errors.push({
           line: lastLine + 1,
@@ -256,7 +289,7 @@ function parseEnvLines(
       const comment = raw.search(/\s#/)
       value = (comment < 0 ? raw : raw.slice(0, comment)).trim()
       // serializeEnvText quotes every value holding a backslash.
-      if (value.includes('\\')) foreign = true
+      if (value.includes('\\')) notConsole = true
     }
 
     const firstLine = firstLineByKey.get(key)
@@ -271,7 +304,7 @@ function parseEnvLines(
     entries.push({ key, value })
   }
 
-  return { entries, errors, foreign }
+  return { entries, errors, notConsole, notCli }
 }
 
 type Variable = Pick<

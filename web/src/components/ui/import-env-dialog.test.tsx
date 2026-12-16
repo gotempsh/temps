@@ -58,3 +58,22 @@ test('a key set twice is listed once', async () => {
     { key: 'B', value: '3' },
   ])
 })
+
+test('content that reads two ways is imported only once its source is chosen', async () => {
+  const onImport = renderDialog()
+
+  // How `temps envs vars export` writes C:\temp files\release.
+  paste('DIR="C:\\temp files\\release"\n')
+  expect(screen.queryByRole('button', { name: /^Import \d/ })).toBeTruthy()
+  expect(
+    screen.getByRole('button', { name: 'Import 0 Variables' })
+  ).toHaveProperty('disabled', true)
+
+  fireEvent.click(screen.getByRole('button', { name: 'CLI export' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Import 1 Variable' }))
+
+  await waitFor(() => expect(onImport).toHaveBeenCalledTimes(1))
+  expect(onImport.mock.calls[0][0]).toEqual([
+    { key: 'DIR', value: 'C:\\temp files\\release' },
+  ])
+})

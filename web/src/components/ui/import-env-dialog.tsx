@@ -18,6 +18,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import {
   describeImportErrors,
+  type EnvTextSource,
   parseImportedEnv,
   type ParsedEnvVariable,
 } from './import-env-parse'
@@ -122,16 +123,33 @@ export function ImportEnvDialog({
   const [isImporting, setIsImporting] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [rawContent, setRawContent] = useState('')
+  // The content reads differently as a console copy and a CLI export, and
+  // nothing in it says which: nothing is offered until the user picks one.
+  const [sourceChoiceNeeded, setSourceChoiceNeeded] = useState(false)
 
   /**
    * Parse .env content with the raw editor's parser and report what was
    * found, including any line that could not be imported.
    */
-  const readEnvContent = (content: string, emptyMessage: string) => {
-    const { variables, errors } = parseImportedEnv(content, existingKeys)
+  const readEnvContent = (
+    content: string,
+    emptyMessage: string,
+    source?: EnvTextSource
+  ) => {
+    const { variables, errors, needsSource } = parseImportedEnv(
+      content,
+      existingKeys,
+      source
+    )
     setParsedVariables(variables)
+    setSourceChoiceNeeded(needsSource)
 
-    if (variables.length === 0) {
+    if (needsSource) {
+      toast.info('Choose where this content came from', {
+        description:
+          'Its backslashes mean different things in a console copy and a CLI export.',
+      })
+    } else if (variables.length === 0) {
       toast.error(emptyMessage, {
         description: describeImportErrors(errors) || undefined,
       })
@@ -175,6 +193,11 @@ export function ImportEnvDialog({
       return
     }
     readEnvContent(rawContent, 'No valid environment variables found')
+  }
+
+  /** Read the content again as the source the user picked. */
+  const chooseSource = (source: EnvTextSource) => {
+    readEnvContent(rawContent, 'No valid environment variables found', source)
   }
 
   /**
@@ -234,6 +257,7 @@ export function ImportEnvDialog({
 
       // Reset state
       setParsedVariables([])
+      setSourceChoiceNeeded(false)
       setSelectedEnvironments(undefined)
       setRawContent('')
       if (fileInputRef.current) {
@@ -298,6 +322,39 @@ export function ImportEnvDialog({
               Parse content
             </Button>
           </div>
+
+          {sourceChoiceNeeded && (
+            <div
+              role="group"
+              aria-label="Where this content came from"
+              className="space-y-2 rounded-md border p-3"
+            >
+              <p className="text-sm">
+                Backslashes here read differently in a console copy and a CLI
+                export. Where is this content from?
+              </p>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Copied with Copy as .env in the console"
+                  onClick={() => chooseSource('console')}
+                >
+                  Console copy
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Written by temps envs vars export"
+                  onClick={() => chooseSource('cli')}
+                >
+                  CLI export
+                </Button>
+              </div>
+            </div>
+          )}
 
           {parsedVariables.length > 0 && (
             <>
@@ -405,6 +462,7 @@ export function ImportEnvDialog({
             onClick={() => {
               onOpenChange(false)
               setParsedVariables([])
+              setSourceChoiceNeeded(false)
               setSelectedEnvironments([])
               setRawContent('')
               if (fileInputRef.current) {
