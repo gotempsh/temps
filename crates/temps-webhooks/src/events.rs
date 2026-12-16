@@ -56,6 +56,8 @@ pub enum WebhookEventType {
     EmailBounced,
     #[serde(rename = "email.complained", alias = "email_complained")]
     EmailComplained,
+    #[serde(rename = "email.received", alias = "email_received")]
+    EmailReceived,
 }
 
 impl WebhookEventType {
@@ -77,6 +79,7 @@ impl WebhookEventType {
             Self::EmailDelivered,
             Self::EmailBounced,
             Self::EmailComplained,
+            Self::EmailReceived,
         ]
     }
 
@@ -98,6 +101,7 @@ impl WebhookEventType {
             Self::EmailDelivered => "email.delivered",
             Self::EmailBounced => "email.bounced",
             Self::EmailComplained => "email.complained",
+            Self::EmailReceived => "email.received",
         }
     }
 
@@ -120,6 +124,7 @@ impl WebhookEventType {
             "email.delivered" | "email_delivered" => Some(Self::EmailDelivered),
             "email.bounced" | "email_bounced" => Some(Self::EmailBounced),
             "email.complained" | "email_complained" => Some(Self::EmailComplained),
+            "email.received" | "email_received" => Some(Self::EmailReceived),
             _ => None,
         }
     }
@@ -172,6 +177,7 @@ pub enum WebhookPayload {
     Domain(DomainPayload),
     Backup(BackupPayload),
     Email(EmailEventPayload),
+    InboundEmail(InboundEmailPayload),
 }
 
 /// Deployment event payload
@@ -240,6 +246,43 @@ pub struct EmailEventPayload {
     pub bounce_type: Option<String>,
     pub complaint_type: Option<String>,
     pub timestamp: DateTime<Utc>,
+}
+
+/// `email.received`: an email arrived at one of the project's receiving
+/// addresses. The body is not included; fetch it from `message_path`
+/// (`GET /api/email-inbound/messages/{message_id}`) with an API key that can
+/// read the project's email.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct InboundEmailPayload {
+    pub message_id: String,
+    pub inbound_domain_id: i32,
+    pub address_id: Option<i32>,
+    /// The address this copy was delivered to.
+    pub recipient: String,
+    /// `tag` of `local+tag@domain`, if any.
+    pub plus_tag: Option<String>,
+    pub from_address: String,
+    pub from_name: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: Option<String>,
+    /// SES verdicts: `PASS`, `FAIL`, `GRAY` or `PROCESSING_FAILED`.
+    pub spam_verdict: Option<String>,
+    pub virus_verdict: Option<String>,
+    pub spf_verdict: Option<String>,
+    pub dkim_verdict: Option<String>,
+    pub dmarc_verdict: Option<String>,
+    pub attachments: Vec<InboundEmailAttachmentPayload>,
+    /// API path of the full message, relative to the instance URL.
+    pub message_path: String,
+    pub received_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct InboundEmailAttachmentPayload {
+    pub filename: Option<String>,
+    pub content_type: String,
+    pub size_bytes: i64,
 }
 
 #[cfg(test)]

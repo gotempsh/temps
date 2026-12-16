@@ -21053,6 +21053,34 @@
         ],
         "type": "object"
       },
+      "CreateInboundAddressRequest": {
+        "properties": {
+          "deliver_suspicious": {
+            "description": "Announce spam and DMARC failures with `email.received` too. Default\nfalse. Mail failing the virus scan is never announced.",
+            "type": "boolean"
+          },
+          "local_part": {
+            "description": "Part before `@`: letters, digits, `.`, `_`, `-`. Senders may add\n`+tag`, which routes here and is kept on the message.",
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "description": "Project that owns the address's mail.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "local_part"
+        ],
+        "type": "object"
+      },
       "CreateInboundFilterRequest": {
         "properties": {
           "enabled": {
@@ -25812,6 +25840,21 @@
         },
         "required": [
           "deleted"
+        ],
+        "type": "object"
+      },
+      "DeleteInboundDomainResponse": {
+        "properties": {
+          "left_in_aws": {
+            "description": "AWS resources Temps left in place, for the user to remove if wanted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "left_in_aws"
         ],
         "type": "object"
       },
@@ -45428,6 +45471,35 @@
         ],
         "type": "object"
       },
+      "HealthCheckResponse": {
+        "properties": {
+          "fix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "title",
+          "status",
+          "reason"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "properties": {
           "summaries": {
@@ -45439,6 +45511,28 @@
         },
         "required": [
           "summaries"
+        ],
+        "type": "object"
+      },
+      "HealthSectionResponse": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/HealthCheckResponse"
+            },
+            "type": "array"
+          },
+          "key": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "title",
+          "checks"
         ],
         "type": "object"
       },
@@ -48368,6 +48462,171 @@
         ],
         "type": "object"
       },
+      "InboundAddressListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/InboundAddressResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "InboundAddressResponse": {
+        "properties": {
+          "address": {
+            "description": "`local_part@domain`, when the domain is known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "deliver_suspicious": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "inbound_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "local_part": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "inbound_domain_id",
+          "project_id",
+          "local_part",
+          "deliver_suspicious",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "InboundAttachmentResponse": {
+        "properties": {
+          "content_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_type": {
+            "type": "string"
+          },
+          "download_path": {
+            "description": "API path that downloads it.",
+            "type": "string"
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "content_type",
+          "size_bytes",
+          "download_path"
+        ],
+        "type": "object"
+      },
+      "InboundCapabilityResponse": {
+        "description": "Whether receiving is set up, so the console can onboard instead of\nhiding the feature.",
+        "properties": {
+          "active_domains": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What is missing, when not configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "receiving_domains": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setup_path": {
+            "description": "Console path that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "receiving_domains",
+          "active_domains"
+        ],
+        "type": "object"
+      },
       "InboundCheck": {
         "properties": {
           "checked": {
@@ -48389,6 +48648,163 @@
         "required": [
           "checked",
           "note"
+        ],
+        "type": "object"
+      },
+      "InboundDailyCountResponse": {
+        "properties": {
+          "day": {
+            "description": "Start of the UTC day.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "received": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suspicious": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "day",
+          "received",
+          "suspicious"
+        ],
+        "type": "object"
+      },
+      "InboundDomainListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/InboundDomainResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
+      "InboundDomainResponse": {
+        "properties": {
+          "bucket": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "email_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_error": {
+            "description": "Why the last setup step failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_received_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manual_rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ManualRuleResponse",
+                "description": "Set while `status` is `awaiting_rule`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mx_record": {
+            "$ref": "#/components/schemas/MxRecordResponse",
+            "description": "The MX record the domain needs."
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "region": {
+            "type": "string"
+          },
+          "retention_days": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "rule_problem": {
+            "description": "What in the active rule set keeps mail from Temps' rule and how to fix\nit: the rule that stops evaluation (`rule_blocked`), the rule already\nholding Temps' rule name (`awaiting_rule`), or, while `active`, the\naddresses an earlier rule stops. Kept when a later setup step fails.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_set_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_set_owned_by_temps": {
+            "type": "boolean"
+          },
+          "status": {
+            "description": "`pending`, `awaiting_rule` (add the rule to your rule set),\n`rule_blocked` (the rule exists but an earlier rule stops evaluation\nbefore it; `rule_problem` says which rule and how to fix it) or\n`active`.",
+            "type": "string"
+          },
+          "subscription_confirmed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_arn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email_domain_id",
+          "provider_id",
+          "domain",
+          "region",
+          "status",
+          "rule_name",
+          "rule_set_owned_by_temps",
+          "retention_days",
+          "mx_record",
+          "created_at",
+          "updated_at"
         ],
         "type": "object"
       },
@@ -48486,6 +48902,596 @@
           "max_pattern_chars"
         ],
         "type": "object"
+      },
+      "InboundHealthResponse": {
+        "properties": {
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "inbound_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "overall": {
+            "$ref": "#/components/schemas/HealthStatus"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/HealthSectionResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "inbound_domain_id",
+          "domain",
+          "overall",
+          "sections",
+          "checked_at"
+        ],
+        "type": "object"
+      },
+      "InboundMessageListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/InboundMessageSummaryResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "InboundMessageResponse": {
+        "properties": {
+          "address_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/InboundAttachmentResponse"
+            },
+            "type": "array"
+          },
+          "body_truncated": {
+            "description": "A body was cut at 256 KB; the full message stays in S3.",
+            "type": "boolean"
+          },
+          "cc": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dkim_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dmarc_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from_address": {
+            "type": "string"
+          },
+          "from_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "html_body": {
+            "description": "The sender's HTML, unsanitised: render it only in a sandboxed frame.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "in_reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inbound_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "message_id_header": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plus_tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spam_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spf_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text_body": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "virus_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "inbound_domain_id",
+          "project_id",
+          "recipient",
+          "from_address",
+          "to",
+          "cc",
+          "body_truncated",
+          "size_bytes",
+          "attachments",
+          "received_at"
+        ],
+        "type": "object"
+      },
+      "InboundMessageSummaryResponse": {
+        "properties": {
+          "address_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dkim_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dmarc_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from_address": {
+            "type": "string"
+          },
+          "from_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "inbound_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "plus_tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spam_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spf_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "virus_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "inbound_domain_id",
+          "project_id",
+          "recipient",
+          "from_address",
+          "size_bytes",
+          "received_at"
+        ],
+        "type": "object"
+      },
+      "InboundSenderCountResponse": {
+        "properties": {
+          "dkim_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dmarc_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "domain": {
+            "description": "The sender address' domain, lowercase.",
+            "type": "string"
+          },
+          "received": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spf_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suspicious": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "domain",
+          "received",
+          "suspicious",
+          "spf_fail",
+          "dkim_fail",
+          "dmarc_fail"
+        ],
+        "type": "object"
+      },
+      "InboundSetupApplyRequest": {
+        "properties": {
+          "email_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "retention_days": {
+            "description": "Days to keep received mail, 1-365. Default 30.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email_domain_id"
+        ],
+        "type": "object"
+      },
+      "InboundSetupPlanRequest": {
+        "properties": {
+          "email_domain_id": {
+            "description": "The verified email domain that should also receive.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "email_domain_id"
+        ],
+        "type": "object"
+      },
+      "InboundSetupPlanResponse": {
+        "description": "Everything setup would change, and what blocks it. Nothing changes until\nthe user applies it.",
+        "properties": {
+          "blockers": {
+            "description": "Problems that stop setup, each with its fix. Empty means it can run.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bucket": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/PlannedChangeResponse"
+            },
+            "type": "array"
+          },
+          "current_mx": {
+            "description": "The domain's MX hosts today, most preferred first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "email_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "existing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InboundDomainResponse",
+                "description": "The receiving domain, if setup ran before."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "iam_policy": {
+            "description": "IAM permissions the provider's credentials need for receiving.",
+            "type": "string"
+          },
+          "mx_record": {
+            "$ref": "#/components/schemas/MxRecordResponse",
+            "description": "The MX record the domain needs."
+          },
+          "provider_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "region": {
+            "type": "string"
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "rule_set": {
+            "$ref": "#/components/schemas/RuleSetPlanResponse"
+          },
+          "topic_name": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "webhook_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email_domain_id",
+          "domain",
+          "provider_id",
+          "region",
+          "webhook_url",
+          "topic_name",
+          "rule_name",
+          "rule_set",
+          "changes",
+          "mx_record",
+          "current_mx",
+          "blockers",
+          "warnings",
+          "iam_policy"
+        ],
+        "type": "object"
+      },
+      "InboundStatsResponse": {
+        "properties": {
+          "daily": {
+            "description": "One entry per day, oldest first, zero on days without mail.",
+            "items": {
+              "$ref": "#/components/schemas/InboundDailyCountResponse"
+            },
+            "type": "array"
+          },
+          "days": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "senders": {
+            "description": "The ten busiest sender domains, most mail first.",
+            "items": {
+              "$ref": "#/components/schemas/InboundSenderCountResponse"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "Start of the window: midnight UTC, `days - 1` days before today.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/InboundVerdictCountsResponse"
+          },
+          "unrouted": {
+            "description": "Mail to addresses nobody created, within the window and the 7 days\nthe unrouted log keeps. `null` when the request filters by project or\naddress, or the caller may not read receiving domains.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "days",
+          "totals",
+          "daily",
+          "senders"
+        ],
+        "type": "object"
+      },
+      "InboundVerdictCountsResponse": {
+        "description": "Received mail by SES verdict. `suspicious` is mail that failed the spam,\nvirus or DMARC check.",
+        "properties": {
+          "dkim_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dmarc_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "received": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spam": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "spf_fail": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suspicious": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "virus": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "received",
+          "suspicious",
+          "spam",
+          "virus",
+          "dmarc_fail",
+          "spf_fail",
+          "dkim_fail"
+        ],
+        "type": "object"
+      },
+      "InboundVerdictFilter": {
+        "description": "Filter received mail by SES' checks. A check that did not run or was\nnot reported never counts as failed.",
+        "enum": [
+          "suspicious",
+          "clean",
+          "spam",
+          "virus",
+          "dmarc_fail",
+          "spf_fail",
+          "dkim_fail"
+        ],
+        "type": "string"
       },
       "IncidentBucket": {
         "properties": {
@@ -54320,6 +55326,42 @@
         ],
         "type": "string"
       },
+      "ManualRuleResponse": {
+        "description": "The rule for the user to add to their own active rule set.",
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "cli_command": {
+            "type": "string"
+          },
+          "object_key_prefix": {
+            "type": "string"
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "rule_name": {
+            "type": "string"
+          },
+          "rule_set_name": {
+            "type": "string"
+          },
+          "topic_arn": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule_set_name",
+          "rule_name",
+          "recipient",
+          "bucket",
+          "object_key_prefix",
+          "topic_arn",
+          "cli_command"
+        ],
+        "type": "object"
+      },
       "Maturity": {
         "enum": [
           "stable",
@@ -57320,6 +58362,31 @@
           "has_join_token",
           "require_mtls",
           "legacy_shared_token_enabled"
+        ],
+        "type": "object"
+      },
+      "MxRecordResponse": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "priority": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "record_type": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "record_type",
+          "value",
+          "priority"
         ],
         "type": "object"
       },
@@ -65998,6 +67065,25 @@
         },
         "type": "object"
       },
+      "PlannedChangeResponse": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "name",
+          "action"
+        ],
+        "type": "object"
+      },
       "PlannedRecord": {
         "description": "What a plan saw at a hostname it would write a record for.",
         "oneOf": [
@@ -73324,6 +74410,35 @@
         ],
         "type": "object"
       },
+      "ReceiptRuleResponse": {
+        "properties": {
+          "actions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "recipients": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "enabled",
+          "recipients",
+          "actions"
+        ],
+        "type": "object"
+      },
       "RecentActivityQuery": {
         "description": "Query parameters for recent activity endpoint",
         "properties": {
@@ -77138,6 +78253,66 @@
         ],
         "type": "object"
       },
+      "RoundTripResponse": {
+        "properties": {
+          "detail": {
+            "description": "What happened; for a failure, where it stopped and what to check.",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "inbound_domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "latency_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "received_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "sent_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/RoundTripState"
+          }
+        },
+        "required": [
+          "id",
+          "inbound_domain_id",
+          "recipient",
+          "state",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "RoundTripState": {
+        "enum": [
+          "waiting",
+          "received",
+          "failed",
+          "timed_out"
+        ],
+        "type": "string"
+      },
       "RouteRefreshResponse": {
         "properties": {
           "message": {
@@ -77435,6 +78610,45 @@
             "type": "object"
           }
         ]
+      },
+      "RuleSetPlanKind": {
+        "enum": [
+          "create_and_activate",
+          "add_to_temps_set",
+          "user_owned",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "RuleSetPlanResponse": {
+        "properties": {
+          "existing_rules": {
+            "description": "Rules already in a user-owned set.",
+            "items": {
+              "$ref": "#/components/schemas/ReceiptRuleResponse"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RuleSetPlanKind"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_present": {
+            "description": "Whether Temps' rule is already in a user-owned set.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "existing_rules",
+          "rule_present"
+        ],
+        "type": "object"
       },
       "RunBackupRequest": {
         "properties": {
@@ -95692,6 +96906,87 @@
         },
         "type": "object"
       },
+      "UnroutedMailListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/UnroutedMailResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_pages": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total",
+          "total_pages"
+        ],
+        "type": "object"
+      },
+      "UnroutedMailResponse": {
+        "properties": {
+          "from_address": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "received_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "recipient": {
+            "type": "string"
+          },
+          "spam_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "virus_verdict": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "recipient",
+          "from_address",
+          "received_at"
+        ],
+        "type": "object"
+      },
       "UnsupportedFeature": {
         "description": "A feature from the source platform that cannot be migrated",
         "properties": {
@@ -97810,6 +99105,37 @@
         },
         "required": [
           "mode"
+        ],
+        "type": "object"
+      },
+      "UpdateInboundAddressRequest": {
+        "properties": {
+          "deliver_suspicious": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "New display name; an empty string clears it, absent keeps it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateInboundDomainRequest": {
+        "properties": {
+          "retention_days": {
+            "description": "Days to keep received mail, 1-365.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "retention_days"
         ],
         "type": "object"
       },
@@ -132798,6 +134124,1185 @@
         "summary": "Verify an email domain's DNS configuration",
         "tags": [
           "Email Domains"
+        ]
+      }
+    },
+    "/email-inbound/addresses": {
+      "get": {
+        "description": "A project-bound credential sees only its project's addresses.",
+        "operationId": "list_inbound_addresses",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "inbound_domain_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Page number, from 1. Default 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Items per page. Default 20, max 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundAddressListResponse"
+                }
+              }
+            },
+            "description": "Addresses, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List receiving addresses",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/addresses/{id}": {
+      "delete": {
+        "description": "Mail to it is logged as unrouted from then on. Mail already received\nstays with its project until retention removes it.",
+        "operationId": "delete_inbound_address",
+        "parameters": [
+          {
+            "description": "Address ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          },
+          "404": {
+            "description": "Address not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a receiving address",
+        "tags": [
+          "Email Inbound"
+        ]
+      },
+      "patch": {
+        "operationId": "update_inbound_address",
+        "parameters": [
+          {
+            "description": "Address ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInboundAddressRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundAddressResponse"
+                }
+              }
+            },
+            "description": "Updated"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          },
+          "404": {
+            "description": "Address not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Update a receiving address",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/capability": {
+      "get": {
+        "description": "`configured` is true once a receiving domain is active. Otherwise\n`reason` says what is missing and `setup_path` where to fix it, so the\nconsole shows an onboarding state rather than hiding the feature.",
+        "operationId": "get_inbound_capability",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundCapabilityResponse"
+                }
+              }
+            },
+            "description": "Receiving capability"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether receiving is set up",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains": {
+      "get": {
+        "operationId": "list_inbound_domains",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundDomainListResponse"
+                }
+              }
+            },
+            "description": "Receiving domains"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List receiving domains",
+        "tags": [
+          "Email Inbound"
+        ]
+      },
+      "post": {
+        "description": "Makes the changes the plan lists. Refused (400) while the plan has\nblockers. Each step is persisted before the next, so a failed run shows\nthe failing step (502, with `step` and `access_denied`) and can be\nretried. When the account's active rule set belongs to the user, the\ndomain stays `awaiting_rule` and `manual_rule` holds the rule to add;\nrun `recheck` after adding it.",
+        "operationId": "apply_inbound_setup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboundSetupApplyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundDomainResponse"
+                }
+              }
+            },
+            "description": "Setup ran; see status"
+          },
+          "400": {
+            "description": "Blocked: the detail lists each blocker and its fix"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Email domain or provider not found"
+          },
+          "409": {
+            "description": "Another receiving domain has this name"
+          },
+          "502": {
+            "description": "An AWS step failed; the detail names it"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Set up receiving for a domain",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}": {
+      "delete": {
+        "description": "Removes Temps' receipt rule from a rule set Temps created and deletes the\ndomain, its addresses and stored mail from Temps. The S3 bucket (with\nthe raw messages, which expire on their own), the SNS topic and any rule\nin your own rule set are left in AWS and listed in `left_in_aws`.",
+        "operationId": "delete_inbound_domain",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteInboundDomainResponse"
+                }
+              }
+            },
+            "description": "Deleted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Stop receiving on a domain",
+        "tags": [
+          "Email Inbound"
+        ]
+      },
+      "get": {
+        "operationId": "get_inbound_domain",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundDomainResponse"
+                }
+              }
+            },
+            "description": "Receiving domain"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get a receiving domain",
+        "tags": [
+          "Email Inbound"
+        ]
+      },
+      "patch": {
+        "description": "Updates the S3 bucket's expiration rule first, then the stored setting.",
+        "operationId": "update_inbound_domain",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateInboundDomainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundDomainResponse"
+                }
+              }
+            },
+            "description": "Updated"
+          },
+          "400": {
+            "description": "retention_days outside 1-365"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          },
+          "502": {
+            "description": "The bucket's expiration rule could not be changed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change how long received mail is kept",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}/addresses": {
+      "post": {
+        "description": "Mail to `local_part@domain` (and `local_part+tag@domain`) is stored for\nthe project and announced to its webhooks as `email.received`.",
+        "operationId": "create_inbound_address",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateInboundAddressRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundAddressResponse"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "description": "Invalid local part"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          },
+          "404": {
+            "description": "Receiving domain or project not found"
+          },
+          "409": {
+            "description": "The address already exists"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Create a receiving address",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}/health": {
+      "get": {
+        "description": "Sending (provider, domain, SES sandbox), events (delivery/bounce\ntracking) and receiving (public URL, receipt rule, bucket policy, SNS\nsubscription, MX record, last mail, last error). Reads AWS and DNS on\nrequest only; cached for 60 s unless `refresh=true`.",
+        "operationId": "get_inbound_health",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Skip the 60-second cache.",
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundHealthResponse"
+                }
+              }
+            },
+            "description": "Health report"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Does receiving work? One check per step, each with its fix",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}/recheck": {
+      "post": {
+        "description": "Idempotent: re-creates anything missing, resubscribes the current public\nURL and, for a domain awaiting the user's rule, completes once the rule\nis found in the active rule set.",
+        "operationId": "recheck_inbound_domain",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundDomainResponse"
+                }
+              }
+            },
+            "description": "Setup ran; see status"
+          },
+          "400": {
+            "description": "Blocked: the detail lists each blocker and its fix"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          },
+          "502": {
+            "description": "An AWS step failed; the detail names it"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Run setup again (\"Check again\")",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}/round-trip": {
+      "post": {
+        "description": "Sends a probe from the domain's SES provider to a throwaway address on\nthe domain. Poll the returned test until it is `received` (with the\nlatency) or `timed_out` (with where it stopped). Probes are never stored\nas mail, logged or announced.",
+        "operationId": "start_round_trip",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoundTripResponse"
+                }
+              }
+            },
+            "description": "Probe sent (or refused by SES; see state)"
+          },
+          "400": {
+            "description": "Receiving is not set up yet"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Start a round-trip test",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}/round-trip/{probe_id}": {
+      "get": {
+        "operationId": "get_round_trip",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Round-trip test ID",
+            "in": "path",
+            "name": "probe_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoundTripResponse"
+                }
+              }
+            },
+            "description": "Test status"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain or test not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get a round-trip test's status",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/domains/{id}/unrouted": {
+      "get": {
+        "description": "Sender, recipient, subject and verdicts of mail that arrived for an\naddress with no configuration, kept 7 days. The body is never kept.",
+        "operationId": "list_unrouted_mail",
+        "parameters": [
+          {
+            "description": "Receiving domain ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnroutedMailListResponse"
+                }
+              }
+            },
+            "description": "Unrouted mail, newest first"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Receiving domain not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Mail to addresses nobody set up",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/messages": {
+      "get": {
+        "operationId": "list_inbound_messages",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "inbound_domain_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "address_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Substring of the sender address.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Catch up from a message: only messages stored after this one, oldest\nfirst. Pass the last message you handled; `page` is ignored. For an\nagent that polls, or that missed `email.received` events while down.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Only messages with these SES verdicts.",
+            "in": "query",
+            "name": "verdict",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/InboundVerdictFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          {
+            "description": "Page number, from 1. Default 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Items per page. Default 20, max 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundMessageListResponse"
+                }
+              }
+            },
+            "description": "Received mail without bodies"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List received mail, newest first",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/messages/{id}": {
+      "get": {
+        "description": "`html_body` is the sender's HTML as received: render it only inside a\nsandboxed frame.",
+        "operationId": "get_inbound_message",
+        "parameters": [
+          {
+            "description": "Message ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundMessageResponse"
+                }
+              }
+            },
+            "description": "The message"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Message not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get a received message with its bodies and attachment list",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/messages/{id}/attachments/{attachment_id}": {
+      "get": {
+        "description": "Decoded from the raw message in the domain's S3 bucket, so it is\navailable until the bucket's expiration removes the message.",
+        "operationId": "download_inbound_attachment",
+        "parameters": [
+          {
+            "description": "Message ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Attachment ID",
+            "in": "path",
+            "name": "attachment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "The attachment's bytes"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Message or attachment not found"
+          },
+          "502": {
+            "description": "The raw message could not be read from S3"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Download an attachment",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/setup/plan": {
+      "post": {
+        "description": "Read-only: lists every AWS change setup would make (SNS topic, S3 bucket,\nreceipt rule set and rule) and the MX record to add, plus anything that\nblocks setup with its fix. Temps never modifies a rule set it did not\ncreate; when the account already has an active one, the plan says so.",
+        "operationId": "plan_inbound_setup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboundSetupPlanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundSetupPlanResponse"
+                }
+              }
+            },
+            "description": "What setup would do"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or a deployment token"
+          },
+          "404": {
+            "description": "Email domain or provider not found"
+          },
+          "502": {
+            "description": "The provider's credentials could not be used"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Preview receiving setup for a domain",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
+    "/email-inbound/stats": {
+      "get": {
+        "description": "Totals for the last `days` days (default 30): how much mail arrived and\nhow much failed SES' spam, virus, SPF, DKIM and DMARC checks, per day and\nfor the ten busiest sender domains. Includes the unrouted count when the\ncaller may read receiving domains and does not filter by project or\naddress.",
+        "operationId": "get_inbound_stats",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "inbound_domain_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "address_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Days to cover, ending today (UTC). Default 30, max 90.",
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundStatsResponse"
+                }
+              }
+            },
+            "description": "Received-mail counts"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to the project"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Count received mail by day, SES verdict and sender domain",
+        "tags": [
+          "Email Inbound"
         ]
       }
     },
@@ -216044,6 +218549,41 @@
         ]
       }
     },
+    "/t/webhook/ses-inbound": {
+      "post": {
+        "description": "Called by Amazon SNS, not by users. Confirms the subscription of a topic\nbound to a receiving domain and queues receipt notifications.",
+        "operationId": "ses_inbound_webhook",
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "SNS envelope",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted"
+          },
+          "400": {
+            "description": "Not an SNS envelope"
+          },
+          "403": {
+            "description": "Unknown topic or invalid signature"
+          },
+          "503": {
+            "description": "Not stored, or the signing certificate is unavailable; SNS retries"
+          }
+        },
+        "summary": "Receive an SES receipt notification (SNS)",
+        "tags": [
+          "Email Inbound"
+        ]
+      }
+    },
     "/teams": {
       "get": {
         "operationId": "list_teams",
@@ -223448,6 +225988,10 @@
     {
       "description": "Email address validation and verification",
       "name": "Email Validation"
+    },
+    {
+      "description": "Receiving email through AWS SES",
+      "name": "Email Inbound"
     },
     {
       "description": "Webhook management endpoints",

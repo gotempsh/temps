@@ -140,6 +140,7 @@
   "POST /status/{slug}/subscribe",
   "POST /status/{slug}/unlock",
   "POST /status/{slug}/unsubscribe/{token}",
+  "POST /t/webhook/ses-inbound",
   "POST /{project_id}/envelope/",
   "POST /{project_id}/nel/",
   "POST /{project_id}/security/",

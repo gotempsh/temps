@@ -111,6 +111,14 @@ pub mod email_domain_projects;
 pub mod email_domains;
 pub mod email_events;
 pub mod email_idempotency_keys;
+pub mod email_inbound_addresses;
+pub mod email_inbound_attachments;
+pub mod email_inbound_domains;
+pub mod email_inbound_messages;
+pub mod email_inbound_probes;
+pub mod email_inbound_receipts;
+pub mod email_inbound_rule_sets;
+pub mod email_inbound_unrouted;
 pub mod email_links;
 pub mod email_providers;
 pub mod emails;
@@ -291,6 +299,8 @@ pub mod otel_span_facets;
 
 // Webhook entities
 pub mod webhook_deliveries;
+pub mod webhook_outbox;
+pub mod webhook_outbox_targets;
 pub mod webhooks;
 
 // Revenue tracking entities
