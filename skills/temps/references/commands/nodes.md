@@ -12,6 +12,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`nodes ssh`](#nodes-ssh)
 - [`nodes resources`](#nodes-resources)
 - [`nodes state-status`](#nodes-state-status)
+- [`nodes list`](#nodes-list-alias-ls)
 - [`nodes show`](#nodes-show)
 - [`nodes approve-labels`](#nodes-approve-labels)
 - [`nodes containers`](#nodes-containers)
@@ -34,6 +35,7 @@ Worker nodes and workload placement
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+- `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
 - `containers` - List the containers running on a node
@@ -290,6 +292,16 @@ Change a node's resource policy or reservation. Giving only one of --reserve-cpu
 ### `nodes state-status`
 
 Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes list` (alias: `ls`)
+
+List the nodes of the cluster with the ids the other node commands take
 
 **Options:**
 

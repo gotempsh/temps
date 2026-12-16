@@ -682,7 +682,7 @@ impl GitProviderService for GitLabProvider {
         // GitLab caps per_page at 100. The silent default of 20 was the reason
         // nested-group users lost repos past the first page.
         const PER_PAGE: u32 = 100;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page_u32(page);
 
         // Group paths can include slashes (nested groups like `foo/bar`).
         // GitLab's REST API requires them to be URL-encoded as a single path

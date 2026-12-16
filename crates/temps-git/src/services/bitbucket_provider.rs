@@ -563,7 +563,7 @@ impl GitProviderService for BitbucketProvider {
     ) -> Result<RepositoryPage, GitProviderError> {
         let client = self.get_client()?;
         const PAGE_LEN: u32 = 50;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page_u32(page);
 
         // Determine the workspace to query. For PAT/RAT connections the caller
         // may supply an org (workspace) slug. If not provided, use the

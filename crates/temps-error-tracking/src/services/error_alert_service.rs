@@ -1144,7 +1144,7 @@ impl ErrorAlertService {
     ) -> Result<AlertRuleFirePage, ErrorTrackingError> {
         // The rule must be the project's: another project's rule is a 404.
         self.get_rule(rule_id, project_id).await?;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let total = error_alert_fires::Entity::find()
             .filter(error_alert_fires::Column::RuleId.eq(rule_id))

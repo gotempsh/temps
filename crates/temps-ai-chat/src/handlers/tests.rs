@@ -2609,3 +2609,15 @@ fn openapi_documents_global_workspace_files_and_preview() {
         .get("post")
         .is_some());
 }
+
+#[test]
+fn conversation_lists_clamp_a_huge_page_so_its_offset_still_binds() {
+    let uri: Uri = "/api/ai/conversations?page=9223372036854775807"
+        .parse()
+        .expect("valid conversation list URI");
+    let Query(query) =
+        Query::<ConversationListQuery>::try_from_uri(&uri).expect("a huge page must deserialize");
+    let (page, page_size) = normalize_list_pagination(query.page, query.page_size);
+    assert_eq!(page, temps_core::config::MAX_PAGE);
+    assert!(i64::try_from((page - 1) * page_size).is_ok());
+}

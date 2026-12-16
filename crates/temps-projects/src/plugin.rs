@@ -108,7 +108,33 @@ impl TempsPlugin for ProjectsPlugin {
                 Arc::new(crate::services::IngestSetupService::new(db.clone()));
             context.register_service(ingest_setup_service);
 
+            // Every `/projects/{id}` and `/nodes/{id}` route answers 404 for an
+            // id that does not exist, before its handler runs.
+            let scoped_route_guard = Arc::new(
+                crate::services::scoped_routes::ScopedResourceGuard::new(db.clone()),
+            );
+            context.register_service(scoped_route_guard.clone());
+            context.register_service::<dyn temps_core::scoped_route_guard::ScopedRouteGuard>(
+                scoped_route_guard,
+            );
+
             tracing::debug!("Projects plugin services registered successfully");
+            Ok(())
+        })
+    }
+
+    fn initialize_plugin_services<'a>(
+        &'a self,
+        context: &'a PluginContext,
+    ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
+        Box::pin(async move {
+            // Every plugin has registered its services by now, so a team
+            // access checker, when there is one, is in the registry.
+            if let Some(checker) = context.get_service::<dyn temps_core::ProjectAccessChecker>() {
+                context
+                    .require_service::<crate::services::scoped_routes::ScopedResourceGuard>()
+                    .set_access_checker(checker);
+            }
             Ok(())
         })
     }

@@ -141,6 +141,7 @@ pub(crate) async fn insert_deployment_with_generation_lock(
 }
 
 struct PipelineTriggerOptions {
+    caller: temps_core::docker_socket_grant::DeployCaller,
     branch: Option<String>,
     tag: Option<String>,
     commit: Option<String>,

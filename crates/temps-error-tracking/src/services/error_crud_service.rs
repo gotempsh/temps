@@ -252,7 +252,7 @@ impl ErrorCRUDService {
         end_date: Option<DateTime<Utc>>,
         refine: &super::types::GroupListRefinement,
     ) -> Result<(Vec<ErrorGroupDomain>, u64), ErrorTrackingError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
 
         // A group merged into another one is not its own issue any more: it
@@ -880,7 +880,7 @@ impl ErrorCRUDService {
                 "Metadata filters exceed limits, or tag_key/tag_value are not paired".into(),
             ));
         }
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
 
         let mut query = error_events::Entity::find()
@@ -1128,8 +1128,8 @@ pub(crate) async fn rename_deobfuscated_groups<C: ConnectionTrait>(
         return Ok(0);
     }
     let ids: Vec<i32> = renames.iter().map(|rename| rename.group_id).collect();
-    let froms: Vec<String> = renames.iter().map(|rename| rename.from.clone()).collect();
-    let tos: Vec<String> = renames.iter().map(|rename| rename.to.clone()).collect();
+    let from_types: Vec<String> = renames.iter().map(|rename| rename.from.clone()).collect();
+    let to_types: Vec<String> = renames.iter().map(|rename| rename.to.clone()).collect();
     let rows = db
         .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -1140,7 +1140,12 @@ pub(crate) async fn rename_deobfuscated_groups<C: ConnectionTrait>(
              FROM unnest($2::int4[], $3::text[], $4::text[]) AS v(id, from_type, to_type) \
              WHERE g.id = v.id AND g.project_id = $1 AND g.error_type = v.from_type \
              RETURNING g.id, v.from_type, v.to_type",
-            [project_id.into(), ids.into(), froms.into(), tos.into()],
+            [
+                project_id.into(),
+                ids.into(),
+                from_types.into(),
+                to_types.into(),
+            ],
         ))
         .await?;
     for row in &rows {

@@ -31,6 +31,28 @@ use super::{
 use crate::error::{OtelError, StorageErrorKind};
 use crate::types::*;
 
+/// The SQL predicate selecting rows of one environment, for a span or trace
+/// summary table aliased `alias` (`""`, `"s."`, `"ts."`), with the
+/// environment id bound at `$param_idx` (used three times).
+///
+/// A row Temps deployed carries its `deployment_id`, and the deployment
+/// names the environment. A row with no deployment (an External project's
+/// OTLP export or Sentry SDK, which Temps never deploys) only says which
+/// environment it belongs to through `deployment_environment`, the name the
+/// console already shows in its Environment column. It belongs to the
+/// environment when that matches the environment's name or slug in the same
+/// project, ignoring case.
+fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
+    format!(
+        "({alias}deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${param_idx}) \
+         OR ({alias}deployment_id IS NULL AND lower({alias}deployment_environment) IN (\
+         SELECT lower(name) FROM environments \
+         WHERE id = ${param_idx} AND project_id = {alias}project_id \
+         UNION ALL SELECT lower(slug) FROM environments \
+         WHERE id = ${param_idx} AND project_id = {alias}project_id)))"
+    )
+}
+
 // ── Interval / aggregation helpers ─────────────────────────────────────────
 //
 // These are ported verbatim from the ClickHouse backend so both paths share
@@ -1666,10 +1688,7 @@ impl OtelStorage for TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(format!(
-                "deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${})",
-                param_idx
-            ));
+            where_clauses.push(environment_filter_sql("", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
@@ -3247,7 +3266,7 @@ impl TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(format!("e.id = ${}", param_idx));
+            where_clauses.push(environment_filter_sql("s.", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
@@ -3451,10 +3470,7 @@ impl TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(format!(
-                "s.deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${})",
-                param_idx
-            ));
+            where_clauses.push(environment_filter_sql("s.", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
@@ -3644,7 +3660,7 @@ impl TimescaleDbStorage {
 
         // No JOIN needed for the count: every filter is on ts columns, and the
         // env JOIN only affects the displayed name, not row membership. (The
-        // environment_id filter is expressed as a deployment_id subquery in
+        // environment_id filter is expressed as subqueries in
         // build_summary_filters, so it doesn't need the JOIN either.)
         let sql = format!("SELECT COUNT(*) AS cnt FROM otel_trace_summaries ts WHERE {where_sql}");
 
@@ -3672,7 +3688,9 @@ impl TimescaleDbStorage {
     /// - time window → an indexed existence check for a span in the window
     /// - `status` → `ts.error_count > 0` / `= 0` (partial index for errors)
     /// - `min_duration_ms` → `ts.duration_ms` (the trace's longest span)
-    /// - `environment_id` → `ts.deployment_id IN (SELECT … environment_id = ?)`
+    /// - `environment_id` → `environment_filter_sql("ts.", …)`: the
+    ///   deployment's environment, or the environment name for a trace with
+    ///   no deployment
     /// - `name_pattern` → `ts.root_span_name ILIKE ?` (root-name match; the
     ///   any-span variant takes the span-aggregation fallback instead)
     fn build_summary_filters(query: &TraceQuery) -> (String, Vec<sea_orm::Value>, u32) {
@@ -3725,9 +3743,7 @@ impl TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(format!(
-                "ts.deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${param_idx})"
-            ));
+            where_clauses.push(environment_filter_sql("ts.", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
@@ -4082,11 +4098,9 @@ fn build_span_stats_filters(query: &SpanStatsQuery) -> (String, Vec<sea_orm::Val
         param_idx += 1;
     }
     if let Some(environment_id) = query.environment_id {
-        // A subquery rather than a JOIN: joining `deployments` before the
+        // Subqueries rather than a JOIN: joining `deployments` before the
         // GROUP BY would multiply span rows and corrupt every aggregate.
-        where_clauses.push(format!(
-            "s.deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${param_idx})"
-        ));
+        where_clauses.push(environment_filter_sql("s.", param_idx));
         values.push(environment_id.into());
         param_idx += 1;
     }

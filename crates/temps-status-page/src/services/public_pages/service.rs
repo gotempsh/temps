@@ -488,7 +488,7 @@ impl PublicStatusPageService {
         page: Option<u64>,
         page_size: Option<u64>,
     ) -> Result<StatusPageListResponse, StatusPageError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let project_col = Expr::col((status_monitors::Entity, status_monitors::Column::ProjectId));
         let mut query = status_pages::Entity::find();

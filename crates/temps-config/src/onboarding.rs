@@ -243,7 +243,7 @@ pub fn domain_problem(input: &str) -> Option<String> {
 const IP_NAME_SERVICES: [&str; 3] = ["sslip.io", "nip.io", "traefik.me"];
 
 /// The service behind a name that spells its own address, if it is one.
-fn ip_name_service(domain: &str) -> Option<&'static str> {
+pub(crate) fn ip_name_service(domain: &str) -> Option<&'static str> {
     IP_NAME_SERVICES.into_iter().find(|service| {
         domain
             .strip_suffix(service)

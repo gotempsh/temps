@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { buildLimitsRequest, ingressSettingsRequest, labelChangeLines, leaseSecsFlag } from './admin.js'
+import { buildLimitsRequest, ingressSettingsRequest, labelChangeLines, leaseSecsFlag, describeAddress, describeHeartbeat } from './admin.js'
 import { registerNodesCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -188,5 +188,62 @@ describe('temps nodes (admin)', () => {
       'GET /nodes/ssh/enrollments': { enrollments: [] },
     })
     expect(run.requests).toEqual(['GET /nodes/ssh/enrollments?page=2&per_page=50'])
+  })
+})
+
+// #2445: the docs tell operators to run `temps nodes list` to find the ids
+// `show`, `drain` and `remove` take, but the group had no way to list nodes.
+describe('nodes list', () => {
+  const twoNodes = {
+    'GET /internal/nodes': {
+      total: 2,
+      nodes: [
+        { id: 1, name: 'control-plane', role: 'control_plane', status: 'active', address: '198.51.100.10', private_address: '10.0.0.1', last_heartbeat: new Date().toISOString() },
+        { id: 4, name: 'worker-a', role: 'worker', status: 'draining', address: '', private_address: '10.0.0.4', last_heartbeat: null },
+      ],
+    },
+  }
+
+  test('lists the cluster nodes with the id every other node command needs', async () => {
+    const run = await runWithApi(registerNodesCommands, ['nodes', 'list'], twoNodes)
+
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(run.requests).toEqual(['GET /internal/nodes'])
+    expect(run.stdout).toContain('control-plane')
+    expect(run.stdout).toContain('worker-a')
+    // The id is what `temps nodes show/drain/remove <node-id>` takes.
+    expect(run.stdout).toContain('4')
+  })
+
+  test('--json answers with the API payload unchanged', async () => {
+    const run = await runWithApi(registerNodesCommands, ['nodes', 'list', '--json'], twoNodes)
+
+    expect(run.error).toBeUndefined()
+    expect(JSON.parse(run.stdout).nodes.map((node: { id: number }) => node.id)).toEqual([1, 4])
+  })
+
+  test('an empty cluster says how to add a node instead of printing an empty table', async () => {
+    const run = await runWithApi(registerNodesCommands, ['nodes', 'list'], {
+      'GET /internal/nodes': { total: 0, nodes: [] },
+    })
+
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('nodes pair create')
+  })
+
+  test('`ls` is the same command', async () => {
+    const run = await runWithApi(registerNodesCommands, ['nodes', 'ls', '--json'], twoNodes)
+
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['GET /internal/nodes'])
+  })
+
+  test('a node that never reported, or joined outbound, still shows a cell', () => {
+    expect(describeHeartbeat({ last_heartbeat: null })).toBe('never')
+    expect(describeHeartbeat({ last_heartbeat: new Date(Date.now() - 120_000).toISOString() })).toBe('2m ago')
+    expect(describeAddress({ address: '198.51.100.10', private_address: '10.0.0.1' })).toBe('198.51.100.10')
+    expect(describeAddress({ address: '', private_address: '10.0.0.4' })).toBe('10.0.0.4')
+    expect(describeAddress({ address: '', private_address: '' })).toBe('joined outbound')
   })
 })

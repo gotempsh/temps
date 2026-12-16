@@ -24360,7 +24360,7 @@
             ]
           },
           "status_code": {
-            "description": "Status of the redirect: 301, 302, 303, 307 or 308. Requires\n`redirect_to`.",
+            "description": "Status of the redirect: 301, 302, 303, 307 or 308. Left out, the\nredirect answers 301. Requires `redirect_to`.",
             "format": "int32",
             "type": [
               "integer",
@@ -24435,6 +24435,7 @@
             "type": "integer"
           },
           "redirect_to": {
+            "description": "Every request to the domain is redirected to this URL.",
             "type": [
               "string",
               "null"
@@ -24451,6 +24452,7 @@
             "type": "string"
           },
           "status_code": {
+            "description": "Status set for the redirect. `null` with a `redirect_to` means the\ndefault: the redirect answers 301.",
             "format": "int32",
             "type": [
               "integer",
@@ -31158,7 +31160,7 @@
             "type": "string"
           },
           "txt_records": {
-            "description": "Array of TXT records to add to DNS. For wildcards, multiple records are required.",
+            "description": "Array of TXT records to add to DNS. For wildcards, multiple records are\nrequired. Empty for an HTTP-01 challenge, which needs none.",
             "items": {
               "$ref": "#/components/schemas/TxtRecord"
             },
@@ -67821,6 +67823,7 @@
       "ProjectDSNResponse": {
         "properties": {
           "created_at": {
+            "format": "date-time",
             "type": "string"
           },
           "deployment_id": {
@@ -84672,6 +84675,7 @@
       "SessionReplayInfoDto": {
         "properties": {
           "created_at": {
+            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -84886,6 +84890,7 @@
             ]
           },
           "created_at": {
+            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -85008,6 +85013,7 @@
             ]
           },
           "visitor_first_seen": {
+            "format": "date-time",
             "type": "string"
           },
           "visitor_id": {
@@ -85018,6 +85024,7 @@
             "type": "boolean"
           },
           "visitor_last_seen": {
+            "format": "date-time",
             "type": "string"
           },
           "visitor_project_id": {
@@ -96605,7 +96612,7 @@
             ]
           },
           "status_code": {
-            "description": "Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears\nit. Only valid while the domain has a `redirect_to`.",
+            "description": "Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears\nit, and the redirect then answers 301, the default. Only valid while\nthe domain has a `redirect_to`.",
             "format": "int32",
             "type": [
               "integer",
@@ -97110,6 +97117,14 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "container_exec_enabled": {
+            "description": "Allow or refuse running commands and opening a terminal in this\nenvironment's containers (`.../containers/{container_id}/exec` and\n`.../terminal`). Off by default. Changing it requires the\n`containers:exec` permission as well as `environments:write`, and is\naudit-logged. Absent leaves it unchanged.",
+            "example": true,
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "cpu_limit": {
@@ -131871,7 +131886,17 @@
                 }
               }
             },
-            "description": "Certificate provisioning initiated"
+            "description": "Certificate provisioned (`type: complete`), or provisioning failed (`type: error`)"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvisionResponse"
+                }
+              }
+            },
+            "description": "HTTP-01 challenge started and waiting for validation (`type: pending`). Finalize the domain's order to validate it and issue the certificate"
           },
           "400": {
             "description": "Bad request - account email or challenge is invalid"
@@ -132207,8 +132232,23 @@
           "403": {
             "description": "Insufficient permissions"
           },
+          "404": {
+            "description": "Email provider not found"
+          },
+          "409": {
+            "description": "Domain already exists"
+          },
+          "422": {
+            "description": "The email provider rejected its credentials"
+          },
           "500": {
             "description": "Internal server error"
+          },
+          "502": {
+            "description": "Email provider unreachable"
+          },
+          "504": {
+            "description": "Email provider timed out"
           }
         },
         "security": [
@@ -153379,6 +153419,9 @@
               }
             },
             "description": "Successfully updated preferences"
+          },
+          "400": {
+            "description": "A preference has a value that can never work (the problem names the field)"
           },
           "401": {
             "description": "Unauthorized"
@@ -177208,8 +177251,20 @@
             },
             "description": "Rollback initiated successfully"
           },
+          "400": {
+            "description": "The deployment cannot be rolled back to in its current state"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access"
+          },
           "404": {
             "description": "Project or deployment not found"
+          },
+          "409": {
+            "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from"
           },
           "500": {
             "description": "Internal server error"
@@ -180486,6 +180541,12 @@
               }
             },
             "description": "Environment settings updated successfully"
+          },
+          "401": {
+            "description": "Missing or invalid authentication"
+          },
+          "403": {
+            "description": "Missing environments:write, or containers:exec when container_exec_enabled is sent"
           },
           "404": {
             "description": "Project or environment not found"
@@ -201369,7 +201430,7 @@
             "description": "The saved insight"
           },
           "400": {
-            "description": "Invalid name or definition; the detail names the field"
+            "description": "Invalid name or definition, such as a funnel step with no next step; the detail names the field"
           },
           "401": {
             "description": "Unauthorized"
@@ -201378,7 +201439,7 @@
             "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
           },
           "404": {
-            "description": "Project not found"
+            "description": "Project not found, or the funnel, deployment, flag change or alarm the definition names is not in the project"
           },
           "409": {
             "description": "The name is taken, or the project keeps the most saved insights allowed"
@@ -201567,7 +201628,7 @@
             "description": "The saved insight"
           },
           "400": {
-            "description": "Invalid name or definition; the detail names the field"
+            "description": "Invalid name or definition, such as a funnel step with no next step; the detail names the field"
           },
           "401": {
             "description": "Unauthorized"
@@ -201576,7 +201637,7 @@
             "description": "Insufficient permissions (requires analytics:write; deployment tokens are refused)"
           },
           "404": {
-            "description": "No saved insight with this id in the project"
+            "description": "No saved insight with this id in the project, or the funnel, deployment, flag change or alarm the definition names is not in it"
           },
           "409": {
             "description": "The new name is taken"
@@ -217384,10 +217445,13 @@
             "description": "User updated successfully"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an email that is not a valid address"
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "description": "Another account already uses that email address"
           },
           "500": {
             "description": "Internal server error"
@@ -217709,7 +217773,7 @@
             "description": "User updated successfully"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an email that is not a valid address"
           },
           "401": {
             "description": "Unauthorized"
@@ -217719,6 +217783,9 @@
           },
           "404": {
             "description": "User not found"
+          },
+          "409": {
+            "description": "Another account already uses that email address"
           },
           "500": {
             "description": "Internal server error"
