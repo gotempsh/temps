@@ -21,17 +21,13 @@ use super::{AwsFactory, VerdictFilter, PROBE_PREFIX};
 use crate::error::InboundError;
 use crate::mime::{self, MAX_MESSAGE_BYTES};
 
-/// Default and maximum page sizes for lists.
-pub const DEFAULT_PAGE_SIZE: u64 = 20;
-pub const MAX_PAGE_SIZE: u64 = 100;
-
-/// Clamp `page` (1-based) and `page_size` to the list defaults.
+/// Clamp `page` (1-based) and `page_size` to the shared list bounds
+/// (`temps_core::pagination`), so `(page - 1) * page_size` always fits.
 pub fn normalize_pagination(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
-    let page = page.unwrap_or(1).max(1);
-    let size = page_size
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-    (page, size)
+    (
+        temps_core::pagination::clamp_page(page),
+        temps_core::pagination::clamp_page_size(page_size),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -529,5 +525,11 @@ mod tests {
         assert_eq!(normalize_pagination(None, None), (1, 20));
         assert_eq!(normalize_pagination(Some(0), Some(0)), (1, 1));
         assert_eq!(normalize_pagination(Some(3), Some(1000)), (3, 100));
+        // A huge page is capped, so its offset cannot overflow.
+        let (page, size) = normalize_pagination(Some(u64::MAX), Some(100));
+        assert_eq!(page, temps_core::config::MAX_PAGE);
+        assert!((page - 1)
+            .checked_mul(size)
+            .is_some_and(|o| i64::try_from(o).is_ok()));
     }
 }
