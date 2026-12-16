@@ -166,6 +166,21 @@ pub enum DeploymentError {
         source: sea_orm::DbErr,
     },
 
+    /// A rollback target's image was built or uploaded on this server and
+    /// has since been removed from it, and there is no recorded commit to
+    /// build it again from. Refused before a deployment is created.
+    #[error(
+        "Cannot roll back to deployment {deployment_id} of project {project_id}: its image \
+         '{image}' is no longer on this server (removed by image retention or a cleanup), and \
+         the deployment records no commit to build it again from. Deploy that version again \
+         to restore it"
+    )]
+    RollbackImageMissing {
+        project_id: i32,
+        deployment_id: i32,
+        image: String,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 }

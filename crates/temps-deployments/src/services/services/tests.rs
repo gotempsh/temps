@@ -655,9 +655,43 @@ fn spawn_test_readiness_proxy() -> String {
     address.to_string()
 }
 
+/// What a test's mock deployer says when a rollback asks whether this
+/// control plane still holds an image.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ControlPlaneImages {
+    /// Every image asked about is still here.
+    Held,
+    /// Every image asked about was removed (image retention, a prune).
+    Gone,
+    /// The test fails if any image is asked about.
+    NeverChecked,
+}
+
+fn expect_control_plane_images(deployer: &mut MockContainerDeployer, images: ControlPlaneImages) {
+    match images {
+        ControlPlaneImages::Held => {
+            deployer.expect_image_exists().returning(|_| Ok(true));
+        }
+        ControlPlaneImages::Gone => {
+            deployer.expect_image_exists().returning(|_| Ok(false));
+        }
+        ControlPlaneImages::NeverChecked => {
+            deployer.expect_image_exists().times(0);
+        }
+    }
+}
+
 /// A deployer whose containers always start, and whose published port is
 /// `host_port`, so a test decides what the deploy job's readiness probe sees.
 fn mock_deployer_serving_on_port(host_port: u16) -> MockContainerDeployer {
+    mock_deployer_serving_on_port_with(host_port, ControlPlaneImages::Held)
+}
+
+/// [`mock_deployer_serving_on_port`], answering image checks with `images`.
+fn mock_deployer_serving_on_port_with(
+    host_port: u16,
+    images: ControlPlaneImages,
+) -> MockContainerDeployer {
     let mut deployer = MockContainerDeployer::new();
     deployer.expect_deploy_container().returning(move |_| {
         Ok(temps_deployer::DeployResult {
@@ -701,7 +735,7 @@ fn mock_deployer_serving_on_port(host_port: u16) -> MockContainerDeployer {
         let stream = stream::empty();
         Ok(Box::new(stream))
     });
-    deployer.expect_image_exists().times(0);
+    expect_control_plane_images(&mut deployer, images);
     deployer
 }
 
@@ -742,6 +776,15 @@ fn spawn_recording_app_server(
 
 pub(super) fn create_deployment_service_for_test(
     db: Arc<temps_database::DbConnection>,
+) -> DeploymentService {
+    create_deployment_service_for_test_with(db, ControlPlaneImages::Held)
+}
+
+/// [`create_deployment_service_for_test`], whose deployer answers image
+/// checks with `images`.
+pub(super) fn create_deployment_service_for_test_with(
+    db: Arc<temps_database::DbConnection>,
+    images: ControlPlaneImages,
 ) -> DeploymentService {
     // Create mock log service
     let log_service = Arc::new(temps_deployment_logs::LogService::new(std::env::temp_dir()));
@@ -856,8 +899,9 @@ pub(super) fn create_deployment_service_for_test(
         docker_handle.clone(),
     ));
 
-    let deployer: Arc<dyn temps_deployer::ContainerDeployer> =
-        Arc::new(mock_deployer_serving_on_port(readiness_host_port));
+    let deployer: Arc<dyn temps_deployer::ContainerDeployer> = Arc::new(
+        mock_deployer_serving_on_port_with(readiness_host_port, images),
+    );
 
     // For tests, we'll create a service that directly accepts the trait
     DeploymentService {
@@ -3773,6 +3817,76 @@ async fn test_rollback_reuses_stored_image_for_git_projects(
     Ok(())
 }
 
+/// A rollback of an image deployment records the image it runs, so the
+/// rollback itself can be redeployed or moved to another node.
+#[tokio::test]
+async fn a_rollback_of_an_image_deployment_keeps_its_image_lineage(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, target_deployment) = setup_test_data(&db).await?;
+
+    let mut active_project: projects::ActiveModel = project.into();
+    active_project.source_type = Set(temps_entities::source_type::SourceType::DockerImage);
+    let project = active_project.update(db.as_ref()).await?;
+
+    let image_ref = "registry.example/app:v1".to_string();
+    let mut active_target: deployments::ActiveModel = target_deployment.into();
+    active_target.image_name = Set(Some(image_ref.clone()));
+    active_target.metadata = Set(Some(temps_entities::deployments::DeploymentMetadata {
+        external_image_ref: Some(image_ref.clone()),
+        deployment_source_type: Some(temps_entities::source_type::SourceType::DockerImage),
+        pulled_image_id: Some("sha256:0123456789abcdef".to_string()),
+        health_check_path: Some("/healthz".to_string()),
+        build_duration_ms: Some(1_200),
+        ..Default::default()
+    }));
+    let target_deployment = active_target.update(db.as_ref()).await?;
+
+    let service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+
+    let rollback = service
+        .rollback_to_deployment(project.id, target_deployment.id)
+        .await?;
+    assert_ne!(rollback.id, target_deployment.id);
+
+    let metadata = deployments::Entity::find_by_id(rollback.id)
+        .one(db.as_ref())
+        .await?
+        .and_then(|deployment| deployment.metadata)
+        .ok_or("rollback metadata was not persisted")?;
+    assert!(metadata.is_rollback);
+    assert_eq!(metadata.rolled_back_from_id, Some(target_deployment.id));
+    assert_eq!(
+        metadata.external_image_ref.as_deref(),
+        Some(image_ref.as_str())
+    );
+    assert_eq!(
+        metadata.deployment_source_type,
+        Some(temps_entities::source_type::SourceType::DockerImage)
+    );
+    assert_eq!(
+        metadata.pulled_image_id.as_deref(),
+        Some("sha256:0123456789abcdef")
+    );
+    assert_eq!(metadata.health_check_path.as_deref(), Some("/healthz"));
+    // The target's own build timing is not the rollback's.
+    assert_eq!(metadata.build_duration_ms, None);
+
+    // What a node drain or a failover asks before moving the rollback.
+    let mut plans = service
+        .plan_redeploys(&[(project.id, environment.id, rollback.id)])
+        .await?;
+    match plans.pop().ok_or("no redeploy plan")?? {
+        RedeploySource::Image {
+            image_ref: planned, ..
+        } => assert_eq!(planned, image_ref),
+        other => panic!("expected the rollback to redeploy from its image, got {other:?}"),
+    }
+    Ok(())
+}
+
 /// Rollback and promotion reuse an existing image, so they hand the deploy
 /// job its tag directly — which must not make every such image look
 /// registry-sourced. The source is classified from the deployment that
@@ -4184,11 +4298,18 @@ async fn test_rollback_does_not_probe_control_plane_image_cache(
 
     // Setup test data (creates a non-static project with a deployed deployment)
     let (_project, _environment, target_deployment) = setup_test_data(&db).await?;
+    let mut active: deployments::ActiveModel = target_deployment.clone().into();
+    active.metadata = Set(Some(temps_entities::deployments::DeploymentMetadata {
+        external_image_ref: target_deployment.image_name.clone(),
+        ..Default::default()
+    }));
+    let target_deployment = active.update(db.as_ref()).await?;
 
-    // The deployer reports that the image is absent on the control plane.
-    // Artifact reuse must still proceed because the selected worker owns
-    // verification/pull of this registry image.
-    let deployment_service = create_deployment_service_for_test(db.clone());
+    // Artifact reuse proceeds without asking the control plane about the
+    // image: the selected worker owns verification/pull of this registry
+    // image, and the control plane may have no Docker daemon at all.
+    let deployment_service =
+        create_deployment_service_for_test_with(db.clone(), ControlPlaneImages::NeverChecked);
     configure_test_service_for_http_readiness(&deployment_service).await?;
 
     let result = deployment_service
@@ -4203,6 +4324,130 @@ async fn test_rollback_does_not_probe_control_plane_image_cache(
     assert_eq!(persisted.image_name, target_deployment.image_name);
     assert_eq!(persisted.state, "completed");
 
+    Ok(())
+}
+
+/// A Git build's image lives only in this control plane's image store, under
+/// the deployment's own tag. Once image retention or a prune removed it, a
+/// rollback rebuilds the recorded commit instead of starting a container
+/// from an image that is gone, and records no failed deployment for it.
+#[tokio::test]
+async fn a_rollback_whose_built_image_was_removed_rebuilds_the_recorded_commit(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, target_deployment) = setup_test_data(&db).await?;
+
+    let mut active: deployments::ActiveModel = target_deployment.clone().into();
+    active.commit_sha = Set(Some("0123456789abcdef0123456789abcdef01234567".to_string()));
+    active.branch_ref = Set(Some("main".to_string()));
+    active.image_name = Set(Some(format!("{}:latest", target_deployment.slug)));
+    let target_deployment = active.update(db.as_ref()).await?;
+
+    let deployments_before = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(project.id))
+        .count(db.as_ref())
+        .await?;
+
+    let service = create_deployment_service_for_test_with(db.clone(), ControlPlaneImages::Gone);
+    configure_test_service_for_http_readiness(&service).await?;
+    let mut receiver = service.queue_service.subscribe();
+
+    service
+        .rollback_to_deployment(project.id, target_deployment.id)
+        .await?;
+
+    let deployments_after = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(project.id))
+        .count(db.as_ref())
+        .await?;
+    assert_eq!(
+        deployments_before, deployments_after,
+        "no deployment may be created for the image that is gone"
+    );
+
+    // A rollback that reused the image queues no rebuild: bound the wait so
+    // that regression fails here instead of hanging the test run.
+    let job = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match receiver.recv().await {
+                Ok(temps_core::Job::GitPushEvent(job)) => break job,
+                Ok(_) => continue,
+                Err(e) => panic!("queue closed before GitPushEvent arrived: {e}"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the rollback queued no rebuild of the recorded commit")?;
+    assert_eq!(job.project_id, project.id);
+    assert_eq!(job.target_environment_id, Some(environment.id));
+    assert_eq!(job.commit, "0123456789abcdef0123456789abcdef01234567");
+    assert_eq!(job.rollback_from_deployment_id, Some(target_deployment.id));
+    Ok(())
+}
+
+/// An image uploaded to this server has no source to rebuild it from. Once
+/// it was removed, a rollback to it is refused as a conflict that names the
+/// image, before any deployment is created.
+#[tokio::test]
+async fn a_rollback_whose_uploaded_image_was_removed_is_refused_without_a_deployment(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, _environment, target_deployment) = setup_test_data(&db).await?;
+
+    let mut active_project: projects::ActiveModel = project.into();
+    active_project.source_type = Set(temps_entities::source_type::SourceType::DockerImage);
+    let project = active_project.update(db.as_ref()).await?;
+
+    let mut active: deployments::ActiveModel = target_deployment.into();
+    active.image_name = Set(Some("uploaded-app:v1".to_string()));
+    active.metadata = Set(Some(temps_entities::deployments::DeploymentMetadata {
+        image_uploaded_locally: true,
+        deployment_source_type: Some(temps_entities::source_type::SourceType::DockerImage),
+        ..Default::default()
+    }));
+    let target_deployment = active.update(db.as_ref()).await?;
+
+    let deployments_before = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(project.id))
+        .count(db.as_ref())
+        .await?;
+
+    let service = create_deployment_service_for_test_with(db.clone(), ControlPlaneImages::Gone);
+    configure_test_service_for_http_readiness(&service).await?;
+
+    let error = match service
+        .rollback_to_deployment(project.id, target_deployment.id)
+        .await
+    {
+        Err(error) => error,
+        Ok(deployment) => panic!("a rollback to a removed image succeeded: {}", deployment.id),
+    };
+    match &error {
+        DeploymentError::RollbackImageMissing {
+            project_id,
+            deployment_id,
+            image,
+        } => {
+            assert_eq!(*project_id, project.id);
+            assert_eq!(*deployment_id, target_deployment.id);
+            assert_eq!(image, "uploaded-app:v1");
+        }
+        other => panic!("expected RollbackImageMissing, got {other:?}"),
+    }
+    assert!(error.to_string().contains("'uploaded-app:v1'"), "{error}");
+    let problem = temps_core::problemdetails::Problem::from(error);
+    assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+
+    let deployments_after = deployments::Entity::find()
+        .filter(deployments::Column::ProjectId.eq(project.id))
+        .count(db.as_ref())
+        .await?;
+    assert_eq!(
+        deployments_before, deployments_after,
+        "a refused rollback must not leave a failed deployment behind"
+    );
     Ok(())
 }
 
@@ -4241,7 +4486,8 @@ async fn failed_rollback_keeps_current_deployment_active() -> Result<(), Box<dyn
                 "candidate failed to start".to_string(),
             ))
         });
-    failing_deployer.expect_image_exists().times(0);
+    // The target's image was built on this control plane and is still here.
+    expect_control_plane_images(&mut failing_deployer, ControlPlaneImages::Held);
 
     let mut service = create_deployment_service_for_test(db.clone());
     service.deployer = Arc::new(failing_deployer);

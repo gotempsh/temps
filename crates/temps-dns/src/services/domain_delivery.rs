@@ -18,7 +18,7 @@ use sea_orm::sea_query::{extension::postgres::PgExpr, Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     DatabaseTransaction, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    Set, Statement, TransactionTrait,
+    Set, SqlErr, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1276,7 +1276,15 @@ impl DomainDeliveryService {
             ..Default::default()
         }
         .insert(self.db.as_ref())
-        .await?
+        .await
+        .map_err(|error| match error.sql_err() {
+            // Profile names are unique (`delivery_profiles_name_key`); the
+            // constraint also settles two concurrent creates.
+            Some(SqlErr::UniqueConstraintViolation(_)) => DnsError::DeliveryProfileNameTaken {
+                name: name.to_string(),
+            },
+            _ => DnsError::Database(error),
+        })?
         .try_into()
     }
     /// One page of delivery profiles, newest first unless `sort_by`
@@ -3871,8 +3879,42 @@ mod tests {
         ));
     }
 
+    /// Creating a second profile with a name already in use is a 409 naming
+    /// the profile, not a 500 carrying the SQL constraint name.
+    #[tokio::test]
+    async fn a_duplicate_profile_name_is_a_conflict_naming_the_profile() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                eprintln!("Docker/Postgres unavailable; skipping duplicate profile test: {error}");
+                return;
+            }
+        };
+        let service = delivery_service_on(test_db.connection_arc());
+
+        service
+            .create_profile("edge".into(), DeliveryProviderKind::Direct)
+            .await
+            .expect("the first profile is created");
+        let error = service
+            .create_profile("  edge ".into(), DeliveryProviderKind::Direct)
+            .await
+            .expect_err("a second profile with the same name must be refused");
+
+        assert!(
+            matches!(error, DnsError::DeliveryProfileNameTaken { ref name } if name == "edge"),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("delivery_profiles_name_key"));
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+    }
+
     fn mock_delivery_service(db: sea_orm::DatabaseConnection) -> DomainDeliveryService {
-        let db = Arc::new(db);
+        delivery_service_on(Arc::new(db))
+    }
+
+    fn delivery_service_on(db: Arc<sea_orm::DatabaseConnection>) -> DomainDeliveryService {
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
         let providers = Arc::new(crate::services::DnsProviderService::new(
             db.clone(),

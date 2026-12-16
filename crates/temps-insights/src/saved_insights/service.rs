@@ -16,12 +16,14 @@ use sea_orm::{
     EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, SqlErr, Statement,
     TransactionTrait,
 };
-use temps_entities::saved_insights;
+use temps_entities::{funnel_steps, funnels, saved_insights};
 use tracing::info;
 
 use super::types::*;
 use crate::common::{normalize_page, url_encode};
 use crate::error::InsightsError;
+use crate::funnels::service::check_drop_off_step;
+use crate::impact::service::resolve_change;
 use crate::impact::ChangeKind;
 use crate::retention::RetentionSplitKind;
 
@@ -120,6 +122,8 @@ impl SavedInsightService {
         let name = validate_name(project_id, &request.name)?;
         let description = validate_description(project_id, request.description)?;
         validate(project_id, &request.definition)?;
+        self.check_references(project_id, &request.definition)
+            .await?;
         let definition = definition_json(project_id, &request.definition)?;
         // Count and insert under one per-project lock: checked apart, two
         // creates at 499 would both see room and keep 501.
@@ -196,6 +200,7 @@ impl SavedInsightService {
         }
         if let Some(definition) = &request.definition {
             validate(project_id, definition)?;
+            self.check_references(project_id, definition).await?;
             active.kind = Set(definition.kind().to_string());
             active.definition = Set(definition_json(project_id, definition)?);
         }
@@ -222,6 +227,61 @@ impl SavedInsightService {
             .map_err(InsightsError::db(project_id, "delete saved insight"))?;
         info!(project_id, saved_insight_id, "Saved insight deleted");
         to_response(model, now)
+    }
+
+    /// Look up what a definition names, the way running it does: the funnel
+    /// (in this project) and whether the step has a next step, or the
+    /// deployment, flag change or alarm. [`validate`] checks the parameters
+    /// alone; together they make a saved insight that is accepted runnable.
+    async fn check_references(
+        &self,
+        project_id: i32,
+        definition: &SavedInsightDefinition,
+    ) -> Result<(), InsightsError> {
+        match definition {
+            SavedInsightDefinition::FunnelDropOff {
+                funnel_id, step, ..
+            } => {
+                let funnel = funnels::Entity::find_by_id(*funnel_id)
+                    .filter(funnels::Column::ProjectId.eq(project_id))
+                    .one(self.db.as_ref())
+                    .await
+                    .map_err(InsightsError::db(
+                        project_id,
+                        format!("load funnel {funnel_id}"),
+                    ))?
+                    .ok_or(InsightsError::ResourceNotFound {
+                        project_id,
+                        resource: "Funnel",
+                        id: funnel_id.to_string(),
+                    })?;
+                let steps = funnel_steps::Entity::find()
+                    .filter(funnel_steps::Column::FunnelId.eq(funnel.id))
+                    .count(self.db.as_ref())
+                    .await
+                    .map_err(InsightsError::db(
+                        project_id,
+                        format!("count the steps of funnel {funnel_id}"),
+                    ))?;
+                check_drop_off_step(
+                    project_id,
+                    funnel.id,
+                    *step,
+                    usize::try_from(steps).unwrap_or(usize::MAX),
+                )
+            }
+            SavedInsightDefinition::Impact {
+                change_kind,
+                change_id,
+                at,
+                ..
+            } => resolve_change(self.db.as_ref(), project_id, *change_kind, *change_id, *at)
+                .await
+                .map(|_| ()),
+            SavedInsightDefinition::Retention { .. }
+            | SavedInsightDefinition::WhatChanged { .. }
+            | SavedInsightDefinition::Breakdown { .. } => Ok(()),
+        }
     }
 
     async fn load(

@@ -388,6 +388,8 @@ pub struct DomainService {
     /// DNS-01 automation for orders console requests create; set with
     /// [`Self::with_dns01_automation`].
     dns01_wiring: Option<dns01::Dns01Wiring>,
+    /// Challenge requests for one domain take turns (see `challenge_locks`).
+    challenge_locks: Arc<challenge_locks::ChallengeLocks>,
 }
 
 /// How a challenge operation finds its `domains` row.
@@ -424,6 +426,7 @@ impl DomainService {
             dns_preflight: false,
             dns01_propagation: Arc::new(dns01::PublicResolvers),
             dns01_wiring: None,
+            challenge_locks: Arc::default(),
         }
     }
 
@@ -772,11 +775,14 @@ impl DomainService {
             ));
         }
 
-        // Find the domain
-        let mut domain = self.find_domain(target).await?;
+        // Find the domain, then wait for any other challenge request for it
+        // and read it again: that request may have replaced its order.
+        let domain_id = self.find_domain(target).await?.id;
+        let challenge_lock = self.challenge_locks.for_domain(domain_id);
+        let _one_request_at_a_time = challenge_lock.lock().await;
+        let mut domain = self.find_domain(DomainLookup::Id(domain_id)).await?;
         let domain_name_owned = domain.domain.clone();
         let domain_name = domain_name_owned.as_str();
-        let domain_id = domain.id;
 
         // The order this request replaces (important for renewals: always start
         // fresh with a new challenge). It is deleted only once its replacement
@@ -1396,13 +1402,11 @@ impl DomainService {
                 // Keep orders carrying provider record receipts until the
                 // handler completes (or explicitly skips) external DNS
                 // cleanup. A transient provider failure can then be retried
-                // without reissuing the certificate.
+                // without reissuing the certificate. Only the order finalized
+                // here goes: one placed while the CA was answering (a new
+                // provision request) is still waiting to be finalized.
                 if !retain_order_for_dns_cleanup {
-                    if let Some(order) =
-                        self.repository.find_acme_order_by_domain(domain_id).await?
-                    {
-                        self.repository.delete_acme_order(&order.order_url).await?;
-                    }
+                    self.repository.delete_acme_order(&order.order_url).await?;
                 }
 
                 info!(
@@ -1582,7 +1586,7 @@ impl DomainService {
         direction: DomainSortDirection,
     ) -> Result<(Vec<domains::Model>, u64), DomainServiceError> {
         let query = sorted_domains_query(search, sort, direction);
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
 
         let paginator = query.paginate(self.db.as_ref(), page_size);
@@ -2739,6 +2743,7 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+mod challenge_locks;
 mod dns01;
 mod dns01_provider;
 #[cfg(test)]
@@ -6887,6 +6892,145 @@ mod tests {
         assert_eq!(
             copies, 0,
             "the certificate and its private key are not stored without their row"
+        );
+    }
+
+    /// A provider whose CA "issues" only after a new provision request placed
+    /// a replacement order for the same domain.
+    struct ReplacedWhileFinalizingProvider {
+        db: Arc<DatabaseConnection>,
+        repository: Arc<dyn CertificateRepository>,
+    }
+
+    const REPLACEMENT_ORDER_URL: &str = "https://ca.example.test/order/2";
+
+    #[async_trait::async_trait]
+    impl CertificateProvider for ReplacedWhileFinalizingProvider {
+        async fn provision(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            _email: &str,
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            Ok(ProvisioningResult::Challenge(
+                crate::tls::models::ChallengeData {
+                    challenge_type: challenge,
+                    domain: domain.to_string(),
+                    token: "token".to_string(),
+                    key_authorization: "token.key".to_string(),
+                    validation_url: Some("https://ca.example.test/chall/1".to_string()),
+                    dns_txt_records: vec![],
+                    order_url: Some("https://ca.example.test/order/1".to_string()),
+                },
+            ))
+        }
+
+        async fn complete_challenge(
+            &self,
+            domain: &str,
+            _challenge_data: &crate::tls::models::ChallengeData,
+            _email: &str,
+        ) -> Result<crate::tls::models::Certificate, crate::tls::ProviderError> {
+            let failed = |e: String| crate::tls::ProviderError::Acme(e);
+            let row = domains::Entity::find()
+                .filter(domains::Column::Domain.eq(domain))
+                .one(self.db.as_ref())
+                .await
+                .map_err(|e| failed(e.to_string()))?
+                .ok_or_else(|| failed(format!("no row for {domain}")))?;
+            let mut replacement = self
+                .repository
+                .find_acme_order_by_domain(row.id)
+                .await
+                .map_err(|e| failed(e.to_string()))?
+                .ok_or_else(|| failed(format!("no order for {domain}")))?;
+            replacement.order_url = REPLACEMENT_ORDER_URL.to_string();
+            self.repository
+                .save_acme_order(replacement)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            Ok(mock_certificate(domain))
+        }
+
+        fn supported_challenges(&self) -> Vec<ChallengeType> {
+            vec![ChallengeType::Http01]
+        }
+
+        async fn validate_prerequisites(
+            &self,
+            _domain: &str,
+            _email: &str,
+        ) -> Result<crate::tls::models::ValidationResult, crate::tls::ProviderError> {
+            Ok(crate::tls::models::ValidationResult {
+                is_valid: true,
+                errors: vec![],
+                warnings: vec![],
+            })
+        }
+
+        async fn cancel_order(&self, _domain: &str) -> Result<(), crate::tls::ProviderError> {
+            Ok(())
+        }
+    }
+
+    /// Finalizing one order removes that order only: a replacement placed
+    /// while the CA was answering is still there to be finalized.
+    #[tokio::test]
+    async fn finalizing_an_order_keeps_the_one_that_replaced_it() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping order cleanup test: {e}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        let repository: Arc<dyn CertificateRepository> =
+            Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+                db.clone(),
+                encryption_service.clone(),
+            ));
+        let service = DomainService::new(
+            db.clone(),
+            Arc::new(ReplacedWhileFinalizingProvider {
+                db: db.clone(),
+                repository: repository.clone(),
+            }),
+            repository.clone(),
+            encryption_service,
+        );
+        let row = service
+            .create_domain("replaced-order.example.org", "http-01")
+            .await
+            .expect("create domain");
+        service
+            .request_challenge_for_id(row.id, "ops@example.com")
+            .await
+            .expect("order");
+
+        service
+            .complete_challenge_for_id(row.id, "ops@example.com")
+            .await
+            .expect("the first order is finalized");
+
+        let finalized = repository
+            .find_acme_order_by_url("https://ca.example.test/order/1")
+            .await
+            .expect("look up the finalized order");
+        assert!(finalized.is_none(), "the finalized order is removed");
+        let replacement = repository
+            .find_acme_order_by_url(REPLACEMENT_ORDER_URL)
+            .await
+            .expect("look up the replacement order");
+        assert!(
+            replacement.is_some(),
+            "the replacement order is left to be finalized"
         );
     }
 }

@@ -1263,7 +1263,7 @@ impl ShieldConsoleService {
         &self,
         query: ShieldProposalsQuery,
     ) -> Result<ShieldProposalPage, ShieldConsoleError> {
-        let page = query.page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(query.page);
         let page_size = query
             .page_size
             .unwrap_or(DEFAULT_PROPOSALS_PAGE_SIZE)

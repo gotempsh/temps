@@ -665,6 +665,9 @@ impl From<DnsError> for Problem {
             DnsError::DeliveryProfileNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Delivery Profile Not Found")
                 .with_detail(error.to_string()),
+            DnsError::DeliveryProfileNameTaken { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Delivery Profile Name Taken")
+                .with_detail(error.to_string()),
             DnsError::ManagedDomainAlreadyExists { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Managed DNS Domain Already Exists")

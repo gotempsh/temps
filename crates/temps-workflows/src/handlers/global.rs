@@ -177,7 +177,7 @@ pub async fn list_workflow_definitions(
         .workflow_definitions(&auth, state.project_access_checker.as_deref())
         .await?;
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let total = definitions.len() as u64;
     let workflows = definitions
         .into_iter()

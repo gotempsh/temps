@@ -520,7 +520,7 @@ impl StatusPageSubscriberService {
         page_size: u64,
     ) -> Result<SubscriberListResponse, SubscriptionError> {
         self.find_page(status_page_id).await?;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let paginator = status_page_subscribers::Entity::find()
             .filter(status_page_subscribers::Column::StatusPageId.eq(status_page_id))

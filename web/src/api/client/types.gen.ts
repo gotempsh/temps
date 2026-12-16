@@ -12044,8 +12044,8 @@ export type CustomDomainRequest = {
      */
     service_name?: string | null;
     /**
-     * Status of the redirect: 301, 302, 303, 307 or 308. Requires
-     * `redirect_to`.
+     * Status of the redirect: 301, 302, 303, 307 or 308. Left out, the
+     * redirect answers 301. Requires `redirect_to`.
      */
     status_code?: number | null;
 };
@@ -12061,12 +12061,19 @@ export type CustomDomainResponse = {
     last_renewed?: string | null;
     message?: string | null;
     project_id: number;
+    /**
+     * Every request to the domain is redirected to this URL.
+     */
     redirect_to?: string | null;
     /**
      * Docker Compose service name this domain routes to
      */
     service_name?: string | null;
     status: string;
+    /**
+     * Status set for the redirect. `null` with a `redirect_to` means the
+     * default: the redirect answers 301.
+     */
     status_code?: number | null;
     updated_at: string;
 };
@@ -15131,7 +15138,8 @@ export type DomainChallengeResponse = {
     domain: string;
     status: string;
     /**
-     * Array of TXT records to add to DNS. For wildcards, multiple records are required.
+     * Array of TXT records to add to DNS. For wildcards, multiple records are
+     * required. Empty for an HTTP-01 challenge, which needs none.
      */
     txt_records: Array<TxtRecord>;
 };
@@ -46359,7 +46367,8 @@ export type UpdateCustomDomainRequest = {
     service_name?: string | null;
     /**
      * Redirect status (301, 302, 303, 307 or 308); `null` (or `0`) clears
-     * it. Only valid while the domain has a `redirect_to`.
+     * it, and the redirect then answers 301, the default. Only valid while
+     * the domain has a `redirect_to`.
      */
     status_code?: number | null;
 };
@@ -46578,6 +46587,14 @@ export type UpdateEnvironmentSettingsRequest = {
      */
     branch?: string | null;
     build_location?: BuildLocation | null;
+    /**
+     * Allow or refuse running commands and opening a terminal in this
+     * environment's containers (`.../containers/{container_id}/exec` and
+     * `.../terminal`). Off by default. Changing it requires the
+     * `containers:exec` permission as well as `environments:write`, and is
+     * audit-logged. Absent leaves it unchanged.
+     */
+    container_exec_enabled?: boolean | null;
     /**
      * Maximum (limit) CPU in microcores. Send JSON `null` to clear → "no limit".
      * Absent leaves the current value unchanged.
@@ -65482,9 +65499,13 @@ export type ProvisionDomainErrors = {
 
 export type ProvisionDomainResponses = {
     /**
-     * Certificate provisioning initiated
+     * Certificate provisioned (`type: complete`), or provisioning failed (`type: error`)
      */
     200: ProvisionResponse;
+    /**
+     * HTTP-01 challenge started and waiting for validation (`type: pending`). Finalize the domain's order to validate it and issue the certificate
+     */
+    202: ProvisionResponse;
 };
 
 export type ProvisionDomainResponse = ProvisionDomainResponses[keyof ProvisionDomainResponses];
@@ -65690,9 +65711,29 @@ export type CreateEmailDomainErrors = {
      */
     403: unknown;
     /**
+     * Email provider not found
+     */
+    404: unknown;
+    /**
+     * Domain already exists
+     */
+    409: unknown;
+    /**
+     * The email provider rejected its credentials
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
+    /**
+     * Email provider unreachable
+     */
+    502: unknown;
+    /**
+     * Email provider timed out
+     */
+    504: unknown;
 };
 
 export type CreateEmailDomainResponses = {
@@ -79398,6 +79439,10 @@ export type UpdatePreferencesData = {
 };
 
 export type UpdatePreferencesErrors = {
+    /**
+     * A preference has a value that can never work (the problem names the field)
+     */
+    400: unknown;
     /**
      * Unauthorized
      */
@@ -93505,9 +93550,25 @@ export type RollbackToDeploymentData = {
 
 export type RollbackToDeploymentErrors = {
     /**
+     * The deployment cannot be rolled back to in its current state
+     */
+    400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access
+     */
+    403: unknown;
+    /**
      * Project or deployment not found
      */
     404: unknown;
+    /**
+     * The deployment's image is no longer on this server and it records no commit to rebuild it from
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -95485,6 +95546,14 @@ export type UpdateEnvironmentSettingsData = {
 };
 
 export type UpdateEnvironmentSettingsErrors = {
+    /**
+     * Missing or invalid authentication
+     */
+    401: unknown;
+    /**
+     * Missing environments:write, or containers:exec when container_exec_enabled is sent
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */
@@ -108479,7 +108548,7 @@ export type CreateSavedInsightData = {
 
 export type CreateSavedInsightErrors = {
     /**
-     * Invalid name or definition; the detail names the field
+     * Invalid name or definition, such as a funnel step with no next step; the detail names the field
      */
     400: unknown;
     /**
@@ -108491,7 +108560,7 @@ export type CreateSavedInsightErrors = {
      */
     403: unknown;
     /**
-     * Project not found
+     * Project not found, or the funnel, deployment, flag change or alarm the definition names is not in the project
      */
     404: unknown;
     /**
@@ -108623,7 +108692,7 @@ export type UpdateSavedInsightData = {
 
 export type UpdateSavedInsightErrors = {
     /**
-     * Invalid name or definition; the detail names the field
+     * Invalid name or definition, such as a funnel step with no next step; the detail names the field
      */
     400: unknown;
     /**
@@ -108635,7 +108704,7 @@ export type UpdateSavedInsightErrors = {
      */
     403: unknown;
     /**
-     * No saved insight with this id in the project
+     * No saved insight with this id in the project, or the funnel, deployment, flag change or alarm the definition names is not in it
      */
     404: unknown;
     /**
@@ -118715,13 +118784,17 @@ export type UpdateSelfData = {
 
 export type UpdateSelfErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an email that is not a valid address
      */
     400: unknown;
     /**
      * Unauthorized
      */
     401: unknown;
+    /**
+     * Another account already uses that email address
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -118987,7 +119060,7 @@ export type UpdateUserData = {
 
 export type UpdateUserErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an email that is not a valid address
      */
     400: unknown;
     /**
@@ -119002,6 +119075,10 @@ export type UpdateUserErrors = {
      * User not found
      */
     404: unknown;
+    /**
+     * Another account already uses that email address
+     */
+    409: unknown;
     /**
      * Internal server error
      */
