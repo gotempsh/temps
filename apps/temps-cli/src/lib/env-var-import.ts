@@ -25,24 +25,29 @@ export interface SdkOutcome {
 }
 
 /**
- * The writes an import makes. `create` makes a variable for the selected
- * environments only, not inherited by preview environments (the API's
- * default: an import never opts a value into previews). `update` replaces
- * the value and keeps the variable's own preview setting.
+ * The writes an import makes. `create` makes a variable linked to
+ * `environmentIds` only, not inherited by other preview environments (an
+ * import never opts a value into previews). `update` links the variable to
+ * `environmentIds`, replaces its value and keeps its own preview setting.
  */
 export interface EnvImportApi {
-  create: (key: string, value: string) => Promise<SdkOutcome>
-  update: (id: number, key: string, value: string, includeInPreview: boolean) => Promise<SdkOutcome>
+  create: (key: string, value: string, environmentIds: ReadonlyArray<number>) => Promise<SdkOutcome>
+  update: (
+    id: number,
+    key: string,
+    value: string,
+    environmentIds: ReadonlyArray<number>,
+    includeInPreview: boolean,
+  ) => Promise<SdkOutcome>
 }
 
 /**
- * The import's writes as SDK requests for `environmentIds`: a new variable
- * is not inherited by preview environments (never opted in on the user's
+ * The import's writes as SDK requests: a new variable is not inherited by
+ * preview environments it is not linked to (never opted in on the user's
  * behalf), and an update keeps the variable's own preview setting.
  */
 export function envImportRequests(
   projectId: number,
-  environmentIds: ReadonlyArray<number>,
   sdk: {
     create: (request: {
       path: { project_id: number }
@@ -54,17 +59,16 @@ export function envImportRequests(
     }) => Promise<SdkOutcome>
   },
 ): EnvImportApi {
-  const environment_ids = [...environmentIds]
   return {
-    create: (key, value) =>
+    create: (key, value, environmentIds) =>
       sdk.create({
         path: { project_id: projectId },
-        body: { key, value, environment_ids, include_in_preview: false },
+        body: { key, value, environment_ids: [...environmentIds], include_in_preview: false },
       }),
-    update: (id, key, value, includeInPreview) =>
+    update: (id, key, value, environmentIds, includeInPreview) =>
       sdk.update({
         path: { project_id: projectId, var_id: id },
-        body: { key, value, environment_ids, include_in_preview: includeInPreview },
+        body: { key, value, environment_ids: [...environmentIds], include_in_preview: includeInPreview },
       }),
   }
 }
@@ -75,6 +79,12 @@ export interface ExistingEnvVar {
   key: string
   environments: ReadonlyArray<{ id: number; name: string }>
   include_in_preview: boolean
+}
+
+/** An environment selected for the import. */
+export interface ImportTarget {
+  id: number
+  is_preview: boolean
 }
 
 type ExistingMatch =
@@ -90,10 +100,13 @@ type ExistingMatch =
  * - `same`: one is linked to exactly the selected environments; it is the
  *   variable to update (or skip without `--overwrite`).
  * - `partial`: one shares only some of them; ambiguous, so nothing is written.
- * - `project-wide`: one has no environment links, so it already supplies the
- *   selected environments; skipped without `--overwrite`, and with it a
- *   variable for just the selected environments is created next to it (the
- *   project-wide value stays for every other environment).
+ * - `project-wide`: one has no environment links. It supplies every selected
+ *   non-preview environment, and a selected preview environment only when it
+ *   is included in previews (see `projectWideReaches`). Without `--overwrite`
+ *   a variable is created for just the selected environments it does not
+ *   reach, and nothing if it reaches them all; with it, a variable for all the
+ *   selected environments is created next to it. The project-wide value is
+ *   never changed and stays for every other environment.
  * - `none`: only variables in other environments, or none at all; a new
  *   variable is created. A production value is never overwritten or
  *   unlinked by a push to staging.
@@ -123,6 +136,16 @@ function matchExisting(
 }
 
 /**
+ * Whether a project-wide variable (no environment links) is part of
+ * `environment`'s configuration. The server gives it to every non-preview
+ * environment, and to a preview environment only when it is included in
+ * previews.
+ */
+function projectWideReaches(variable: ExistingEnvVar, environment: ImportTarget): boolean {
+  return !environment.is_preview || variable.include_in_preview
+}
+
+/**
  * The names the server accepts for a project variable: ASCII letters, digits,
  * `_`, `.` and `-`, not starting with a digit, at most 255 characters.
  */
@@ -144,7 +167,7 @@ async function callError(call: () => Promise<SdkOutcome>): Promise<unknown> {
 }
 
 /**
- * Create or update each variable in `environmentIds` (at least one), counting
+ * Create or update each variable in `environments` (at least one), counting
  * a variable as written only when the server accepted it. How an existing
  * variable of the same name is treated is described at `matchExisting`. Each
  * refusal is reported through `onFailure` with the server's reason.
@@ -153,17 +176,18 @@ export async function applyEnvVariables(
   variables: Record<string, string>,
   existing: ReadonlyArray<ExistingEnvVar>,
   overwrite: boolean,
-  environmentIds: ReadonlyArray<number>,
+  environments: ReadonlyArray<ImportTarget>,
   api: EnvImportApi,
   onFailure: (message: string) => void,
 ): Promise<EnvImportCounts> {
   const counts: EnvImportCounts = { created: 0, updated: 0, skipped: 0, failed: 0 }
 
-  if (environmentIds.length === 0) {
+  if (environments.length === 0) {
     // An empty selection would create project-wide variables, which every
     // non-preview environment inherits; never the result of an empty prompt.
     throw new Error('Select at least one environment to import into')
   }
+  const environmentIds = [...new Set(environments.map(environment => environment.id))]
   const target = new Set(environmentIds)
   let invalidNames = 0
   for (const [key, value] of Object.entries(variables)) {
@@ -185,9 +209,19 @@ export async function applyEnvVariables(
       counts.failed++
       continue
     }
+    let createFor = environmentIds
     if (match.kind === 'project-wide' && !overwrite) {
-      counts.skipped++
-      continue
+      // Keep the project-wide value where it applies; a selected preview
+      // environment it does not reach would otherwise end up without the
+      // variable while the import reports it as present.
+      const projectWide = match.variable
+      createFor = environments
+        .filter(environment => !projectWideReaches(projectWide, environment))
+        .map(environment => environment.id)
+      if (createFor.length === 0) {
+        counts.skipped++
+        continue
+      }
     }
     const current = match.kind === 'same' ? match.variable : undefined
     if (current && !overwrite) {
@@ -195,8 +229,8 @@ export async function applyEnvVariables(
       continue
     }
     const error = current
-      ? await callError(() => api.update(current.id, key, value, current.include_in_preview))
-      : await callError(() => api.create(key, value))
+      ? await callError(() => api.update(current.id, key, value, environmentIds, current.include_in_preview))
+      : await callError(() => api.create(key, value, createFor))
     if (error !== undefined) {
       onFailure(`Failed to ${current ? 'update' : 'create'} ${key}: ${getErrorMessage(error)}`)
       counts.failed++

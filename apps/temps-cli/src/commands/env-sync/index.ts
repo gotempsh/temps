@@ -279,8 +279,8 @@ async function push(
     variables,
     result.vars,
     Boolean(options.overwrite),
-    environmentIds,
-    envImportRequests(result.projectId, environmentIds, {
+    result.envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(result.projectId, {
       create: request => createEnvironmentVariable({ client, ...request }),
       update: request => updateEnvironmentVariable({ client, ...request }),
     }),

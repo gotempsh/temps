@@ -20,22 +20,28 @@ const refused = {
   },
 }
 
-const PRODUCTION = { id: 1, name: 'production' }
-const STAGING = { id: 2, name: 'staging' }
+const PRODUCTION = { id: 1, name: 'production', is_preview: false }
+const STAGING = { id: 2, name: 'staging', is_preview: false }
+const PREVIEW = { id: 21, name: 'preview-feature-x', is_preview: true }
 
 function variable(id: number, key: string, environments = [PRODUCTION], include_in_preview = false) {
   return { id, key, environments, include_in_preview }
 }
 
-function api(overrides: Partial<EnvImportApi> = {}): EnvImportApi & { calls: string[] } {
+function api(
+  overrides: Partial<EnvImportApi> = {},
+): EnvImportApi & { calls: string[]; createdFor: Record<string, number[]> } {
   const calls: string[] = []
+  const createdFor: Record<string, number[]> = {}
   return {
     calls,
-    create: async key => {
+    createdFor,
+    create: async (key, _value, environmentIds) => {
       calls.push(`create ${key}`)
+      createdFor[key] = [...environmentIds]
       return {}
     },
-    update: async (id, key, _value, includeInPreview) => {
+    update: async (id, key, _value, _environmentIds, includeInPreview) => {
       calls.push(`update ${id} ${key}${includeInPreview ? ' preview' : ''}`)
       return {}
     },
@@ -50,7 +56,7 @@ describe('applyEnvVariables', () => {
       { API_URL: 'prod', NODE_ENV: 'production' },
       [],
       false,
-      [PRODUCTION.id],
+      [PRODUCTION],
       api({ create: async key => (key === 'API_URL' ? refused : {}) }),
       message => failures.push(message),
     )
@@ -64,7 +70,7 @@ describe('applyEnvVariables', () => {
       { API_URL: 'x' },
       [variable(7, 'API_URL')],
       true,
-      [PRODUCTION.id],
+      [PRODUCTION],
       api({ update: async () => refused }),
       message => failures.push(message),
     )
@@ -78,7 +84,7 @@ describe('applyEnvVariables', () => {
       { API_URL: 'x' },
       [],
       false,
-      [PRODUCTION.id],
+      [PRODUCTION],
       api({
         create: async () => {
           throw new Error('connection refused')
@@ -93,7 +99,7 @@ describe('applyEnvVariables', () => {
   test('existing variables are skipped without overwrite and updated with it', async () => {
     const existing = [variable(3, 'KEEP')]
     const skipping = api()
-    expect(await applyEnvVariables({ KEEP: '1', NEW: '2' }, existing, false, [PRODUCTION.id], skipping, () => {})).toEqual({
+    expect(await applyEnvVariables({ KEEP: '1', NEW: '2' }, existing, false, [PRODUCTION], skipping, () => {})).toEqual({
       created: 1,
       updated: 0,
       skipped: 1,
@@ -102,7 +108,7 @@ describe('applyEnvVariables', () => {
     expect(skipping.calls).toEqual(['create NEW'])
 
     const overwriting = api()
-    expect(await applyEnvVariables({ KEEP: '1' }, existing, true, [PRODUCTION.id], overwriting, () => {})).toEqual({
+    expect(await applyEnvVariables({ KEEP: '1' }, existing, true, [PRODUCTION], overwriting, () => {})).toEqual({
       created: 0,
       updated: 1,
       skipped: 0,
@@ -120,7 +126,7 @@ describe('applyEnvVariables', () => {
       { CONFIG: "'{", [leaked]: 'require"', NODE_ENV: 'production' },
       [],
       false,
-      [PRODUCTION.id],
+      [PRODUCTION],
       client,
       message => failures.push(message),
     )
@@ -154,7 +160,7 @@ describe('applyEnvVariables', () => {
           return forbidden
         },
       })
-      const counts = await applyEnvVariables(parse(file), [], false, [PRODUCTION.id], client, message =>
+      const counts = await applyEnvVariables(parse(file), [], false, [PRODUCTION], client, message =>
         failures.push(message),
       )
       expect(client.calls).toEqual(['create SIGNING', 'create NODE_ENV'])
@@ -169,7 +175,7 @@ describe('applyEnvVariables', () => {
       { DB_URL: 'staging' },
       [variable(12, 'DB_URL', [PRODUCTION])],
       true,
-      [STAGING.id],
+      [STAGING],
       client,
       () => {},
     )
@@ -181,8 +187,8 @@ describe('applyEnvVariables', () => {
     const failures: string[] = []
     const client = api()
     for (const [environments, target] of [
-      [[PRODUCTION, STAGING], [STAGING.id]],
-      [[STAGING], [PRODUCTION.id, STAGING.id]],
+      [[PRODUCTION, STAGING], [STAGING]],
+      [[STAGING], [PRODUCTION, STAGING]],
     ] as const) {
       const counts = await applyEnvVariables(
         { DB_URL: 'synthetic-value' },
@@ -205,7 +211,7 @@ describe('applyEnvVariables', () => {
       { SHARED: '1', PRIVATE: '2' },
       [variable(3, 'SHARED', [PRODUCTION], true), variable(4, 'PRIVATE', [PRODUCTION], false)],
       true,
-      [PRODUCTION.id],
+      [PRODUCTION],
       client,
       () => {},
     )
@@ -214,7 +220,7 @@ describe('applyEnvVariables', () => {
 
   test('the requests never opt a value into preview environments', async () => {
     const sent: unknown[] = []
-    const requests = envImportRequests(7, [PRODUCTION.id], {
+    const requests = envImportRequests(7, {
       create: async request => {
         sent.push(request)
         return {}
@@ -224,9 +230,9 @@ describe('applyEnvVariables', () => {
         return {}
       },
     })
-    await requests.create('DB_PASSWORD', 'synthetic')
-    await requests.update(12, 'DB_PASSWORD', 'synthetic', false)
-    await requests.update(13, 'PUBLIC_URL', 'https://example.com', true)
+    await requests.create('DB_PASSWORD', 'synthetic', [PRODUCTION.id])
+    await requests.update(12, 'DB_PASSWORD', 'synthetic', [PRODUCTION.id], false)
+    await requests.update(13, 'PUBLIC_URL', 'https://example.com', [PRODUCTION.id], true)
     expect(sent).toEqual([
       {
         path: { project_id: 7 },
@@ -256,7 +262,7 @@ describe('applyEnvVariables', () => {
     // Without --overwrite it is kept, as before.
     const keeping = api()
     expect(
-      await applyEnvVariables({ DB_URL: 'local' }, [projectWide], false, [PRODUCTION.id], keeping, () => {}),
+      await applyEnvVariables({ DB_URL: 'local' }, [projectWide], false, [PRODUCTION], keeping, () => {}),
     ).toEqual({ created: 0, updated: 0, skipped: 1, failed: 0 })
     expect(keeping.calls).toEqual([])
 
@@ -264,7 +270,7 @@ describe('applyEnvVariables', () => {
     // a scoped variable is created, the project-wide one is never changed.
     const overriding = api()
     expect(
-      await applyEnvVariables({ DB_URL: 'local' }, [projectWide], true, [PRODUCTION.id], overriding, () => {}),
+      await applyEnvVariables({ DB_URL: 'local' }, [projectWide], true, [PRODUCTION], overriding, () => {}),
     ).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
     expect(overriding.calls).toEqual(['create DB_URL'])
 
@@ -274,11 +280,48 @@ describe('applyEnvVariables', () => {
       { DB_URL: 'local' },
       [projectWide, variable(13, 'DB_URL', [PRODUCTION])],
       true,
-      [PRODUCTION.id],
+      [PRODUCTION],
       updating,
       () => {},
     )
     expect(updating.calls).toEqual(['update 13 DB_URL'])
+  })
+  test('a preview environment a project-wide variable does not reach still gets the value', async () => {
+    // The server gives a project-wide variable to a preview environment only
+    // when it is included in previews.
+    const excluded = variable(12, 'CONFIG', [], false)
+    const previewOnly = api()
+    expect(
+      await applyEnvVariables({ CONFIG: 'synthetic' }, [excluded], false, [PREVIEW], previewOnly, () => {}),
+    ).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
+    expect(previewOnly.createdFor).toEqual({ CONFIG: [PREVIEW.id] })
+
+    // Production keeps the project-wide value; only the preview is linked.
+    const mixed = api()
+    expect(
+      await applyEnvVariables({ CONFIG: 'synthetic' }, [excluded], false, [PRODUCTION, PREVIEW], mixed, () => {}),
+    ).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
+    expect(mixed.createdFor).toEqual({ CONFIG: [PREVIEW.id] })
+
+    // With --overwrite every selected environment gets the imported value.
+    const overriding = api()
+    await applyEnvVariables({ CONFIG: 'synthetic' }, [excluded], true, [PRODUCTION, PREVIEW], overriding, () => {})
+    expect(overriding.createdFor).toEqual({ CONFIG: [PRODUCTION.id, PREVIEW.id] })
+  })
+
+  test('a project-wide variable included in previews already supplies a selected preview', async () => {
+    const client = api()
+    expect(
+      await applyEnvVariables(
+        { CONFIG: 'synthetic' },
+        [variable(12, 'CONFIG', [], true)],
+        false,
+        [PRODUCTION, PREVIEW],
+        client,
+        () => {},
+      ),
+    ).toEqual({ created: 0, updated: 0, skipped: 1, failed: 0 })
+    expect(client.calls).toEqual([])
   })
 })
 

@@ -1121,8 +1121,8 @@ async function importEnvVars(
     variables,
     existingVars,
     Boolean(options.overwrite),
-    environmentIds,
-    envImportRequests(projectId, environmentIds, {
+    envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(projectId, {
       create: request => createEnvironmentVariable({ client, ...request }),
       update: request => updateEnvironmentVariable({ client, ...request }),
     }),
