@@ -1478,7 +1478,11 @@ fn apply_resolved_to_json(
 /// - "~/assets/main.js" → "~/assets/main.js" (already normalized)
 /// - "app:///src/main.js" → "~/src/main.js"
 /// - "/assets/main.js" → "~/assets/main.js"
+/// - "https://example.com/assets/main.js?v=3#x" → "~/assets/main.js" (query and fragment dropped)
 fn normalize_file_path(path: &str) -> String {
+    // Cache-busting queries and fragments are not part of the file identity
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+
     // Already normalized
     if path.starts_with("~/") {
         return path.to_string();
@@ -2339,6 +2343,36 @@ mod tests {
             normalize_file_path("https://example.com/assets/main.js"),
             "~/assets/main.js"
         );
+    }
+
+    #[test]
+    fn test_normalize_file_path_strips_query_and_fragment() {
+        assert_eq!(
+            normalize_file_path("https://example.com/assets/main.js?v=3"),
+            "~/assets/main.js"
+        );
+        assert_eq!(
+            normalize_file_path("https://example.com/assets/main.js#frag"),
+            "~/assets/main.js"
+        );
+        assert_eq!(
+            normalize_file_path("https://example.com/assets/main.js?v=3#frag"),
+            "~/assets/main.js"
+        );
+        assert_eq!(
+            normalize_file_path("~/assets/main.js?x"),
+            "~/assets/main.js"
+        );
+        assert_eq!(
+            normalize_file_path("/assets/main.js?x=1"),
+            "~/assets/main.js"
+        );
+    }
+
+    #[test]
+    fn test_generate_lookup_paths_url_with_query_has_clean_candidate() {
+        let paths = generate_lookup_paths("https://example.com/assets/main.js?v=3");
+        assert!(paths.contains(&"~/assets/main.js".to_string()));
     }
 
     #[test]
