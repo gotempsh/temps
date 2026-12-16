@@ -128,7 +128,7 @@ fn replica_url(
     if let Some(private_addr) = assignment.private_address() {
         format!(
             "http://{}:{}{}",
-            private_addr,
+            temps_core::node_address::url_host(private_addr),
             host_port,
             path.unwrap_or("")
         )
@@ -328,7 +328,22 @@ impl DeployImageJob {
                 container_port,
             )
             .await?;
+        let container_name = self.replica_container_name(replica_index);
         let mut labels = replica_labels(context, &self.config.service_name);
+        // What lets a later cleanup prove this container is this install's
+        // when the deployment is interrupted before recording it.
+        if let (Some(db), Some(config_service)) =
+            (self.failed_container_db.as_ref(), &self.config_service)
+        {
+            labels.extend(
+                crate::services::container_ownership::ownership_labels(
+                    db.as_ref(),
+                    &config_service.data_dir(),
+                    &container_name,
+                )
+                .await,
+            );
+        }
         self.steer_replica_egress(
             image_tag,
             context,
@@ -340,14 +355,17 @@ impl DeployImageJob {
 
         let request = DeployRequest {
             image_name: image_tag.to_string(),
-            container_name: self.replica_container_name(replica_index),
+            container_name,
             environment_vars,
             secrets: self.config.secrets.clone(),
             port_mappings,
             network_name: None,
             extra_networks: Vec::new(),
             resource_limits,
-            restart_policy: RestartPolicy::Always,
+            // Restarts on a crash, and with the daemon or the host while it
+            // runs. Unlike `always`, one Temps stopped stays stopped then:
+            // the replicas kept for a failed deployment's logs, for example.
+            restart_policy: RestartPolicy::UnlessStopped,
             log_path,
             command: self.config.command.clone(),
             entrypoint: self.config.entrypoint.clone(),
@@ -364,6 +382,14 @@ impl DeployImageJob {
             // was built. The executing host applies it in the one hardened
             // host-config function every project container goes through.
             allowed_capabilities: self.config.allowed_capabilities.clone(),
+            // The names this placement's variables were rewritten to. The
+            // host creating the container refuses it if its cluster resolver
+            // is not answering at that moment (it may have stopped since
+            // planning), rather than starting an app that cannot resolve them.
+            cluster_dns_hosts: replica_cluster_dns_hosts(
+                &self.config.cluster_dns_hosts,
+                assignment,
+            ),
         };
 
         Ok(PreparedReplica {
@@ -1379,7 +1405,7 @@ impl DeployImageJob {
     /// Check if container is still running (it may have crashed).
     /// This prevents waiting the full timeout for a container that
     /// already exited — or that Docker keeps restarting, which
-    /// `RestartPolicy::Always` reports as running between crashes.
+    /// `RestartPolicy::UnlessStopped` reports as running between crashes.
     async fn fail_if_replica_stopped(
         &self,
         replica: &CreatedReplica<'_>,
@@ -1453,6 +1479,19 @@ enum ImageRoutingUnknown {
     Inspect(temps_deployer::BuilderError),
     #[error("the image store did not report the image's configuration")]
     NotReported,
+}
+
+/// The rewritten internal DNS names a replica's variables carry where it
+/// lands: the control-plane list on the control plane, the worker list on a
+/// worker.
+fn replica_cluster_dns_hosts(
+    hosts: &crate::services::workflow_planner::ClusterDnsHosts,
+    assignment: &NodeAssignment,
+) -> Vec<String> {
+    match assignment {
+        NodeAssignment::Local => hosts.control_plane.clone(),
+        NodeAssignment::Remote { .. } => hosts.worker.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -2148,6 +2187,42 @@ mod tests {
         assert_eq!(
             requests[0].environment_vars["DATABASE_URL"],
             "postgres://app:pw@db.temps.local:5432/app"
+        );
+    }
+
+    /// A replica on the control plane carries the control-plane names the
+    /// planner rewrote to, so this host refuses to create it if its cluster
+    /// resolver stopped answering after planning; a worker replica carries
+    /// the worker names, checked by that worker.
+    #[tokio::test]
+    async fn a_replica_carries_the_internal_names_of_its_placement() {
+        let hosts = crate::services::workflow_planner::ClusterDnsHosts {
+            worker: vec![
+                "db.temps.local".to_string(),
+                "cache.temps.local".to_string(),
+            ],
+            control_plane: vec!["db.temps.local".to_string()],
+        };
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .environment_variables(HashMap::from([(
+                "DATABASE_URL".to_string(),
+                "postgres://app:pw@db.temps.local:5432/app".to_string(),
+            )]))
+            .cluster_dns_hosts(hosts.clone())
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("the replica starts");
+
+        let requests = deployer.requests.lock().unwrap();
+        assert_eq!(requests[0].cluster_dns_hosts, vec!["db.temps.local"]);
+        assert_eq!(
+            replica_cluster_dns_hosts(&hosts, &remote_on("10.0.0.9")),
+            vec!["db.temps.local", "cache.temps.local"]
         );
     }
 
@@ -3151,6 +3226,20 @@ mod tests {
     }
 
     #[test]
+    fn remote_replica_urls_bracket_ipv6_exactly_once() {
+        for address in ["fd00::9", "[fd00::9]"] {
+            assert_eq!(
+                replica_url(&remote_on(address), "web", 3000, 49000, Some("/ready")),
+                "http://[fd00::9]:49000/ready"
+            );
+            assert_eq!(
+                replica_url(&remote_on(address), "web", 3000, 49000, None),
+                "http://[fd00::9]:49000"
+            );
+        }
+    }
+
+    #[test]
     fn replica_url_uses_the_private_address_for_remote_nodes() {
         assert_eq!(
             replica_url(&remote_on("10.0.0.9"), "web", 3000, 49000, Some("/ready")),
@@ -3191,5 +3280,88 @@ mod tests {
             labels["sh.temps.environment"],
             context.environment_id.to_string()
         );
+    }
+
+    /// #2462: a replica Temps stops (one kept for a failed deployment's
+    /// logs) must stay stopped when Docker or the host restarts. `always`
+    /// started it again; `unless-stopped` still restarts it after a crash.
+    #[tokio::test]
+    async fn a_replica_restarts_unless_temps_stopped_it() {
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder().build(deployer.clone()).unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("a replica with no health path is ready once running");
+
+        let requests = deployer.requests.lock().unwrap();
+        assert!(
+            matches!(requests[0].restart_policy, RestartPolicy::UnlessStopped),
+            "{:?}",
+            requests[0].restart_policy
+        );
+        // Without a database there is no owner ID: the replica still starts,
+        // and the cleanup of interrupted deployments never matches it.
+        assert!(!requests[0]
+            .labels
+            .contains_key(crate::services::container_ownership::CONTAINER_INSTANCE_LABEL));
+    }
+
+    /// #2446: a replica carries this install's owner ID and the name it was
+    /// created with, which is what lets a later cleanup prove it is this
+    /// install's when its deployment is interrupted before recording it.
+    #[tokio::test]
+    async fn a_replica_carries_the_proof_that_this_install_created_it() {
+        use crate::services::container_ownership::{
+            CONTAINER_INSTANCE_LABEL, CONTAINER_NAME_LABEL,
+        };
+        if !temps_test_utils::docker_available().await {
+            eprintln!("SKIPPED replica ownership label test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let db = test_db.connection_arc();
+        let data_dir = tempfile::tempdir().expect("data directory");
+        let mut server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://test:test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .expect("server config");
+        server_config.data_dir = data_dir.path().to_path_buf();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .failed_container_retention(db.clone(), 7)
+            .config_service(config_service)
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("a replica with no health path is ready once running");
+
+        let owner = temps_docker_housekeeping::services::image_ownership::load_image_owner_id(
+            db.as_ref(),
+            data_dir.path(),
+        )
+        .await
+        .expect("owner ID readable")
+        .expect("creating the replica created the owner ID");
+        let requests = deployer.requests.lock().unwrap();
+        assert_eq!(requests[0].labels[CONTAINER_INSTANCE_LABEL], owner);
+        assert_eq!(
+            requests[0].labels[CONTAINER_NAME_LABEL],
+            requests[0].container_name
+        );
+        assert_eq!(requests[0].labels["sh.temps.deploy_id"], "7");
     }
 }

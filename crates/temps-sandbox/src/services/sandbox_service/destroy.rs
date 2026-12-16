@@ -67,9 +67,11 @@ impl EvictionGate {
 /// How [`SandboxService::destroy_row`] treats a node that does not answer.
 pub(super) enum DestroyMode<'a> {
     /// One sandbox destroyed on request. If its worker node is unreachable
-    /// or does not answer within the deadline, the row is kept and the
-    /// caller gets [`SandboxError::NodeUnreachable`]: marking it destroyed
-    /// would leave a running container that nothing tracks any more.
+    /// or does not answer within the deadline, the row is kept (as
+    /// `removal_pending`, finished by
+    /// [`SandboxService::finish_pending_removals`]) and the caller gets
+    /// [`SandboxError::NodeUnreachable`]: marking it destroyed would leave a
+    /// running container that nothing tracks any more.
     Single {
         worker_deadline: std::time::Duration,
     },
@@ -78,9 +80,16 @@ pub(super) enum DestroyMode<'a> {
     Evict(&'a EvictionGate),
     /// Destroyed by the stopped-sandbox retention, which nobody asked for:
     /// the row is only marked destroyed once the container is confirmed
-    /// gone. Any provider failure keeps the row, so a later pass retries
-    /// it, rather than leaving a container that nothing tracks any more.
+    /// gone. Any provider failure keeps the row (as `removal_pending`), so
+    /// [`SandboxService::finish_pending_removals`] retries it, rather than
+    /// leaving a container that nothing tracks any more.
     Retention {
+        worker_deadline: std::time::Duration,
+    },
+    /// Finishing a row left `removal_pending` by an earlier destroy: the
+    /// same rule as [`DestroyMode::Retention`] (marked destroyed only once
+    /// the container is confirmed gone), recorded as a plain `destroyed`.
+    FinishRemoval {
         worker_deadline: std::time::Duration,
     },
 }
@@ -181,12 +190,35 @@ impl SandboxService {
     /// unreachable worker means (see [`DestroyMode`]). Otherwise the row is
     /// marked destroyed even when the container destroy fails, and the
     /// outcome says whether the container is confirmed gone.
+    ///
+    /// A row this call moves to destroyed is reported as `sandbox_destroyed`
+    /// (agent-run sandboxes, released through their run, are not). When two
+    /// destroys of the same row race, only the one whose update changed the
+    /// status reports it.
     pub(super) async fn destroy_row(
         &self,
         row: sandboxes::Model,
         force: bool,
         mode: DestroyMode<'_>,
     ) -> Result<ContainerOutcome, SandboxError> {
+        let event = row.agent_run_id.is_none().then(|| {
+            super::telemetry::destroyed(&row, super::telemetry::destroy_reason(&mode), Utc::now())
+        });
+        let (outcome, transitioned) = self.destroy_row_unreported(row, force, mode).await?;
+        if let (true, Some(event)) = (transitioned, event) {
+            self.report(event);
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::destroy_row`] without telemetry. The flag says whether this
+    /// call is the one that moved the row to destroyed.
+    async fn destroy_row_unreported(
+        &self,
+        row: sandboxes::Model,
+        force: bool,
+        mode: DestroyMode<'_>,
+    ) -> Result<(ContainerOutcome, bool), SandboxError> {
         let public_id_value = row.public_id.as_str();
         if let Some(run_id) = row.agent_run_id {
             let run = agent_runs::Entity::find_by_id(run_id)
@@ -203,10 +235,14 @@ impl SandboxService {
             return self
                 .release_for_agent_run(run_id, None)
                 .await
-                .map(|_| ContainerOutcome::Destroyed);
+                .map(|_| (ContainerOutcome::Destroyed, false));
         }
 
+        // From here on a failure must not leave a row that can be extended
+        // or resumed while its container (and files) may already be gone.
+        self.mark_removal_pending(&row).await?;
         self.jobs.abort_all(row.id).await;
+        let retention = matches!(mode, DestroyMode::Retention { .. });
         let destroyed = match mode {
             DestroyMode::Single { .. } if row.node_id.is_none() => {
                 self.registry.destroy(row.id, public_id_value).await
@@ -227,7 +263,8 @@ impl SandboxService {
                 };
                 return Err(self.node_unreachable(&row, &unreachable).await);
             }
-            DestroyMode::Retention { worker_deadline } => {
+            DestroyMode::Retention { worker_deadline }
+            | DestroyMode::FinishRemoval { worker_deadline } => {
                 // Like `Single`, only a worker's destroy is bounded: a local
                 // destroy dropped halfway would leave its state half done.
                 let destroyed = if row.node_id.is_none() {
@@ -240,7 +277,7 @@ impl SandboxService {
                     .await
                 };
                 return match destroyed {
-                    Ok(Ok(())) => {
+                    Ok(Ok(())) if retention => {
                         // Its own event, so the timeline says the retention
                         // removed it and from when it counted.
                         let detail = serde_json::json!({
@@ -255,6 +292,7 @@ impl SandboxService {
                         )
                         .await
                     }
+                    Ok(Ok(())) => self.finish_destroy(&row, Ok(())).await,
                     Ok(Err(
                         e @ (AgentError::SandboxNodeUnavailable { .. }
                         | AgentError::SandboxProviderUnavailable { .. }),
@@ -265,8 +303,9 @@ impl SandboxService {
                         tracing::warn!(
                             sandbox_id = %public_id_value,
                             error = %e,
-                            "Stopped-sandbox retention: the container could not be removed; \
-                             the sandbox is kept and retried on a later pass"
+                            retention,
+                            "the container of a sandbox being removed could not be removed; \
+                             the sandbox stays removal_pending and is retried on a later pass"
                         );
                         Err(from_agent_error(public_id_value, e))
                     }
@@ -323,8 +362,9 @@ impl SandboxService {
         self.finish_destroy(&row, destroyed).await
     }
 
-    /// The node hosting `row` could not destroy its container. The row is
-    /// left as it is; the error names the node and says what to do.
+    /// The node hosting `row` could not destroy its container. The row stays
+    /// `removal_pending` (a later pass retries the removal); the error names
+    /// the node and says what to do.
     async fn node_unreachable(&self, row: &sandboxes::Model, reason: &str) -> SandboxError {
         let node = match row.node_id {
             Some(id) => placement::node_names(self.db.as_ref(), [id])
@@ -337,7 +377,8 @@ impl SandboxService {
         tracing::warn!(
             sandbox_id = %row.public_id,
             node = %node,
-            "not destroying sandbox: its node is unreachable ({reason}); the row is kept"
+            "not destroying sandbox yet: its node is unreachable ({reason}); \
+             the row stays removal_pending and the removal is retried"
         );
         SandboxError::NodeUnreachable {
             sandbox_id: row.public_id.clone(),
@@ -352,7 +393,7 @@ impl SandboxService {
         &self,
         row: &sandboxes::Model,
         destroyed: Result<(), AgentError>,
-    ) -> Result<ContainerOutcome, SandboxError> {
+    ) -> Result<(ContainerOutcome, bool), SandboxError> {
         self.finish_destroy_recording(row, destroyed, "destroyed", None)
             .await
     }
@@ -365,7 +406,7 @@ impl SandboxService {
         destroyed: Result<(), AgentError>,
         event_type: &str,
         detail: Option<serde_json::Value>,
-    ) -> Result<ContainerOutcome, SandboxError> {
+    ) -> Result<(ContainerOutcome, bool), SandboxError> {
         let public_id_value = row.public_id.as_str();
         let outcome = match destroyed {
             Ok(()) => ContainerOutcome::Destroyed,
@@ -394,7 +435,7 @@ impl SandboxService {
         // marked destroyed either way.
         self.remove_work_dir(public_id_value).await;
         self.record_event(row.id, event_type, detail).await;
-        self.mark_destroyed(row.id).await?;
+        let transitioned = self.mark_destroyed_if_live(row.id).await?;
 
         // Standalone snapshots may outlive their deleted sandbox without
         // retaining an internal identity. Managed application snapshots keep
@@ -413,7 +454,7 @@ impl SandboxService {
             }
         }
 
-        Ok(outcome)
+        Ok((outcome, transitioned))
     }
 
     /// Delete the host-side `/workspace` directory backing a destroyed

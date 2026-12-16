@@ -265,7 +265,7 @@ async fn an_event_that_reopens_a_group_is_logged_once() {
             BulkGroupSelector::Ids(vec![group]),
             BulkGroupAction::Resolve,
             None,
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("resolve");

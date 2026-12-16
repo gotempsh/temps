@@ -78,6 +78,10 @@ pub struct ErrorGroupsBulkUpdatedAudit {
     pub ignore: Option<crate::handlers::group_workflow_handler::IgnoreConditionsRequest>,
     /// Resolved in the next release.
     pub in_next_release: bool,
+    /// Resolved in the project's newest release.
+    pub in_current_release: bool,
+    /// The release resolved in, with `in_current_release` or a named release.
+    pub in_release: Option<String>,
     /// Groups whose status actually changed.
     pub updated_group_ids: Vec<i32>,
     /// Selected groups already in the target status.
@@ -305,6 +309,10 @@ pub struct ErrorGroupUpdatedAudit {
     pub ignore: Option<crate::handlers::group_workflow_handler::IgnoreConditionsRequest>,
     /// Resolved in the next release.
     pub in_next_release: bool,
+    /// Resolved in the project's newest release.
+    pub in_current_release: bool,
+    /// The release resolved in, with `in_current_release` or a named release.
+    pub in_release: Option<String>,
 }
 
 impl AuditOperation for ErrorGroupUpdatedAudit {
@@ -413,6 +421,8 @@ pub struct ErrorAlertRuleCreatedAudit {
     pub name: String,
     pub trigger_type: String,
     pub enabled: bool,
+    /// The rule opens an issue in the repository when it fires.
+    pub open_issue: bool,
 }
 impl_user_audit_operation!(ErrorAlertRuleCreatedAudit, "ERROR_ALERT_RULE_CREATED");
 
@@ -426,6 +436,8 @@ pub struct ErrorAlertRuleUpdatedAudit {
     pub name: String,
     pub trigger_type: String,
     pub enabled: bool,
+    /// The rule opens an issue in the repository when it fires.
+    pub open_issue: bool,
 }
 impl_user_audit_operation!(ErrorAlertRuleUpdatedAudit, "ERROR_ALERT_RULE_UPDATED");
 
@@ -472,6 +484,17 @@ pub struct SourceMapDeletedAudit {
 }
 impl_user_audit_operation!(SourceMapDeletedAudit, "SOURCE_MAP_DELETED");
 
+/// Audit event for deleting a stored ProGuard mapping.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProguardMappingDeletedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub mapping_id: i64,
+    /// The build's ProGuard UUID.
+    pub uuid: String,
+}
+impl_user_audit_operation!(ProguardMappingDeletedAudit, "PROGUARD_MAPPING_DELETED");
+
 // ===== DSN credential lifecycle =====
 
 /// Audit event for minting a new DSN (an ingest credential).
@@ -508,6 +531,18 @@ pub struct DsnRevokedAudit {
     pub dsn_id: i32,
 }
 impl_user_audit_operation!(DsnRevokedAudit, "DSN_REVOKED");
+
+/// Audit event for turning a DSN's forwarding on, changing or off. Records
+/// the target's host only, never its key.
+#[derive(Debug, Clone, Serialize)]
+pub struct DsnForwardingUpdatedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub dsn_id: i32,
+    pub enabled: bool,
+    pub target_host: Option<String>,
+}
+impl_user_audit_operation!(DsnForwardingUpdatedAudit, "DSN_FORWARDING_UPDATED");
 
 // ===== sentry-cli compatible API (token-authenticated, no user) =====
 
@@ -639,6 +674,8 @@ mod tests {
             assigned_to: Some(String::new()),
             ignore: None,
             in_next_release: false,
+            in_current_release: false,
+            in_release: None,
         };
 
         assert_eq!(audit.operation_type(), "ERROR_GROUP_UPDATED");
@@ -674,6 +711,7 @@ mod tests {
             name: "Regression detected".to_string(),
             trigger_type: "regression".to_string(),
             enabled: true,
+            open_issue: true,
         };
         assert_eq!(created.operation_type(), "ERROR_ALERT_RULE_CREATED");
         assert_eq!(AuditOperation::user_id(&created), Some(9));
@@ -690,6 +728,7 @@ mod tests {
             name: "Renamed".to_string(),
             trigger_type: "regression".to_string(),
             enabled: false,
+            open_issue: false,
         };
         assert_eq!(updated.operation_type(), "ERROR_ALERT_RULE_UPDATED");
         let json = payload(&updated);

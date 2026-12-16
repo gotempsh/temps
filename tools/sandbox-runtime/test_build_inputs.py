@@ -70,12 +70,20 @@ class BuildInputsTests(unittest.TestCase):
             self.assertIn("dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}", workflow)
         workflow = (ROOT / ".github/workflows/daemon-images.yml").read_text()
         self.assertIn("flavor: [nodejs, python, all]", workflow)
-        self.assertIn("platforms: linux/amd64,linux/arm64", workflow)
         self.assertIn("context: tools/sandbox-runtime", workflow)
-        self.assertIn("push: ${{ steps.metadata.outputs.publish == 'true' }}", workflow)
+        # Each architecture builds on a runner of its own; none is emulated.
+        self.assertIn("platforms: linux/${{ matrix.arch }}", workflow)
+        self.assertIn("runner: ubuntu-26.04-arm", workflow)
+        self.assertNotIn("setup-qemu-action", workflow)
+        self.assertNotIn("linux/amd64,linux/arm64", workflow)
+        # Verified architectures are pushed by digest only, then combined.
+        self.assertIn("push-by-digest=true", workflow)
+        self.assertIn("run: bash .github/scripts/daemon-image-index.sh arch-digest", workflow)
         self.assertNotIn("pull_request_target", workflow)
         self.assertNotIn("  pull_request:", workflow)
         checks = (ROOT / ".github/workflows/daemon-images-check.yml").read_text()
+        self.assertNotIn("setup-qemu-action", checks)
+        self.assertIn("runner: ubuntu-26.04-arm", checks)
         self.assertNotIn("packages: write", checks)
         self.assertIn("push: false", checks)
         self.assertIn("persist-credentials: false", checks)
@@ -181,8 +189,10 @@ class BuildInputsTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/daemon-images.yml").read_text()
         builds = workflow.count("context: tools/sandbox-runtime")
         self.assertGreater(builds, 0)
-        self.assertEqual(workflow.count("build-args: ${{ steps.cli.outputs.cli_build_args }}"), builds)
-        self.assertIn("${{ steps.cli.outputs.cli_labels }}", workflow)
+        # Resolved once for both architectures, by the job every build needs.
+        self.assertEqual(workflow.count("build-args: ${{ needs.resolve.outputs.cli_build_args }}"), builds)
+        self.assertIn("${{ needs.resolve.outputs.cli_labels }}", workflow)
+        self.assertEqual(workflow.count("needs: resolve"), 1)
         self.assertLess(workflow.index("id: cli"), workflow.index("context: tools/sandbox-runtime"))
 
     def invoke_builder(self, arguments):

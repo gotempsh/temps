@@ -250,7 +250,7 @@ async fn get_limits_overview(
 ) -> Result<impl IntoResponse, Problem> {
     require_limits_reader(&auth)?;
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let instance = app_state
         .limits_service

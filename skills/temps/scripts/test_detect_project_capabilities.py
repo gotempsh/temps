@@ -6,7 +6,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,6 +22,42 @@ from detect_project_capabilities import detect
 
 
 class CapabilityDetectorTests(unittest.TestCase):
+    def test_skill_uses_installed_detector_from_an_unrelated_project(self) -> None:
+        skill = Path(__file__).resolve().parents[1]
+        template = "/absolute/path/to/temps"
+        script = "scripts/detect_project_capabilities.py"
+        instructions = (skill / "SKILL.md").read_text(encoding="utf-8")
+        commands = [
+            line for line in instructions.splitlines()
+            if "detect_project_capabilities.py" in line
+        ]
+        self.assertEqual(len(commands), 1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            installed = root / "installed skills" / "temps"
+            (installed / "scripts").mkdir(parents=True)
+            shutil.copyfile(skill / script, installed / script)
+            project = root / "unrelated app"
+            project.mkdir()
+            (project / "Example.csproj").write_text("<Project />", encoding="utf-8")
+
+            # The documented argument must remain one absolute path even
+            # when the installation directory contains spaces.
+            words = shlex.split(commands[0].replace(template, str(installed)))
+            self.assertEqual(words, ["python3", "-I", str(installed / script), "--root", "."])
+            result = subprocess.run(
+                [sys.executable, *words[1:]],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            report = json.loads(result.stdout)
+            self.assertEqual(report["root"], str(project))
+            self.assertIn("dotnet", [item["name"] for item in report["frameworks"]])
+
     def test_dependency_without_initialization_is_partial(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

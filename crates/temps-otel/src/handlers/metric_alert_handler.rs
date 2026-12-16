@@ -62,7 +62,10 @@ pub struct CreateMetricAlertRequest {
     pub aggregation: String,
     /// What the rule watches: the metric above (the default), or the number
     /// of log lines matching a saved search per window (ADR 108 D1):
-    /// `{"kind":"logs","saved_search_id":3}`.
+    /// `{"kind":"logs","saved_search_id":3}`, or an analytics series per
+    /// window (ADR-126 D5): `{"kind":"analytics","series":"visitors"}` or
+    /// `{"kind":"analytics","series":"conversions","goal_id":4}`, with a
+    /// static or anomaly detector and a window of 300 to 86400 seconds.
     #[serde(default)]
     pub source: AlertSeriesSource,
     /// The detector: a discriminated union keyed by `kind`. Today only
@@ -153,8 +156,8 @@ pub struct OtelMetricAlertRuleResponse {
     pub aggregation: String,
     /// Coarse detector discriminator: `static|anomaly|forecast|outlier|auto_watch`.
     pub detection_kind: String,
-    /// What the rule watches: the named metric, or a saved log search
-    /// (ADR 108 D1).
+    /// What the rule watches: the named metric, a saved log search
+    /// (ADR 108 D1), or an analytics series (ADR-126 D5).
     pub source: AlertSeriesSource,
     /// The typed detector definition (discriminated union keyed by `kind`).
     pub detection_config: DetectionConfig,
@@ -221,19 +224,27 @@ impl From<Model> for OtelMetricAlertRuleResponse {
         // malformed/legacy jsonb decodes to an empty map rather than failing.
         let series_states: std::collections::HashMap<String, SeriesStateEntry> =
             serde_json::from_value(model.series_states).unwrap_or_default();
-        // A row whose two source columns disagree is corruption. It reads as
-        // a metric rule here (so the list still serves) and is refused by
-        // `update` until the caller sets a source explicitly.
-        let source = AlertSeriesSource::from_columns(&model.source, model.saved_search_id)
-            .unwrap_or_else(|| {
-                warn!(
-                    rule_id = model.id,
-                    source = %model.source,
-                    saved_search_id = ?model.saved_search_id,
-                    "metric_alert_rules source columns disagree; reporting the rule as a metric rule"
-                );
-                AlertSeriesSource::Metric
-            });
+        // A row whose source columns disagree (or whose goal was deleted)
+        // reads as a metric rule here, so the list still serves; the
+        // evaluator skips it and `update` refuses it until the caller sets a
+        // source explicitly.
+        let source = AlertSeriesSource::from_row(
+            &model.source,
+            model.saved_search_id,
+            model.analytics_series.as_deref(),
+            model.analytics_goal_id,
+        )
+        .unwrap_or_else(|| {
+            warn!(
+                rule_id = model.id,
+                source = %model.source,
+                saved_search_id = ?model.saved_search_id,
+                analytics_series = ?model.analytics_series,
+                analytics_goal_id = ?model.analytics_goal_id,
+                "metric_alert_rules source columns disagree; reporting the rule as a metric rule"
+            );
+            AlertSeriesSource::Metric
+        });
         Self {
             id: model.id,
             project_id: model.project_id,

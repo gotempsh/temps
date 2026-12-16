@@ -38,7 +38,10 @@
 //!       is checked.
 //! 8. The solver files for a host without a project.
 //! 9. ACME HTTP-01, before anything that could redirect the CA away.
-//! 10. On-demand TLS's 503 on plain HTTP (ADR-018), before the HTTPS redirect.
+//! 10. An application host with the server's IP spelled the other way: to the
+//!     configured spelling, after ACME so its certificate can be validated.
+//!     Then on-demand TLS's 503 on plain HTTP (ADR-018), before the HTTPS
+//!     redirect.
 //! 11. HTTPS redirect, then the domain's own redirect.
 //! 12. Upstream request: strip client-supplied address headers, capture the
 //!     headers for the request log, set the trusted forwarded headers.
@@ -62,11 +65,13 @@ macro_rules! stage {
 
 mod access;
 mod admin_gate;
+#[cfg(test)]
+mod console_override_tests;
 mod hostname;
 mod identity;
 mod inbound;
 #[cfg(test)]
-mod order_tests;
+pub(super) mod order_tests;
 mod password_wall;
 mod path_route;
 pub(crate) mod private_ingress;
@@ -152,6 +157,8 @@ impl LoadBalancer {
         stage!(self.solver_files_stage(session, ctx));
 
         stage!(self.acme_challenge_stage(session, ctx, true));
+
+        stage!(self.respelled_ip_host_stage(session, ctx));
 
         stage!(self.on_demand_tls_stage(session, ctx));
 

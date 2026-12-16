@@ -7,8 +7,8 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { clearContextDefaultProject, getContext } from '../../config/contexts.js'
-import { carriedDefaultProject, savedDefaultElsewhere, startResult } from './index.js'
-import { localPaths } from './runtime.js'
+import { carriedDefaultProject, freshState, savedDefaultElsewhere, startResult } from './index.js'
+import { clickhouseOf, hasClickHouse, localPaths, type LocalState } from './runtime.js'
 
 const LOCAL_URL = 'http://127.0.0.1:8700/api'
 const saved = { HOME: process.env.HOME, TEMPS_CONTEXT: process.env.TEMPS_CONTEXT }
@@ -92,17 +92,18 @@ describe('the default project across restarts and resets', () => {
 
 test('start --json names the credentials file and carries no password', () => {
   const paths = localPaths('/home/someone/.temps/local')
+  const state: LocalState = {
+    version: 'v0.1.0-beta.67',
+    dbPort: 55432,
+    dbPassword: 'db-secret',
+    proxyPort: 8080,
+    consolePort: 8700,
+    adminEmail: 'ada@example.com',
+    adminPassword: 'Tl-secret-9a',
+    setupComplete: true,
+  }
   const result = startResult({
-    state: {
-      version: 'v0.1.0-beta.67',
-      dbPort: 55432,
-      dbPassword: 'db-secret',
-      proxyPort: 8080,
-      consolePort: 8700,
-      adminEmail: 'ada@example.com',
-      adminPassword: 'Tl-secret-9a',
-      setupComplete: true,
-    },
+    state,
     paths,
     cli: { active: true, minted: true },
     binary: { path: '/home/someone/.temps/local/bin/temps', downloaded: true },
@@ -113,4 +114,38 @@ test('start --json names the credentials file and carries no password', () => {
   expect(result.credentials_file).toBe(paths.state)
   expect(result.admin_email).toBe('ada@example.com')
   expect(JSON.stringify(result)).not.toMatch(/secret/)
+  // A state without ClickHouse settings keeps everything in TimescaleDB.
+  expect(result.telemetry_store).toBe('timescaledb')
+  const withClickHouse = startResult({
+    state: { ...state, clickhousePort: 58123, clickhousePassword: 'ch-secret-1' },
+    paths,
+    cli: { active: true, minted: true },
+    binary: { path: '/home/someone/.temps/local/bin/temps', downloaded: true },
+    skills: null,
+    scope: 'none',
+    elapsed: 1000,
+  })
+  expect(withClickHouse.telemetry_store).toBe('clickhouse')
+  expect(JSON.stringify(withClickHouse)).not.toMatch(/secret/)
+})
+
+describe('a fresh install', () => {
+  test('gets ClickHouse, on a port of its own and with its own password', async () => {
+    const state = await freshState({ runtimeVersion: 'v0.1.0-beta.67' }, 'darwin-arm64', 'admin@localhost')
+    const clickhouse = clickhouseOf(state)
+    expect(clickhouse).not.toBeNull()
+    expect(clickhouse!.port).toBeGreaterThanOrEqual(58123)
+    expect(clickhouse!.port).toBeLessThan(58143)
+    expect(new Set([state.proxyPort, state.consolePort, state.dbPort, clickhouse!.port]).size).toBe(4)
+    expect(clickhouse!.password).toMatch(/^[0-9a-f]{48}$/)
+    expect(clickhouse!.password).not.toBe(state.dbPassword)
+  })
+
+  test('with --no-clickhouse keeps everything in TimescaleDB', async () => {
+    const state = await freshState({ runtimeVersion: 'v0.1.0-beta.67', clickhouse: false }, 'darwin-arm64', 'admin@localhost')
+    expect(clickhouseOf(state)).toBeNull()
+    expect(state.clickhousePort).toBeUndefined()
+    expect(state.clickhousePassword).toBeUndefined()
+    expect(hasClickHouse(state)).toBe(false)
+  })
 })

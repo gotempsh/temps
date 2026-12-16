@@ -2,19 +2,27 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 export type AnalyticsOnboardingFeature =
-  'live-visitors' | 'live-globe' | 'journey'
+  'overview' | 'live-visitors' | 'live-globe' | 'journey'
 
 export interface AnalyticsOnboardingCopy {
   /** Name of the view, as it appears in the analytics navigation. */
   title: string
   /** What the view shows once events arrive, with a concrete example. */
   example: string
+  /** The empty state's heading, when "{title} needs web analytics" reads wrong. */
+  heading?: string
 }
 
 export const ANALYTICS_ONBOARDING_COPY: Record<
   AnalyticsOnboardingFeature,
   AnalyticsOnboardingCopy
 > = {
+  overview: {
+    title: 'Overview',
+    heading: 'No visits recorded yet',
+    example:
+      'Shows visitors, sessions and page views against the previous period, for example "Visitors are up 38% on the previous 24 hours", with top pages, sources and locations.',
+  },
   'live-visitors': {
     title: 'Live visitors',
     example:

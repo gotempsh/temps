@@ -12,6 +12,7 @@ import {
   listErrorEventsOptions,
   listErrorEventsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
+import { offersCrashFix } from '@/components/autofix/autofix-incident'
 import { AutofixIncidentCard } from '@/components/autofix/AutofixIncidentCard'
 import { SentryEventDetail } from '@/components/error-tracking/SentryEventDetail'
 import { SentryListItem } from '@/components/error-tracking/SentryListItem'
@@ -22,6 +23,10 @@ import {
 import { GroupMergeActions } from '@/components/error-tracking/GroupMergeActions'
 import { IgnoreMenu } from '@/components/error-tracking/IgnoreMenu'
 import { ResolveMenu } from '@/components/error-tracking/ResolveMenu'
+import {
+  resolveReleaseFields,
+  type ResolveTarget,
+} from '@/components/error-tracking/resolve-target'
 import { AssigneeMenu } from '@/components/error-tracking/AssigneeMenu'
 import { GroupActivity } from '@/components/error-tracking/GroupActivity'
 import { GroupIssues } from '@/components/error-tracking/GroupIssues'
@@ -60,6 +65,9 @@ import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { useAuth } from '@/contexts/AuthContext'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { ShortId, groupTitle } from '@/components/error-tracking/ShortId'
+import { EventAttachments } from '@/components/error-tracking/EventAttachments'
+import { autoResolvedLine } from '@/components/error-tracking/auto-resolve'
 import { cn } from '@/lib/utils'
 import { extractSentryEvent } from '@/lib/sentry-utils'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -68,7 +76,6 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
-  Check,
   EyeOff,
   Home,
   List,
@@ -134,11 +141,11 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
   const updateStatus = (
     status: string,
     ignore?: IgnoreConditions,
-    inNextRelease = false
+    resolveTarget: ResolveTarget = { kind: 'now' }
   ) => {
     statusMutation.mutate({
       path: { group_id: parseInt(errorGroupId!), project_id: project.id },
-      body: { status, ignore, in_next_release: inNextRelease },
+      body: { status, ignore, ...resolveReleaseFields(resolveTarget) },
     })
   }
 
@@ -148,7 +155,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
     ...getEnvironmentsOptions({ path: { project_id: project.id } }),
   })
 
-  usePageTitle(errorGroup ? `Error: ${errorGroup.title}` : 'Error Details')
+  usePageTitle(errorGroup ? groupTitle(errorGroup, 'Error') : 'Error Details')
 
   useEffect(() => {
     if (errorGroup && projectSlug) {
@@ -156,7 +163,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
         { label: 'Projects', href: '/projects' },
         { label: projectSlug, href: `/projects/${projectSlug}` },
         { label: 'Error tracking', href: `/projects/${projectSlug}/errors` },
-        { label: errorGroup.title || 'Error Details' },
+        { label: errorGroup.short_id || errorGroup.title || 'Error Details' },
       ])
     }
   }, [setBreadcrumbs, errorGroup, projectSlug])
@@ -307,6 +314,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                 {(errorGroup as any).status}
               </Badge>
             )}
+          {errorGroup.short_id && <ShortId value={errorGroup.short_id} />}
           {errorGroup.environment_id != null && (
             <Badge variant="outline" className="capitalize text-xs">
               {environments?.find((e) => e.id === errorGroup.environment_id)
@@ -332,6 +340,19 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               errorGroup.ignore,
               errorGroup.total_count ?? 0
             )}
+          </p>
+        )}
+
+        {errorGroup.resolution?.auto_resolved_after_hours != null && (
+          <p className="text-sm text-muted-foreground">
+            {autoResolvedLine(errorGroup.resolution.auto_resolved_after_hours)}
+          </p>
+        )}
+
+        {errorGroup.resolution?.in_release && (
+          <p className="text-sm text-muted-foreground">
+            Resolved in {errorGroup.resolution.in_release}: events from it or a
+            newer release reopen it; older releases keep it resolved.
           </p>
         )}
 
@@ -397,16 +418,27 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               currentUserId={currentUser?.id}
             />
 
-            {/* Desktop: full action buttons */}
+            {/* Every way to resolve, at every width: on a phone the label
+                collapses to its icon, and the release choices and the
+                commit line stay in its menu. */}
+            {(errorGroup as any).status !== 'resolved' && (
+              <ResolveMenu
+                onResolve={(target) =>
+                  updateStatus('resolved', undefined, target)
+                }
+                disabled={statusMutation.isPending}
+                compactLabel
+                shortId={errorGroup.short_id}
+                repositorySetupHref={
+                  project.git_provider_connection_id == null
+                    ? `/projects/${project.slug}/settings/git`
+                    : null
+                }
+              />
+            )}
+
+            {/* Desktop: the other actions as buttons */}
             <div className="hidden items-center gap-2 sm:flex">
-              {(errorGroup as any).status !== 'resolved' && (
-                <ResolveMenu
-                  onResolve={(inNextRelease) =>
-                    updateStatus('resolved', undefined, inNextRelease)
-                  }
-                  disabled={statusMutation.isPending}
-                />
-              )}
               {(errorGroup as any).status !== 'resolved' && (
                 <IgnoreMenu
                   onIgnore={(conditions) => updateStatus('ignored', conditions)}
@@ -441,20 +473,6 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  {(errorGroup as any).status !== 'resolved' && (
-                    <DropdownMenuItem onClick={() => updateStatus('resolved')}>
-                      <Check className="mr-2 h-4 w-4" />
-                      Resolve
-                    </DropdownMenuItem>
-                  )}
-                  {(errorGroup as any).status !== 'resolved' && (
-                    <DropdownMenuItem
-                      onClick={() => updateStatus('resolved', undefined, true)}
-                    >
-                      <Check className="mr-2 h-4 w-4" />
-                      Resolve in next release
-                    </DropdownMenuItem>
-                  )}
                   {(errorGroup as any).status !== 'resolved' &&
                     IGNORE_PRESETS.map(({ preset, label }) => (
                       <DropdownMenuItem
@@ -486,14 +504,20 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
         </div>
       </div>
 
-      {/* Autofix (ADR-054) — always rendered. When autofix cannot run the
-          card says why and links to the setting that fixes it. */}
-      <div className="mb-6">
-        <AutofixIncidentCard
-          projectId={project.id}
-          errorGroupId={parseInt(errorGroupId!)}
-        />
-      </div>
+      {/* Autofix (ADR-054), on crashes. When autofix cannot run the card
+          says why and links to the setting that fixes it. A warning or a
+          performance issue is no crash to fix. */}
+      {offersCrashFix({
+        issueType: errorGroup.issue_type,
+        level: sentryEvent?.sentry?.level,
+      }) && (
+        <div className="mb-6">
+          <AutofixIncidentCard
+            projectId={project.id}
+            errorGroupId={parseInt(errorGroupId!)}
+          />
+        </div>
+      )}
 
       {evidence && errorGroup && (
         <div className="mb-6">
@@ -545,11 +569,24 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               </CardContent>
             </Card>
           </div>
+          {latestEvent && (
+            <Card>
+              <CardContent className="pt-6">
+                <EventAttachments
+                  projectId={project.id}
+                  groupId={latestEvent.error_group_id}
+                  eventId={latestEvent.id}
+                />
+              </CardContent>
+            </Card>
+          )}
           {sentryEvent ? (
             <SentryEventDetail
               event={sentryEvent}
               showRawData={false}
               showHeader={false}
+              projectSlug={project.slug}
+              groupId={Number(errorGroupId)}
             />
           ) : latestEvent ? (
             <Card>
@@ -601,49 +638,52 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
 
         {/* Events Tab */}
         <TabsContent value="events" className="mt-6">
-          <ScrollArea className="h-[calc(100vh-300px)]">
-            <div className="space-y-3">
-              {errorEvents?.data?.map((event) => {
-                const eventSentry = extractSentryEvent(event.data)
-                return eventSentry ? (
-                  <SentryListItem
-                    key={event.id}
-                    event={eventSentry}
-                    onClick={() =>
-                      navigate(
-                        `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
-                      )
-                    }
-                  />
-                ) : (
-                  <Card
-                    key={event.id}
-                    className="cursor-pointer hover:bg-accent/50 transition-colors"
-                    onClick={() =>
-                      navigate(
-                        `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
-                      )
-                    }
-                  >
-                    <CardContent className="p-4">
-                      <div className="text-sm text-muted-foreground">
-                        {format(new Date(event.timestamp), 'PPpp')}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-1">
-                        Event ID: {event.id}
-                      </div>
-                    </CardContent>
-                  </Card>
-                )
-              })}
-            </div>
-          </ScrollArea>
+          {/* The list scrolls with the page: a fixed-height Radix viewport
+              lays its content out as a table that grows to the widest line,
+              which clips the cards on a phone. */}
+          <div className="min-w-0 space-y-3" data-testid="error-group-events">
+            {errorEvents?.data?.map((event) => {
+              const eventSentry = extractSentryEvent(event.data)
+              return eventSentry ? (
+                <SentryListItem
+                  key={event.id}
+                  event={eventSentry}
+                  attachmentCount={event.attachment_count ?? 0}
+                  onClick={() =>
+                    navigate(
+                      `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
+                    )
+                  }
+                />
+              ) : (
+                <Card
+                  key={event.id}
+                  className="cursor-pointer hover:bg-accent/50 transition-colors"
+                  onClick={() =>
+                    navigate(
+                      `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
+                    )
+                  }
+                >
+                  <CardContent className="p-4">
+                    <div className="text-sm text-muted-foreground">
+                      {format(new Date(event.timestamp), 'PPpp')}
+                    </div>
+                    <div className="text-xs text-muted-foreground mt-1">
+                      Event ID: {event.id}
+                    </div>
+                  </CardContent>
+                </Card>
+              )
+            })}
+          </div>
         </TabsContent>
 
         {/* Activity Tab: comments and history */}
         <TabsContent value="activity" className="mt-6">
           <GroupActivity
             projectId={project.id}
+            projectSlug={project.slug}
             groupId={parseInt(errorGroupId!)}
             currentUserId={currentUser?.id}
             canModerate={currentUser?.role === 'admin'}

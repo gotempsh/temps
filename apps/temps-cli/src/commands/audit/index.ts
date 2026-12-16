@@ -11,7 +11,7 @@ import {
 import type { AuditLogIpInfo, AuditLogResponse, AuditLogUserInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { newline, header, icons, json, colors, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, info, keyValue, formatRelativeTime, failure } from '../../ui/output.js'
 
 interface ListOptions {
   json?: boolean
@@ -159,7 +159,7 @@ async function showAuditLogAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid audit log ID')
+    failure('Invalid audit log ID')
     return
   }
 

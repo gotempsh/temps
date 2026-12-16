@@ -7,10 +7,11 @@ import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import type { ProblemDetails } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, info, warning,
-  keyValue, formatDate,
+  keyValue, formatDate, failure, cancelled,
 } from '../../ui/output.js'
 
 // ============================================================================
@@ -202,7 +203,7 @@ function destinationErrorMessage(response: Response | undefined, error: unknown)
   if (response?.status === 404) {
     return OTEL_FORWARD_UNAVAILABLE_MESSAGE
   }
-  return sanitizeTextForOutput(getErrorMessage(error))
+  return sanitizeTerminalText(sanitizeTextForOutput(getErrorMessage(error)))
 }
 
 function throwDestinationError(response: Response | undefined, error: unknown): never {
@@ -671,7 +672,7 @@ async function listDestinationsAction(options: { projectId: string; json?: boole
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -728,7 +729,7 @@ async function createDestinationAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -736,11 +737,11 @@ async function createDestinationAction(options: CreateOptions): Promise<void> {
   try {
     body = buildCreateDestinationBody(projectId, options)
   } catch (err) {
-    warning(getErrorMessage(err))
+    failure(getErrorMessage(err))
     return
   }
 
-  const destination = await withSpinner(`Creating OTel forwarding destination "${options.name}"...`, async () => {
+  const destination = await withSpinner(`Creating OTel forwarding destination "${sanitizeTerminalText(options.name)}"...`, async () => {
     const { data, error, response } = await client.post<DestinationResponse, ProblemDetails>({
       url: 'ee/otel-forward/destinations',
       body,
@@ -756,7 +757,7 @@ async function createDestinationAction(options: CreateOptions): Promise<void> {
     return
   }
 
-  success(`OTel forwarding destination "${destination.name}" created`)
+  success(`OTel forwarding destination "${sanitizeTerminalText(destination.name)}" created`)
   printDestinationDetails(destination)
 }
 
@@ -766,7 +767,7 @@ async function showDestinationAction(id: string, options: { json?: boolean }): P
 
   const destinationId = parseInt(id, 10)
   if (isNaN(destinationId)) {
-    warning('Invalid destination ID')
+    failure('Invalid destination ID')
     return
   }
 
@@ -795,7 +796,7 @@ async function updateDestinationAction(id: string, options: UpdateOptions): Prom
 
   const destinationId = parseInt(id, 10)
   if (isNaN(destinationId)) {
-    warning('Invalid destination ID')
+    failure('Invalid destination ID')
     return
   }
 
@@ -803,12 +804,12 @@ async function updateDestinationAction(id: string, options: UpdateOptions): Prom
   try {
     body = buildUpdateDestinationBody(options)
   } catch (err) {
-    warning(getErrorMessage(err))
+    failure(getErrorMessage(err))
     return
   }
 
   if (Object.keys(body).length === 0) {
-    warning('No fields to update — pass at least one option (e.g. --name, --endpoint-url, --enabled)')
+    failure('No fields to update — pass at least one option (e.g. --name, --endpoint-url, --enabled)')
     return
   }
 
@@ -839,7 +840,7 @@ async function removeDestinationAction(id: string, options: { force?: boolean; y
 
   const destinationId = parseInt(id, 10)
   if (isNaN(destinationId)) {
-    warning('Invalid destination ID')
+    failure('Invalid destination ID')
     return
   }
 
@@ -849,7 +850,7 @@ async function removeDestinationAction(id: string, options: { force?: boolean; y
   })
 
   if (getError || !destination) {
-    warning(destinationErrorMessage(getResponse, getError))
+    failure(destinationErrorMessage(getResponse, getError))
     return
   }
 
@@ -857,11 +858,11 @@ async function removeDestinationAction(id: string, options: { force?: boolean; y
 
   if (!skipConfirmation) {
     const confirmed = await promptConfirm({
-      message: `Remove OTel forwarding destination "${destination.name}" (${destination.vendor_preset})?`,
+      message: `Remove OTel forwarding destination "${sanitizeTerminalText(destination.name)}" (${sanitizeTerminalText(destination.vendor_preset)})?`,
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -885,7 +886,7 @@ async function testDestinationAction(id: string, options: { json?: boolean }): P
 
   const destinationId = parseInt(id, 10)
   if (isNaN(destinationId)) {
-    warning('Invalid destination ID')
+    failure('Invalid destination ID')
     return
   }
 
@@ -913,7 +914,7 @@ async function testDestinationAction(id: string, options: { json?: boolean }): P
   } else {
     warning(`Test delivery failed${statusSuffix}`)
     if (safeResult.error) {
-      warning(safeResult.error)
+      warning(sanitizeTerminalText(safeResult.error))
     }
   }
   newline()
@@ -983,12 +984,12 @@ async function createInstanceDefaultAction(options: CreateInstanceDefaultOptions
   try {
     body = buildCreateInstanceDefaultBody(options)
   } catch (err) {
-    warning(getErrorMessage(err))
+    failure(getErrorMessage(err))
     return
   }
 
   const instanceDefault = await withSpinner(
-    `Creating instance default forwarding destination "${options.name}"...`,
+    `Creating instance default forwarding destination "${sanitizeTerminalText(options.name)}"...`,
     async () => {
       const { data, error, response } = await client.post<InstanceDefaultResponse, ProblemDetails>({
         url: 'ee/otel-forward/instance-defaults',
@@ -1006,7 +1007,7 @@ async function createInstanceDefaultAction(options: CreateInstanceDefaultOptions
     return
   }
 
-  success(`Instance default forwarding destination "${instanceDefault.name}" created`)
+  success(`Instance default forwarding destination "${sanitizeTerminalText(instanceDefault.name)}" created`)
   printInstanceDefaultDetails(instanceDefault)
 }
 
@@ -1016,7 +1017,7 @@ async function showInstanceDefaultAction(id: string, options: { json?: boolean }
 
   const instanceDefaultId = parseInt(id, 10)
   if (isNaN(instanceDefaultId)) {
-    warning('Invalid instance default ID')
+    failure('Invalid instance default ID')
     return
   }
 
@@ -1045,7 +1046,7 @@ async function updateInstanceDefaultAction(id: string, options: UpdateInstanceDe
 
   const instanceDefaultId = parseInt(id, 10)
   if (isNaN(instanceDefaultId)) {
-    warning('Invalid instance default ID')
+    failure('Invalid instance default ID')
     return
   }
 
@@ -1053,12 +1054,12 @@ async function updateInstanceDefaultAction(id: string, options: UpdateInstanceDe
   try {
     body = buildUpdateInstanceDefaultBody(options)
   } catch (err) {
-    warning(getErrorMessage(err))
+    failure(getErrorMessage(err))
     return
   }
 
   if (Object.keys(body).length === 0) {
-    warning('No fields to update — pass at least one option (e.g. --name, --endpoint-url, --enabled)')
+    failure('No fields to update — pass at least one option (e.g. --name, --endpoint-url, --enabled)')
     return
   }
 
@@ -1089,7 +1090,7 @@ async function removeInstanceDefaultAction(id: string, options: { force?: boolea
 
   const instanceDefaultId = parseInt(id, 10)
   if (isNaN(instanceDefaultId)) {
-    warning('Invalid instance default ID')
+    failure('Invalid instance default ID')
     return
   }
 
@@ -1102,7 +1103,7 @@ async function removeInstanceDefaultAction(id: string, options: { force?: boolea
   })
 
   if (getError || !instanceDefault) {
-    warning(destinationErrorMessage(getResponse, getError))
+    failure(destinationErrorMessage(getResponse, getError))
     return
   }
 
@@ -1111,12 +1112,12 @@ async function removeInstanceDefaultAction(id: string, options: { force?: boolea
   if (!skipConfirmation) {
     const confirmed = await promptConfirm({
       message:
-        `Remove instance default "${instanceDefault.name}" (${instanceDefault.vendor_preset})? ` +
+        `Remove instance default "${sanitizeTerminalText(instanceDefault.name)}" (${sanitizeTerminalText(instanceDefault.vendor_preset)})? ` +
         'Any project with no destinations of its own will stop receiving forwarded telemetry.',
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1140,7 +1141,7 @@ async function testInstanceDefaultAction(id: string, options: { json?: boolean }
 
   const instanceDefaultId = parseInt(id, 10)
   if (isNaN(instanceDefaultId)) {
-    warning('Invalid instance default ID')
+    failure('Invalid instance default ID')
     return
   }
 
@@ -1168,7 +1169,7 @@ async function testInstanceDefaultAction(id: string, options: { json?: boolean }
   } else {
     warning(`Test delivery failed${statusSuffix}`)
     if (safeResult.error) {
-      warning(safeResult.error)
+      warning(sanitizeTerminalText(safeResult.error))
     }
   }
   newline()

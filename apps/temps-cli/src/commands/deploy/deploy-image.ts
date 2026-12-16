@@ -16,14 +16,15 @@ import {
 import {
   success,
   info,
-  warning,
   newline,
   icons,
   colors,
   box,
+  failure,
 } from '../../ui/output.js'
 import { parseIntegerFlag } from '../../lib/command-kit.js'
 import { ValidationError } from '../../utils/errors.js'
+import { environmentNotFound } from './environment-not-found.js'
 
 interface DeployImageOptions {
   image: string
@@ -106,7 +107,7 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
   }
 
   if (!imageRef && externalImageId === undefined) {
-    warning('No image specified')
+    failure('No image specified')
     info('Use: temps deploy image --image <image-ref> (or --external-image-id <id>)')
     return
   }
@@ -115,7 +116,7 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
   const resolved = await resolveProjectSlug(options.project)
 
   if (!resolved) {
-    warning('No project specified')
+    failure('No project specified')
     info('Use: bunx @temps-sdk/cli deploy:image --project <slug>')
     info('Or link this directory: bunx @temps-sdk/cli link <slug>')
     return
@@ -244,8 +245,13 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
       }
     }
   } else if (!options.environmentId) {
-    warning('No environments found for this project')
+    failure('No environments found for this project')
     info('Create an environment first or specify --environment-id directly')
+    return
+  }
+
+  if (options.environment && !options.environmentId && environments.length > 0 && environmentId === undefined) {
+    failure(environmentNotFound(options.environment, projectName, environments))
     return
   }
 
@@ -307,7 +313,7 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
     if (!deployResponse.ok) {
       failSpinner(`Deployment failed: ${deployResponse.status}`)
       info(`URL: ${deployUrl}`)
-      warning(`Response: ${deployResponseText}`)
+      failure(`Response: ${deployResponseText}`)
       return
     }
 
@@ -317,7 +323,7 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
     } catch (parseErr) {
       failSpinner('Failed to parse deployment response')
       info(`URL: ${deployUrl}`)
-      warning(`Response: ${deployResponseText}`)
+      failure(`Response: ${deployResponseText}`)
       return
     }
     succeedSpinner(`Deployment started: ${deployment.slug}`)

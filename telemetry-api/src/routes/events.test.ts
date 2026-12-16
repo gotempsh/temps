@@ -5,11 +5,34 @@ import { describe, it, expect, mock } from "bun:test";
 import { createEventsRoutes, KNOWN_EVENT_TYPES, type EventLimits } from "./events.js";
 import { createRateLimiter } from "../rate-limit.js";
 import type { Pool } from "pg";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+// The binary's wire names, read from `TelemetryEventKind::as_str` so the
+// accepted list cannot drift from what the Rust runtime emits.
+function rustEventNames(): string[] {
+  const source = readFileSync(
+    join(import.meta.dir, "../../../crates/temps-core/src/telemetry/mod.rs"),
+    "utf8",
+  );
+  const start = source.indexOf("pub fn as_str(&self) -> &'static str {");
+  const end = source.indexOf("pub fn category(&self)", start);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  return [...source.slice(start, end).matchAll(/=> "([a-z][a-z0-9_]*)"/g)].map((m) => m[1]);
+}
 
 describe("KNOWN_EVENT_TYPES", () => {
   it("includes the runtime events plus the CLI setup event", () => {
-    // 51 runtime events plus one CLI-only event.
-    expect(KNOWN_EVENT_TYPES.size).toBe(52);
+    // 58 runtime events plus one CLI-only event.
+    expect(KNOWN_EVENT_TYPES.size).toBe(59);
+  });
+
+  it("accepts exactly the events the Rust binary can emit", () => {
+    const runtime = rustEventNames();
+    expect(runtime.length).toBe(58);
+    const accepted = [...KNOWN_EVENT_TYPES].filter((name) => name !== "cli_setup_step");
+    expect(accepted.sort()).toEqual([...runtime].sort());
   });
 
   it("uses only snake_case names", () => {

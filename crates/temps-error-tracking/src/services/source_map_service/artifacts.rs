@@ -67,6 +67,12 @@ struct ArtifactMap {
     checksum: String,
 }
 
+/// A file assembled from staged chunks, or the chunks still missing.
+pub(super) enum StagedFile {
+    Missing(Vec<String>),
+    Ready(Vec<u8>),
+}
+
 pub fn valid_checksum(value: &str) -> bool {
     value.len() == 40
         && value
@@ -220,7 +226,7 @@ fn decode_bundle(project_id: i32, data: &[u8]) -> Result<Vec<ArtifactMap>, Artif
         if stored_bytes > MAX_SOURCE_MAP_BYTES {
             return Err(bad("expanded source maps exceed 50 MiB"));
         }
-        sourcemap::SourceMap::from_slice(&bytes)
+        super::decode::decode_source_map(&bytes)
             .map_err(|_| bad("unsupported or malformed source map"))?;
         maps.push(ArtifactMap {
             debug_id,
@@ -369,6 +375,53 @@ impl SourceMapService {
         Ok(())
     }
 
+    /// The file `checksum` made of staged `chunks`, in order, or the chunks
+    /// that are not staged yet. The file is at most 50 MiB and must hash to
+    /// `checksum`.
+    pub(super) async fn staged_file(
+        &self,
+        project_id: i32,
+        checksum: &str,
+        chunks: &[String],
+    ) -> Result<StagedFile, ArtifactUploadError> {
+        let rows = self.db.query_all(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT checksum,data FROM source_map_upload_chunks WHERE project_id=$1 AND checksum=ANY($2) AND created_at>NOW()-INTERVAL '1 hour'",
+            [project_id.into(), chunks.to_vec().into()])).await?;
+        let mut available = BTreeMap::new();
+        for row in rows {
+            available.insert(
+                row.try_get::<String>("", "checksum")?,
+                row.try_get::<Vec<u8>>("", "data")?,
+            );
+        }
+        let missing_chunks = chunks
+            .iter()
+            .filter(|c| !available.contains_key(*c))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing_chunks.is_empty() {
+            return Ok(StagedFile::Missing(missing_chunks));
+        }
+        let total = chunks
+            .iter()
+            .map(|c| available.get(c).map_or(0, Vec::len))
+            .sum::<usize>();
+        if total > MAX_SOURCE_MAP_BYTES {
+            return Err(invalid(project_id, "assembled bundle exceeds 50 MiB"));
+        }
+        let mut bytes = Vec::with_capacity(total);
+        for chunk in chunks {
+            if let Some(data) = available.get(chunk) {
+                bytes.extend_from_slice(data);
+            }
+        }
+        drop(available);
+        if sha1_smol::Sha1::from(&bytes).digest().to_string() != checksum {
+            return Err(invalid(project_id, "bundle SHA1 mismatch"));
+        }
+        Ok(StagedFile::Ready(bytes))
+    }
+
     pub async fn assemble_artifact(
         &self,
         project_id: i32,
@@ -405,45 +458,16 @@ impl SourceMapService {
                 detail: None,
             });
         }
-        let rows = self.db.query_all(Statement::from_sql_and_values(DbBackend::Postgres,
-            "SELECT checksum,data FROM source_map_upload_chunks WHERE project_id=$1 AND checksum=ANY($2) AND created_at>NOW()-INTERVAL '1 hour'",
-            [project_id.into(), chunks.clone().into()])).await?;
-        let mut available = BTreeMap::new();
-        for row in rows {
-            available.insert(
-                row.try_get::<String>("", "checksum")?,
-                row.try_get::<Vec<u8>>("", "data")?,
-            );
-        }
-        let missing_chunks = chunks
-            .iter()
-            .filter(|c| !available.contains_key(*c))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !missing_chunks.is_empty() {
-            return Ok(ArtifactAssembly {
-                state: "not_found".into(),
-                missing_chunks,
-                detail: None,
-            });
-        }
-        let total = chunks
-            .iter()
-            .map(|c| available.get(c).map_or(0, Vec::len))
-            .sum::<usize>();
-        if total > MAX_SOURCE_MAP_BYTES {
-            return Err(invalid(project_id, "assembled bundle exceeds 50 MiB"));
-        }
-        let mut bytes = Vec::with_capacity(total);
-        for chunk in &chunks {
-            if let Some(data) = available.get(chunk) {
-                bytes.extend_from_slice(data);
+        let bytes = match self.staged_file(project_id, &checksum, &chunks).await? {
+            StagedFile::Missing(missing_chunks) => {
+                return Ok(ArtifactAssembly {
+                    state: "not_found".into(),
+                    missing_chunks,
+                    detail: None,
+                })
             }
-        }
-        drop(available);
-        if sha1_smol::Sha1::from(&bytes).digest().to_string() != checksum {
-            return Err(invalid(project_id, "bundle SHA1 mismatch"));
-        }
+            StagedFile::Ready(bytes) => bytes,
+        };
         let maps = tokio::task::spawn_blocking(move || decode_bundle(project_id, &bytes))
             .await
             .map_err(|_| ArtifactUploadError::Worker(project_id))??;

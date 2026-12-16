@@ -762,6 +762,7 @@ impl Dns01Steps for LiveSteps<'_> {
                 self.email,
                 self.automation.report_telemetry,
                 Some(ChallengeType::Dns01),
+                None,
             )
             .await?;
         if challenge.status == "completed" {
@@ -1523,6 +1524,7 @@ mod tests {
             description: None,
             last_used_at: None,
             last_error: None,
+            record_scope: None,
             created_at: now,
             updated_at: now,
         };

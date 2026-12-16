@@ -41,7 +41,7 @@ beforeEach(() => {
   printed = []
   answers.confirm = []
   answers.text = []
-  exitCode = process.exitCode
+  exitCode = process.exitCode ?? 0
   process.env.TEMPS_TOKEN = 'tk_test'
   process.env.TEMPS_API_URL = 'http://temps.test'
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {

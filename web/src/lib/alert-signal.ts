@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * The fields a log alert fixes: it counts lines against a static threshold,
- * with no label filter, breakdown or per-series alerting.
+ * The fields that differ between an alert form's signals.
  */
 export interface SignalFields<Aggregation extends string = string> {
   aggregation: Aggregation | 'count'
@@ -13,6 +12,10 @@ export interface SignalFields<Aggregation extends string = string> {
   dynamic_alerts: boolean
 }
 
+/**
+ * The fields a log alert fixes: it counts lines against a static threshold,
+ * with no label filter, breakdown or per-series alerting.
+ */
 export const LOG_SIGNAL_FIELDS: SignalFields = {
   aggregation: 'count',
   detection_kind: 'static',
@@ -22,20 +25,44 @@ export const LOG_SIGNAL_FIELDS: SignalFields = {
 }
 
 /**
- * Switching an alert form between its metric and log signals.
+ * The family of signal an alert form shows. A metric rule is free-form; a log
+ * rule and an analytics rule (visitors, goal conversions) count, with no
+ * label filter, breakdown or per-series split.
+ */
+export type SignalFamily = 'metric' | 'logs' | 'analytics'
+
+/**
+ * The fields an analytics alert fixes. Unlike a log alert it keeps the
+ * detection kind: visitors and conversions can be watched with a fixed
+ * threshold or a learned baseline.
+ */
+export function analyticsSignalFields(
+  detection_kind: SignalFields['detection_kind']
+): SignalFields {
+  return { ...LOG_SIGNAL_FIELDS, detection_kind }
+}
+
+/**
+ * Switching an alert form between its metric, log and analytics signals.
  *
- * Going to logs sets the fields a log alert fixes and keeps the metric
- * settings aside; coming back restores them, so a round trip through the
- * log signal never changes the metric rule the user returns to. Returns the
- * values to apply (`null`: nothing to change) and what is kept aside.
+ * Leaving the metric sets the fields the other signal fixes and keeps the
+ * metric settings aside; coming back restores them, so a round trip never
+ * changes the metric rule the user returns to. Returns the values to apply
+ * (`null`: nothing to change) and what is kept aside.
  */
 export function switchSignal<F extends SignalFields>(
-  toLogs: boolean,
+  to: SignalFamily,
   current: F,
   stashed: F | null
 ): { apply: SignalFields | null; stashed: F | null } {
-  if (toLogs) {
+  if (to === 'logs') {
     return { apply: LOG_SIGNAL_FIELDS, stashed: stashed ?? current }
+  }
+  if (to === 'analytics') {
+    return {
+      apply: analyticsSignalFields(current.detection_kind),
+      stashed: stashed ?? current,
+    }
   }
   return { apply: stashed, stashed: null }
 }

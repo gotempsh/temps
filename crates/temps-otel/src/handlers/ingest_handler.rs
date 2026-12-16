@@ -148,19 +148,39 @@ impl From<OtelError> for Problem {
     }
 }
 
-/// Extract authentication token from headers.
+/// The credentials of a `Bearer` authorization value, or `None` for any
+/// other scheme.
 ///
-/// Checks `Authorization: Bearer <token>` and `X-Temps-Api-Key: <token>`.
-/// Works for `tk_`, `dt_`, and `si_` token prefixes. Handles both plain
-/// `Bearer <token>` and percent-encoded `Bearer%20<token>` from OTLP SDKs.
+/// The scheme is matched case-insensitively (RFC 9110 §11.1): OTLP exporters
+/// send `OTEL_EXPORTER_OTLP_HEADERS` values in the case they were written
+/// with, so `authorization=bearer%20<token>` arrives as `bearer <token>`.
+/// The separator is a space, or a literal `%20` from an exporter that does
+/// not percent-decode the variable.
+fn bearer_credentials(value: &str) -> Option<&str> {
+    const SCHEME: &str = "bearer";
+    let scheme = value.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &value[SCHEME.len()..];
+    rest.strip_prefix(' ').or_else(|| rest.strip_prefix("%20"))
+}
+
+/// The scheme of an authorization value, for logging: never any of the
+/// credential itself.
 fn authorization_scheme(value: &str) -> &'static str {
-    if value.starts_with("Bearer ") || value.starts_with("Bearer%20") {
+    if bearer_credentials(value).is_some() {
         "Bearer"
     } else {
         "other"
     }
 }
 
+/// Extract authentication token from headers.
+///
+/// Checks `Authorization: Bearer <token>` and `X-Temps-Api-Key: <token>`.
+/// Works for `tk_`, `dt_`, and `si_` token prefixes. See
+/// [`bearer_credentials`] for the forms of `Bearer` accepted.
 fn extract_token(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get("authorization") {
         if let Ok(value) = auth.to_str() {
@@ -171,14 +191,7 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
                 len = value.len(),
                 "OTLP extract_token"
             );
-            if let Some(key) = value.strip_prefix("Bearer ") {
-                let key = key.trim();
-                if !key.is_empty() {
-                    return Some(key.to_string());
-                }
-            }
-            // Some OTLP exporters send the literal string "Bearer%20<token>"
-            if let Some(key) = value.strip_prefix("Bearer%20") {
+            if let Some(key) = bearer_credentials(value) {
                 let key = key.trim();
                 if !key.is_empty() {
                     return Some(key.to_string());
@@ -1176,7 +1189,12 @@ mod tests {
 
         assert_eq!(authorization_scheme(&format!("Bearer {token}")), "Bearer");
         assert_eq!(authorization_scheme(&format!("Bearer%20{token}")), "Bearer");
+        assert_eq!(authorization_scheme(&format!("bearer {token}")), "Bearer");
         assert_eq!(authorization_scheme(&format!("Custom {token}")), "other");
+        // A value shorter than the scheme, or not on a char boundary, is not
+        // a panic.
+        assert_eq!(authorization_scheme("Bé"), "other");
+        assert_eq!(authorization_scheme("Beareé x"), "other");
     }
 
     #[test]
@@ -1212,6 +1230,46 @@ mod tests {
         headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
         headers.insert("x-temps-api-key", "tk_fallback".parse().unwrap());
         assert_eq!(extract_token(&headers), Some("tk_fallback".to_string()));
+    }
+
+    /// The `Authorization` values OTLP exporters send for the
+    /// `OTEL_EXPORTER_OTLP_HEADERS` a deployment gets
+    /// (`Authorization=Bearer%20<token>,...`). The SDKs percent-decode the
+    /// value, trim whitespace around `=` and `,`, and send the scheme in the
+    /// case it was configured with; an exporter that skips decoding sends
+    /// `Bearer%20` literally.
+    #[test]
+    fn test_extract_token_accepts_every_form_otlp_exporters_send() {
+        let token = "dt_HarnessToken0123456789abcdefABCDEF012345";
+        for value in [
+            // Decoded by the Node (SDK 1, 2, 3), Python and @vercel/otel exporters.
+            format!("Bearer {token}"),
+            // Sent literally by an exporter that does not percent-decode.
+            format!("Bearer%20{token}"),
+            // The scheme is case-insensitive (RFC 9110 §11.1): an operator who
+            // writes `authorization=bearer%20...` gets these bytes.
+            format!("bearer {token}"),
+            format!("BEARER {token}"),
+            format!("bearer%20{token}"),
+            format!("Bearer {token} "),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", value.parse().unwrap());
+            assert_eq!(
+                extract_token(&headers),
+                Some(token.to_string()),
+                "authorization: {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_token_requires_a_separator_after_the_scheme() {
+        for value in ["Bearerdt_abc123", "Bearer%2dt_abc123", "Bearer", "Bea"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", value.parse().unwrap());
+            assert_eq!(extract_token(&headers), None, "authorization: {value:?}");
+        }
     }
 
     #[test]

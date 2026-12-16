@@ -5,7 +5,10 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Loader2, Merge, RotateCcw } from 'lucide-react'
 import { IgnoreMenu } from '@/components/error-tracking/IgnoreMenu'
-import { ResolveMenu } from '@/components/error-tracking/ResolveMenu'
+import {
+  ResolveMenu,
+  type ResolveTarget,
+} from '@/components/error-tracking/ResolveMenu'
 import type { IgnoreConditions } from '@/components/error-tracking/ignore-presets'
 
 export type BulkTriageAction = 'resolve' | 'unresolve' | 'ignore'
@@ -17,12 +20,12 @@ interface BulkTriageBarProps {
   onSelectionChange: (ids: number[]) => void
   /**
    * `ignore` carries when the groups come back; omitted, a plain ignore.
-   * `inNextRelease` goes with `resolve` only.
+   * `resolveTarget` goes with `resolve` only.
    */
   onAction: (
     action: BulkTriageAction,
     ignore?: IgnoreConditions,
-    inNextRelease?: boolean
+    resolveTarget?: ResolveTarget
   ) => void
   /** Merge every selected group into one; needs at least two selected. */
   onMerge: () => void
@@ -70,9 +73,7 @@ export function BulkTriageBar({
         <ResolveMenu
           compactLabel
           disabled={count === 0 || isPending}
-          onResolve={(inNextRelease) =>
-            onAction('resolve', undefined, inNextRelease)
-          }
+          onResolve={(target) => onAction('resolve', undefined, target)}
         />
         <IgnoreMenu
           compactLabel

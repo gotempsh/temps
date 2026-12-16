@@ -213,6 +213,9 @@ within the same day.
 
 ### D5. Analysing a visitor's journey
 
+> Amended by [ADR-126](./126-integrated-analytics-for-agents.md) D3: the person
+> API, its timeline across signals, undoing an identify, and deletion as a job.
+
 **Missing.** The journey view shows one visitor's sessions, pages and events,
 with the channel and campaign of each session. Three things stop it answering
 "how did this customer get here?":
@@ -267,6 +270,9 @@ export per view, bounded by the selected period, with the same permissions as
 the view.
 
 ### D8. Traffic spike and drop alerts, and a monthly report
+
+> Amended by [ADR-126](./126-integrated-analytics-for-agents.md) D5: visitors and
+> conversions per interval are an `analytics` source of metric alert rules.
 
 **Missing.** Nothing tells the owner when traffic doubles or stops. The metric
 alert evaluator and its anomaly detectors (`crates/temps-otel/src/detectors/`)

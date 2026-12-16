@@ -13,13 +13,19 @@
 
 Temps is one self-hosted binary that deploys your apps and runs everything around them: databases, analytics, error tracking, traces, logs, uptime, email, AI sandboxes and an AI gateway. Open source, on your own server.
 
+Paste this into your coding agent (Claude Code, Codex, Cursor, OpenCode…) to install Temps on this computer, your server or a new one:
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## Install on a VPS
 
 ```bash
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-Run it on a fresh Ubuntu 24.04 or 22.04 server. It installs Docker if it is missing, runs PostgreSQL, sets Temps up as a service with automatic HTTPS, and prints your console URL and admin password. No domain yet? Pick `quick` mode and you get `https://console.<server-ip>.sslip.io`.
+Run it on a fresh Ubuntu 24.04 or 22.04 server. It installs Docker if it is missing, runs PostgreSQL, sets Temps up as a service with automatic HTTPS, and prints your console URL and admin password. No domain yet? Pick `quick` mode and you get `https://console.203-0-113-7.sslip.io` (your server's IP, written with dashes).
 
 [Quickstart](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_en) · [Choosing a server](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_en) · Rather not run a server? [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_en)
 

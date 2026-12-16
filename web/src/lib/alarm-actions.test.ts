@@ -67,6 +67,19 @@ describe('alarmScopeLinks', () => {
     ])
   })
 
+  test('names the error group by its short ID when the alarm carries it', () => {
+    const links = alarmScopeLinks(
+      alarm({
+        alarm_type: 'error_tracking_threshold',
+        metadata: { group_id: 77, short_id: 'APP-77' },
+      }),
+      'app'
+    )
+    expect(links).toEqual([
+      { label: 'APP-77', href: '/projects/app/errors/77' },
+    ])
+  })
+
   test('reads project-wide when the alarm has no scope', () => {
     expect(alarmScopeLinks(alarm({}), 'app')).toEqual([
       { label: 'project-wide' },

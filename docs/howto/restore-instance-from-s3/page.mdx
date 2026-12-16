@@ -48,6 +48,8 @@ Application runtime artifacts are not currently stored in the recovery set. Dock
 
 <Note>
 Temps publishes a whole-instance recovery entry only after every job in a scheduled fan-out run succeeds. A run with one failed database backup is deliberately absent from the recovery index and cannot be selected for a full restore.
+
+A completed manual control-plane backup (**Run backup** on an S3 source) is published to the same index. It restores the control plane only: managed services keep their records but not their data, and the restore lists them with each one's **Restore** page (`/storage/<id>/restore`), where you restore it from one of its own backups once the server is running. `temps backup restore-service` restores a service only from a scheduled recovery set that includes it.
 </Note>
 
 ---
@@ -96,7 +98,7 @@ export TEMPS_DATABASE_URL='postgresql://temps:REDACTED@127.0.0.1:5432/temps'
 export TEMPS_DATA_DIR='/var/lib/temps'
 ```
 
-`S3_BUCKET_PATH` points to the recovery index directory, not only the S3 source's configured root. If the S3 source has `bucket_path = platform-a`, use `platform-a/backups`. If its root path is empty, use `backups`.
+`S3_BUCKET_PATH` points to the recovery index directory, not only the S3 source's configured root. If the S3 source has `bucket_path = platform-a`, use `platform-a/backups`. If its root path is empty, use `backups`. When the index is not where the path says, `temps backup list` names the exact object it looked for, for example `No backup index at s3://my-bucket/platform-a/index.json`.
 
 For AWS S3, omit `S3_ENDPOINT` and set `S3_FORCE_PATH_STYLE=false`. For MinIO, RustFS, and many other compatible services, provide the endpoint and use path-style access.
 
@@ -116,7 +118,7 @@ Choose the required UUID from the `Backup ID` field, then place only that non-se
 export BACKUP_ID='00000000-0000-4000-8000-000000000000'
 ```
 
-Prefer a recovery point created before the failure but after the most recent important configuration change. A recovery set represents one successful scheduled run; do not assemble artifacts from different runs.
+Prefer a recovery point created before the failure but after the most recent important configuration change. A recovery set represents one successful scheduled run, or one manual control-plane backup; do not assemble artifacts from different runs.
 
 ---
 
@@ -187,6 +189,21 @@ The command then:
 
 If either secret file already exists with a different value, the command preserves it beside the replacement as `<name>.pre-restore-<timestamp>-<uuid>`. These copies are rollback aids and remain owner-readable only.
 
+If the target data directory holds a Temps Cloud link state (`cloud-link/state.json`) that the restored encryption key cannot read, the command moves it aside the same way, as `state.json.pre-restore-<timestamp>-<uuid>`. Otherwise the restored server would report the link unreadable and refuse every Cloud link change. Reconnect from **Settings > Temps Cloud** if this server should be linked.
+
+### Read the restore summary
+
+The command ends with what it restored and what it could not. It prints `Backup restored successfully!` only when nothing is left; otherwise it prints `Backup restored, but N things still need you before this server is ready` followed by a numbered list. The list can contain:
+
+- **Apps to redeploy**, by project and environment, with the containers that are missing or stopped on this host. The restore never redeploys them itself: stop the old server first if it may still be running, so the two do not serve the same apps and run the same schedules.
+- **Apps to check** that it cannot verify from here: containers on worker nodes, and static sites, whose files are not part of a backup.
+- **Managed services without data** in this recovery set, each with its **Restore** page, where you restore it from one of its own backups. `temps backup restore-service` only restores a service from a scheduled recovery set that includes it.
+- **The preview gateway**, when a container under the restored name on this Docker host was created by another Temps install. If it is left over from this host's earlier install, restart the gateway from **Sandboxes > Settings > Preview** or with `bunx @temps-sdk/cli preview-gateway restart`. If another Temps instance uses it, set a different container name and host port there instead.
+- **Temps Cloud**, when the link state was moved aside.
+- **Addresses**: the restored `external_url` and `preview_domain`, which name the old server until its DNS points at this host. Change them in **Settings** if this server answers elsewhere.
+
+The exit status is 0 in both cases; the list is what remains to do before you return traffic.
+
 ---
 
 ## Start and verify Temps {{ anchor: true, id: 'start-and-verify-temps' }}
@@ -225,7 +242,7 @@ sudo systemctl start temps-proxy
 
 ## Recover application workloads {{ anchor: true, id: 'recover-application-workloads' }}
 
-The restored deployment rows describe what was running, but restoring the control plane does not recreate missing application containers. Recover each production environment using its original source:
+The restored deployment rows describe what was running, but restoring the control plane does not recreate missing application containers. The restore summary lists the environments whose containers are missing on this host. Recover each one using its original source:
 
 ### Git-backed applications
 

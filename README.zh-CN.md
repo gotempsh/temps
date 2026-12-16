@@ -16,13 +16,19 @@
 
 Temps 是一个可自托管的单一二进制文件，负责部署你的应用并运行其周边的一切：数据库、网站分析、错误追踪、链路追踪、日志、可用性监控、邮件、AI 沙箱和 AI 网关。开源，运行在你自己的服务器上。
 
+把这段话粘贴到你的编程代理（Claude Code、Codex、Cursor、OpenCode 等）中，即可在这台电脑、你的服务器或一台新服务器上安装 Temps：
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## 在 VPS 上安装
 
 ```bash
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-在一台全新的 Ubuntu 24.04 或 22.04 服务器上运行。它会在缺少 Docker 时自动安装，运行 PostgreSQL，把 Temps 设置为带自动 HTTPS 的系统服务，并输出控制台地址和管理员密码。还没有域名？选择 `quick` 模式即可获得 `https://console.<服务器IP>.sslip.io`。
+在一台全新的 Ubuntu 24.04 或 22.04 服务器上运行。它会在缺少 Docker 时自动安装，运行 PostgreSQL，把 Temps 设置为带自动 HTTPS 的系统服务，并输出控制台地址和管理员密码。还没有域名？选择 `quick` 模式即可获得 `https://console.203-0-113-7.sslip.io`（服务器 IP，用短横线连接）。
 
 [快速开始](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_zh) · [如何选择服务器](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_zh) · 不想自己维护服务器？ [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_zh)
 

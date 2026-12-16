@@ -21,6 +21,10 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
+        &["get_project_postgres_login", "set_project_postgres_login"],
+    ),
+    (
         "vault configuration is managed by instance administrators; general sessions have a separate human confirmation path",
         &[
             "create_access_bundle", "create_access_vault_general",
@@ -30,6 +34,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "create_access_session", "create_access_vault", "get_access_session", "get_access_vault",
             "list_access_bundles", "list_access_sessions", "list_access_vaults", "revoke_access_session", "update_access_bundle", "update_access_vault",
         ],
+    ),
+    (
+        "CSV exports stream up to a million raw rows of visitor-written text and custom properties for people to download, not a typed answer an assistant can read (ADR-126 D10); the typed analytics reads answer the same questions",
+        &["export_events_csv", "export_breakdown_csv", "export_funnel_csv"],
     ),
     (
         "live sandbox service grants require direct operator consent; assistants cannot approve their own access",
@@ -481,6 +489,11 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "remove_team_member",
             "revoke_direct_access",
             "revoke_project_access",
+            // Public-access rules let anonymous callers past a sandbox's
+            // preview wall.
+            "sandbox_remove_public_port_rule",
+            "sandbox_replace_public_access",
+            "sandbox_set_public_port_rule",
             "set_egress_policy",
             "set_profile",
             "update_compose_security",
@@ -945,6 +958,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "reads which sandbox ports and paths anonymous callers may reach; withheld with the writes that change them (above) until reviewed for the assistant",
+        &["sandbox_get_public_access"],
+    ),
+    (
         "inbound webhook or machine endpoint, not an operator action",
         &[
             "webhook_trigger",
@@ -1066,6 +1083,22 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "refresh_error_group_issues",
             "replace_error_ownership_rules",
         ],
+    ),
+    (
+        "project-wide error-tracking settings are changed by a person in the console or CLI: the auto-resolve window resolves many groups at once (as bulk status changes do), the issue template shapes what is written to the project's repository, and performance thresholds decide which traces open issues; the assistant reads each setting",
+        &[
+            "updateErrorAutoResolve",
+            "updateErrorIssueTemplate",
+            "updatePerformanceThresholds",
+        ],
+    ),
+    (
+        "forwarding a DSN to another tracker takes that tracker's DSN, whose key is a credential, and sends the project's error events off the instance; a person sets it in the console or CLI",
+        &["updateDsnForwarding"],
+    ),
+    (
+        "debug files (ProGuard mappings and native symbols) are uploaded by build tooling with the project's credentials, not chosen by the assistant",
+        &["assemble_debug_files", "upload_debug_file_archive"],
     ),
 ];
 

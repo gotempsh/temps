@@ -55,7 +55,7 @@ const STAGE_TITLE: Record<AccessStage, string> = {
 }
 
 /**
- * Step 2: who reaches the apps, the way in, the naming and the domain, one
+ * Step 3: who reaches the apps, the way in, the naming and the domain, one
  * question per screen, then a plan that says what each side does. Saving
  * records the default on the server; open ports also set the preview domain,
  * and a tunnel continues on the tunnel page, which owns its token.

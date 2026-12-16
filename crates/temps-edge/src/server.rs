@@ -370,13 +370,8 @@ pub fn start_edge(config: EdgeConfig) -> Result<(), EdgeError> {
             );
         }
 
-        let tls_callbacks: Box<dyn pingora_core::listeners::TlsAccept + Send + Sync> =
-            Box::new(crate::tls::EdgeTlsAccept::new(cert_store));
-        let mut tls_settings = pingora_core::listeners::tls::TlsSettings::with_callbacks(
-            tls_callbacks,
-        )
-        .map_err(|e| EdgeError::ServerError(format!("Failed to create TLS settings: {}", e)))?;
-        tls_settings.enable_h2();
+        let tls_settings = crate::tls::listener_tls_settings(cert_store)
+            .map_err(|e| EdgeError::ServerError(format!("Failed to create TLS settings: {}", e)))?;
 
         proxy_service.add_tls_with_settings(tls_addr, None, tls_settings);
         info!("Edge proxy TLS listening on {}", tls_addr);

@@ -13,6 +13,7 @@ mod backup;
 mod config;
 mod lifecycle;
 mod node_recreate;
+pub mod project_login;
 mod restore;
 mod restore_swap;
 mod restored_login;

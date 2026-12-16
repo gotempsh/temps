@@ -111,3 +111,53 @@ test('a failed delete does not raise an unhandled promise rejection', async () =
   view.unmount()
   api.restore()
 })
+
+test('a card names its filters and flags a rule that cannot open issues', async () => {
+  const api = mockApi({
+    'GET /projects/7/error-alert-rules': () =>
+      jsonResponse([
+        {
+          ...RULE,
+          open_issue: true,
+          min_event_count: 25,
+          min_level: 'error',
+        },
+      ]),
+    'GET /projects/7/error-tracking/source-control': () =>
+      jsonResponse({
+        configured: false,
+        reason: 'This project has no repository connected.',
+      }),
+  })
+  const view = renderRules()
+  await view.findByText('≥ 25 events')
+  expect(view.getByText('error or worse')).toBeTruthy()
+  const badge = view.getByText('Opens issue')
+  await waitFor(() =>
+    expect(badge.getAttribute('title')).toBe(
+      'Cannot open issues: This project has no repository connected.'
+    )
+  )
+  view.unmount()
+  api.restore()
+})
+
+test('a card says when the rule last fired, or that it never did', async () => {
+  const api = mockApi({
+    'GET /projects/7/error-alert-rules': () =>
+      jsonResponse([
+        {
+          ...RULE,
+          last_fired_at: new Date(Date.now() - 3 * 3600_000).toISOString(),
+          fires_24h: 12,
+        },
+        { ...RULE, id: 12, name: 'Quiet rule', fires_24h: 0 },
+      ]),
+  })
+  const view = renderRules()
+  expect(await view.findByText(/· 12 in 24 h/)).toBeTruthy()
+  expect(view.getByText(/Last fired/)).toBeTruthy()
+  expect(view.getByText('Never fired')).toBeTruthy()
+  view.unmount()
+  api.restore()
+})

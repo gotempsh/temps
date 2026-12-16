@@ -57,6 +57,7 @@ use tracing::{info, warn};
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
 use super::certificate_check;
+use super::certificate_check::Listener;
 use super::compute::{
     address_reachability, control_plane_origin, is_local_only, needs_lookup, overall_state,
     summary, AddressFacts, AddressInput, ControlPlaneHost, ControlPlaneOrigin, DirectIngress,
@@ -76,17 +77,17 @@ use super::plan::{
     access_choice, access_policy_answer, AccessChoice, AccessProviderFact, FIELD_ACCESS_PROVIDER,
 };
 use super::plan::{
-    address_for_audience, choice, chosen_http_policy, direct_for, environment_hosts_tunnel,
-    fingerprint, gate_allow_answer, guess_zone, place_http_policy_steps, plan, planned_record,
-    private_worker, record_type_of, records_to_read, tunnel_domain_for, tunnel_route,
-    unique_tunnel_name, zone_for, NamedId, PlanFacts, PrivateWorkerFact, ServeEntryFact,
-    ServiceSeen, TailnetWorkerFact, ZoneFact, FIELD_ADDRESS, FIELD_DNS_PROVIDER, FIELD_HTTP_POLICY,
-    FIELD_TOKEN,
+    address_for_audience, choice, chosen_dns_proxy, chosen_http_policy, direct_for,
+    environment_hosts_tunnel, fingerprint, gate_allow_answer, guess_zone, place_dns_proxy_note,
+    place_http_policy_steps, plan, planned_record, private_worker, record_type_of, records_to_read,
+    tunnel_domain_for, tunnel_route, unique_tunnel_name, zone_for, NamedId, PlanFacts,
+    PrivateWorkerFact, ServeEntryFact, ServiceSeen, TailnetWorkerFact, ZoneFact, FIELD_ADDRESS,
+    FIELD_DNS_PROVIDER, FIELD_DNS_PROXY, FIELD_HTTP_POLICY, FIELD_TOKEN,
 };
 use super::run::{
-    created, decide, execute, reconcile_journal, resume, undo, AccessRun, NewTunnel, ProviderRun,
-    RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop, Timing, TunnelStatus,
-    WriteError, ZoneState,
+    created, decide, execute, reconcile_journal, resume, undo, AccessRun, CertificateState,
+    NewTunnel, ProviderRun, RunInput, RunOps, RunRecord, RunSink, ServeTarget, ServicePlan, Stop,
+    Timing, TunnelStatus, WriteError, ZoneState,
 };
 use super::token_check::{
     check_token, check_token_matching, TokenCheckRequest, TokenCheckResult, ZoneMatch,
@@ -102,7 +103,7 @@ use crate::service::{
 const DNS_CONTROLLER: &str = "reachability";
 /// How long one DNS lookup may take before the address is `unknown`.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
-const CONTROL_PLANE: &str = "control-plane";
+pub(super) const CONTROL_PLANE: &str = "control-plane";
 /// How long a stored plan can be applied.
 pub const PLAN_TTL: chrono::Duration = chrono::Duration::minutes(15);
 
@@ -1497,6 +1498,7 @@ impl ReachabilityService {
                 verified: z.verified,
                 auto_manage: z.auto_manage,
                 proxied_by_default: z.proxied_by_default,
+                record_scope: temps_dns::RecordScope::from_stored(provider.record_scope.as_deref()),
             }));
         }
         let cloudflare_accounts = providers
@@ -2104,6 +2106,7 @@ impl ReachabilityService {
             )),
             token: None,
             direct: None,
+            direct_on_worker: Some(false),
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
             dns_proxied: None,
@@ -2239,6 +2242,7 @@ impl ReachabilityService {
                     ))
                 })?;
                 input.direct = Some((worker.name.clone(), ip));
+                input.direct_on_worker = Some(worker.id != temps_core::CONTROL_PLANE_NODE_ID);
                 input.dns_before = planned_record(&facts, &address, record_type_of(ip));
                 // No CA can reach a private listener: DNS-01 only.
                 input.certificate_challenge = Some("dns-01".to_string());
@@ -2355,15 +2359,22 @@ impl ReachabilityService {
                     )
                 })?;
                 input.direct = Some((direct.name.clone(), direct.ips[0]));
+                input.direct_on_worker = Some(direct.node_id.is_some());
                 input.dns_before = planned_record(&facts, &address, record_type_of(direct.ips[0]));
                 if option.kind == PlanOptionKind::DirectManagedDns {
                     // The zone's DNS provider writes the challenge: no port
                     // 80, and a proxied record is fine.
                     input.certificate_challenge = Some("dns-01".to_string());
-                    // The record is served as the plan said: the zone's
-                    // proxy default where its provider can proxy (ADR 031).
-                    input.dns_proxied = zone_for(&address, &facts.zones)
-                        .map(|zone| zone.can_proxy() && zone.proxied_by_default);
+                    // The record is served as the user chose, else as the
+                    // plan said: the zone's proxy default where its
+                    // provider can proxy the host (ADR 031).
+                    input.dns_proxied = chosen_dns_proxy(option, text(FIELD_DNS_PROXY).as_deref())
+                        .map_err(ReachabilityError::Validation)?;
+                    if let (Some(zone), Some(proxied)) =
+                        (zone_for(&address, &facts.zones), input.dns_proxied)
+                    {
+                        place_dns_proxy_note(&mut input.steps, zone, &address, proxied);
+                    }
                 }
             }
             PlanOptionKind::TunnelEnvironmentHosts => {
@@ -3540,6 +3551,7 @@ impl RunOps for LiveOps {
                 provider_type: DnsProviderType::Cloudflare,
                 credentials,
                 description: Some("Added by Make it reachable".to_string()),
+                record_scope: Vec::new(),
             })
             .await
             .map_err(text)?;
@@ -3883,16 +3895,41 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    async fn certificate_exists(&self, host: &str) -> Result<bool, String> {
+    /// Whether an active certificate `listener` can serve already covers
+    /// `host`. The control plane's proxy goes by the row named `host`, the
+    /// one-label wildcard covering it, or the wildcard named after it when
+    /// that certificate lists `host` (Temps orders `*.example.com` with
+    /// `example.com`, so the apex needs no order of its own). A worker is
+    /// only ever sent the row named `host`, so only that one counts there.
+    async fn certificate_state(
+        &self,
+        host: &str,
+        listener: Listener,
+    ) -> Result<CertificateState, String> {
         let mut names = vec![host.to_string()];
-        names.extend(domains::wildcard_covering(host));
-        Ok(domains::Entity::find()
+        if listener == Listener::ControlPlane {
+            names.extend(domains::wildcard_covering(host));
+            names.extend(domains::base_name_wildcard(host));
+        }
+        // Every row, active or not: one named like `host` that covers
+        // nothing is still its record, which the run must not create again.
+        let rows: Vec<StoredCertificateRow> = domains::Entity::find()
+            .select_only()
+            .column(domains::Column::Domain)
+            .column(domains::Column::Certificate)
+            .column(domains::Column::ExpirationTime)
+            .column(domains::Column::Status)
             .filter(domains::Column::Domain.is_in(names))
-            .filter(domains::Column::Status.starts_with("active"))
-            .one(self.deps.db.as_ref())
+            .into_tuple()
+            .all(self.deps.db.as_ref())
             .await
-            .map_err(text)?
-            .is_some())
+            .map_err(text)?;
+        Ok(certificate_state_of(
+            host,
+            &rows,
+            listener,
+            chrono::Utc::now(),
+        ))
     }
 
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
@@ -3922,18 +3959,12 @@ impl RunOps for LiveOps {
         }
         self.deps
             .domains
-            .request_challenge(host, email)
+            .issue_over_http01(host, email)
             .await
-            .map_err(|e| format!("Let's Encrypt could not start: {e}"))?;
-        self.deps
-            .domains
-            .complete_challenge(host, email)
-            .await
-            .map(|_| ())
             .map_err(|e| {
                 format!(
-                    "Let's Encrypt could not validate {host}: {e}. Over HTTP-01 its DNS must \
-                     point at this ingress with port 80 open to the internet."
+                    "Let's Encrypt could not issue {host} over HTTP-01: {e}. Over HTTP-01 its \
+                     DNS must point at this ingress with port 80 open to the internet."
                 )
             })
     }
@@ -4010,6 +4041,7 @@ impl RunOps for LiveOps {
                 action: None,
                 network: None,
                 nothing_set_up: false,
+                private_dns: None,
                 findings: Vec::new(),
             })
     }
@@ -4793,9 +4825,242 @@ impl TunnelMoveGuard for WaysIn {
     }
 }
 
+/// A `domains` row as the certificate step reads it: name, PEM, expiry and
+/// status.
+type StoredCertificateRow = (
+    String,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    String,
+);
+
+/// What the certificate step finds for `host` among `rows` (name, PEM,
+/// expiry, status): covered by an active row [`active_rows_cover`] accepts,
+/// else its own record if it has one, whatever its state, else nothing.
+fn certificate_state_of(
+    host: &str,
+    rows: &[StoredCertificateRow],
+    listener: Listener,
+    now: chrono::DateTime<chrono::Utc>,
+) -> CertificateState {
+    let active: Vec<CertificateRow> = rows
+        .iter()
+        .filter(|(_, _, _, status)| status.starts_with("active"))
+        .map(|(domain, certificate, expires, _)| (domain.clone(), certificate.clone(), *expires))
+        .collect();
+    if active_rows_cover(host, &active, listener, now) {
+        CertificateState::Covered
+    } else if rows
+        .iter()
+        .any(|(domain, _, _, _)| domain.eq_ignore_ascii_case(host))
+    {
+        CertificateState::Recorded
+    } else {
+        CertificateState::Missing
+    }
+}
+
+/// A stored certificate row: its name, PEM and expiry.
+type CertificateRow = (
+    String,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+/// Whether the active `domains` rows read for `host` (its own, the wildcard
+/// covering it, the wildcard named after it, each with its certificate)
+/// cover it for `listener`. On the control plane any of the first two does,
+/// the base-name wildcard only when its certificate lists `host`. A worker is
+/// never sent a wildcard key, so there only the row named `host` does. A
+/// row whose certificate expired by `now` covers nothing.
+fn active_rows_cover(
+    host: &str,
+    rows: &[CertificateRow],
+    listener: Listener,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let base_name = domains::base_name_wildcard(host);
+    rows.iter().any(|(domain, certificate, expires)| {
+        // An `active_renewal_failed` row keeps its status after its
+        // certificate expires: an expired one covers nothing.
+        if expires.is_some_and(|expires| expires <= now) {
+            return false;
+        }
+        if listener == Listener::Worker {
+            return domain.eq_ignore_ascii_case(host);
+        }
+        Some(domain) != base_name.as_ref()
+            || certificate.as_deref().is_some_and(|pem| {
+                temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2407: the reachability setup does not order a certificate for an apex
+    /// the wildcard named after it already lists, and still orders one when
+    /// that wildcard does not list it.
+    #[test]
+    fn a_base_name_wildcard_covers_a_host_only_when_it_lists_it() {
+        let certificate_for = |names: &[&str]| {
+            let sans: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            let ca = temps_core::node_pki::generate_cluster_ca().expect("cluster CA");
+            let csr =
+                temps_core::node_pki::generate_node_keypair_csr(names[0], &sans).expect("csr");
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .expect("sign")
+                .cert_pem
+        };
+        let now = chrono::Utc::now();
+        let listing = certificate_for(&["*.example.com", "example.com"]);
+        let omitting = certificate_for(&["*.example.com"]);
+
+        assert!(active_rows_cover(
+            "example.com",
+            &[("*.example.com".to_string(), Some(listing), None)],
+            Listener::ControlPlane,
+            now
+        ));
+        assert!(!active_rows_cover(
+            "example.com",
+            &[("*.example.com".to_string(), Some(omitting), None)],
+            Listener::ControlPlane,
+            now
+        ));
+        assert!(!active_rows_cover(
+            "example.com",
+            &[],
+            Listener::ControlPlane,
+            now
+        ));
+        // The host's own row and the covering wildcard need no such check.
+        assert!(active_rows_cover(
+            "example.com",
+            &[("example.com".to_string(), Some("CERT".to_string()), None)],
+            Listener::ControlPlane,
+            now
+        ));
+        assert!(active_rows_cover(
+            "app.example.com",
+            &[("*.example.com".to_string(), None, None)],
+            Listener::ControlPlane,
+            now
+        ));
+
+        // A worker is only sent the certificate named like the address, so a
+        // wildcard, of either kind, never spares it an order.
+        let listing = certificate_for(&["*.example.com", "example.com"]);
+        assert!(!active_rows_cover(
+            "example.com",
+            &[("*.example.com".to_string(), Some(listing), None)],
+            Listener::Worker,
+            now
+        ));
+        assert!(!active_rows_cover(
+            "app.example.com",
+            &[("*.example.com".to_string(), None, None)],
+            Listener::Worker,
+            now
+        ));
+        assert!(active_rows_cover(
+            "app.example.com",
+            &[(
+                "app.example.com".to_string(),
+                Some("CERT".to_string()),
+                None
+            )],
+            Listener::Worker,
+            now
+        ));
+
+        // An expired certificate covers nothing, whatever its row: an
+        // `active_renewal_failed` wildcard keeps that status after it expires.
+        let expired = Some(now - chrono::Duration::hours(1));
+        let current = Some(now + chrono::Duration::days(30));
+        let listing = certificate_for(&["*.example.com", "example.com"]);
+        for (domain, host) in [
+            ("*.example.com", "example.com"),
+            ("*.example.com", "app.example.com"),
+            ("app.example.com", "app.example.com"),
+        ] {
+            let row = |expires| vec![(domain.to_string(), Some(listing.clone()), expires)];
+            assert!(
+                !active_rows_cover(host, &row(expired), Listener::ControlPlane, now),
+                "{domain} for {host}"
+            );
+            assert!(
+                active_rows_cover(host, &row(current), Listener::ControlPlane, now),
+                "{domain} for {host}"
+            );
+        }
+        assert!(!active_rows_cover(
+            "app.example.com",
+            &[(
+                "app.example.com".to_string(),
+                Some("CERT".to_string()),
+                expired
+            )],
+            Listener::Worker,
+            now
+        ));
+
+        // The host's own record that covers nothing is renewed, never
+        // created again: expired, or in a state that is not active.
+        let row = |domain: &str, expires, status: &str| {
+            (
+                domain.to_string(),
+                Some("CERT".to_string()),
+                expires,
+                status.to_string(),
+            )
+        };
+        for listener in [Listener::ControlPlane, Listener::Worker] {
+            assert_eq!(
+                certificate_state_of(
+                    "app.example.com",
+                    &[row("app.example.com", expired, "active_renewal_failed")],
+                    listener,
+                    now
+                ),
+                CertificateState::Recorded
+            );
+            assert_eq!(
+                certificate_state_of(
+                    "app.example.com",
+                    &[row("app.example.com", None, "failed")],
+                    listener,
+                    now
+                ),
+                CertificateState::Recorded
+            );
+            assert_eq!(
+                certificate_state_of(
+                    "app.example.com",
+                    &[row("app.example.com", current, "active")],
+                    listener,
+                    now
+                ),
+                CertificateState::Covered
+            );
+            assert_eq!(
+                certificate_state_of("app.example.com", &[], listener, now),
+                CertificateState::Missing
+            );
+        }
+        // A wildcard alone is no record of the host's.
+        assert_eq!(
+            certificate_state_of(
+                "app.example.com",
+                &[row("*.example.com", expired, "active_renewal_failed")],
+                Listener::ControlPlane,
+                now
+            ),
+            CertificateState::Missing
+        );
+    }
 
     /// A report built from an earlier consent describes that consent's
     /// listener (a consent moved from address A to B): planning must not use

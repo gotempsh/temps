@@ -234,6 +234,73 @@ fn cluster_member_result(ordinal: i32, role: &str) -> ClusterMemberResult {
     }
 }
 
+/// An in-place restore keeps the previous member rows until the rebuild
+/// writes the new ones, then swaps them in one transaction: the service is
+/// never left without a member layout to restore again from.
+#[tokio::test]
+async fn test_a_restore_rebuild_replaces_the_previous_rows_in_the_same_transaction() {
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        // pg_advisory_xact_lock
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
+        // DELETE of the previous rows
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 2,
+        }])
+        .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
+        .append_query_results([
+            vec![service_member_model(11, 0, "monitor")],
+            vec![service_member_model(12, 1, "replica")],
+        ])
+        .into_connection();
+    let results = [
+        cluster_member_result(0, "monitor"),
+        cluster_member_result(1, "replica"),
+    ];
+    let specs = [
+        ClusterMemberSpec {
+            role: "monitor".to_string(),
+            node_id: None,
+            ordinal: 0,
+            hostname: None,
+        },
+        ClusterMemberSpec {
+            role: "replica".to_string(),
+            node_id: None,
+            ordinal: 1,
+            hostname: None,
+        },
+    ];
+
+    precreate_cluster_members(&db, 7, &results, &specs, true)
+        .await
+        .expect("the replacement should commit");
+
+    let log = db.into_transaction_log();
+    assert_eq!(log.len(), 1, "delete and inserts must be one transaction");
+    let statements = log[0].statements();
+    let delete = statements
+        .iter()
+        .position(|statement| statement.sql.starts_with("DELETE FROM \"service_members\""))
+        .expect("the previous rows are deleted");
+    assert!(
+        format!("{:?}", statements[delete].values).contains("Int(Some(7))"),
+        "only this service's rows are deleted: {:?}",
+        statements[delete]
+    );
+    let first_insert = statements
+        .iter()
+        .position(|statement| statement.sql.starts_with("INSERT INTO \"service_members\""))
+        .expect("members are inserted");
+    assert!(
+        delete < first_insert,
+        "old rows go before the new ones are written"
+    );
+}
+
 #[tokio::test]
 async fn test_precreated_cluster_topology_is_one_transaction() {
     let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -268,7 +335,7 @@ async fn test_precreated_cluster_topology_is_one_transaction() {
         },
     ];
 
-    let (created, base_port) = precreate_cluster_members(&db, 7, &results, &specs)
+    let (created, base_port) = precreate_cluster_members(&db, 7, &results, &specs, false)
         .await
         .expect("the full topology should commit");
     assert_eq!(created.len(), 2);
@@ -368,8 +435,8 @@ async fn concurrent_cluster_creations_reserve_distinct_port_blocks() {
     let (results_b, specs_b) = topology("postgres-ha-pg-6002");
 
     let (a, b) = tokio::join!(
-        precreate_cluster_members(db.as_ref(), 6001, &results_a, &specs_a),
-        precreate_cluster_members(db.as_ref(), 6002, &results_b, &specs_b),
+        precreate_cluster_members(db.as_ref(), 6001, &results_a, &specs_a, false),
+        precreate_cluster_members(db.as_ref(), 6002, &results_b, &specs_b, false),
     );
     let (_, base_a) = a.expect("first creation reserves a block");
     let (_, base_b) = b.expect("second creation reserves a block");
@@ -427,7 +494,7 @@ async fn precreate_refuses_members_sharing_a_host_port() {
         },
     ];
 
-    let err = precreate_cluster_members(&db, 7, &results, &specs)
+    let err = precreate_cluster_members(&db, 7, &results, &specs, false)
         .await
         .expect_err("two members cannot share port 6070");
     assert!(

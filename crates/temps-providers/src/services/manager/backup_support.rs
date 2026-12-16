@@ -75,6 +75,7 @@ impl ExternalServiceManager {
             let fenced = fence_restore_helpers(docker, &container).await?;
             report.stopped.extend(fenced.stopped);
             report.removed.extend(fenced.removed);
+            report.removed_volumes.extend(fenced.removed_volumes);
         }
         // A download the engine staged inside the service itself (not a
         // helper container) must be confirmed stopped too.

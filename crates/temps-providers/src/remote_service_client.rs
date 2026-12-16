@@ -494,6 +494,21 @@ impl RemoteServiceClient {
             .await
     }
 
+    pub async fn get_scoped_postgres_runtime_env(
+        &self,
+        request: RemoteRuntimeEnvRequest,
+        postgres_login: temps_service_protocol::RuntimePostgresLogin,
+    ) -> Result<RemoteRuntimeEnvResponse, ExternalServiceError> {
+        self.agent_post_sealed(
+            "/agent/services/runtime-env",
+            &temps_service_protocol::ProvisionRuntimeEnvRequest::ScopedPostgres {
+                request,
+                postgres_login,
+            },
+        )
+        .await
+    }
+
     /// Preview the runtime environment a project environment would receive
     /// from a service on the remote node, with nothing provisioned there.
     pub async fn preview_runtime_env_vars(

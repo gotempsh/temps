@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { PassThrough } from 'node:stream'
+import { writeStream } from './stream-output'
+
+const csv = 'a,b\n1,2\n'
+
+function body(): ReadableStream<Uint8Array> {
+  return new Response(csv).body as ReadableStream<Uint8Array>
+}
+
+describe('writeStream', () => {
+  test('writes a body to a file and counts its bytes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'temps-cli-stream-'))
+    try {
+      const path = join(dir, 'out.csv')
+      expect(await writeStream(body(), path)).toBe(csv.length)
+      expect(readFileSync(path, 'utf8')).toBe(csv)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('writes to stdout without ending it', async () => {
+    const out = new PassThrough()
+    const chunks: Buffer[] = []
+    out.on('data', (c: Buffer) => chunks.push(c))
+    expect(await writeStream(body(), undefined, out)).toBe(csv.length)
+    expect(Buffer.concat(chunks).toString()).toBe(csv)
+    expect(out.writableEnded).toBe(false)
+  })
+
+  // The published CLI runs under Node, where `Bun` is undefined.
+  test('works under Node', () => {
+    const node = Bun.which('node')
+    if (!node) {
+      console.warn('node is not installed; skipping the Node run')
+      return
+    }
+    const dir = mkdtempSync(join(tmpdir(), 'temps-cli-stream-node-'))
+    try {
+      const path = join(dir, 'out.csv')
+      const module = pathToFileURL(join(import.meta.dir, 'stream-output.ts')).href
+      const script = `
+        const { writeStream } = await import(${JSON.stringify(module)})
+        const file = await writeStream(new Response(${JSON.stringify(csv)}).body, ${JSON.stringify(path)})
+        const out = await writeStream(new Response(${JSON.stringify(csv)}).body)
+        process.stderr.write(String(file + out))
+      `
+      const run = Bun.spawnSync([node, '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script])
+      expect(run.stderr.toString()).toBe(String(csv.length * 2))
+      expect(run.stdout.toString()).toBe(csv)
+      expect(run.exitCode).toBe(0)
+      expect(readFileSync(path, 'utf8')).toBe(csv)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

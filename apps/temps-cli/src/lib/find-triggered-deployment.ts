@@ -15,6 +15,25 @@ export type DeploymentCandidate = {
   commit_hash?: string | null
 }
 
+/**
+ * Only a confirmed empty history has a baseline of zero. If the snapshot is
+ * unavailable the pipeline can still be triggered, but polling could mistake
+ * a prior deployment for the new one, even when the commit matches.
+ */
+export async function readDeploymentBaseline(
+  fetchLatest: () => Promise<{ data?: { deployments: DeploymentCandidate[] }; error?: unknown }>,
+): Promise<number | null> {
+  try {
+    const { data, error } = await fetchLatest()
+    if (error != null || !Array.isArray(data?.deployments)) return null
+    if (data.deployments.length === 0) return 0
+    const id = data.deployments[0]?.id
+    return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null
+  } catch {
+    return null
+  }
+}
+
 export type SelectTriggeredDeploymentOptions = {
   /** Highest deployment id known before the trigger; accept only id > this. */
   afterId: number

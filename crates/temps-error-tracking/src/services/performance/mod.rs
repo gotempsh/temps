@@ -4,9 +4,12 @@
 //! Performance issues from stored traces (ADR 111, D2).
 //!
 //! A background job, never ingest: every tick it takes the projects checked
-//! longest ago (at most [`PROJECTS_PER_TICK`]), reads the slowest root traces
-//! each one stored since its last check (at most [`TRACES_PER_PROJECT`],
-//! [`TRACES_PER_TICK`] in all), runs the detectors over them, and files each
+//! longest ago (at most [`PROJECTS_PER_TICK`]), reads root traces each one
+//! stored since its last check (at most [`TRACES_PER_PROJECT`],
+//! [`TRACES_PER_TICK`] in all): mostly the slowest, plus a few picked at
+//! random ([`RANDOM_TRACES_PER_PROJECT`]) so a loop in a fast, frequent
+//! endpoint is still seen. It runs the detectors over them with the
+//! project's thresholds, and files each
 //! finding through the normal error ingest path as a group of type
 //! `performance`. That path deduplicates by occurrence, so a trace read twice
 //! counts once, and it gives the issue the error workflow and alert rules.
@@ -16,13 +19,16 @@
 //! window), not queued.
 
 pub mod detectors;
+pub mod n_plus_one;
+pub mod thresholds;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use temps_otel::storage::OtelStorage;
-use temps_otel::types::{SortOrder, TraceQuery, TraceSortField};
+use temps_otel::types::{SortOrder, TraceQuery, TraceSortField, TraceSummary};
 
 use super::error_tracking_service::ErrorTrackingService;
 use super::types::{CreateErrorEventData, ErrorTrackingError};
@@ -32,6 +38,12 @@ use detectors::Finding;
 pub const PROJECTS_PER_TICK: u64 = 20;
 /// Traces read per project per tick.
 pub const TRACES_PER_PROJECT: u64 = 20;
+/// Of a project's traces per tick, at most this many are picked at random
+/// from its window instead of being the slowest; a quarter of a smaller
+/// budget.
+pub const RANDOM_TRACES_PER_PROJECT: usize = 5;
+/// Trace summaries a random pick chooses among.
+const RANDOM_CANDIDATES: u64 = 100;
 /// Traces read per tick, across projects.
 pub const TRACES_PER_TICK: usize = 200;
 /// Spans read from one trace; a larger trace is checked on its first ones.
@@ -146,11 +158,23 @@ impl PerformanceScanner {
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT p.id, s.scanned_until FROM projects p \
+                "SELECT p.id, s.scanned_until, \
+                        COALESCE(es.n_plus_one_min_repeats, $2) AS n_plus_one_min_repeats, \
+                        COALESCE(es.n_plus_one_min_total_ms, $3) AS n_plus_one_min_total_ms \
+                 FROM projects p \
                  LEFT JOIN performance_scan_state s ON s.project_id = p.id \
+                 LEFT JOIN error_project_settings es ON es.project_id = p.id \
                  WHERE NOT p.is_deleted \
                  ORDER BY s.last_run_at ASC NULLS FIRST, p.id LIMIT $1",
-                [(PROJECTS_PER_TICK as i64).into()],
+                [
+                    (PROJECTS_PER_TICK as i64).into(),
+                    thresholds::PerformanceThresholds::default()
+                        .n_plus_one_min_repeats
+                        .into(),
+                    thresholds::PerformanceThresholds::default()
+                        .n_plus_one_min_total_ms
+                        .into(),
+                ],
             ))
             .await?;
         let mut report = TickReport::default();
@@ -161,12 +185,16 @@ impl PerformanceScanner {
             }
             let project_id: i32 = row.try_get("", "id")?;
             let scanned_until: Option<DateTime<Utc>> = row.try_get("", "scanned_until")?;
+            let settings = detectors::DetectorSettings::from(thresholds::PerformanceThresholds {
+                n_plus_one_min_repeats: row.try_get("", "n_plus_one_min_repeats")?,
+                n_plus_one_min_total_ms: row.try_get("", "n_plus_one_min_total_ms")?,
+            });
             let window_start =
                 scanned_until.map_or(now - MAX_LOOKBACK, |until| until.max(now - MAX_LOOKBACK));
             report.projects += 1;
             let budget = (TRACES_PER_TICK - report.traces).min(TRACES_PER_PROJECT as usize);
             let outcome = if window_end > window_start {
-                self.scan_project(project_id, window_start, window_end, budget)
+                self.scan_project(project_id, window_start, window_end, budget, &settings)
                     .await
             } else {
                 Ok((0, 0, 0))
@@ -205,21 +233,35 @@ impl PerformanceScanner {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         budget: usize,
+        settings: &detectors::DetectorSettings,
     ) -> Result<(usize, usize, usize), String> {
-        let summaries = self
-            .storage
-            .query_trace_summaries(TraceQuery {
-                project_id,
-                start_time: Some(start),
-                end_time: Some(end),
-                root_only: true,
-                sort_by: TraceSortField::Duration,
-                sort_order: SortOrder::Desc,
-                limit: Some(budget as u64),
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| format!("listing traces failed: {error}"))?;
+        let random = (budget / 4).min(RANDOM_TRACES_PER_PROJECT);
+        let mut summaries = if budget > random {
+            self.storage
+                .query_trace_summaries(TraceQuery {
+                    project_id,
+                    start_time: Some(start),
+                    end_time: Some(end),
+                    root_only: true,
+                    sort_by: TraceSortField::Duration,
+                    sort_order: SortOrder::Desc,
+                    limit: Some((budget - random) as u64),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| format!("listing traces failed: {error}"))?
+        } else {
+            Vec::new()
+        };
+        summaries.truncate(budget - random);
+        let chosen: HashSet<String> = summaries
+            .iter()
+            .map(|summary| summary.trace_id.clone())
+            .collect();
+        let picked = self
+            .random_traces(project_id, start, end, &chosen, random)
+            .await?;
+        summaries.extend(picked);
         let (mut traces, mut findings, mut stored) = (0, 0, 0);
         for summary in summaries.into_iter().take(budget) {
             let spans = self
@@ -235,7 +277,7 @@ impl PerformanceScanner {
             let environment = spans
                 .iter()
                 .find_map(|span| span.resource.deployment_environment.clone());
-            for finding in detectors::detect(&spans) {
+            for finding in detectors::detect_with(&spans, settings) {
                 findings += 1;
                 let event = event_for(
                     project_id,
@@ -259,6 +301,60 @@ impl PerformanceScanner {
             }
         }
         Ok((traces, findings, stored))
+    }
+
+    /// Up to `count` root traces of the window not in `chosen`, picked at
+    /// random: a random point in the window, the traces after it (then
+    /// before it) as candidates, and a random choice among them.
+    async fn random_traces(
+        &self,
+        project_id: i32,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        chosen: &HashSet<String>,
+        count: usize,
+    ) -> Result<Vec<TraceSummary>, String> {
+        use rand::RngExt;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let window_ms = (end - start).num_milliseconds().max(1);
+        let pivot = start + Duration::milliseconds(rand::rng().random_range(0..window_ms));
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut candidates: Vec<TraceSummary> = Vec::new();
+        for (from, to, order) in [
+            (pivot, end, SortOrder::Asc),
+            (start, pivot, SortOrder::Desc),
+        ] {
+            let page = self
+                .storage
+                .query_trace_summaries(TraceQuery {
+                    project_id,
+                    start_time: Some(from),
+                    end_time: Some(to),
+                    root_only: true,
+                    sort_by: TraceSortField::StartTime,
+                    sort_order: order,
+                    limit: Some(RANDOM_CANDIDATES),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| format!("listing traces to sample failed: {error}"))?;
+            candidates.extend(page.into_iter().filter(|summary| {
+                !chosen.contains(&summary.trace_id) && seen.insert(summary.trace_id.clone())
+            }));
+            if candidates.len() as u64 >= RANDOM_CANDIDATES {
+                break;
+            }
+        }
+        let mut rng = rand::rng();
+        let take = count.min(candidates.len());
+        for k in 0..take {
+            let j = rng.random_range(k..candidates.len());
+            candidates.swap(k, j);
+        }
+        candidates.truncate(take);
+        Ok(candidates)
     }
 
     async fn save_state(

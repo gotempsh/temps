@@ -14,7 +14,7 @@ import type {
   PrivateIngressStatus,
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { newline, header, icons, json, colors, success, info, keyValue, warning } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure } from '../../ui/output.js'
 
 export interface PrivateOptions {
   listen?: string
@@ -129,7 +129,7 @@ export function registerIngressCommands(program: Command): void {
 async function privateAction(options: PrivateOptions): Promise<void> {
   const intent = privateIntent(options)
   if (intent.kind === 'invalid') {
-    warning(intent.error)
+    failure(intent.error)
     process.exitCode = 1
     return
   }
@@ -175,7 +175,7 @@ async function privateAction(options: PrivateOptions): Promise<void> {
     return data
   })
   if (!status) {
-    warning('No status returned')
+    failure('No status returned')
     return
   }
   if (options.json) {

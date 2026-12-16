@@ -239,6 +239,7 @@ fn api_key_row() -> temps_entities::api_keys::Model {
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: test_auth().user.expect("test user").id,
+        created_by_user_id: None,
         role_type: "admin".to_string(),
         permissions: None,
         is_active: true,

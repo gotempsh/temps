@@ -42,6 +42,7 @@ impl DeploymentService {
             project_id,
             environment_id,
             PipelineTriggerOptions {
+                caller,
                 branch,
                 tag,
                 commit,
@@ -109,12 +110,14 @@ impl DeploymentService {
             project_id,
             // User-initiated trigger — bypasses environments.automatic_deploy.
             manual_trigger: true,
+            deploy_caller: options.caller,
             rollback_from_deployment_id: options.rollback_from_deployment_id,
             // This trigger names a concrete environment (redeploy, rollback,
             // node-drain reschedule) — deploy to it directly instead of
             // re-inferring the target from the branch.
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: options.recovery_of_deployment_id,
+            commits: Vec::new(),
         };
 
         tracing::debug!(

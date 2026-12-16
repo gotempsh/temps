@@ -4,6 +4,8 @@
 import { useState, type ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
+import type { ProjectResponse } from '@/api/client'
+import { isComposePreset } from '@/lib/build-configuration-form'
 import {
   keepPreviousData,
   useMutation,
@@ -11,7 +13,8 @@ import {
   useQueryClient,
   type UseQueryResult,
 } from '@tanstack/react-query'
-import { Callout } from '@temps-sdk/ds'
+import { Button as ActionButton, Callout } from '@temps-sdk/ds'
+import { adminSetEnvironmentWorkloadModeMutation } from '@/api/client/@tanstack/react-query.gen'
 import { HardDrive, Link2, Loader2, Plus, Trash2, Unlink } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -69,7 +72,7 @@ import {
 const PAGE_SIZE = 20
 const TITLE = 'Volumes'
 const DESCRIPTION =
-  'Keep data such as uploads or a SQLite file across deployments by mounting a volume into every replica.'
+  'Keep data such as uploads or a SQLite file across container deployments.'
 
 /**
  * An environment's volumes (ADR-055 §12): create, attach at a mount path,
@@ -78,9 +81,21 @@ const DESCRIPTION =
  */
 export function EnvironmentVolumesCard({
   environmentId,
+  project,
 }: {
   environmentId: number
+  project: Pick<ProjectResponse, 'preset' | 'source_type' | 'hosting'>
 }) {
+  let mountsUnavailable: string | null = null
+  if (isComposePreset(project.preset ?? '')) {
+    mountsUnavailable =
+      'Define persistent volumes in the Compose file for this service.'
+  } else if (
+    project.hosting === 'external' ||
+    project.source_type === 'external'
+  ) {
+    mountsUnavailable = 'Manage storage where this service is hosted.'
+  }
   const isAdmin = useIsInstanceAdmin()
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
@@ -105,7 +120,7 @@ export function EnvironmentVolumesCard({
   const statusQuery = useQuery({
     queryKey: environmentVolumeStatusQueryKey(environmentId),
     queryFn: () => getEnvironmentVolumeStatus(environmentId),
-    enabled: isAdmin,
+    enabled: isAdmin && !mountsUnavailable,
   })
 
   const createForm = useForm<CreateVolumeFormValues>({
@@ -128,6 +143,17 @@ export function EnvironmentVolumesCard({
     if (isPermissionDenied(error)) setWriteDenied(detail)
     toast.error(title, { description: detail })
   }
+
+  const enableMounts = useMutation({
+    ...adminSetEnvironmentWorkloadModeMutation(),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: environmentVolumeStatusQueryKey(environmentId),
+      })
+      toast.success('Volume mounting enabled')
+    },
+    onError: onWriteError('Could not enable volume mounting'),
+  })
 
   const create = useMutation({
     mutationFn: (values: CreateVolumeFormValues) =>
@@ -161,7 +187,9 @@ export function EnvironmentVolumesCard({
       setAttachTarget(null)
       toast.success(
         `Attached ${volume.name} at ${volume.attachment?.mount_path ?? 'its mount path'}`,
-        { description: 'The next deployment mounts it.' }
+        {
+          description: 'Check the volume status before deploying again.',
+        }
       )
     },
     onError: onWriteError('Could not attach the volume'),
@@ -262,7 +290,23 @@ export function EnvironmentVolumesCard({
           </Callout>
         ) : null}
 
-        <StatusView query={statusQuery} />
+        {mountsUnavailable ? (
+          <Callout tone="info" title="Environment mounts unavailable">
+            {mountsUnavailable}
+          </Callout>
+        ) : (
+          <StatusView
+            query={statusQuery}
+            enabling={enableMounts.isPending}
+            readOnly={readOnly}
+            onEnable={() =>
+              enableMounts.mutate({
+                path: { environment_id: environmentId },
+                body: { workload_mode: 'enforce' },
+              })
+            }
+          />
+        )}
 
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-sm text-muted-foreground">
@@ -272,7 +316,7 @@ export function EnvironmentVolumesCard({
             type="button"
             size="sm"
             className="w-full sm:w-auto"
-            disabled={readOnly}
+            disabled={readOnly || Boolean(mountsUnavailable)}
             onClick={() => {
               createForm.reset()
               setCreateOpen(true)
@@ -284,11 +328,13 @@ export function EnvironmentVolumesCard({
         </div>
 
         {list.volumes.length === 0 ? (
-          <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
-            No volumes yet. Create one, for example <code>data</code>, and
-            attach it at <code>/data</code> so uploaded files survive the next
-            deployment.
-          </p>
+          !mountsUnavailable && (
+            <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
+              No volumes yet. Create one, for example <code>data</code>, and
+              attach it at <code>/data</code> so uploaded files survive the next
+              deployment.
+            </p>
+          )
         ) : (
           <ul className="divide-y rounded-lg border">
             {list.volumes.map((volume) => (
@@ -296,6 +342,7 @@ export function EnvironmentVolumesCard({
                 key={volume.id}
                 volume={volume}
                 disabled={readOnly}
+                canAttach={!mountsUnavailable}
                 onAttach={() => openAttach(volume)}
                 onDetach={() => setDetachTarget(volume)}
                 onDelete={() => setDeleteTarget(volume)}
@@ -429,9 +476,9 @@ export function EnvironmentVolumesCard({
           <DialogHeader>
             <DialogTitle>Attach {attachTarget?.name ?? 'volume'}</DialogTitle>
             <DialogDescription>
-              Every replica mounts it at this path from the next deployment. An
-              attached volume pins the environment to the node that holds its
-              data.
+              The environment must have volume mounting enabled and run one
+              replica. Its next deployment then mounts the volume at this path
+              on the node that holds its data.
             </DialogDescription>
           </DialogHeader>
           <Form {...attachForm}>
@@ -576,8 +623,14 @@ function AdminOnlyNotice({ detail }: { detail?: string }) {
 /** Whether the next deployment mounts the attached volumes, and why not. */
 function StatusView({
   query,
+  enabling,
+  readOnly,
+  onEnable,
 }: {
   query: UseQueryResult<EnvironmentVolumeStatus, Error>
+  enabling: boolean
+  readOnly: boolean
+  onEnable: () => void
 }) {
   if (query.isPending) {
     return <Skeleton className="h-14 w-full" aria-busy="true" />
@@ -598,12 +651,43 @@ function StatusView({
   const status = query.data
   if (status.active) {
     return (
-      <Callout tone="success" title="Mounted on the next deployment">
-        The next deployment mounts{' '}
+      <Callout tone="success" title="Mounted on the next container deployment">
+        The next container deployment mounts{' '}
         {status.attached === 1
           ? '1 attached volume'
           : `${status.attached} attached volumes`}
         .
+      </Callout>
+    )
+  }
+  if (status.workload_mode !== 'enforce') {
+    return (
+      <Callout
+        tone={status.attached > 0 ? 'warning' : 'info'}
+        title="Volume mounts disabled"
+      >
+        <p>
+          Enabling mounts switches this environment to workload scheduling for
+          future deployments. To mount an attached volume, deploy again with one
+          replica and the volume on the control plane.
+        </p>
+        {status.attached > 0 && (
+          <p className="mt-1">
+            Container deployments with attached volumes fail while mounting is
+            disabled.
+          </p>
+        )}
+        <ActionButton
+          className="mt-3"
+          size="sm"
+          variant="outline"
+          busy={enabling}
+          busyLabel="Enabling volume mounts…"
+          disabled={readOnly}
+          onClick={onEnable}
+        >
+          Enable volume mounts
+        </ActionButton>
       </Callout>
     )
   }
@@ -629,12 +713,14 @@ function StatusView({
 function VolumeRow({
   volume,
   disabled,
+  canAttach,
   onAttach,
   onDetach,
   onDelete,
 }: {
   volume: EnvironmentVolume
   disabled: boolean
+  canAttach: boolean
   onAttach: () => void
   onDetach: () => void
   onDelete: () => void
@@ -669,7 +755,7 @@ function VolumeRow({
           type="button"
           variant="outline"
           size="sm"
-          disabled={disabled}
+          disabled={disabled || !canAttach}
           onClick={onAttach}
         >
           <Link2 className="h-4 w-4 sm:mr-2" />

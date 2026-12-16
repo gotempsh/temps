@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * First run, in the order that reaches value fastest: the app live at an
- * address with an agent watching it. Only what that needs is asked now; the
- * rest waits on the Setup page. The state lives on the server
+ * First run, in the order that reaches value fastest: something live first
+ * (the sample, an agent's app or a new project), at the address setup already
+ * gives every app; then the agent that deploys your own code, the way the
+ * world reaches it, and the machine's own checks. Only what that needs is
+ * asked now; the rest waits on the Setup page. The state lives on the server
  * (`GET/PATCH /settings/onboarding`), so every admin and every browser sees
  * the same progress.
  */
@@ -14,10 +16,10 @@ import { consoleReach } from '@/lib/network-address'
 export type StepKey = 'host' | 'reach' | 'agents' | 'app'
 
 export const STEPS: Array<{ key: StepKey; n: string; title: string }> = [
-  { key: 'host', n: '01', title: 'Check this machine' },
-  { key: 'reach', n: '02', title: 'Reach your apps' },
-  { key: 'agents', n: '03', title: 'Connect an agent' },
-  { key: 'app', n: '04', title: 'Deploy an app' },
+  { key: 'app', n: '01', title: 'Deploy an app' },
+  { key: 'agents', n: '02', title: 'Connect an agent' },
+  { key: 'reach', n: '03', title: 'Reach your apps' },
+  { key: 'host', n: '04', title: 'Check this machine' },
 ]
 
 /** The subset of the server's onboarding record the flow reads. */

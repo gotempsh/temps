@@ -12,7 +12,16 @@ export const reachabilityFormSchema = z.object({
   /** For `tailnet_users`: logins and tags, as typed (ADR 065 D6). */
   principals: z.string(),
   option: z.string().min(1, 'Pick a way in.'),
-  values: z.record(z.string(), z.string()),
+  /**
+   * Answers to the setup fields, by field key. A field that was shown and
+   * not answered keeps its key with no value: a choice nobody picked, or a
+   * field of an option the user then switched away from (react-hook-form
+   * keeps the values of unmounted fields). Which answers are required is
+   * checked against the chosen option's own fields on submit
+   * (`missingAnswers`), never here, so another option's field cannot block
+   * this one.
+   */
+  values: z.record(z.string(), z.string().optional()),
   /** The user accepted the option's `confirmation`. */
   confirmed: z.boolean(),
 })

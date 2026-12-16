@@ -25,8 +25,7 @@ import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptSelect, promptConfirm } from '../../ui/prompts.js'
 import {
-  newline, header, icons, json, colors, success, info, warning,
-  keyValue, formatDate,
+  newline, header, icons, json, colors, success, info, keyValue, formatDate, failure, cancelled,
 } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 
@@ -297,7 +296,7 @@ async function createProviderAction(options: CreateOptions): Promise<void> {
     region = regionFlag!
 
     if (!PROVIDER_TYPES.some((t) => t.value === providerType)) {
-      warning(`Invalid provider type: ${providerType}. Supported: ses, scaleway, smtp`)
+      failure(`Invalid provider type: ${providerType}. Supported: ses, scaleway, smtp`)
       return
     }
   } else {
@@ -310,7 +309,7 @@ async function createProviderAction(options: CreateOptions): Promise<void> {
         }) as EmailProviderTypeRoute
 
     if (!PROVIDER_TYPES.some((t) => t.value === providerType)) {
-      warning(`Invalid provider type: ${providerType}. Supported: ses, scaleway, smtp`)
+      failure(`Invalid provider type: ${providerType}. Supported: ses, scaleway, smtp`)
       return
     }
 
@@ -417,7 +416,7 @@ async function showProviderAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -454,7 +453,7 @@ async function removeProviderAction(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -465,7 +464,7 @@ async function removeProviderAction(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !provider) {
-    warning(`Email provider ${options.id} not found`)
+    failure(`Email provider ${options.id} not found`)
     return
   }
 
@@ -477,7 +476,7 @@ async function removeProviderAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -501,7 +500,7 @@ async function testProviderAction(options: TestOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -547,7 +546,7 @@ async function discoverableDomainsAction(options: DiscoverableDomainsOptions): P
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -575,7 +574,7 @@ async function discoverableDomainsAction(options: DiscoverableDomainsOptions): P
   }
 
   if (result.error) {
-    warning(`Could not fetch domains from the provider: ${result.error}`)
+    failure(`Could not fetch domains from the provider: ${result.error}`)
     info('Use: temps email-domains import --provider-id <id> --domain <domain> to import one by name.')
     newline()
     return

@@ -1302,6 +1302,77 @@ mod tests {
         assert_eq!(event["operation_id"], "plugin.reports.create");
     }
 
+    /// A write caller over `sources_openapi`, bound to a registry the test
+    /// publishes plugin tools through.
+    fn bound_write_caller() -> (
+        std::sync::Arc<crate::PluginToolsRegistry>,
+        crate::ApiToolsHandle,
+    ) {
+        let registry = std::sync::Arc::new(crate::PluginToolsRegistry::default());
+        let handle = crate::ApiToolsHandle::new();
+        let target = handle.clone();
+        registry.bind(
+            InternalApiCaller::new_write_allowlisted(
+                Router::new(),
+                &sources_openapi(),
+                vec!["create_source".into()],
+            ),
+            crate::PluginToolAccess::Write,
+            std::sync::Arc::new(PluginAudit::default()),
+            move |caller| target.set(caller),
+        );
+        (registry, handle)
+    }
+
+    fn reports_plugin_tools() -> crate::PluginToolsIndex {
+        let spec = serde_json::from_value(json!({"openapi":"3.1.0","info":{"title":"Reports","version":"1"},"paths":{"/create":{"post":{"operationId":"create","x-temps-ai-tool":{},"responses":{"200":{"description":"OK"}}}}}})).unwrap();
+        crate::PluginToolsIndex::from_openapi("reports", &spec, true).unwrap()
+    }
+
+    /// Every publication of the plugin tools rebuilds the caller from the
+    /// core one. With no plugin tool to add, the rebuilt caller must hold the
+    /// core operations themselves, not another copy of them: the index of the
+    /// console's API is megabytes.
+    #[test]
+    fn a_caller_republished_without_plugin_tools_shares_the_core_index() {
+        let (registry, handle) = bound_write_caller();
+        let first = handle.get().unwrap();
+        registry.publish(crate::PluginToolsIndex::default());
+        let second = handle.get().unwrap();
+
+        assert!(!std::sync::Arc::ptr_eq(&first, &second), "republished");
+        assert_eq!(second.indexed_operation_ids(), ["create_source"]);
+        assert!(second.shares_index_with(&first));
+    }
+
+    /// The callers share the core operations, so adding a plugin's tools to
+    /// one publication must copy them first: neither an earlier caller a
+    /// request still holds nor the next publication may see those tools.
+    #[test]
+    fn plugin_tools_added_to_one_publication_reach_no_other() {
+        let (registry, handle) = bound_write_caller();
+        let before = handle.get().unwrap();
+
+        registry.publish(reports_plugin_tools());
+        let with_plugin = handle.get().unwrap();
+        assert_eq!(
+            with_plugin.indexed_operation_ids(),
+            ["create_source", "plugin.reports.create"]
+        );
+        assert!(!with_plugin.shares_index_with(&before));
+        assert_eq!(before.indexed_operation_ids(), ["create_source"]);
+
+        registry.publish(crate::PluginToolsIndex::default());
+        let after = handle.get().unwrap();
+        assert_eq!(after.indexed_operation_ids(), ["create_source"]);
+        assert!(after.shares_index_with(&before));
+        assert_eq!(
+            with_plugin.indexed_operation_ids(),
+            ["create_source", "plugin.reports.create"],
+            "a caller still in use keeps the tools it was published with"
+        );
+    }
+
     #[tokio::test]
     async fn plugin_responses_keep_size_caps_secret_scrubbing_and_failure_audits() {
         use crate::{ApiToolsHandle, PluginToolAccess, PluginToolsIndex, PluginToolsRegistry};

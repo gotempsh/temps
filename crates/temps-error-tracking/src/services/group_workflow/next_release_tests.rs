@@ -56,7 +56,7 @@ async fn resolve_in_next_release(
             BulkGroupSelector::Ids(vec![id]),
             BulkGroupAction::Resolve,
             None,
-            true,
+            crate::services::group_workflow::ReleaseResolution::NextRelease,
         )
         .await
 }
@@ -247,7 +247,7 @@ async fn a_plain_status_write_clears_the_next_release_condition() {
             BulkGroupSelector::Ids(vec![id]),
             BulkGroupAction::Unresolve,
             None,
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("reopen");
@@ -261,7 +261,7 @@ async fn a_plain_status_write_clears_the_next_release_condition() {
             BulkGroupSelector::Ids(vec![id]),
             BulkGroupAction::Ignore,
             None,
-            true,
+            crate::services::group_workflow::ReleaseResolution::NextRelease,
         )
         .await
         .expect_err("next release goes with resolve only");

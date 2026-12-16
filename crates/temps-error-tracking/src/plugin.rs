@@ -21,18 +21,46 @@ use crate::services::{ErrorAlertService, ErrorTrackingService, SourceMapService}
 /// Error Tracking Plugin for capturing and managing application errors
 pub struct ErrorTrackingPlugin;
 
+/// Holds the spool digester between service registration, where the spool
+/// opens, and initialisation, where every service its writer needs exists.
+struct SpoolDigesterSlot {
+    digester: std::sync::Mutex<Option<crate::services::ingest_spool::SpoolDigester>>,
+    settings: temps_config::ErrorIngestSettings,
+}
+
+/// Holds the forwarding worker's queue between service registration and
+/// initialisation, where the encryption service it decrypts targets with is
+/// available.
+struct ForwardWorkerSlot {
+    #[allow(
+        clippy::type_complexity,
+        reason = "a one-off slot for the worker's two handles"
+    )]
+    worker: std::sync::Mutex<
+        Option<(
+            tokio::sync::mpsc::Receiver<crate::sentry::forwarding::ForwardJob>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        )>,
+    >,
+}
+
 impl ErrorTrackingPlugin {
     pub fn new() -> Self {
         Self
     }
 
-    /// Process project lifecycle jobs (create default alert rules)
+    /// Process project lifecycle jobs (create default alert rules) and
+    /// pushes (resolve the groups a commit message closes).
     async fn process_jobs(
         mut receiver: Box<dyn JobReceiver>,
         alert_service: Arc<ErrorAlertService>,
+        tracking: Arc<ErrorTrackingService>,
     ) {
         loop {
             match receiver.recv().await {
+                Ok(Job::GitPushEvent(push)) => {
+                    Self::resolve_from_push(&tracking, &push).await;
+                }
                 Ok(job) => {
                     if let Job::ProjectCreated(job) = job {
                         tracing::info!(
@@ -66,12 +94,79 @@ impl ErrorTrackingPlugin {
         }
     }
 
+    /// Resolve the groups a push's commit messages close ("Fixes SLUG-12").
+    /// A failure is logged; the push itself is unaffected.
+    async fn resolve_from_push(
+        tracking: &ErrorTrackingService,
+        push: &temps_core::jobs::GitPushEventJob,
+    ) {
+        match tracking
+            .workflow
+            .resolve_from_commits(
+                push.project_id,
+                push.branch.as_deref(),
+                &push.commit,
+                &push.commits,
+            )
+            .await
+        {
+            Ok(resolved) => {
+                for group in resolved {
+                    tracing::info!(
+                        project_id = push.project_id,
+                        group_id = group.group_id,
+                        short_id = %group.short_id,
+                        commit = %group.commit,
+                        release = %group.release,
+                        "error group resolved by a commit message"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    project_id = push.project_id,
+                    commit = %push.commit,
+                    commits = push.commits.len(),
+                    "failed to resolve error groups named by pushed commits: {error}"
+                );
+            }
+        }
+    }
+
+    /// Resolve inactive issues of the projects that turned auto-resolve on,
+    /// every [`AUTO_RESOLVE_INTERVAL`]. A failed pass is logged and retried
+    /// on the next tick.
+    ///
+    /// [`AUTO_RESOLVE_INTERVAL`]: crate::services::group_workflow::auto_resolve::AUTO_RESOLVE_INTERVAL
+    async fn auto_resolve_loop(tracking: Arc<ErrorTrackingService>) {
+        let mut interval = tokio::time::interval(
+            crate::services::group_workflow::auto_resolve::AUTO_RESOLVE_INTERVAL,
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick fires at once; let the server finish starting.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match tracking.workflow.run_auto_resolve().await {
+                Ok(run) if !run.resolved.is_empty() => tracing::info!(
+                    projects = run.projects,
+                    resolved = run.resolved.len(),
+                    "auto-resolved inactive error groups"
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!("auto-resolve pass over error groups failed: {error}")
+                }
+            }
+        }
+    }
+
     /// Periodically clean up old alert fire records
     async fn cleanup_loop(
         alert_service: Arc<ErrorAlertService>,
         tracking: Arc<ErrorTrackingService>,
     ) {
-        let retention_days = 30;
+        let retention_days = crate::services::error_alert_service::ALERT_FIRE_RETENTION_DAYS;
         let mut ticks = 0_u32;
         loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
@@ -97,6 +192,62 @@ impl ErrorTrackingPlugin {
     }
 }
 
+impl ErrorTrackingPlugin {
+    /// Forwarding to another tracker: ingest hands envelopes over without
+    /// waiting; the worker starts at initialisation.
+    fn register_forwarding(context: &ServiceRegistrationContext) -> Result<(), PluginError> {
+        let (forwarder, forward_queue, forward_inflight) =
+            crate::sentry::forwarding::EnvelopeForwarder::new();
+        context.register_service(Arc::new(forwarder));
+        let transport =
+            crate::sentry::forwarding::ReqwestForwardTransport::new().map_err(|error| {
+                PluginError::PluginRegistrationFailed {
+                    plugin_name: "error-tracking".to_string(),
+                    error,
+                }
+            })?;
+        context.register_service(Arc::new(transport));
+        context.register_service(Arc::new(ForwardWorkerSlot {
+            worker: std::sync::Mutex::new(Some((forward_queue, forward_inflight))),
+        }));
+        // Shared by the ingest routes, which count their refusals in them,
+        // and the ingest status route, which reports the counts.
+        context.register_service(Arc::new(
+            crate::sentry::rate_limiter::IngestRateLimiter::new(),
+        ));
+        context.register_service(Arc::new(crate::sentry::parse_budget::ParseBudget::default()));
+        Ok(())
+    }
+
+    /// Open the error spool under the data directory with the caps of the
+    /// `error_ingest` settings, and register it and its digester.
+    async fn open_error_spool(context: &ServiceRegistrationContext) -> Result<(), PluginError> {
+        let config_service = context.require_service::<temps_config::ConfigService>();
+        let ingest_settings = match config_service.get_settings().await {
+            Ok(settings) => settings.error_ingest,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read the error_ingest settings; the error spool uses its default caps");
+                temps_config::ErrorIngestSettings::default()
+            }
+        };
+        let spool_dir = config_service.data_dir().join("error-spool");
+        let (error_spool, spool_digester) = crate::services::ingest_spool::ErrorSpool::open(
+            &spool_dir,
+            crate::services::ingest_spool::SpoolLimits::from(&ingest_settings),
+        )
+        .map_err(|error| PluginError::PluginRegistrationFailed {
+            plugin_name: "error-tracking".to_string(),
+            error: error.to_string(),
+        })?;
+        context.register_service(Arc::new(error_spool));
+        context.register_service(Arc::new(SpoolDigesterSlot {
+            digester: std::sync::Mutex::new(Some(spool_digester)),
+            settings: ingest_settings.clamped(),
+        }));
+        Ok(())
+    }
+}
+
 impl Default for ErrorTrackingPlugin {
     fn default() -> Self {
         Self::new()
@@ -113,6 +264,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
             RequiredService::of::<temps_otel::OtelService>(),
             RequiredService::of::<temps_analytics_session_replay::services::SessionReplayService>(),
             RequiredService::of::<temps_monitoring::cron_monitors::CronMonitorService>(),
+            RequiredService::of::<temps_config::ConfigService>(),
         ]
     }
 
@@ -192,6 +344,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
                                     "first_seen": alert.first_seen,
                                     "last_seen": alert.last_seen,
                                     "group_id": alert.group_id,
+                                    "short_id": alert.short_id(),
                                 })),
                             };
                             if let Err(e) = alarm_service.fire_alarm_silent(request).await {
@@ -199,69 +352,23 @@ impl TempsPlugin for ErrorTrackingPlugin {
                             }
                         }
 
-                        use temps_notifications::types::{Notification, NotificationPriority};
-                        let priority = match alert.priority.as_str() {
-                            "Low" => NotificationPriority::Low,
-                            "Normal" => NotificationPriority::Normal,
-                            "Critical" => NotificationPriority::Critical,
-                            _ => NotificationPriority::High,
-                        };
-
-                        // Build a clean subject: "ReferenceError: foo is not defined"
-                        let subject = alert.group_title.clone();
-
-                        // Build rich notification with metadata
-                        let mut notification = Notification::new(subject, alert.message.clone())
-                            .with_priority(priority)
-                            .with_metadata("trigger", alert.trigger_type.clone())
-                            .with_metadata("rule", alert.rule_name.clone())
-                            .with_metadata("error_type", alert.error_type.clone())
-                            .with_metadata("occurrences", alert.total_count.to_string())
-                            .with_metadata("first_seen", alert.first_seen.clone())
-                            .with_metadata("last_seen", alert.last_seen.clone());
-
-                        // Identify the project by slug, matching the alarm
-                        // notifications and the console URLs. Enrichment has no
-                        // slug when the project row can't be loaded; its name
-                        // fallback (`Project <id>`) still beats no project at all.
-                        if let Some(project) =
-                            alert.project_slug.as_ref().or(alert.project_name.as_ref())
-                        {
-                            notification = notification.with_metadata("project", project.clone());
-                        }
-                        if let Some(ref env) = alert.environment_name {
-                            notification = notification.with_metadata("environment", env.clone());
-                        }
-
-                        // Deep link to the error group detail page. Uses the
-                        // instance's configured external URL; `_`-prefixed keys
-                        // are reserved channel payloads, rendered as a CTA
-                        // button in emails instead of a plain detail row.
-                        if let Some(ref slug) = alert.project_slug {
+                        // Deep link to the error group detail page, through
+                        // the instance's configured external URL.
+                        let base_url = if alert.project_slug.is_some() {
                             use sea_orm::EntityTrait;
-                            let base_url = temps_entities::settings::Entity::find_by_id(1)
+                            temps_entities::settings::Entity::find_by_id(1)
                                 .one(db.as_ref())
                                 .await
                                 .ok()
                                 .flatten()
                                 .map(|r| temps_config::AppSettings::from_json(r.data))
-                                .and_then(|s| s.external_url);
-                            if let Some(base_url) = base_url {
-                                let url = format!(
-                                    "{}/projects/{}/errors/{}",
-                                    base_url.trim_end_matches('/'),
-                                    slug,
-                                    alert.group_id
-                                );
-                                notification = notification
-                                    .with_metadata("_action_url", url)
-                                    .with_metadata("_action_label", "View error details");
-                            }
-                        }
+                                .and_then(|s| s.external_url)
+                        } else {
+                            None
+                        };
+                        let notification = alert_notification(&alert, base_url.as_deref());
 
-                        if let Err(e) = ns.send_notification(notification).await {
-                            tracing::error!("Failed to send error alert notification: {}", e);
-                        }
+                        crate::services::alert_delivery::deliver_alert(&ns, notification).await
                     })
                 }));
             } else {
@@ -300,6 +407,11 @@ impl TempsPlugin for ErrorTrackingPlugin {
 
             context.register_service(error_tracking_service.clone());
 
+            // Durable error ingest: the spool opens (and finds what a
+            // previous run left to replay) before any route can append to
+            // it; its digester starts once every service is registered.
+            Self::open_error_spool(context).await?;
+
             // Register Sentry-specific services
             let dsn_service = Arc::new(DSNService::new(db.clone()));
             context.register_service(dsn_service.clone());
@@ -312,6 +424,8 @@ impl TempsPlugin for ErrorTrackingPlugin {
 
             let sentry_provider = Arc::new(SentryProvider::new(dsn_service.clone()));
             context.register_service(sentry_provider);
+
+            Self::register_forwarding(context)?;
 
             // A project deletion (or any other route-table-affecting change)
             // does not touch `project_dsns` at all — `active_dsn_query`'s
@@ -378,9 +492,11 @@ impl TempsPlugin for ErrorTrackingPlugin {
             if let Some(queue_service) = context.get_service::<dyn JobQueue>() {
                 let job_receiver = queue_service.subscribe();
                 let alert_service_for_jobs = alert_service.clone();
+                let tracking_for_jobs = error_tracking_service.clone();
                 tokio::spawn(async move {
                     tracing::debug!("Starting error tracking job listener");
-                    Self::process_jobs(job_receiver, alert_service_for_jobs).await;
+                    Self::process_jobs(job_receiver, alert_service_for_jobs, tracking_for_jobs)
+                        .await;
                 });
 
                 // Start periodic cleanup of old alert fire records
@@ -388,6 +504,11 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 let tracking_for_cleanup = error_tracking_service.clone();
                 tokio::spawn(async move {
                     Self::cleanup_loop(alert_service_for_cleanup, tracking_for_cleanup).await;
+                });
+
+                let tracking_for_auto_resolve = error_tracking_service.clone();
+                tokio::spawn(async move {
+                    Self::auto_resolve_loop(tracking_for_auto_resolve).await;
                 });
             }
 
@@ -403,6 +524,45 @@ impl TempsPlugin for ErrorTrackingPlugin {
         context: &'a PluginContext,
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
+            // The digester writes spooled error events through Postgres,
+            // enriching them with geolocation when the geo plugin is present.
+            let tracking = context.require_service::<ErrorTrackingService>();
+            let slot = context.require_service::<SpoolDigesterSlot>();
+            let digester = slot.digester.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(digester) = digester {
+                let settings = &slot.settings;
+                let writer = Arc::new(
+                    crate::services::ingest_spool::PostgresErrorEventWriter::new(
+                        tracking.clone(),
+                        context.require_service::<sea_orm::DatabaseConnection>(),
+                        context.get_service::<temps_geo::IpAddressService>(),
+                        context
+                            .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
+                            .unwrap_or_else(|| {
+                                Arc::new(temps_core::telemetry::NoopTelemetryReporter)
+                            }),
+                        settings.concurrency as usize,
+                    ),
+                );
+                tokio::spawn(digester.with_writer(writer).run());
+                tracing::debug!("Error event spool digester started");
+            }
+            let forward_slot = context.require_service::<ForwardWorkerSlot>();
+            let forward_worker = forward_slot
+                .worker
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some((queue, inflight)) = forward_worker {
+                let worker = crate::sentry::forwarding::ForwardWorker::new(
+                    queue,
+                    inflight,
+                    context.require_service::<temps_core::EncryptionService>(),
+                    context.require_service::<crate::sentry::forwarding::ReqwestForwardTransport>(),
+                );
+                tokio::spawn(worker.run());
+                tracing::debug!("Envelope forwarding worker started");
+            }
             if let Some(alarm_service) = context.get_service::<AlarmService>() {
                 let alarm_service_slot = context.require_service::<OnceLock<Arc<AlarmService>>>();
                 let _ = alarm_service_slot.set(alarm_service);
@@ -447,6 +607,12 @@ impl TempsPlugin for ErrorTrackingPlugin {
             match context.get_service::<dyn temps_core::PayloadBlobStore>() {
                 Some(store) => {
                     attachments.set_store(store);
+                    attachments.set_spool(
+                        context
+                            .require_service::<crate::services::ingest_spool::ErrorSpool>()
+                            .as_ref()
+                            .clone(),
+                    );
                     attachments.start();
                     tracing::debug!("Attachment uploader and sweeper started");
                 }
@@ -466,6 +632,15 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 None => tracing::info!(
                     "Git provider integration not available - issues cannot be opened from errors"
                 ),
+            }
+            // Issues alert rules ask for are opened by one worker, which
+            // answers that no integration is installed when there is none.
+            if let Some(worker) = context
+                .require_service::<ErrorTrackingService>()
+                .take_issue_automation_worker()
+            {
+                tokio::spawn(worker.run());
+                tracing::debug!("Issue automation worker started");
             }
             if let Err(error) = source_control.ownership.reload().await {
                 tracing::warn!(%error, "Ownership rules could not be loaded at startup; they load when the first new group arrives");
@@ -515,7 +690,16 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 .with_state(error_tracking_state);
 
         // Admin: DSN management
+        let forwarding = Arc::new(crate::sentry::forwarding::DsnForwardingService::new(
+            context.require_service::<sea_orm::DatabaseConnection>(),
+            context.require_service::<temps_core::EncryptionService>(),
+            dsn_service.clone(),
+            context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
+            context.require_service::<crate::sentry::forwarding::ReqwestForwardTransport>(),
+            context.require_service::<temps_analytics::cookieless::CookielessIdentity>(),
+        ));
         let dsn_state = Arc::new(crate::sentry::dsn_handlers::DSNAppState {
+            forwarding,
             dsn_service: dsn_service.clone(),
             audit_service: audit_service.clone(),
             config_service: config_service.clone(),
@@ -527,15 +711,48 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let source_map_state = Arc::new(crate::handlers::source_map_handlers::SourceMapAppState {
             source_map_service: source_map_service.clone(),
             audit_service: audit_service.clone(),
-            project_access_checker,
+            project_access_checker: project_access_checker.clone(),
         });
         let source_map_routes = crate::handlers::source_map_handlers::configure_source_map_routes()
             .with_state(source_map_state);
+        let proguard_mapping_routes = crate::handlers::proguard_mapping_handler::routes()
+            .with_state(Arc::new(
+                crate::handlers::proguard_mapping_handler::ProguardMappingState {
+                    source_map_service: source_map_service.clone(),
+                    audit_service: audit_service.clone(),
+                    project_access_checker: project_access_checker.clone(),
+                },
+            ));
+
+        let ingest_status_routes = crate::handlers::ingest_status_handler::routes().with_state(
+            Arc::new(crate::handlers::ingest_status_handler::IngestStatusState {
+                error_spool: context
+                    .require_service::<crate::services::ingest_spool::ErrorSpool>()
+                    .as_ref()
+                    .clone(),
+                rate_limiter: context
+                    .require_service::<crate::sentry::rate_limiter::IngestRateLimiter>()
+                    .as_ref()
+                    .clone(),
+                parse_budget: context
+                    .require_service::<crate::sentry::parse_budget::ParseBudget>()
+                    .as_ref()
+                    .clone(),
+                forwarder: context
+                    .require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
+                started_at: context
+                    .require_service::<crate::sentry::forwarding::EnvelopeForwarder>()
+                    .started_at(),
+                project_access_checker,
+            }),
+        );
 
         let routes = error_tracking_routes
+            .merge(ingest_status_routes)
             .merge(alert_rules_routes)
             .merge(dsn_routes)
-            .merge(source_map_routes);
+            .merge(source_map_routes)
+            .merge(proguard_mapping_routes);
 
         Some(PluginRoutes::new(routes))
     }
@@ -547,8 +764,6 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let source_map_service = context.require_service::<SourceMapService>();
 
         // Public: Sentry/OTLP ingestion (called by apps with DSN tokens)
-        let ip_address_service = context.get_service::<temps_geo::IpAddressService>();
-        let sentry_db = context.get_service::<sea_orm::DatabaseConnection>();
         let telemetry = context
             .get_service::<dyn temps_core::telemetry::TelemetryReporter>()
             .unwrap_or_else(|| Arc::new(temps_core::telemetry::NoopTelemetryReporter));
@@ -567,14 +782,24 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 .require_service::<temps_monitoring::cron_monitors::CronMonitorService>(),
             error_tracking_service: error_tracking_service.clone(),
             audit_service: audit_service.clone(),
-            ip_address_service,
-            db: sentry_db,
+            error_spool: context
+                .require_service::<crate::services::ingest_spool::ErrorSpool>()
+                .as_ref()
+                .clone(),
             telemetry,
             route_table,
             dsn_service: tunnel_dsn_service,
-            rate_limiter: crate::sentry::rate_limiter::IngestRateLimiter::new(),
+            rate_limiter: context
+                .require_service::<crate::sentry::rate_limiter::IngestRateLimiter>()
+                .as_ref()
+                .clone(),
             cookieless_identity: context
                 .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
+            forwarder: context.require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
+            parse_budget: context
+                .require_service::<crate::sentry::parse_budget::ParseBudget>()
+                .as_ref()
+                .clone(),
         });
         let sentry_routes = crate::sentry::handlers::configure_routes().with_state(sentry_state);
 
@@ -619,6 +844,12 @@ impl TempsPlugin for ErrorTrackingPlugin {
             <crate::handlers::inbound_filter_handler::InboundFilterApiDoc as OpenApiTrait>::openapi(
             ),
         );
+        schema.merge(
+            <crate::handlers::auto_resolve_handler::AutoResolveApiDoc as OpenApiTrait>::openapi(),
+        );
+        schema.merge(
+            <crate::handlers::event_lookup_handler::EventLookupApiDoc as OpenApiTrait>::openapi(),
+        );
         schema
             .merge(<crate::handlers::assignee_handler::AssigneeApiDoc as OpenApiTrait>::openapi());
         schema
@@ -630,8 +861,18 @@ impl TempsPlugin for ErrorTrackingPlugin {
             <crate::handlers::performance_handler::PerformanceApiDoc as OpenApiTrait>::openapi(),
         );
         schema.merge(
+            <crate::handlers::issue_template_handler::IssueTemplateApiDoc as OpenApiTrait>::openapi(
+            ),
+        );
+        schema.merge(
             <crate::handlers::client_outcome_handler::ClientOutcomeApiDoc as OpenApiTrait>::openapi(
             ),
+        );
+        schema.merge(
+            <crate::handlers::ingest_status_handler::IngestStatusApiDoc as OpenApiTrait>::openapi(),
+        );
+        schema.merge(
+            <crate::handlers::proguard_mapping_handler::ProguardMappingApiDoc as OpenApiTrait>::openapi(),
         );
 
         // Merge alert rules routes schema
@@ -682,14 +923,132 @@ impl TempsPlugin for ErrorTrackingPlugin {
                 base_components.schemas.extend(components.schemas.clone());
             }
         }
+        let proguard_schema =
+            <crate::handlers::sentry_compat_handlers::proguard::ProguardUploadApiDoc as OpenApiTrait>::openapi();
+        schema.paths.paths.extend(proguard_schema.paths.paths);
+        if let Some(components) = &proguard_schema.components {
+            if let Some(base_components) = &mut schema.components {
+                base_components.schemas.extend(components.schemas.clone());
+            }
+        }
 
         Some(schema)
     }
 }
 
+/// The in-app and channel notification of an error alert. Its title is the
+/// group's, so it records the group's ID (`group_id`): a person deletion
+/// that re-titles the group finds the notification by it, whatever the
+/// project's slug has become since (ADR-126 D3).
+fn alert_notification(
+    alert: &crate::services::error_alert_service::AlertNotification,
+    base_url: Option<&str>,
+) -> temps_notifications::types::Notification {
+    use temps_notifications::types::{Notification, NotificationPriority};
+    let priority = match alert.priority.as_str() {
+        "Low" => NotificationPriority::Low,
+        "Normal" => NotificationPriority::Normal,
+        "Critical" => NotificationPriority::Critical,
+        _ => NotificationPriority::High,
+    };
+
+    // A clean subject: "ReferenceError: foo is not defined"
+    let mut notification = Notification::new(alert.group_title.clone(), alert.message.clone())
+        .with_priority(priority)
+        .with_metadata("trigger", alert.trigger_type.clone())
+        .with_metadata("rule", alert.rule_name.clone())
+        .with_metadata("error_type", alert.error_type.clone())
+        .with_metadata("occurrences", alert.total_count.to_string())
+        .with_metadata("first_seen", alert.first_seen.clone())
+        .with_metadata("last_seen", alert.last_seen.clone())
+        .with_metadata("group_id", alert.group_id.to_string());
+
+    // Identify the project by slug, matching the alarm notifications and the
+    // console URLs. Enrichment has no slug when the project row can't be
+    // loaded; its name fallback (`Project <id>`) still beats no project at all.
+    if let Some(project) = alert.project_slug.as_ref().or(alert.project_name.as_ref()) {
+        notification = notification.with_metadata("project", project.clone());
+    }
+    if let Some(ref env) = alert.environment_name {
+        notification = notification.with_metadata("environment", env.clone());
+    }
+    if let Some(short_id) = alert.short_id() {
+        notification = notification.with_metadata("issue", short_id);
+    }
+
+    // `_`-prefixed keys are reserved channel payloads, rendered as a CTA
+    // button in emails instead of a plain detail row.
+    if let (Some(slug), Some(base_url)) = (alert.project_slug.as_ref(), base_url) {
+        let url = format!(
+            "{}/projects/{}/errors/{}",
+            base_url.trim_end_matches('/'),
+            slug,
+            alert.group_id
+        );
+        notification = notification
+            .with_metadata("_action_url", url)
+            .with_metadata("_action_label", "View error details");
+    }
+    notification
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alert(slug: Option<&str>) -> crate::services::error_alert_service::AlertNotification {
+        crate::services::error_alert_service::AlertNotification {
+            rule_id: 3,
+            fired_at: chrono::Utc::now(),
+            rule_name: "new errors".into(),
+            trigger_type: "new_issue".into(),
+            group_title: "TypeError: checkout failed".into(),
+            group_id: 42,
+            project_id: 7,
+            environment_id: None,
+            priority: "High".into(),
+            message: "A new error".into(),
+            project_name: Some("Shop".into()),
+            project_slug: slug.map(str::to_string),
+            environment_name: None,
+            error_type: "TypeError".into(),
+            total_count: 1,
+            first_seen: "2026-01-01T00:00:00Z".into(),
+            last_seen: "2026-01-01T00:00:00Z".into(),
+            open_issue: false,
+            short_id_number: Some(12),
+        }
+    }
+
+    /// A person deletion finds the notification of a group it re-titles by
+    /// the group's ID, not by the project slug, which can change afterwards.
+    #[test]
+    fn an_alert_notification_records_its_error_group() {
+        let n = alert_notification(&alert(Some("shop")), Some("https://console.example/"));
+        assert_eq!(n.title, "TypeError: checkout failed");
+        assert_eq!(n.metadata.get("group_id").map(String::as_str), Some("42"));
+        assert_eq!(n.metadata.get("project").map(String::as_str), Some("shop"));
+        assert_eq!(
+            n.metadata.get("issue"),
+            alert(Some("shop")).short_id().as_ref()
+        );
+        assert!(n.metadata.contains_key("issue"));
+        assert_eq!(
+            n.metadata.get("_action_url").map(String::as_str),
+            Some("https://console.example/projects/shop/errors/42")
+        );
+
+        let unlinked = alert_notification(&alert(None), Some("https://console.example"));
+        assert_eq!(
+            unlinked.metadata.get("group_id").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            unlinked.metadata.get("project").map(String::as_str),
+            Some("Shop")
+        );
+        assert!(!unlinked.metadata.contains_key("_action_url"));
+    }
 
     #[tokio::test]
     async fn test_error_tracking_plugin_name() {
@@ -712,6 +1071,13 @@ mod tests {
             "/projects/{project_id}/error-groups/bulk",
             "/projects/{project_id}/error-inbound-filters",
             "/projects/{project_id}/error-inbound-filters/{filter_id}",
+            "/projects/{project_id}/error-auto-resolve",
+            "/projects/{project_id}/errors/events/by-sentry-id/{event_id}",
+            "/projects/{project_id}/performance-issues/thresholds",
+            "/projects/{project_id}/dsns/{dsn_id}/forwarding",
+            "/projects/{project_id}/error-issue-template",
+            "/0/projects/{org_slug}/{project_slug}/files/difs/assemble/",
+            "/0/projects/{org_slug}/{project_slug}/files/dsyms/",
         ] {
             assert!(
                 schema.paths.paths.contains_key(path),
@@ -765,6 +1131,41 @@ mod tests {
         Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection())
     }
 
+    /// A configuration whose data directory (where the error spool opens)
+    /// is a fresh temporary directory, never the operator's.
+    fn config_service(data_dir: &std::path::Path) -> Arc<temps_config::ConfigService> {
+        let server = temps_config::ServerConfig {
+            address: "127.0.0.1:3000".to_string(),
+            database_url: "postgres://localhost/test".to_string(),
+            tls_address: None,
+            console_address: "127.0.0.1:3001".to_string(),
+            console_admin_address: None,
+            console_ingress_address: None,
+            admin_allowed_ips: Vec::new(),
+            admin_allowed_hosts: Vec::new(),
+            admin_trust_forwarded_for: false,
+            data_dir: data_dir.to_path_buf(),
+            auth_secret: "test-auth-secret".to_string(),
+            encryption_key: "test-encryption-key".to_string(),
+            api_base_url: "/api".to_string(),
+            postgres_max_connections: Some(1),
+            postgres_min_connections: Some(0),
+            postgres_connect_timeout_secs: Some(1),
+            postgres_acquire_timeout_secs: Some(1),
+            postgres_idle_timeout_secs: Some(1),
+            postgres_max_lifetime_secs: Some(1),
+            clickhouse_url: None,
+            clickhouse_database: None,
+            clickhouse_user: None,
+            clickhouse_password: None,
+            docker_extra_networks: Vec::new(),
+        };
+        Arc::new(temps_config::ConfigService::new(
+            Arc::new(server),
+            mock_db(),
+        ))
+    }
+
     /// Pins the positive half of the invariant this plugin now depends on:
     /// when `QueuePlugin` has already registered a `JobQueue` (as it always
     /// does before `ErrorTrackingPlugin` in
@@ -775,6 +1176,8 @@ mod tests {
     async fn test_register_services_succeeds_with_job_queue_present() {
         let context = ServiceRegistrationContext::new();
         context.register_service(mock_db());
+        let data_dir = tempfile::tempdir().unwrap();
+        context.register_service(config_service(data_dir.path()));
         let queue: Arc<dyn JobQueue> = Arc::new(BroadcastMockQueue::new());
         context.register_service(queue);
 
@@ -786,6 +1189,8 @@ mod tests {
             "registration must succeed when JobQueue is present: {:?}",
             result.err()
         );
+        // The error spool opened under the data directory.
+        assert!(data_dir.path().join("error-spool").is_dir());
     }
 
     /// Pins the other half: if the plugin registration order invariant
@@ -801,6 +1206,8 @@ mod tests {
     async fn test_register_services_panics_without_job_queue() {
         let context = ServiceRegistrationContext::new();
         context.register_service(mock_db());
+        let data_dir = tempfile::tempdir().unwrap();
+        context.register_service(config_service(data_dir.path()));
         // Deliberately no JobQueue registered.
 
         let plugin = ErrorTrackingPlugin::new();

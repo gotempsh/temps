@@ -63,10 +63,32 @@ pub(super) fn restore_preparation_script(
     recovery_target_line: &str,
 ) -> String {
     format!(
-        "{}{}{}",
+        "{}{}{}{}",
         recovery_settings_script(restore_temp, restore_command, recovery_target_line),
         standalone_conversion_script(),
+        project_login_guard_script(),
         source_max_connections_script()
+    )
+}
+
+/// Apply the catch-all for scoped logins before replaying WAL. The archive's
+/// base backup may contain an HBA file from before a role recorded in its WAL
+/// existed. Its usual catch-all would admit that role on every database.
+fn project_login_guard_script() -> &'static str {
+    concat!(
+        include_str!("project_login_hba_guard.sh"),
+        "\n",
+        r#"
+if [ -f "$D/PG_VERSION" ] && [ -f "$D/pg_hba.conf" ] && [ "$(cat "$D/PG_VERSION")" -ge 16 ]; then
+  TEMPS_HBA=$(mktemp "$D/.temps-restored-hba.XXXXXX")
+  if project_login_guarded_hba "$D/pg_hba.conf" > "$TEMPS_HBA"; then
+    mv -f "$TEMPS_HBA" "$D/pg_hba.conf"
+  else
+    rm -f "$TEMPS_HBA"
+    exit 1
+  fi
+fi
+"#
     )
 }
 

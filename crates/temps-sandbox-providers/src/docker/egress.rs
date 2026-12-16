@@ -6,12 +6,18 @@
 
 use super::*;
 
+/// The Docker sandbox's provider-managed HTTP proxy. Privileged import
+/// commands use this fixed address instead of inheriting proxy variables.
+pub fn sandbox_egress_proxy_url() -> String {
+    format!("http://{SANDBOX_EGRESS_PROXY_ALIAS}:{SANDBOX_EGRESS_PROXY_PORT}")
+}
+
 pub(super) fn sandbox_container_environment(
     mut environment: HashMap<String, String>,
     docker_network: &str,
 ) -> Vec<String> {
     if is_managed_sandbox_network(docker_network) {
-        let proxy = format!("http://{SANDBOX_EGRESS_PROXY_ALIAS}:{SANDBOX_EGRESS_PROXY_PORT}");
+        let proxy = sandbox_egress_proxy_url();
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             environment.insert(key.to_string(), proxy.clone());
         }
@@ -483,7 +489,7 @@ pub(super) fn recovered_container_matches_egress_policy(
         return false;
     }
 
-    let proxy = format!("http://{SANDBOX_EGRESS_PROXY_ALIAS}:{SANDBOX_EGRESS_PROXY_PORT}");
+    let proxy = sandbox_egress_proxy_url();
     ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
         .into_iter()
         .all(|key| container_has_environment_value(container, key, &proxy))

@@ -818,6 +818,7 @@ impl ProjectService {
             }
 
             let existing_preset_config = project.preset_config.clone();
+            let previous_branch = project.main_branch.clone();
             let mut active_project: projects::ActiveModel = project.into();
 
             if let Some(branch) = main_branch {
@@ -889,6 +890,13 @@ impl ProjectService {
             }
 
             let updated_project = active_project.update(&txn).await?;
+            production_branch::follow_project_branch(
+                &txn,
+                project_id,
+                &previous_branch,
+                &updated_project.main_branch,
+            )
+            .await?;
             let ports_changed = initial_public_ports
                 != compose_public_ports(updated_project.preset_config.as_ref());
             if ports_changed {
@@ -1018,10 +1026,8 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
-        // ADR 045: arming automatic_deploy is what turns a plain git push
-        // into a deployment (`DeployCaller::Platform`, which the deploy gate
-        // does not refuse) -- the same mechanism the preview-environment and
-        // environment-settings guards close for their own trigger fields.
+        // Keep trigger settings admin-only on a granted project even though
+        // the deployment processor independently verifies the queued caller.
         self.guard_granted_project_write(
             &project.slug,
             "whether pushes deploy automatically",

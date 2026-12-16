@@ -198,6 +198,10 @@ pub const HUMAN_CONSENT_OPERATIONS: &[&str] = &[
     // Allowing a Linux capability weakens a project's container hardening;
     // the handler asks for this only when the change widens it.
     "update_container_security",
+    // Deleting a person destroys their visitors, events and replays for good
+    // (ADR-126 D3). A data-subject request is a human decision; no approval
+    // mode may make it on the owner's behalf.
+    "delete_analytics_person",
 ];
 
 /// Whether `operation_id` is one of [`HUMAN_CONSENT_OPERATIONS`].
@@ -243,6 +247,7 @@ mod confirmation_tests {
             "create_internal_access_grant",
             "create_internal_access_sandbox_grant",
             "create_vault_link",
+            "delete_analytics_person",
         ] {
             assert!(requires_human_consent(operation), "{operation}");
         }

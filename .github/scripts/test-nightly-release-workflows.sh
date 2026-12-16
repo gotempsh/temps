@@ -448,42 +448,80 @@ release.fetch("jobs").each_key { |name| visit.call(name, []) }
 end
 abort "daemon channel must match release stable/prerelease/dry-run policy" unless
   daemon_call.dig("with", "channel") == "${{ (inputs.dry_run == true || contains(github.ref_name, '-')) && 'beta' || 'stable' }}"
-images = daemon.dig("jobs", "images")
+# Each daemon architecture is built and smoke-tested on a runner of its own
+# architecture (QEMU crashed Node while building arm64), pushed by digest only,
+# and tagged only once both architectures of a flavor have passed.
+daemon_jobs = daemon.fetch("jobs")
+abort "daemon images must resolve inputs, build per architecture, then publish" unless
+  daemon_jobs.keys.sort == %w[build images resolve]
+abort "daemon images must never run under QEMU emulation" if
+  daemon_jobs.values.flat_map { |job| job.fetch("steps") }.any? { |step| step.fetch("uses", "").start_with?("docker/setup-qemu-action@") }
+resolve = daemon_jobs.fetch("resolve")
+abort "coding-agent CLI releases must be resolved once for every build" unless
+  resolve.dig("outputs", "cli_build_args") == "${{ steps.cli.outputs.cli_build_args }}" &&
+  resolve.fetch("steps").any? { |step| step["id"] == "cli" && step["run"].include?("tools/sandbox-runtime/cli_versions.py") }
+
+build = daemon_jobs.fetch("build")
+build_matrix = build.dig("strategy", "matrix")
+runners = build_matrix.fetch("include").to_h { |entry| [entry.fetch("arch"), entry.fetch("runner")] }
+abort "every daemon flavor and architecture must be built on a native runner" unless
+  build_matrix["flavor"] == ["nodejs", "python", "all"] && build_matrix["arch"] == ["amd64", "arm64"] &&
+  build["runs-on"] == "${{ matrix.runner }}" && build["needs"] == "resolve" &&
+  runners.fetch("amd64") !~ /arm/ && runners.fetch("arm64").end_with?("-arm") &&
+  !build.key?("continue-on-error") && build.dig("strategy", "fail-fast") == false
+build_steps = build.fetch("steps")
+daemon_cache = "type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache-${{ matrix.arch }}"
+daemon_builds = build_steps.select { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
+abort "every daemon build must read its persistent flavor- and architecture-specific registry cache" unless
+  daemon_builds.length == 2 && daemon_builds.all? { |step| step.dig("with", "cache-from") == daemon_cache } &&
+  daemon_builds.all? { |step| step.dig("with", "build-args") == "${{ needs.resolve.outputs.cli_build_args }}" }
+load_index = build_steps.index { |step| step["name"] == "Load image for lifecycle verification" }
+verify_index = build_steps.index { |step| step["name"] == "Verify daemon lifecycle without provider credentials" }
+push_index = build_steps.index { |step| step["name"] == "Push verified architecture by digest" }
+upload_index = build_steps.index { |step| step["name"] == "Upload architecture digest" }
+abort "each architecture must be loaded and verified unconditionally before it is pushed" unless
+  load_index && verify_index && push_index && upload_index &&
+  load_index < verify_index && verify_index < push_index && push_index < upload_index &&
+  [load_index, verify_index, push_index, upload_index].all? { |index| !build_steps[index].key?("if") && !build_steps[index].key?("continue-on-error") } &&
+  build_steps[load_index].dig("with", "platforms") == "linux/${{ matrix.arch }}" &&
+  build_steps[load_index].dig("with", "load") == true &&
+  build_steps[load_index].dig("with", "push") == false &&
+  build_steps[load_index].dig("with", "tags") == "temps-daemon-release:check" &&
+  build_steps[verify_index].dig("env", "DOCKER_DEFAULT_PLATFORM") == "linux/${{ matrix.arch }}" &&
+  build_steps[verify_index]["run"].include?("docker info >/dev/null\n") &&
+  build_steps[verify_index]["run"].include?("bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check")
+abort "daemon verification can use an overwritten image tag" if
+  build_steps[(load_index + 1)...verify_index].any? { |step| step.dig("with", "load") == true }
+push = build_steps[push_index]
+abort "a verified architecture must be pushed by digest only, and only by a publishing run" unless
+  push["id"] == "image" && push.dig("with", "platforms") == "linux/${{ matrix.arch }}" && push.dig("with", "push") == false &&
+  push.dig("with", "outputs") ==
+    "${{ steps.metadata.outputs.publish == 'true' && format('type=image,name=ghcr.io/gotempsh/temps-sandbox-{0},push-by-digest=true,name-canonical=true,push=true', matrix.flavor) || 'type=oci,dest=/tmp/daemon-image.oci.tar' }}" &&
+  !push.fetch("with").key?("tags")
+abort "only validated publishing runs may export the daemon cache after lifecycle checks" unless
+  push.dig("with", "cache-to") ==
+    "${{ steps.metadata.outputs.publish == 'true' && format('type=registry,ref=ghcr.io/gotempsh/temps-sandbox-{0}:daemon-buildcache-{1},mode=max,ignore-error=true', matrix.flavor, matrix.arch) || '' }}" &&
+  build_steps.each_with_index.all? { |step, index| index == push_index || !step.fetch("with", {}).key?("cache-to") }
+
+images = daemon_jobs.fetch("images")
 abort "all required daemon flavors must be verified" unless
   images.dig("strategy", "matrix", "flavor") == ["nodejs", "python", "all"] &&
-  !images.key?("continue-on-error")
+  images["needs"] == "build" && !images.key?("continue-on-error") &&
+  # A failed flavor must not block the others; each still needs both its digests.
+  images["if"] == "${{ !cancelled() }}"
 steps = images.fetch("steps")
 publish_index = steps.index { |step| step["name"] == "Build and publish daemon image" }
 abort "daemon publication step is missing or bypasses failed checks" unless
-  publish_index && !steps[publish_index].key?("if") && !steps[publish_index].key?("continue-on-error")
-published_platforms = steps[publish_index].fetch("with").fetch("platforms").split(",")
-daemon_cache = "type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache"
-daemon_builds = steps.select { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
-abort "every daemon build must read the persistent flavor-specific registry cache" unless
-  daemon_builds.length == 3 && daemon_builds.all? { |step| step.dig("with", "cache-from") == daemon_cache }
-abort "only validated publishing runs may export the daemon cache after lifecycle checks" unless
-  steps[publish_index].dig("with", "cache-to") ==
-    "${{ steps.metadata.outputs.publish == 'true' && format('type=registry,ref=ghcr.io/gotempsh/temps-sandbox-{0}:daemon-buildcache,mode=max,ignore-error=true', matrix.flavor) || '' }}" &&
-  steps.each_with_index.all? { |step, index| index == publish_index || !step.fetch("with", {}).key?("cache-to") }
-abort "daemon publication must cover both supported architectures" unless
-  published_platforms.sort == %w[linux/amd64 linux/arm64]
-published_platforms.each do |platform|
-  arch = platform.split("/").last
-  load_index = steps.index { |step| step["name"] == "Load #{arch} image for lifecycle verification" }
-  verify_index = steps.index { |step| step["name"] == "Verify #{arch} daemon lifecycle without provider credentials" }
-  abort "#{platform} must be loaded and verified unconditionally before publication" unless
-    load_index && verify_index && load_index < verify_index && verify_index < publish_index &&
-    [load_index, verify_index].all? { |index| !steps[index].key?("if") && !steps[index].key?("continue-on-error") } &&
-    steps[load_index].dig("with", "platforms") == platform &&
-    steps[load_index].dig("with", "load") == true &&
-    steps[load_index].dig("with", "push") == false &&
-    steps[load_index].dig("with", "tags") == "temps-daemon-release:check" &&
-    steps[verify_index].dig("env", "DOCKER_DEFAULT_PLATFORM") == platform &&
-    steps[verify_index]["run"].include?("docker info >/dev/null\n") &&
-    steps[verify_index]["run"].include?("bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check")
-  abort "#{platform} verification can use an overwritten image tag" if
-    steps[(load_index + 1)...verify_index].any? { |step| step.dig("with", "load") == true }
-end
+  publish_index && !steps[publish_index].key?("if") && !steps[publish_index].key?("continue-on-error") &&
+  steps[publish_index]["id"] == "image" &&
+  steps[publish_index]["run"] == "bash .github/scripts/daemon-image-index.sh arch-digest"
+download_index = steps.index { |step| step.fetch("uses", "").start_with?("actions/download-artifact@") }
+abort "daemon publication must combine the digests both architectures recorded" unless
+  download_index && download_index < publish_index &&
+  steps[download_index].dig("with", "pattern") == "daemon-arch-digest-${{ matrix.flavor }}-*" &&
+  steps[download_index].dig("with", "path") == "arch-digest"
+abort "daemon publication must not rebuild an image" if
+  steps.any? { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
 
 daemon_check = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/daemon-images-check.yml")), aliases: true)
 check_job = daemon_check.dig("jobs", "build")
@@ -491,8 +529,14 @@ abort "PR checks must exercise every published flavor and architecture" unless
   check_job.dig("strategy", "matrix", "flavor") == ["nodejs", "python", "all"] &&
   check_job.dig("strategy", "matrix", "arch") == ["amd64", "arm64"] &&
   !check_job.key?("continue-on-error")
+check_runners = check_job.dig("strategy", "matrix", "include").to_h { |entry| [entry.fetch("arch"), entry.fetch("runner")] }
+abort "PR checks must build each architecture on a native runner" unless
+  check_job["runs-on"] == "${{ matrix.runner }}" &&
+  check_runners.fetch("amd64") !~ /arm/ && check_runners.fetch("arm64").end_with?("-arm")
 check_steps = check_job.fetch("steps")
 check_builds = check_steps.select { |step| step.fetch("uses", "").start_with?("docker/build-push-action@") }
+abort "PR checks must never run under QEMU emulation" if
+  check_steps.any? { |step| step.fetch("uses", "").start_with?("docker/setup-qemu-action@") }
 abort "PR builds must consume daemon cache without registry login or cache writes" unless
   check_builds.length == 1 && check_builds.all? { |step| step.dig("with", "cache-from") == daemon_cache } &&
   check_steps.all? { |step| !step.fetch("with", {}).key?("cache-to") && !step.fetch("uses", "").start_with?("docker/login-action@") }

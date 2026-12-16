@@ -25,6 +25,7 @@ import {
   info,
   success,
   formatRelativeTime,
+  cancelled,
 } from '../../ui/output.js'
 import type { SessionReplayWithVisitorDto, SessionEventDto } from '../../api/types.gen.js'
 
@@ -444,7 +445,7 @@ async function deleteSession(visitorId: string, sessionId: string, options: Dele
       message: `Delete session ${chalk.cyan(sessionId)} for visitor #${vid}? This cannot be undone.`,
     })
     if (!ok) {
-      info('Cancelled.')
+      cancelled('Cancelled.')
       return
     }
   }

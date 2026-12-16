@@ -1092,7 +1092,7 @@ pub async fn list_connections(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsRead);
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let per_page = query.per_page.unwrap_or(30).min(100);
     let sort = query.sort.as_deref().unwrap_or("created_at");
     let direction = query.direction.as_deref().unwrap_or("desc");
@@ -1642,7 +1642,7 @@ pub async fn list_repositories_by_connection(
         .get_connection(connection_id)
         .await?;
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let per_page = query.per_page.unwrap_or(30).min(100);
 
     // Build service-layer filter from query parameters
@@ -1776,7 +1776,7 @@ pub async fn list_repositories_by_provider(
     // First verify the provider exists
     state.git_provider_manager.get_provider(provider_id).await?;
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let per_page = query.per_page.unwrap_or(30).min(100);
 
     let sort = match (
@@ -1903,7 +1903,7 @@ pub async fn list_synced_repositories(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitRepositoriesRead);
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let per_page = query.per_page.unwrap_or(30).min(100);
 
     // Build service-layer filter from query parameters

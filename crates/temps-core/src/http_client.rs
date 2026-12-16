@@ -30,7 +30,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
 use tracing::{debug, warn};
 
@@ -113,11 +112,10 @@ fn build_tls_config() -> Option<ClientConfig> {
         "Built the shared TLS configuration for outbound HTTP"
     );
 
-    // The provider reqwest itself would use: the process default when one is
-    // installed, otherwise ring.
-    let provider = CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    // Named rather than taken from the process default, which only some
+    // binaries install (ADR-129): every outbound client prefers the
+    // X25519MLKEM768 hybrid, whichever binary builds it.
+    let provider = crate::tls_provider::crypto_provider();
     let mut config = match ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
     {
@@ -200,14 +198,13 @@ mod tests {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certified.cert.der().clone()], key)
-        .unwrap();
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(crate::tls_provider::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.der().clone()], key)
+                .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {

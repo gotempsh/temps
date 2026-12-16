@@ -120,7 +120,7 @@ projects unless you specifically want them — Temps doesn't yet ingest Sentry
 session replay or performance transactions, so that traffic would be
 uploaded (through the tunnel, using the visitor's bandwidth) and discarded
 server-side. Use Temps' own session replay and analytics SDKs for those
-instead (see the `add-session-recording` and `add-react-analytics` skills).
+instead (see the `add-session-recording` skill and the `temps` skill's [React analytics guide](https://github.com/gotempsh/temps/blob/main/skills/temps/references/observability/react-analytics.md)).
 
 ## Platform setup
 

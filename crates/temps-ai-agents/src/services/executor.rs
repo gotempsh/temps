@@ -3069,10 +3069,12 @@ impl AgentExecutor {
             // rules apply. The first-deploy exception covers a freshly
             // created preview env.
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             // Webhook-like: infer the target environment from the branch.
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         });
 
         if let Err(e) = self.queue.send(push_job).await {
@@ -4810,9 +4812,12 @@ pub(crate) mod tests {
             ignore_forever: false,
             resolved_in_next_release: false,
             resolved_in_release_after_id: None,
+            resolved_in_release: None,
             assignee_user_id: None,
             assignee_team_id: None,
             issue_type: "error".to_string(),
+            short_id_number: None,
+            status_changed_at: None,
             project_id: 1,
             environment_id: None,
             deployment_id: None,

@@ -11,6 +11,8 @@ use temps_core::{
 use utoipa::ToSchema;
 
 mod env_migration;
+mod error_ingest;
+mod ip_names;
 mod on_demand_zone;
 mod otel_backup;
 #[cfg(test)]
@@ -22,6 +24,8 @@ pub use env_migration::{
     EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit, EnvSettingMigration,
     ENV_MIGRATION_LEDGER_KEY,
 };
+pub use error_ingest::ErrorIngestSettings;
+pub use ip_names::respelled_in_zone;
 pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
@@ -93,8 +97,14 @@ pub struct AppSettings {
     ///   the console hostname has actually completed TLS provisioning. An
     ///   HTTP-only install, and an install whose TLS is terminated upstream,
     ///   are both left alone.
-    /// - `Some(true)` — always redirect. For operators who terminate TLS at
-    ///   Temps but have not provisioned the cert through Temps.
+    /// - `Some(true)` — redirect plain HTTP to HTTPS even before a certificate
+    ///   exists, and even with `--disable-https-redirect`. For operators who
+    ///   terminate TLS at Temps but have not provisioned the cert through
+    ///   Temps. Does not redirect while `external_tls` is on (TLS ends in front
+    ///   of Temps, so a redirect would loop). A proxy started with it off
+    ///   re-reads the setting for these requests (cached 30 s), so switching it
+    ///   on applies within about 30 s; a proxy started with it on keeps
+    ///   not redirecting until restarted.
     /// - `Some(false)` — never redirect, even once a certificate exists.
     ///
     /// Deliberately operator-set rather than inferred. Temps cannot tell
@@ -308,6 +318,11 @@ pub struct AppSettings {
     /// `TEMPS_OTEL_*` environment variables; applied at the next restart.
     #[serde(default)]
     pub otel_ingest: OtelIngestSettings,
+
+    /// Caps of the durable error-event spool: disk, in-flight memory and the
+    /// digester's batching. Applied at the next restart.
+    #[serde(default)]
+    pub error_ingest: ErrorIngestSettings,
 
     /// Backup executor concurrency. Replaces
     /// `TEMPS_BACKUP_EXECUTOR_MAX_CONCURRENT`; applied at the next restart.
@@ -1573,7 +1588,7 @@ impl AgentSandboxSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct ScreenshotSettings {
     pub enabled: bool,
@@ -2635,6 +2650,7 @@ impl Default for AppSettings {
             clickhouse: ClickHouseSettings::default(),
             geo: GeoSettings::default(),
             otel_ingest: OtelIngestSettings::default(),
+            error_ingest: ErrorIngestSettings::default(),
             backup_executor: BackupExecutorSettings::default(),
             mcp_server: McpServerSettings::default(),
             shield: ShieldSettings::default(),

@@ -1494,7 +1494,7 @@ mod tests {
             rcgen::CertificateParams::new(vec!["validity.example.test".into()]).unwrap();
         params.not_before = issued;
         params.not_after = issued + time::Duration::days(60);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let pem = params.self_signed(&key).unwrap().pem();
         let mut cert = expiring_cert("validity.example.test", "http-01");
         cert.certificate_pem = pem;
@@ -1868,6 +1868,7 @@ mod tests {
                     provider_type: DnsProviderType::Pebble,
                     credentials: ProviderCredentials::Pebble(PebbleCredentials { management_url }),
                     description: None,
+                    record_scope: Vec::new(),
                 })
                 .await
                 .expect("create provider");
@@ -2398,6 +2399,7 @@ mod tests {
                     account_id: None,
                 }),
                 description: None,
+                record_scope: Vec::new(),
             })
             .await
             .expect("create provider");
@@ -2591,6 +2593,7 @@ mod tests {
                     management_url: dns_server.uri(),
                 }),
                 description: None,
+                record_scope: Vec::new(),
             })
             .await
             .expect("create provider");

@@ -353,11 +353,13 @@ async fn provision(agent: &Arc<AgentState>, config: &ServiceConfig, label: &str)
         let (status, body) = envelope(
             runtime_env(
                 State(agent.clone()),
-                Json(RemoteRuntimeEnvRequest {
-                    service_config: config.clone(),
-                    project_slug: "shop".into(),
-                    environment_slug: "production".into(),
-                }),
+                Json(temps_service_protocol::ProvisionRuntimeEnvRequest::Legacy(
+                    RemoteRuntimeEnvRequest {
+                        service_config: config.clone(),
+                        project_slug: "shop".into(),
+                        environment_slug: "production".into(),
+                    },
+                )),
             )
             .await
             .into_response(),

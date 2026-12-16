@@ -54,7 +54,7 @@ export function IdentifyUsersCard({ project }: { project: ProjectResponse }) {
   const accept = settings.data?.accept_browser_identify ?? true
 
   return (
-    <Card>
+    <Card id="identify-users" className="scroll-mt-4">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <UserCheck className="h-4 w-4" aria-hidden="true" />

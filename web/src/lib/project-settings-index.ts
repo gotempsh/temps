@@ -145,6 +145,36 @@ export const PROJECT_SETTINGS_INDEX: readonly ProjectSettingEntry[] = [
     keywords: ['source context', 'stack trace', 'errors', 'source code'],
   },
   {
+    anchor: settingAnchor('error-auto-resolve'),
+    title: 'Auto-resolve inactive issues',
+    page: 'errors/automation',
+    keywords: ['errors', 'resolve', 'stale', 'inactive', 'issues'],
+  },
+  {
+    anchor: settingAnchor('error-issue-template'),
+    title: 'Git issue template',
+    page: 'errors/automation',
+    keywords: ['errors', 'github', 'gitlab', 'issue', 'template'],
+  },
+  {
+    anchor: settingAnchor('error-n-plus-one'),
+    title: 'N+1 query detection',
+    page: 'errors/automation',
+    keywords: ['errors', 'n+1', 'queries', 'performance', 'thresholds'],
+  },
+  {
+    anchor: settingAnchor('error-forwarding'),
+    title: 'Forward errors to another tracker',
+    page: 'errors/automation',
+    keywords: ['errors', 'sentry', 'forward', 'dsn', 'migrate'],
+  },
+  {
+    anchor: settingAnchor('error-attachment-quota'),
+    title: 'Error attachment quota',
+    page: 'errors/attachments',
+    keywords: ['errors', 'attachments', 'quota', 'files', 'storage'],
+  },
+  {
     anchor: settingAnchor('serves-own-temps-api'),
     title: 'App serves its own Temps API',
     page: GENERAL,

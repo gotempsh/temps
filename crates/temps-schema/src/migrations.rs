@@ -241,8 +241,29 @@ pub async fn run_migrations(db: &DbConnection) -> SchemaResult<()> {
 /// Runs on every startup so an interrupted batch resumes even with no pending DDL.
 async fn finish_vault_link_backfill(db: &DbConnection) -> SchemaResult<()> {
     match timeout(MIGRATION_TIMEOUT, temps_migrations::backfill_legacy_vault_links(db)).await {
-        Ok(result) => result.map_err(|error| ServiceError::Database(format!("Failed to backfill legacy vault links: {error}")).into()),
-        Err(_) => Err(ServiceError::Database("Legacy vault-link backfill exceeded 600 seconds; retry temps migrate to resume committed batches".into()).into()),
+        Ok(result) => result.map_err(|error| ServiceError::Database(format!("Failed to backfill legacy vault links: {error}")))?,
+        Err(_) => return Err(ServiceError::Database("Legacy vault-link backfill exceeded 600 seconds; retry temps migrate to resume committed batches".into()).into()),
+    }
+    finish_error_tracking_backfill(db).await
+}
+
+/// Number existing error groups and order existing releases, in committed
+/// batches after the migrations that added their columns, so no migration
+/// rewrites those tables while holding their exclusive lock. Runs on every
+/// startup and returns at once when nothing is pending.
+async fn finish_error_tracking_backfill(db: &DbConnection) -> SchemaResult<()> {
+    match timeout(MIGRATION_TIMEOUT, temps_migrations::backfill_error_tracking(db)).await {
+        Ok(result) => result.map_err(|error| {
+            ServiceError::Database(format!(
+                "Failed to backfill error-group short IDs and release order: {error}"
+            ))
+            .into()
+        }),
+        Err(_) => Err(ServiceError::Database(format!(
+            "Error-tracking backfill exceeded {} seconds; retry temps migrate to resume committed batches",
+            MIGRATION_TIMEOUT.as_secs()
+        ))
+        .into()),
     }
 }
 

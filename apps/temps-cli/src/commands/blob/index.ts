@@ -25,9 +25,10 @@ import {
 } from '../../api/sdk.gen.js'
 import type { BlobResponse, EnableBlobRequest, ListBlobsResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { shellQuote } from '../../ui/terminal.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
 import { parseIntegerFlag, resolveProjectFlag } from '../../lib/project-id.js'
 import { addCredentialSources } from '../../lib/value-source.js'
@@ -272,10 +273,7 @@ async function listAction(prefix: string | undefined, options: ListOptions): Pro
   newline()
 }
 
-/** Quotes a value for a POSIX shell when it holds anything beyond safe characters. */
-export function shellQuote(value: string): string {
-  return /^[A-Za-z0-9_\-./:=@%+,]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`
-}
+export { shellQuote }
 
 /**
  * The `blob list` command that fetches the next page with the same project,
@@ -343,7 +341,7 @@ async function headAction(rawPathname: string, options: ProjectOptions): Promise
   // blob stored as text/html is not mistaken for a console page.
   const { error, response } = await client.head({ url: blobObjectUrl(projectId, pathname), parseAs: 'stream' })
   if (response?.status === 404) {
-    warning(`Blob "${pathname}" does not exist`)
+    failure(`Blob "${pathname}" does not exist`)
     process.exitCode = 1
     return
   }
@@ -380,7 +378,7 @@ async function delAction(rawPathnames: string[], options: ProjectOptions & Confi
   if (!options.yes) {
     const what = pathnames.length === 1 ? `"${pathnames[0]}"` : `${pathnames.length} blobs`
     if (!(await promptConfirm({ message: `Delete ${what}? This cannot be undone.`, default: false }))) {
-      info('Cancelled; nothing was deleted.')
+      cancelled('Cancelled; nothing was deleted.')
       return
     }
   }
@@ -436,7 +434,7 @@ async function updateAction(options: { image: string; json?: boolean } & Confirm
   if (!options.yes) {
     warning('Changing the image recreates the Blob container; projects cannot reach Blob storage until it is back.')
     if (!(await promptConfirm({ message: `Run the Blob service on ${image}?`, default: false }))) {
-      info('Cancelled; nothing was changed.')
+      cancelled('Cancelled; nothing was changed.')
       return
     }
   }
@@ -458,7 +456,7 @@ async function disableAction(options: ConfirmOptions & { json?: boolean }): Prom
   if (!options.yes) {
     warning('Disabling stops the Blob service: every project using @temps-sdk/blob loses access until it is enabled again.')
     if (!(await promptConfirm({ message: 'Disable the Blob service?', default: false }))) {
-      info('Cancelled; nothing was changed.')
+      cancelled('Cancelled; nothing was changed.')
       return
     }
   }

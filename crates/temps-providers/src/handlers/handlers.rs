@@ -199,6 +199,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ParameterValidationFailed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -275,6 +276,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::DataSafetyRefusal { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -397,6 +399,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -3538,18 +3541,16 @@ async fn get_service_environment_variable(
                 Json(var_info),
             ))
         }
-        Err(e) => match e.to_string().as_str() {
-            "Service not found" | "Project not found" | "Variable not found" => {
-                Err(not_found().detail(e.to_string()).build())
-            }
-            "Access denied for encrypted variable" => {
-                Err(forbidden().detail(e.to_string()).build())
-            }
-            _ => Err(external_service_problem(
-                &e,
-                format!("Failed to get environment variable: {}", e),
-            )),
-        },
+        Err(e @ crate::services::ExternalServiceError::EncryptedVariableAccessDenied { .. }) => {
+            Err(forbidden().detail(e.to_string()).build())
+        }
+        Err(e @ crate::services::ExternalServiceError::EnvironmentVariableNotFound { .. }) => {
+            Err(not_found().detail(e.to_string()).build())
+        }
+        Err(e) => Err(external_service_problem(
+            &e,
+            format!("Failed to get environment variable: {e}"),
+        )),
     }
 }
 
@@ -6435,6 +6436,47 @@ mod tests {
                 destinations: Some(0),
             }),
         })
+    }
+
+    #[tokio::test]
+    async fn data_import_writes_require_a_write_grant_on_a_linked_project() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        // The same instance-level User can read both projects but only
+        // write project 7. An unconfirmed replacement must reach validation
+        // for that writer and be denied earlier for the viewer.
+        let start = "/external-services/17/data-imports";
+        let cancel = "/external-services/17/data-imports/42/cancel";
+        let replacement = r#"{"source_url":"postgres://db.example.invalid/app","target_database":"app","replace":true}"#;
+        for (project_id, path, body, expected) in [
+            (99, start, replacement, StatusCode::FORBIDDEN),
+            (99, cancel, "", StatusCode::FORBIDDEN),
+            (7, start, replacement, StatusCode::BAD_REQUEST),
+        ] {
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+                "data-import-project-role-test",
+            ));
+            let (service, mut link) = preview_service(&encryption);
+            link.project_id = project_id;
+            let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .append_query_results([vec![link]])
+                .into_connection();
+            let mut state = preview_state(Arc::new(db), encryption, vec![project_id]);
+            Arc::get_mut(&mut state)
+                .expect("fresh state")
+                .project_access_checker = Some(Arc::new(NarrowedServiceAccessChecker));
+            let app = crate::handlers::data_import_handlers::configure_routes().with_state(state);
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .extension(test_auth_context_with_role(temps_auth::Role::User))
+                .extension(test_request_metadata())
+                .body(Body::from(body))
+                .expect("data import request");
+            let response = app.oneshot(request).await.expect("data import response");
+            assert_eq!(response.status(), expected, "project {project_id}, {path}");
+        }
     }
 
     #[tokio::test]

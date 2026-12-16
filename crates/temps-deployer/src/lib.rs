@@ -52,6 +52,7 @@ pub type ImageImportStream =
 pub const SCRATCH_DIR_NAME: &str = "deployment-scratch";
 
 pub mod build_gate;
+pub mod build_log_redaction;
 pub mod build_protocol;
 pub mod build_timings;
 pub mod build_verification;
@@ -322,6 +323,20 @@ pub enum DeployerError {
     #[error("Cannot remove images on {location}: {reason}")]
     ImageRemoval { location: String, reason: String },
 
+    /// The container's variables name internal `*.temps.local` hosts, and
+    /// this host's cluster DNS resolver is not answering, so the container
+    /// would start unable to resolve them. Nothing was created.
+    #[error(
+        "Refusing to create container {container_name}: its environment points at {hosts}, \
+         which only this node's cluster DNS resolver can resolve, and that resolver is not \
+         answering right now. Check that cluster DNS is enabled and healthy under Settings > \
+         Nodes, then deploy again"
+    )]
+    ClusterDnsUnavailable {
+        container_name: String,
+        hosts: String,
+    },
+
     /// The Docker daemon at `location` failed to `operation`, with its
     /// error kept whole. Nothing is removed when this is returned.
     #[error("Cannot {operation} on {location}: {source}")]
@@ -454,6 +469,20 @@ impl std::fmt::Debug for BuildSecrets {
 pub struct BuildRequestWithCallback {
     pub request: BuildRequest,
     pub log_callback: Option<LogCallback>,
+    /// Secret values this build must keep out of its output. Never serialized.
+    pub output_secrets: BuildOutputSecrets,
+}
+
+/// What a build must keep out of everything it records.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOutputSecrets {
+    /// Masks secret values in the deployment log, the build's log file and
+    /// the server log.
+    pub redactor: build_log_redaction::BuildLogRedactor,
+    /// Build arguments passed with a secret value, sorted. BuildKit records
+    /// every build argument with its value in its build history, so a builder
+    /// that can removes this build's history record when any is set.
+    pub history_secret_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -679,6 +708,21 @@ pub struct DeployRequest {
     /// the same way) rather than running with anything extra.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_capabilities: Vec<temps_workload::ContainerCapability>,
+    /// Internal `*.temps.local` names the control plane wrote into this
+    /// container's variables in place of a linked service's container name.
+    ///
+    /// They resolve only through the host's cluster DNS resolver, which is
+    /// applied to a container only while it answers. When this list is not
+    /// empty and the resolver is not answering at creation, the host refuses
+    /// the container with [`DeployerError::ClusterDnsUnavailable`] instead
+    /// of starting an app that can never resolve them (its DNS settings are
+    /// fixed at creation).
+    ///
+    /// `#[serde(default)]`: a request from a control plane built before this
+    /// field carries none and is created as before; an agent built before it
+    /// ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_dns_hosts: Vec<String>,
 }
 
 /// Docker container log rotation configuration
@@ -1917,6 +1961,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
 
         assert_eq!(request.image_name, "test-image:latest");
@@ -2251,6 +2296,7 @@ CMD ["echo", "Hello from container"]
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
 
         assert_eq!(request.environment_vars.len(), 3);

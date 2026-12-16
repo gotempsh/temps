@@ -15,7 +15,7 @@ import type { ProjectDsnResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm, promptText } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
   projectId: string
@@ -115,7 +115,7 @@ async function listDsnsAction(options: ListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -164,7 +164,7 @@ async function createDsnAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -175,7 +175,7 @@ async function createDsnAction(options: CreateOptions): Promise<void> {
   if (options.environmentId) {
     environmentId = parseInt(options.environmentId, 10)
     if (isNaN(environmentId)) {
-      warning('Invalid environment ID')
+      failure('Invalid environment ID')
       return
     }
   }
@@ -183,7 +183,7 @@ async function createDsnAction(options: CreateOptions): Promise<void> {
   if (options.deploymentId) {
     deploymentId = parseInt(options.deploymentId, 10)
     if (isNaN(deploymentId)) {
-      warning('Invalid deployment ID')
+      failure('Invalid deployment ID')
       return
     }
   }
@@ -227,7 +227,7 @@ async function getOrCreateDsnAction(options: GetOrCreateOptions): Promise<void> 
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -237,7 +237,7 @@ async function getOrCreateDsnAction(options: GetOrCreateOptions): Promise<void> 
   if (options.environmentId) {
     environmentId = parseInt(options.environmentId, 10)
     if (isNaN(environmentId)) {
-      warning('Invalid environment ID')
+      failure('Invalid environment ID')
       return
     }
   }
@@ -245,7 +245,7 @@ async function getOrCreateDsnAction(options: GetOrCreateOptions): Promise<void> 
   if (options.deploymentId) {
     deploymentId = parseInt(options.deploymentId, 10)
     if (isNaN(deploymentId)) {
-      warning('Invalid deployment ID')
+      failure('Invalid deployment ID')
       return
     }
   }
@@ -285,13 +285,13 @@ async function regenerateDsnAction(options: RegenerateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const dsnId = parseInt(options.dsnId, 10)
   if (isNaN(dsnId)) {
-    warning('Invalid DSN ID')
+    failure('Invalid DSN ID')
     return
   }
 
@@ -305,7 +305,7 @@ async function regenerateDsnAction(options: RegenerateOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -339,13 +339,13 @@ async function revokeDsnAction(options: RevokeOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const dsnId = parseInt(options.dsnId, 10)
   if (isNaN(dsnId)) {
-    warning('Invalid DSN ID')
+    failure('Invalid DSN ID')
     return
   }
 
@@ -359,7 +359,7 @@ async function revokeDsnAction(options: RevokeOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

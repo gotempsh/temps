@@ -40,6 +40,7 @@ import {
   warning,
   error,
   keyValue,
+  cancelled,
 } from '../../ui/output.js'
 import {
   DEFAULT_PAGE_SIZE,
@@ -896,7 +897,7 @@ async function bindingsRemoveAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

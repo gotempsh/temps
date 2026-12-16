@@ -19,6 +19,7 @@ pub(crate) struct MemoryStore {
     pub(crate) failing_deletes: AtomicBool,
     pub(crate) failing_delete_prefixes: Mutex<std::collections::BTreeSet<String>>,
     pub(crate) lost_put_answers: AtomicBool,
+    pub(crate) failing_gets: AtomicBool,
 }
 
 impl MemoryStore {
@@ -61,6 +62,15 @@ impl PayloadBlobStore for MemoryStore {
         key: &str,
         _max_bytes: usize,
     ) -> Result<Bytes, PayloadBlobError> {
+        if self.failing_gets.load(Ordering::SeqCst) {
+            // What a blob service that is switched off answers.
+            return Err(PayloadBlobError::Operation {
+                project_id,
+                operation: "get",
+                key: key.to_string(),
+                reason: "synthetic object store service not initialized".into(),
+            });
+        }
         self.objects
             .lock()
             .expect("store lock")
@@ -290,6 +300,13 @@ mod storage {
             .expect("list");
         let names: Vec<&str> = listed.iter().map(|a| a.filename.as_str()).collect();
         assert_eq!(names, ["first.txt", "second.txt"]);
+        let counts =
+            crate::services::error_tracking_service::ErrorTrackingService::new(f.db.clone())
+                .attachment_counts(f.project_id, &[event_id, event_id + 1000])
+                .await
+                .expect("counts");
+        assert_eq!(counts.get(&event_id), Some(&2), "stored files are counted");
+        assert_eq!(counts.len(), 1, "an event without any is absent");
         let (view, bytes) = f
             .service
             .content(f.project_id, listed[1].id)
@@ -717,6 +734,44 @@ mod storage {
         assert_eq!(&second[..], b"xyz");
     }
 
+    /// Ingest acknowledges an event before the spool digester writes it, so
+    /// the uploader can see the attachments first. Deferred, they are handed
+    /// back uncounted, and stored once the event exists.
+    #[tokio::test]
+    async fn attachments_wait_for_an_event_still_in_the_spool() {
+        let Some(f) = fixture("attachment owner wait test").await else {
+            return;
+        };
+        let pending = batch(&f, SDK_EVENT, vec![file("a.txt", b"abc")]);
+        let attempt = f
+            .service
+            .try_store_batch(f.store.as_ref(), &pending, true)
+            .await
+            .expect("store");
+        assert_eq!(
+            attempt,
+            crate::services::attachments::StoreAttempt::OwnerPending
+        );
+        assert_eq!(
+            f.service.counts().without_owner,
+            0,
+            "a deferred batch is not counted"
+        );
+
+        event(&f, SDK_EVENT, chrono::Duration::minutes(1)).await;
+        let attempt = f
+            .service
+            .try_store_batch(f.store.as_ref(), &pending, true)
+            .await
+            .expect("store");
+        match attempt {
+            crate::services::attachments::StoreAttempt::Done(outcome) => {
+                assert_eq!(outcome.stored, 1, "{outcome:?}")
+            }
+            other => panic!("expected the batch to be stored, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_file_sent_under_another_scope_than_its_event_is_dropped() {
         let Some(f) = fixture("attachment scope test").await else {
@@ -1132,5 +1187,70 @@ mod storage {
         f.store.failing_deletes.store(false, Ordering::SeqCst);
         let configured = f.service.usage(f.project_id).await.expect("usage");
         assert!(configured.configured && configured.setup_path.is_none());
+
+        // Storage switched off: say it is not set up, link to it, and keep
+        // the internal error out of the page.
+        f.store.failing_gets.store(true, Ordering::SeqCst);
+        let off = f.service.usage(f.project_id).await.expect("usage");
+        f.store.failing_gets.store(false, Ordering::SeqCst);
+        assert!(!off.configured);
+        assert_eq!(off.setup_path.as_deref(), Some(SETUP_PATH));
+        let reason = off.reason.expect("a reason");
+        assert!(
+            reason.starts_with("Blob storage is not set up or not running"),
+            "{reason}"
+        );
+        assert!(!reason.contains("not initialized"), "{reason}");
     }
+}
+
+/// Attachments wait for their owner for a minute, and longer while the
+/// error spool still holds events acknowledged before they arrived: the
+/// owner is behind the digester, not missing.
+/// An envelope the spool accepted while the database is down: its event
+/// arrives after recovery, so its files wait instead of being dropped, and
+/// count as failed only once the uploader stops waiting.
+#[tokio::test]
+async fn attachments_wait_while_the_database_is_unavailable() {
+    let service = AttachmentService::new(Arc::new(DatabaseConnection::Disconnected));
+    let store = MemoryStore::default();
+    let batch = AttachmentBatch {
+        project_id: 4,
+        environment_id: None,
+        deployment_id: None,
+        sdk_event_id: "0123456789abcdef0123456789abcdef".into(),
+        attachments: vec![IncomingAttachment {
+            filename: "a.txt".into(),
+            content_type: "text/plain".into(),
+            attachment_type: STORED_ATTACHMENT_TYPE.into(),
+            body: Bytes::from_static(b"abc"),
+        }],
+    };
+    let attempt = service
+        .try_store_batch(&store, &batch, true)
+        .await
+        .expect("a deferred batch is handed back, not failed");
+    assert_eq!(attempt, StoreAttempt::OwnerPending);
+    assert_eq!(service.counts().failed, 0, "a waiting batch is not counted");
+
+    // Past the wait, the files are counted as failed.
+    assert!(service
+        .try_store_batch(&store, &batch, false)
+        .await
+        .is_err());
+    assert_eq!(service.counts().failed, 1);
+}
+
+#[test]
+fn attachments_wait_for_an_owner_the_spool_has_not_digested() {
+    let late = OWNER_WAIT + Duration::from_secs(30);
+    assert!(keep_waiting_for_owner(Duration::from_secs(1), false, 0));
+    assert!(!keep_waiting_for_owner(late, false, 0), "drained: missing");
+    assert!(keep_waiting_for_owner(late, true, 0), "still spooled");
+    assert!(!keep_waiting_for_owner(OWNER_WAIT_WHILE_SPOOLED, true, 0));
+    assert!(!keep_waiting_for_owner(
+        Duration::from_secs(1),
+        true,
+        OWNER_WAIT_BATCHES
+    ));
 }

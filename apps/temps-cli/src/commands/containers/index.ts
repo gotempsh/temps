@@ -19,7 +19,7 @@ import { formatMicrocores } from '../../lib/cpu.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 
 export function registerContainersCommands(program: Command): void {
   const containers = program
@@ -100,7 +100,7 @@ async function listContainersAction(
 
   const projId = parseInt(options.projectId, 10)
   if (isNaN(projId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -109,7 +109,7 @@ async function listContainersAction(
   if (options.environmentId) {
     const envId = parseInt(options.environmentId, 10)
     if (isNaN(envId)) {
-      warning('Invalid environment ID')
+      failure('Invalid environment ID')
       return
     }
     envIds = [{ id: envId, name: String(envId) }]
@@ -206,7 +206,7 @@ async function listContainerHistoryAction(
   const projId = parseInt(options.projectId, 10)
   const envId = parseInt(options.environmentId, 10)
   if (isNaN(projId) || isNaN(envId)) {
-    warning('Invalid project or environment ID')
+    failure('Invalid project or environment ID')
     return
   }
 
@@ -214,7 +214,7 @@ async function listContainerHistoryAction(
   if (options.deploymentId !== undefined) {
     deploymentId = parseInt(options.deploymentId, 10)
     if (isNaN(deploymentId)) {
-      warning('Invalid deployment ID')
+      failure('Invalid deployment ID')
       return
     }
   }
@@ -223,7 +223,7 @@ async function listContainerHistoryAction(
   if (options.limit !== undefined) {
     limit = parseInt(options.limit, 10)
     if (isNaN(limit)) {
-      warning('Invalid limit')
+      failure('Invalid limit')
       return
     }
   }
@@ -287,7 +287,7 @@ async function showContainer(
   const projId = parseInt(options.projectId, 10)
   const envId = parseInt(options.environmentId, 10)
   if (isNaN(projId) || isNaN(envId)) {
-    warning('Invalid project or environment ID')
+    failure('Invalid project or environment ID')
     return
   }
 
@@ -364,7 +364,7 @@ async function startContainerAction(
   const projId = parseInt(options.projectId, 10)
   const envId = parseInt(options.environmentId, 10)
   if (isNaN(projId) || isNaN(envId)) {
-    warning('Invalid project or environment ID')
+    failure('Invalid project or environment ID')
     return
   }
 
@@ -392,7 +392,7 @@ async function stopContainerAction(
   const projId = parseInt(options.projectId, 10)
   const envId = parseInt(options.environmentId, 10)
   if (isNaN(projId) || isNaN(envId)) {
-    warning('Invalid project or environment ID')
+    failure('Invalid project or environment ID')
     return
   }
 
@@ -402,7 +402,7 @@ async function stopContainerAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -431,7 +431,7 @@ async function restartContainerAction(
   const projId = parseInt(options.projectId, 10)
   const envId = parseInt(options.environmentId, 10)
   if (isNaN(projId) || isNaN(envId)) {
-    warning('Invalid project or environment ID')
+    failure('Invalid project or environment ID')
     return
   }
 
@@ -478,7 +478,7 @@ async function getContainerMetricsAction(options: MetricsOptions): Promise<void>
   const projId = parseInt(options.projectId, 10)
   const envId = parseInt(options.environmentId, 10)
   if (isNaN(projId) || isNaN(envId)) {
-    warning('Invalid project or environment ID')
+    failure('Invalid project or environment ID')
     return
   }
 

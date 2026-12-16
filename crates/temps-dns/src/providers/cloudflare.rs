@@ -473,6 +473,13 @@ impl DnsProvider for CloudflareProvider {
                 info!("Cloudflare API connection test successful");
                 Ok(true)
             }
+            // Cloudflare answered 401/403: the token is rejected or lacks
+            // zone access. Say so, with the status, instead of the generic
+            // "connection test failed" the caller substitutes for `false`.
+            Err(DnsError::PermissionDenied(message)) => {
+                warn!("Cloudflare API connection test failed: {}", message);
+                Err(DnsError::InvalidCredentials(message))
+            }
             Err(e) => {
                 warn!("Cloudflare API connection test failed: {}", e);
                 Ok(false)
@@ -897,6 +904,49 @@ mod tests {
             )))
             .mount(server)
             .await;
+    }
+
+    /// A token Cloudflare rejects fails the connection test as invalid
+    /// credentials that keep the HTTP status, so the failure is reported as
+    /// an authentication problem rather than a generic connection failure.
+    #[tokio::test]
+    async fn a_rejected_token_fails_the_connection_test_as_invalid_credentials() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/zones"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "success": false,
+                "errors": [{"code": 10000, "message": "Authentication error"}],
+                "messages": [],
+                "result": null
+            })))
+            .mount(&server)
+            .await;
+        let error = mock_provider(&server)
+            .test_connection()
+            .await
+            .expect_err("a rejected token must fail the test");
+        let DnsError::InvalidCredentials(message) = &error else {
+            panic!("expected InvalidCredentials, got {error:?}");
+        };
+        assert!(message.contains("HTTP 401"), "{message}");
+        assert_eq!(
+            temps_core::telemetry::OperationFailureCode::classify(message),
+            temps_core::telemetry::OperationFailureCode::Authentication
+        );
+        assert!(!message.contains("test-token"), "{message}");
+    }
+
+    /// Any other failure keeps the previous answer: the test did not pass.
+    #[tokio::test]
+    async fn an_unavailable_api_still_reports_a_failed_connection_test() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/zones"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        assert!(!mock_provider(&server).test_connection().await.unwrap());
     }
 
     #[tokio::test]

@@ -16,13 +16,19 @@
 
 Temps é um único binário auto-hospedado que faz o deploy das suas aplicações e roda tudo o que há em volta delas: bancos de dados, analytics, rastreamento de erros, traces, logs, uptime, email, sandboxes de IA e um gateway de IA. Open source, no seu próprio servidor.
 
+Cole isto no seu agente de código (Claude Code, Codex, Cursor, OpenCode…) para instalar o Temps neste computador, no seu servidor ou em um novo:
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## Instalação em uma VPS
 
 ```bash
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-Execute em um servidor Ubuntu 24.04 ou 22.04 novo. Ele instala o Docker se estiver faltando, roda o PostgreSQL, configura o Temps como serviço com HTTPS automático e mostra a URL do console e a senha de administrador. Ainda sem domínio? Escolha o modo `quick` e você recebe `https://console.<ip-do-servidor>.sslip.io`.
+Execute em um servidor Ubuntu 24.04 ou 22.04 novo. Ele instala o Docker se estiver faltando, roda o PostgreSQL, configura o Temps como serviço com HTTPS automático e mostra a URL do console e a senha de administrador. Ainda sem domínio? Escolha o modo `quick` e você recebe `https://console.203-0-113-7.sslip.io` (o IP do seu servidor, escrito com hífens).
 
 [Início rápido](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_pt-BR) · [Escolhendo um servidor](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_pt-BR) · Prefere não manter um servidor? [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_pt-BR)
 

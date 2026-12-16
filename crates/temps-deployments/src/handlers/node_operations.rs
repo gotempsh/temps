@@ -247,8 +247,10 @@ async fn retire_on_drain(
         warn!(
             node_id,
             timeout_secs = crate::services::ROUTE_REMOVAL_CONFIRM_TIMEOUT.as_secs(),
-            "Drain: the proxy did not confirm it stopped routing to the retired containers in \
-             time; stopping them with their grace period anyway"
+            separate_proxy_timeout_secs = crate::services::PROXY_ROUTE_APPLY_TIMEOUT.as_secs(),
+            "Drain: a proxy (this process's, or a separate proxy process named above) did not \
+             confirm it stopped routing to the retired containers in time; stopping them with \
+             their grace period anyway"
         );
     }
 

@@ -258,6 +258,29 @@ describe('capability and source errors (#1238)', () => {
     expect(markup).toMatch(/<button[^>]*disabled=""[^>]*id="mode-in-place"/)
   })
 
+  test('an in-place restore the server refuses is disabled with its reason (#2069)', () => {
+    const markup = renderPage({
+      capabilities: {
+        data: {
+          ...capabilitiesData,
+          restore_in_place: false,
+          restore_in_place_unavailable_reason:
+            'this cluster has members on worker nodes',
+        },
+      },
+    })
+    expect(markup).toMatch(/<button[^>]*disabled=""[^>]*id="mode-in-place"/)
+    expect(markup).toMatch(
+      /data-testid="in-place-unavailable-reason">Unavailable: (<!-- -->)?this cluster has members on worker nodes</
+    )
+    expect(markup).not.toMatch(/<button[^>]*disabled=""[^>]*id="mode-new"/)
+  })
+
+  test('an available in-place restore shows no unavailable reason', () => {
+    const markup = renderPage()
+    expect(markup).not.toContain('in-place-unavailable-reason')
+  })
+
   test('restore modes are disabled while capabilities load', () => {
     const markup = renderPage({ capabilities: 'pending' })
     expect(markup).toContain(

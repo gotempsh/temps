@@ -12,7 +12,7 @@ import {
 import type { NotificationPreferencesResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface ShowOptions {
   json?: boolean
@@ -133,7 +133,7 @@ async function showPreferencesAction(options: ShowOptions): Promise<void> {
   })
 
   if (!prefs) {
-    warning('Notification preferences not found')
+    failure('Notification preferences not found')
     return
   }
 
@@ -214,7 +214,7 @@ async function updatePreferencesAction(options: UpdateOptions): Promise<void> {
 
   // Validate the key
   if (!isKnownPreferenceKey(key)) {
-    warning(`Unknown preference key: ${key}`)
+    failure(`Unknown preference key: ${key}`)
     info(`Available keys: ${ALL_KEYS.join(', ')}`)
     return
   }
@@ -229,7 +229,7 @@ async function updatePreferencesAction(options: UpdateOptions): Promise<void> {
   })
 
   if (!currentPrefs) {
-    warning('Could not fetch current preferences')
+    failure('Could not fetch current preferences')
     return
   }
 
@@ -238,7 +238,7 @@ async function updatePreferencesAction(options: UpdateOptions): Promise<void> {
   try {
     parsedValue = parsePreferenceValue(key, value)
   } catch (e) {
-    warning((e as Error).message)
+    failure((e as Error).message)
     return
   }
 
@@ -272,7 +272,7 @@ async function resetPreferencesAction(options: ResetOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

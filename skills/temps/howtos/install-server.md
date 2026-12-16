@@ -72,7 +72,9 @@ found=
 for path in /etc/systemd/system/temps.service /etc/temps/temps.env /root/.temps/data/encryption_key /root/.temps/bin/temps; do
   if $root test -e "$path" 2>/dev/null; then found="$found $path"; fi
 done
-if [ -n "$($root docker ps -aq --filter 'name=^temps-timescaledb$' 2>/dev/null)" ]; then found="$found temps-timescaledb"; fi
+for name in temps-timescaledb temps-clickhouse; do
+  if [ -n "$($root docker ps -aq --filter "name=^$name$" 2>/dev/null)" ]; then found="$found $name"; fi
+done
 echo "earlier_install=${found:- none}"
 address=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'); echo "address=${address:-unknown}"
 case "$address" in
@@ -89,7 +91,7 @@ if [ "$blockers" = 0 ]; then echo "ok=true"; else echo "ok=false"; fi
 | `ok=true` | Go on. Tell the user each `warning`; install a missing `curl` or `openssl` at the start of step 2. |
 | `blocker=` | Tell the user which, and stop. Do not work around one. |
 | `temps_service=active` | Temps already runs. Never reinstall or change it: [sign in](install-temps.md#sign-in) and go on to [the project](first-project.md). If `console.<address-with-dashes>.sslip.io` is not its console, ask for the address. If `port_8081` is not on `127.0.0.1`, the console also answers there over plain HTTP: offer, as a change of its own, to set `--console-address=127.0.0.1:8081` in its unit and restart it. |
-| `earlier_install` is not `none`, service not active | Pieces of a failed attempt. Say what was found, propose to reuse them (every step below keeps the database and its volume), and go on once the user agrees. To start over instead, they run `undeploy.sh --purge-data` themselves on the server (downloaded to a file, never piped). Tell them first that it deletes the database and everything deployed there for good, and that only they can know whether any of it is worth a backup. Never run it for them. |
+| `earlier_install` is not `none`, service not active | Pieces of a failed attempt. Say what was found, propose to reuse them (every step below keeps the database and its volume), and go on once the user agrees. When `temps-timescaledb` was found without `temps-clickhouse`, say that request logs, analytics and traces an earlier Temps kept in that database stop showing once ClickHouse is added (they are kept, not deleted), and ask whether to keep TimescaleDB only; install ClickHouse only if they choose it. To start over instead, they run `undeploy.sh --purge-data` themselves on the server (downloaded to a file, never piped). Tell them first that it deletes the database and everything deployed there for good, and that only they can know whether any of it is worth a backup. Never run it for them. |
 | `address_kind=private` | If the SSH destination is, or resolves to, a public address, that is `<server ip>` (cloud NAT). Otherwise this is a private install: see the go-ahead. |
 | `address_kind=public` | `<server ip>` is `address`. |
 
@@ -102,10 +104,14 @@ if [ "$blockers" = 0 ]; then echo "ok=true"; else echo "ok=false"; fi
 Never accept, add or remove a host key yourself. `ssh-keyscan` verifies nothing.
 
 **The go-ahead.** In one message: the check in a line, what you will install
-(Docker or its Compose plugin if missing, a TimescaleDB container, the Temps
-binary, a `temps` service), and one question: go ahead, reachable by whom and at
+(Docker or its Compose plugin if missing, a TimescaleDB container, a ClickHouse
+container for request logs, analytics and traces, the Temps binary, a `temps`
+service), and one question: go ahead, reachable by whom and at
 which address? Offer the choices below that fit, and take what the user says
-over them.
+over them. Say in the same message that ClickHouse is optional: with
+TimescaleDB only, Temps keeps request logs, analytics and traces there, one
+container less. Install ClickHouse unless the user asks for TimescaleDB only,
+then or before.
 
 | Who reaches it | Address | Means |
 |---|---|---|
@@ -384,6 +390,75 @@ echo "database=failed not ready after two minutes"; exit 1
 Expect `database=ready`. If an earlier piece is in the way, tell the user as in
 step 1; never delete it yourself.
 
+Then ClickHouse, which every install gets unless the user asked for TimescaleDB
+only: Temps keeps request logs, analytics and traces there instead of in
+PostgreSQL. With TimescaleDB only, skip this script; Temps keeps them in
+TimescaleDB. If a reused `/etc/temps/temps.env` already has `TEMPS_CLICKHOUSE_`
+lines, Temps would still use that ClickHouse: tell the user that the earlier
+attempt set it up and may have kept logs there, which stop showing once Temps
+uses TimescaleDB (they stay in the `temps-clickhouse-data` volume, not
+deleted). Only with their approval remove those lines and stop the container,
+keeping it and its volume:
+`sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env; docker stop temps-clickhouse 2>/dev/null || true`.
+Its settings go
+in the same `/etc/temps/temps.env`. The image is pinned: a newer one can change
+the wire compression Temps reads.
+
+```sh
+set -eu; umask 077
+name=temps-clickhouse env=/etc/temps/temps.env
+image=clickhouse/clickhouse-server:26.8.36.3-alpine
+if [ -n "$(docker ps -aq --filter "name=^$name$")" ]; then
+  docker start "$name" >/dev/null
+  if ! grep -q '^TEMPS_CLICKHOUSE_URL=' "$env"; then
+    pw=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$name" | sed -n 's/^CLICKHOUSE_PASSWORD=//p')
+    port=$(docker inspect -f '{{(index (index .HostConfig.PortBindings "8123/tcp") 0).HostPort}}' "$name")
+  fi
+elif grep -q '^TEMPS_CLICKHOUSE_URL=' "$env" || docker volume inspect temps-clickhouse-data >/dev/null 2>&1; then
+  echo "clickhouse=failed an earlier ClickHouse setting or temps-clickhouse-data volume exists without its container"; exit 1
+else
+  pw=$(openssl rand -hex 24)
+  port=8123
+  while ss -ltnH "sport = :$port" | grep -q .; do
+    port=$((port + 1))
+    if [ "$port" -gt 8143 ]; then echo "clickhouse=failed ports 8123 to 8143 are taken"; exit 1; fi
+  done
+  CLICKHOUSE_PASSWORD=$pw docker run -d --name "$name" --restart unless-stopped \
+    --ulimit nofile=262144:262144 \
+    -e CLICKHOUSE_USER=temps -e CLICKHOUSE_PASSWORD -e CLICKHOUSE_DB=temps \
+    -p "127.0.0.1:$port:8123" -v temps-clickhouse-data:/var/lib/clickhouse \
+    "$image" >/dev/null
+fi
+if ! grep -q '^TEMPS_CLICKHOUSE_URL=' "$env"; then
+  if [ -z "${pw:-}" ] || [ -z "${port:-}" ]; then
+    echo "clickhouse=failed could not read the password or port of $name"; exit 1
+  fi
+  printf 'TEMPS_CLICKHOUSE_URL="http://127.0.0.1:%s"\nTEMPS_CLICKHOUSE_DATABASE="temps"\nTEMPS_CLICKHOUSE_USER="temps"\nTEMPS_CLICKHOUSE_PASSWORD="%s"\n' \
+    "$port" "$pw" >> "$env"
+fi
+url=$(sed -n 's/^TEMPS_CLICKHOUSE_URL="\(.*\)"$/\1/p' "$env")
+key=$(sed -n 's/^TEMPS_CLICKHOUSE_PASSWORD="\(.*\)"$/\1/p' "$env")
+for i in $(seq 1 60); do
+  # Over HTTP on the published port, as Temps connects: a first start runs a
+  # temporary server inside the container that answers before this port does.
+  # The password reaches curl on stdin, never on its command line.
+  if printf 'X-ClickHouse-User: temps\nX-ClickHouse-Key: %s\n' "$key" |
+    curl -sf -m 3 -H @- "$url/?database=temps&query=SELECT%201" 2>/dev/null | grep -qx 1; then
+    echo "clickhouse=ready"; exit 0
+  fi
+  sleep 2
+done
+echo "clickhouse=failed not ready after two minutes"; exit 1
+```
+
+Expect `clickhouse=ready`. If an earlier piece is in the way, tell the user as
+in step 1. Otherwise show the user `docker logs --tail 40 temps-clickhouse` and
+stop: do not go on without ClickHouse unless they ask to. If they do, remove
+its four settings, which the script has already written, keeping the
+database's, and stop the container:
+`sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env; docker stop temps-clickhouse 2>/dev/null || true`.
+Leave the container and its volume for them to remove.
+
 ## 4. Binary
 
 Run with `channel=beta`, or `version=<tag>` when the user named a version (the
@@ -494,7 +569,16 @@ for i in $(seq 1 45); do
   sleep 2
 done
 echo "service=$([ -n "${ready:-}" ] && echo ready || echo failed)"
-if journalctl -u temps -n 400 --no-pager | grep -q 'on-demand TLS enabled: certificate manager started'; then
+# This run of the service, from its start: what it logged once at startup.
+journal() { journalctl -u temps --no-pager _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value temps)"; }
+if grep -q '^TEMPS_CLICKHOUSE_URL=' /etc/temps/temps.env; then
+  if journal | grep -q 'ClickHouse backend enabled'; then
+    echo "clickhouse=on"
+  else
+    echo "clickhouse=off"
+  fi
+fi
+if journal | grep -q 'on-demand TLS enabled: certificate manager started'; then
   echo "certificates=on"
 else
   echo "certificates=off"
@@ -505,6 +589,7 @@ fi
 |---|---|
 | `service=ready` | Show the user `journalctl -u temps -n 40 --no-pager`. |
 | `certificates=on` (`off` on a private install or a private network) | On a public address, stop and show the same lines. |
+| `clickhouse=on` (absent when the user chose no ClickHouse) | Show the user the lines of this run's journal that mention ClickHouse: `journalctl -u temps --no-pager _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value temps) \| grep -i clickhouse`. |
 
 ## 7. Certificate (public address)
 

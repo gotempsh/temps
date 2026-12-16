@@ -255,6 +255,33 @@ impl DockerRuntime {
         Some(dns_with_fallback(primary))
     }
 
+    /// The DNS servers to create `request`'s container with, read once.
+    /// Refuses `request` when its variables name internal `*.temps.local`
+    /// hosts (`cluster_dns_hosts`) and no resolver would be applied to the
+    /// container ([`Self::dns_for_container`] is `None`): it would start
+    /// unable to resolve them, for good. The caller creates the container
+    /// with the returned value, never a second read: the resolver probe can
+    /// clear the slot in between.
+    pub(super) fn cluster_dns_for(
+        &self,
+        request: &crate::DeployRequest,
+    ) -> Result<Option<Vec<String>>, crate::DeployerError> {
+        let dns = self.dns_for_container();
+        if request.cluster_dns_hosts.is_empty() || dns.is_some() {
+            return Ok(dns);
+        }
+        warn!(
+            container = %request.container_name,
+            hosts = %request.cluster_dns_hosts.join(", "),
+            "Refusing to create a container that names internal DNS hosts while the cluster \
+             DNS resolver is not answering"
+        );
+        Err(crate::DeployerError::ClusterDnsUnavailable {
+            container_name: request.container_name.clone(),
+            hosts: request.cluster_dns_hosts.join(", "),
+        })
+    }
+
     /// Set the host bind address for container port mappings.
     /// On agent (worker) nodes, pass the node's private/overlay address
     /// (`AgentConfig::private_address`) so published container ports are
@@ -659,6 +686,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
         let err = runtime
             .deploy_container(req)
@@ -668,6 +696,110 @@ mod tests {
             matches!(err, DeployerError::DockerUnavailable(_)),
             "expected DockerUnavailable, got: {:?}",
             err
+        );
+    }
+
+    fn request_naming(hosts: &[&str]) -> DeployRequest {
+        DeployRequest {
+            image_name: "alpine:latest".to_string(),
+            container_name: "app-replica-1".to_string(),
+            environment_vars: HashMap::from([(
+                "DATABASE_URL".to_string(),
+                "postgres://app:pw@orders-db.temps.local:5432/app".to_string(),
+            )]),
+            secrets: HashMap::new(),
+            port_mappings: vec![],
+            network_name: None,
+            extra_networks: vec![],
+            resource_limits: ResourceLimits {
+                cpu_limit: None,
+                memory_limit_mb: None,
+                disk_limit_mb: None,
+            },
+            restart_policy: RestartPolicy::Never,
+            log_path: PathBuf::from("/tmp/temps-cluster-dns-test.log"),
+            command: None,
+            entrypoint: None,
+            log_config: None,
+            labels: HashMap::new(),
+            project_slug: None,
+            control_plane_grants_socket: false,
+            allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: hosts.iter().map(|host| host.to_string()).collect(),
+        }
+    }
+
+    /// The reported window: the planner saw the resolver answering, then it
+    /// stopped before the container was created. The container would start
+    /// with no resolver and never reach its database, so it is refused,
+    /// before any Docker call (this runtime has no daemon at all).
+    #[tokio::test]
+    async fn refuses_a_container_naming_internal_hosts_while_the_resolver_is_down() {
+        let slot = Arc::new(std::sync::RwLock::new(None));
+        let runtime = disabled_runtime().with_overlay_dns_slot(slot);
+        let err = runtime
+            .deploy_container(request_naming(&["orders-db.temps.local"]))
+            .await
+            .expect_err("refused");
+        match err {
+            DeployerError::ClusterDnsUnavailable {
+                container_name,
+                hosts,
+            } => {
+                assert_eq!(container_name, "app-replica-1");
+                assert_eq!(hosts, "orders-db.temps.local");
+            }
+            other => panic!("expected ClusterDnsUnavailable, got {other:?}"),
+        }
+    }
+
+    /// The guard hands back the resolver it checked, which is what the
+    /// container is created with: a probe clearing the slot afterwards does
+    /// not leave a container that names internal hosts without it.
+    #[test]
+    fn the_checked_resolver_is_the_one_the_container_gets() {
+        let slot = Arc::new(std::sync::RwLock::new(Some(
+            "172.18.0.1".parse::<std::net::IpAddr>().unwrap(),
+        )));
+        let runtime = disabled_runtime().with_overlay_dns_slot(slot.clone());
+        let dns = runtime
+            .cluster_dns_for(&request_naming(&["orders-db.temps.local"]))
+            .expect("resolver answering")
+            .expect("a resolver for the container");
+        *slot.write().unwrap() = None;
+        assert_eq!(dns.first().map(String::as_str), Some("172.18.0.1"));
+        assert!(runtime
+            .cluster_dns_for(&request_naming(&["orders-db.temps.local"]))
+            .is_err());
+        assert_eq!(runtime.cluster_dns_for(&request_naming(&[])).unwrap(), None);
+    }
+
+    /// With the resolver answering the request goes on to create the
+    /// container (here it reaches the missing daemon); without internal
+    /// hosts it is never refused, which keeps single-node installs and
+    /// apps with no linked worker service exactly as before.
+    #[tokio::test]
+    async fn creates_when_the_resolver_answers_or_no_internal_host_is_named() {
+        let slot = Arc::new(std::sync::RwLock::new(Some(
+            "172.18.0.1".parse::<std::net::IpAddr>().unwrap(),
+        )));
+        let answering = disabled_runtime().with_overlay_dns_slot(slot);
+        let err = answering
+            .deploy_container(request_naming(&["orders-db.temps.local"]))
+            .await
+            .expect_err("no daemon");
+        assert!(
+            matches!(err, DeployerError::DockerUnavailable(_)),
+            "{err:?}"
+        );
+
+        let err = disabled_runtime()
+            .deploy_container(request_naming(&[]))
+            .await
+            .expect_err("no daemon");
+        assert!(
+            matches!(err, DeployerError::DockerUnavailable(_)),
+            "{err:?}"
         );
     }
 

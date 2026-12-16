@@ -175,6 +175,22 @@ pub enum RestoreError {
         failure: Box<RestoreError>,
     },
 
+    /// An in-place restore failed (or was cancelled), and a restore helper
+    /// writing into the target's scratch or seed volume could not be
+    /// confirmed stopped. The run stays active, holding the service, until
+    /// the helper is fenced.
+    #[error(
+        "Restore run {restore_run_id} into service '{service_name}' stopped ({failure}), and a \
+         restore helper could not be confirmed stopped. The run stays active so no other \
+         restore or Retry uses the service while the helper may still write; the next server \
+         start retries stopping it."
+    )]
+    InPlaceHelpersNotStopped {
+        restore_run_id: i32,
+        service_name: String,
+        failure: String,
+    },
+
     #[error("Restore run {restore_run_id} cannot be cancelled in phase '{phase}': {reason}")]
     RestoreNotCancellable {
         restore_run_id: i32,
@@ -1375,7 +1391,30 @@ impl RestoreService {
             .restore_capabilities(service_config)
             .await
             .map_err(|e| unavailable(format!("its engine could not answer: {e}")))?;
-        Ok((cluster_capabilities(&service, capabilities), identity))
+        // An HA cluster restored in place must have every member on this
+        // host: say so here, so the console never offers a restore the run
+        // then refuses.
+        let in_place_refusal = if service.topology == "cluster" {
+            let members = temps_entities::service_members::Entity::find()
+                .filter(temps_entities::service_members::Column::ServiceId.eq(service.id))
+                .all(self.db.as_ref())
+                .await?;
+            let requests: Vec<temps_providers::services::ClusterMemberRequest> = members
+                .into_iter()
+                .map(|m| temps_providers::services::ClusterMemberRequest {
+                    role: m.role,
+                    node_id: m.node_id,
+                })
+                .collect();
+            self.external_service_manager
+                .cluster_in_place_restore_refusal(&requests)
+        } else {
+            None
+        };
+        Ok((
+            cluster_capabilities(&service, capabilities, in_place_refusal),
+            identity,
+        ))
     }
 
     /// Check a PITR `recovery_target` against the backup's start: the start
@@ -2107,15 +2146,22 @@ fn is_cluster_backup(metadata: &str) -> bool {
 /// A PostgreSQL HA cluster keeps no continuous WAL archive (pg_auto_failover
 /// runs its members with `archive_mode` off): its backups carry the WAL to
 /// restore to the moment they ended, and no point-in-time recovery is
-/// offered for the cluster.
+/// offered for the cluster. `in_place_refusal` is why the cluster cannot be
+/// restored in place as it is set up now (see
+/// `in_place_cluster_restore_refusal`).
 fn cluster_capabilities(
     service: &temps_entities::external_services::Model,
     mut capabilities: temps_providers::externalsvc::RestoreCapabilities,
+    in_place_refusal: Option<String>,
 ) -> temps_providers::externalsvc::RestoreCapabilities {
     if service.topology == "cluster" {
         capabilities.pitr = false;
         capabilities.earliest_pitr_time = None;
         capabilities.latest_pitr_time = None;
+        if let Some(reason) = in_place_refusal {
+            capabilities.restore_in_place = false;
+            capabilities.restore_in_place_unavailable_reason = Some(reason);
+        }
     }
     capabilities
 }
@@ -3064,6 +3110,12 @@ async fn run_restore_worker(
                 }),
                 Err(e) => {
                     error!("{} Last confirmation attempt: {}", still_running, e);
+                    record_held_run_reason(
+                        &db,
+                        run_id,
+                        &format!("{still_running} Last attempt to confirm it: {e}"),
+                    )
+                    .await;
                     telemetry.report(restore_outcome_event(
                         mode_label,
                         started.elapsed(),
@@ -3073,10 +3125,44 @@ async fn run_restore_worker(
                 }
             }
         }
+        // An in-place restore whose helper could not be confirmed stopped:
+        // retry the fence, and only settle the run once it holds. Until then
+        // the run keeps holding the service; the next start fences it again.
+        Ok(Err(unfenced @ RestoreError::InPlaceHelpersNotStopped { .. })) => {
+            match confirm_staged_restore_stopped(&db, run_id, &fence).await {
+                Ok(_) => {
+                    let RestoreError::InPlaceHelpersNotStopped { failure, .. } = unfenced else {
+                        return Err(unfenced);
+                    };
+                    Err(RestoreError::ExternalService {
+                        reason: format!(
+                            "cluster in-place restore failed: {failure} (its restore helper was \
+                             stopped afterwards)"
+                        ),
+                    })
+                }
+                Err(e) => {
+                    error!("{} Last fence attempt: {}", unfenced, e);
+                    record_held_run_reason(
+                        &db,
+                        run_id,
+                        &format!("{unfenced} Last attempt to stop it: {e}"),
+                    )
+                    .await;
+                    telemetry.report(restore_outcome_event(
+                        mode_label,
+                        started.elapsed(),
+                        Err(unfenced.to_string()),
+                    ));
+                    return Err(unfenced);
+                }
+            }
+        }
         // A failed new-service restore whose helper could not be stopped:
         // the run keeps holding the service until the next start fences it.
         Ok(Err(kept @ RestoreError::NewServiceHelpersNotStopped { .. })) => {
             error!("{}", kept);
+            record_held_run_reason(&db, run_id, &kept.to_string()).await;
             telemetry.report(restore_outcome_event(
                 mode_label,
                 started.elapsed(),
@@ -3650,8 +3736,13 @@ async fn run_restore_inner(
     );
     let is_postgres_cluster =
         target_service.topology == "cluster" && target_service.service_type == "postgres";
+    // An in-place cluster restore stages and starts the backup in a scratch
+    // volume first, and passes the gate before it removes any member.
+    let cluster_in_place = is_postgres_cluster && matches!(mode, RestoreRequestMode::InPlace);
     if destructive {
-        if !is_postgres_cluster && instance.defers_target_writes(&backup_model.s3_location) {
+        if cluster_in_place
+            || (!is_postgres_cluster && instance.defers_target_writes(&backup_model.s3_location))
+        {
             // The engine stages the backup first and passes the gate before
             // its first write, so the download stays cancellable.
             super::restore_cancel::enter_phase_unless_cancelled(db.as_ref(), run_id, "download")
@@ -3745,12 +3836,13 @@ async fn run_restore_inner(
 
     let new_service_parameters = match mode {
         RestoreRequestMode::InPlace => {
-            // Cluster topology routes through the manager: in-place
-            // restore tears down every member, pre-seeds the primary's
-            // pgdata from the WAL-G prefix, then rebuilds the cluster
-            // around it. The trait-level restore_from_s3 doesn't have
-            // access to service_members or the agent protocol so it
-            // can't handle clusters — same carve-out as backup.
+            // Cluster topology routes through the manager: it starts the
+            // backup in a scratch volume, passes the gate, replaces every
+            // member, rebuilds the cluster with the restored member as its
+            // primary and verifies it serves the restored data before
+            // reporting success. The trait-level restore doesn't have
+            // access to service_members, so it can't handle clusters —
+            // same carve-out as backup.
             let result = if is_postgres_cluster {
                 match selected_walg_target_user_data(&backup_model) {
                     Ok(target_user_data) => mgr
@@ -3759,11 +3851,10 @@ async fn run_restore_inner(
                             &backup_model.s3_location,
                             &s3_credentials,
                             target_user_data.as_deref(),
+                            &gate,
                         )
                         .await
-                        .map_err(|e| RestoreError::ExternalService {
-                            reason: format!("cluster in-place restore failed: {}", e),
-                        }),
+                        .map_err(|e| cluster_restore_error(run_id, &target_service.name, e)),
                     Err(e) => Err(e),
                 }
             } else {
@@ -4060,6 +4151,44 @@ fn engine_error(
     }
 }
 
+/// The run's error for a failed in-place cluster restore. A helper that
+/// could not be confirmed stopped makes it
+/// [`RestoreError::InPlaceHelpersNotStopped`], which keeps the run active.
+fn cluster_restore_error(
+    run_id: i32,
+    service_name: &str,
+    error: temps_providers::services::ExternalServiceError,
+) -> RestoreError {
+    let unfenced = matches!(
+        error,
+        temps_providers::services::ExternalServiceError::ClusterRestoreFailed {
+            helper_not_stopped: true,
+            ..
+        }
+    );
+    if unfenced {
+        RestoreError::InPlaceHelpersNotStopped {
+            restore_run_id: run_id,
+            service_name: service_name.to_string(),
+            failure: error.to_string(),
+        }
+    } else {
+        RestoreError::ExternalService {
+            reason: format!("cluster in-place restore failed: {}", error),
+        }
+    }
+}
+
+/// Whether `error` says something may still write into the target, so the
+/// run must not be settled (cancelled or failed) before it is fenced.
+fn keeps_run_until_fenced(error: &RestoreError) -> bool {
+    matches!(
+        error,
+        RestoreError::StagedRestoreStillRunning { .. }
+            | RestoreError::InPlaceHelpersNotStopped { .. }
+    )
+}
+
 /// Outcome of a destructive engine call that returned an error.
 ///
 /// If the run was cancelled and the engine never passed the gate, the error is
@@ -4071,10 +4200,7 @@ async fn settle_destructive_failure(
     gate: &super::restore_cancel::WorkerGate<'_, DatabaseConnection>,
     error: RestoreError,
 ) -> RestoreError {
-    if !gate.signalled()
-        || gate.writes_started()
-        || matches!(error, RestoreError::StagedRestoreStillRunning { .. })
-    {
+    if !gate.signalled() || gate.writes_started() || keeps_run_until_fenced(&error) {
         return error;
     }
     let phase = load_run_for_update(db, run_id)
@@ -4670,6 +4796,30 @@ async fn persist_terminal_state(
     }
 }
 
+/// Record why run `run_id` stays active after its worker gave up (a helper
+/// that could not be confirmed stopped), without settling it: the run keeps
+/// its status and phase, and so keeps holding its service, while its
+/// `error_message` says why. The run's eventual outcome replaces it. Best
+/// effort: a failed write is logged and the run is held all the same.
+async fn record_held_run_reason(db: &DatabaseConnection, run_id: i32, reason: &str) {
+    use sea_orm::sea_query::Expr;
+    use temps_entities::restore_runs::{Column, Entity};
+    let written = Entity::update_many()
+        .col_expr(Column::ErrorMessage, Expr::value(Some(reason.to_string())))
+        .col_expr(Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(Column::Id.eq(run_id))
+        .filter(Column::Status.is_in(ACTIVE_RESTORE_STATUSES))
+        .exec(db)
+        .await;
+    if let Err(error) = written {
+        warn!(
+            run_id,
+            %error,
+            "Could not record why restore run {} stays active", run_id
+        );
+    }
+}
+
 /// Statuses that mean a worker still owns the run.
 pub(crate) const ACTIVE_RESTORE_STATUSES: [&str; 2] = ["pending", "running"];
 
@@ -4791,6 +4941,7 @@ fn job_restore_supported(
 fn worker_restore_capabilities() -> temps_providers::externalsvc::RestoreCapabilities {
     temps_providers::externalsvc::RestoreCapabilities {
         restore_in_place: true,
+        restore_in_place_unavailable_reason: None,
         restore_to_new_service: false,
         pitr: false,
         earliest_pitr_time: None,
@@ -7455,19 +7606,133 @@ mod tests {
         let mut service = crashed_run_service();
         let engine = temps_providers::externalsvc::RestoreCapabilities {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: true,
             pitr: true,
             earliest_pitr_time: Some(Utc::now()),
             latest_pitr_time: Some(Utc::now()),
         };
         service.topology = "standalone".to_string();
-        assert!(cluster_capabilities(&service, engine.clone()).pitr);
+        assert!(cluster_capabilities(&service, engine.clone(), None).pitr);
         service.topology = "cluster".to_string();
-        let capabilities = cluster_capabilities(&service, engine);
+        let capabilities = cluster_capabilities(&service, engine.clone(), None);
         assert!(!capabilities.pitr);
         assert_eq!(capabilities.earliest_pitr_time, None);
         assert_eq!(capabilities.latest_pitr_time, None);
         assert!(capabilities.restore_in_place && capabilities.restore_to_new_service);
+        assert_eq!(capabilities.restore_in_place_unavailable_reason, None);
+    }
+
+    /// The reported failure: a cluster with members on worker nodes was
+    /// offered an in-place restore that the run then refused. It is now
+    /// offered no in-place restore, with the reason; a new service still is.
+    #[test]
+    fn a_cluster_on_worker_nodes_is_not_offered_an_in_place_restore() {
+        let mut service = crashed_run_service();
+        service.topology = "cluster".to_string();
+        let engine = temps_providers::externalsvc::RestoreCapabilities {
+            restore_to_new_service: true,
+            ..Default::default()
+        };
+        let members = [
+            temps_providers::services::ClusterMemberRequest {
+                role: "monitor".to_string(),
+                node_id: Some(3),
+            },
+            temps_providers::services::ClusterMemberRequest {
+                role: "replica".to_string(),
+                node_id: Some(1),
+            },
+        ];
+        let refusal = temps_providers::services::in_place_cluster_restore_refusal(&members);
+        let capabilities = cluster_capabilities(&service, engine, refusal);
+        assert!(!capabilities.restore_in_place);
+        assert!(capabilities.restore_to_new_service);
+        let reason = capabilities
+            .restore_in_place_unavailable_reason
+            .unwrap_or_default();
+        assert!(reason.contains("worker nodes"), "{reason}");
+        // A standalone service never gets a cluster's refusal.
+        service.topology = "standalone".to_string();
+        let standalone = cluster_capabilities(
+            &service,
+            temps_providers::externalsvc::RestoreCapabilities::default(),
+            Some("x".to_string()),
+        );
+        assert!(standalone.restore_in_place);
+    }
+
+    fn cluster_restore_failed(
+        helper_not_stopped: bool,
+    ) -> temps_providers::services::ExternalServiceError {
+        temps_providers::services::ExternalServiceError::ClusterRestoreFailed {
+            service_id: 7,
+            service: "orders".to_string(),
+            step: "seed",
+            reason: "copy failed".to_string(),
+            outcome: "The service is marked failed.".to_string(),
+            helper_not_stopped,
+        }
+    }
+
+    /// A cluster restore whose helper could not be confirmed stopped keeps
+    /// its run active; any other failure settles it as a failure.
+    #[test]
+    fn an_unfenced_cluster_restore_helper_keeps_the_run_active() {
+        let kept = cluster_restore_error(42, "orders", cluster_restore_failed(true));
+        assert!(
+            matches!(
+                &kept,
+                RestoreError::InPlaceHelpersNotStopped { restore_run_id: 42, service_name, failure }
+                    if service_name == "orders" && failure.contains("copy failed")
+            ),
+            "{kept:?}"
+        );
+        assert!(keeps_run_until_fenced(&kept));
+
+        let failed = cluster_restore_error(42, "orders", cluster_restore_failed(false));
+        assert!(
+            matches!(&failed, RestoreError::ExternalService { reason } if reason.contains("copy failed")),
+            "{failed:?}"
+        );
+        assert!(!keeps_run_until_fenced(&failed));
+        // A cancelled download not confirmed stopped is held the same way.
+        assert!(keeps_run_until_fenced(
+            &RestoreError::StagedRestoreStillRunning {
+                restore_run_id: 42,
+                target: "postgres-orders".to_string(),
+                reason: "daemon unreachable".to_string(),
+            }
+        ));
+    }
+
+    /// A run held because its helper could not be stopped says why, and
+    /// stays as it was otherwise: only its message (and `updated_at`) is
+    /// written, and only while it is still active.
+    #[tokio::test]
+    async fn a_held_run_records_why_without_settling() {
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let reason = cluster_restore_error(42, "orders", cluster_restore_failed(true)).to_string();
+        record_held_run_reason(&db, 42, &reason).await;
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        let statement = &log[0].statements()[0];
+        let sql = &statement.sql;
+        assert!(sql.starts_with("UPDATE \"restore_runs\""), "{sql}");
+        assert!(sql.contains("\"error_message\" ="), "{sql}");
+        assert!(
+            !sql.contains("\"status\" =") && !sql.contains("\"phase\" ="),
+            "status and phase are left as they are: {sql}"
+        );
+        assert!(sql.contains("\"status\" IN"), "only an active run: {sql}");
+        let values = format!("{:?}", statement.values);
+        assert!(values.contains("stays active"), "{values}");
     }
 
     #[test]
@@ -8713,6 +8978,7 @@ mod tests {
                 temps_providers::externalsvc::restore_helper::RestoreFenceReport {
                     stopped: vec!["helper-1".to_string()],
                     removed: Vec::new(),
+                    removed_volumes: Vec::new(),
                 },
             )
         }

@@ -14,7 +14,7 @@ import {
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, cancelled } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
 
 interface ListOptions {
@@ -183,7 +183,7 @@ async function createRouteAction(options: CreateOptions): Promise<void> {
         default: true,
       })
       if (!confirmed) {
-        info('Cancelled')
+        cancelled()
         return
       }
     }
@@ -315,7 +315,7 @@ async function removeRoute(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

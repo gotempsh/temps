@@ -19,7 +19,7 @@ export const sections = [
   { title: "temps-best-practices", id: "temps-best-practices" },
   { title: "temps-platform-setup", id: "temps-platform-setup" },
   { title: "temps-mcp-setup", id: "temps-mcp-setup" },
-  { title: "add-react-analytics", id: "add-react-analytics" },
+  { title: "add-react-analytics (retired)", id: "add-react-analytics" },
   { title: "add-session-recording", id: "add-session-recording" },
   { title: "add-node-sdk", id: "add-node-sdk" },
   { title: "add-custom-domain", id: "add-custom-domain" },
@@ -70,7 +70,6 @@ This launches an interactive selector where you can toggle which skills to insta
 Select skills to install (space to toggle)
   ◻ add-custom-domain
   ◻ add-node-sdk
-  ◻ add-react-analytics
   ◻ add-session-recording
   ◻ deploy-to-temps
   ◻ estimate-temps-savings
@@ -109,7 +108,7 @@ Replace `deploy-to-temps` with any skill name from the list below.
 | [`temps-best-practices`](#temps-best-practices)   | Runtime contract and observability best practices             | "temps best practices", "prepare this app for temps" |
 | [`temps-platform-setup`](#temps-platform-setup)   | Install and configure Temps on a server                       | "install temps", "setup temps"        |
 | [`temps-mcp-setup`](#temps-mcp-setup)             | Configure the MCP server for AI agents                        | "temps mcp", "add temps to claude"    |
-| [`add-react-analytics`](#add-react-analytics)     | Add analytics, events, and Web Vitals to React apps           | "add analytics", "track events"       |
+| [`add-react-analytics`](#add-react-analytics)     | Retired: use the `temps` skill for analytics                  | -                                     |
 | [`add-session-recording`](#add-session-recording) | Add privacy-aware session recording with rrweb                | "session recording", "session replay" |
 | [`add-node-sdk`](#add-node-sdk)                   | Integrate KV storage, blob storage, and server-side analytics | "temps node sdk", "temps kv"          |
 | [`add-custom-domain`](#add-custom-domain)         | Configure domains with automatic SSL/TLS                      | "custom domain", "ssl certificate"    |
@@ -312,32 +311,18 @@ npx skills add gotempsh/temps --skill temps-mcp-setup
 
 ---
 
-## add-react-analytics {{ anchor: true, id: 'add-react-analytics' }}
+## add-react-analytics (retired) {{ anchor: true, id: 'add-react-analytics' }}
 
-Add Temps analytics to React applications with tracking for page views, custom events, scroll depth, engagement, session recording, and Web Vitals.
+This skill is retired. React analytics now lives in the `temps` skill, which
+also covers error tracking and OpenTelemetry, and knows that an app deployed on
+Temps needs no key: the proxy answers `/api/_temps/*` on the app's own domain.
 
 ```bash
-npx skills add gotempsh/temps --skill add-react-analytics
+npx skills add gotempsh/temps --skill temps
 ```
 
-<Properties>
-  <Property name="Framework Support">
-    Next.js App Router, Next.js Pages Router, Vite, Create React App, and Remix
-    -- with framework-specific provider setup.
-  </Property>
-  <Property name="7 React Hooks">
-    `useTrackEvent`, `useAnalytics`, `useScrollVisibility`, `usePageLeave`,
-    `useEngagementTracking`, `useSpeedAnalytics`, `useTrackPageview`.
-  </Property>
-  <Property name="Session Recording">
-    rrweb-based recording with privacy controls (masking, blocking, GDPR consent
-    flow).
-  </Property>
-  <Property name="Bundled References">
-    Includes detailed hook API reference and session recording guide as
-    additional reference files.
-  </Property>
-</Properties>
+Installing `add-react-analytics` now gives a stub that sends the agent to the
+`temps` skill.
 
 ---
 

@@ -26,7 +26,7 @@ import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, info, warning,
-  keyValue, formatDate,
+  keyValue, formatDate, failure, cancelled,
 } from '../../ui/output.js'
 
 interface CreateOptions {
@@ -210,7 +210,7 @@ function parseAuthorizationIds(options: { id: string; projectId: string }): { do
   const domainId = parsePositiveSafeInteger(options.id)
   const projectId = parsePositiveSafeInteger(options.projectId)
   if (domainId === undefined || projectId === undefined) {
-    warning('Domain ID and project ID must both be positive integers')
+    failure('Domain ID and project ID must both be positive integers')
     return undefined
   }
   return { domainId, projectId }
@@ -227,7 +227,7 @@ async function listAuthorizedProjectsAction(options: { id: string; json?: boolea
   await setupClient()
   const domainId = parsePositiveSafeInteger(options.id)
   if (domainId === undefined) {
-    warning('Domain ID must be a positive integer')
+    failure('Domain ID must be a positive integer')
     return
   }
 
@@ -285,7 +285,7 @@ async function revokeProjectAction(options: ProjectAuthorizationOptions): Promis
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -352,7 +352,7 @@ async function createDomainAction(options: CreateOptions): Promise<void> {
     domain = options.domain!
     providerId = parseInt(options.providerId!, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
   } else {
@@ -367,7 +367,7 @@ async function createDomainAction(options: CreateOptions): Promise<void> {
     })
     providerId = parseInt(providerIdStr, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
   }
@@ -416,7 +416,7 @@ async function importDomainAction(options: ImportOptions): Promise<void> {
     domain = options.domain!
     providerId = parseInt(options.providerId!, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
     providerIdentityId = options.providerIdentityId
@@ -432,7 +432,7 @@ async function importDomainAction(options: ImportOptions): Promise<void> {
     })
     providerId = parseInt(providerIdStr, 10)
     if (isNaN(providerId)) {
-      warning('Invalid provider ID')
+      failure('Invalid provider ID')
       return
     }
 
@@ -490,7 +490,7 @@ async function showDomainAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -544,7 +544,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -555,7 +555,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !domainData) {
-    warning(`Email domain ${options.id} not found`)
+    failure(`Email domain ${options.id} not found`)
     return
   }
 
@@ -567,7 +567,7 @@ async function removeDomainAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -640,7 +640,7 @@ async function dnsRecordsAction(options: DnsRecordsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -687,7 +687,7 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -695,7 +695,7 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
   if (options.dnsProviderId) {
     dnsProviderId = parseInt(options.dnsProviderId, 10)
     if (isNaN(dnsProviderId)) {
-      warning('Invalid DNS provider ID')
+      failure('Invalid DNS provider ID')
       return
     }
   } else {
@@ -705,7 +705,7 @@ async function setupDnsAction(options: SetupDnsOptions): Promise<void> {
     })
     dnsProviderId = parseInt(providerIdStr, 10)
     if (isNaN(dnsProviderId)) {
-      warning('Invalid DNS provider ID')
+      failure('Invalid DNS provider ID')
       return
     }
   }
@@ -751,7 +751,7 @@ async function registerProjectDomainAction(options: RegisterOptions): Promise<vo
 
   const projectId = parsePositiveSafeInteger(options.projectId)
   if (projectId === undefined) {
-    warning('Project ID must be a positive integer')
+    failure('Project ID must be a positive integer')
     process.exitCode = 1
     return
   }
@@ -759,7 +759,7 @@ async function registerProjectDomainAction(options: RegisterOptions): Promise<vo
   if (options.providerId !== undefined) {
     providerId = parsePositiveSafeInteger(options.providerId)
     if (providerId === undefined) {
-      warning('Provider ID must be a positive integer')
+      failure('Provider ID must be a positive integer')
       process.exitCode = 1
       return
     }
@@ -796,14 +796,14 @@ async function verifyDomainAction(options: VerifyOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
   let projectId: number | undefined
   if (options.projectId !== undefined) {
     projectId = parsePositiveSafeInteger(options.projectId)
     if (projectId === undefined) {
-      warning('Project ID must be a positive integer')
+      failure('Project ID must be a positive integer')
       process.exitCode = 1
       return
     }
@@ -820,7 +820,7 @@ async function verifyDomainAction(options: VerifyOptions): Promise<void> {
 
   newline()
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 

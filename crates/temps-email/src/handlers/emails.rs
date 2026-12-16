@@ -371,7 +371,7 @@ pub async fn list_emails(
         data,
         total,
         page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(20),
+        page_size: temps_core::pagination::clamp_page_size(query.page_size),
     };
 
     Ok(Json(response))
@@ -660,6 +660,7 @@ fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
     use temps_authz::Role;
 
     #[test]
@@ -921,7 +922,7 @@ pub(super) mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()
@@ -1014,6 +1015,79 @@ pub(super) mod tests {
         );
 
         routes().layer(auth_middleware).with_state(state)
+    }
+
+    /// The email-domain routes behind the same session middleware.
+    fn build_domain_app_as(state: Arc<AppState>, role: Role) -> Router {
+        let auth_middleware = middleware::from_fn(
+            move |mut req: Request<Body>, next: axum::middleware::Next| {
+                let role = role.clone();
+                async move {
+                    req.extensions_mut()
+                        .insert(AuthContext::new_session(test_user(), role));
+                    req.extensions_mut().insert(test_request_metadata());
+                    next.run(req).await
+                }
+            },
+        );
+        crate::handlers::domains::routes()
+            .layer(auth_middleware)
+            .with_state(state)
+    }
+
+    /// A provider or domain id that does not exist is the caller's mistake: a
+    /// 404 naming the id, not a 500 logged as a server error.
+    #[tokio::test]
+    async fn a_missing_provider_or_domain_answers_404() {
+        let Some((_db, state)) = setup_test_env().await else {
+            return;
+        };
+        let app = build_domain_app_as(state, Role::Admin);
+
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/email-domains")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"domain": "mail.example.org", "provider_id": 999999})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::NOT_FOUND);
+        let body = json_body(create).await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("999999"),
+            "the 404 must name the provider id, got {body}"
+        );
+
+        let verify = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/email-domains/999999/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verify.status(), StatusCode::NOT_FOUND);
+        let body = json_body(verify).await;
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("999999"),
+            "the 404 must name the domain id, got {body}"
+        );
     }
 
     fn send_request(domain: &str, idempotency_key: Option<&str>) -> Request<Body> {

@@ -293,7 +293,7 @@ export function ErrorAttachmentsSettings({ projectId }: { projectId: number }) {
   return (
     <div className="space-y-4">
       <PageHeader title="Attachments" />
-      <Card>
+      <Card id="setting-error-attachment-quota">
         <CardContent className="space-y-6 pt-6">
           <AttachmentsSettingsBody
             projectId={projectId}

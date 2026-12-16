@@ -8,6 +8,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use std::sync::Arc;
+use temps_core::acme_order_budget::AcmeOrderBudget;
 use temps_core::telemetry::{
     NoopTelemetryReporter, TelemetryEvent, TelemetryEventKind, TelemetryReporter,
 };
@@ -153,6 +154,49 @@ fn sorted_domains_query(
     query.order_by(domains::Column::Id, tiebreak)
 }
 
+/// A slot of the proxy's hourly order cap, reserved for one on-demand
+/// attempt. Spent only when the certificate provider is about to send the
+/// order ([`Self::order_going_out`], the hook it calls right before
+/// `new_order`), and given back when dropped otherwise: every step that can
+/// fail before the order (database reads, the DNS preflight, loading or
+/// creating the ACME account) returns it.
+struct OrderSlot<'a> {
+    budget: &'a dyn AcmeOrderBudget,
+    sent: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> OrderSlot<'a> {
+    /// Reserve a slot from `budget`, or `None` when the cap is reached.
+    /// Built lazily: a refused slot must never exist, or dropping it would
+    /// give back a slot that was never taken.
+    fn take(budget: &'a dyn AcmeOrderBudget) -> Option<Self> {
+        budget.try_take().then(|| Self {
+            budget,
+            sent: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The order is being sent: the slot is spent, once.
+    fn order_going_out(&self) {
+        if !self.sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.budget.spend();
+        }
+    }
+
+    /// Whether the attempt sent its order to the CA.
+    fn order_sent(&self) -> bool {
+        self.sent.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for OrderSlot<'_> {
+    fn drop(&mut self) {
+        if !self.order_sent() {
+            self.budget.give_back();
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum DomainServiceError {
     #[error("Database error: {0}")]
@@ -201,6 +245,16 @@ pub enum DomainServiceError {
         backoff_until: DateTime<Utc>,
     },
 
+    /// On-demand issuance for `hostname` was not attempted: the proxy's hourly
+    /// cap on certificate orders is reached. Nothing was sent to the CA,
+    /// nothing was written to the domain row, and the failure streak did not
+    /// grow.
+    #[error(
+        "On-demand TLS for {hostname} was not attempted: the hourly cap on certificate orders \
+         is reached"
+    )]
+    OnDemandOrderCapReached { hostname: String },
+
     /// On-demand HTTP-01 issuance for `hostname` hit a Let's Encrypt rate limit
     /// (`urn:ietf:params:acme:error:rateLimited`). `retry_after` carries the LE
     /// `Retry-After` window when the ACME problem document exposed one, else
@@ -216,7 +270,8 @@ pub enum DomainServiceError {
     /// On-demand HTTP-01 issuance for `hostname` failed for a non-rate-limit
     /// reason. `category` is the coarse `error_category` written to the
     /// `on_demand_cert_attempts` audit row (`dns_failure`, `acme_order_expired`,
-    /// `challenge_mismatch`, `timeout`, or `internal`); `error_chain` is the full
+    /// `unreachable`, `challenge_mismatch`, `timeout`, or `internal`);
+    /// `error_chain` is the full
     /// `source()` chain of the underlying error. `backoff_until` is the retry
     /// deadline `provision_on_demand` persisted on the `domains` row, so the
     /// proxy's negative cache waits exactly as long as the ladder says; `None`
@@ -333,6 +388,8 @@ pub struct DomainService {
     /// DNS-01 automation for orders console requests create; set with
     /// [`Self::with_dns01_automation`].
     dns01_wiring: Option<dns01::Dns01Wiring>,
+    /// Challenge requests for one domain take turns (see `challenge_locks`).
+    challenge_locks: Arc<challenge_locks::ChallengeLocks>,
 }
 
 /// How a challenge operation finds its `domains` row.
@@ -369,6 +426,7 @@ impl DomainService {
             dns_preflight: false,
             dns01_propagation: Arc::new(dns01::PublicResolvers),
             dns01_wiring: None,
+            challenge_locks: Arc::default(),
         }
     }
 
@@ -665,8 +723,14 @@ impl DomainService {
         domain_name: &str,
         user_email: &str,
     ) -> Result<ChallengeData, DomainServiceError> {
-        self.request_challenge_with(DomainLookup::Name(domain_name), user_email, true, None)
-            .await
+        self.request_challenge_with(
+            DomainLookup::Name(domain_name),
+            user_email,
+            true,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::request_challenge`] without `ssl_certificate_failed` telemetry,
@@ -683,16 +747,21 @@ impl DomainService {
             user_email,
             false,
             Some(challenge),
+            None,
         )
         .await
     }
 
+    /// `order_going_out`, when given, is called right before the provider
+    /// sends the order to the CA (on-demand issuance spends its order slot
+    /// there).
     async fn request_challenge_with(
         &self,
         target: DomainLookup<'_>,
         user_email: &str,
         report_telemetry: bool,
         challenge_override: Option<ChallengeType>,
+        order_going_out: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<ChallengeData, DomainServiceError> {
         info!(
             "Requesting Let's Encrypt challenge for domain: {} with email: {}",
@@ -706,11 +775,14 @@ impl DomainService {
             ));
         }
 
-        // Find the domain
-        let mut domain = self.find_domain(target).await?;
+        // Find the domain, then wait for any other challenge request for it
+        // and read it again: that request may have replaced its order.
+        let domain_id = self.find_domain(target).await?.id;
+        let challenge_lock = self.challenge_locks.for_domain(domain_id);
+        let _one_request_at_a_time = challenge_lock.lock().await;
+        let mut domain = self.find_domain(DomainLookup::Id(domain_id)).await?;
         let domain_name_owned = domain.domain.clone();
         let domain_name = domain_name_owned.as_str();
-        let domain_id = domain.id;
 
         // The order this request replaces (important for renewals: always start
         // fresh with a new challenge). It is deleted only once its replacement
@@ -741,11 +813,24 @@ impl DomainService {
         };
 
         // Request challenge from Let's Encrypt
-        let provisioning_result = match self
-            .cert_provider
-            .provision(domain_name, challenge_type.clone(), user_email)
-            .await
-        {
+        let provisioned = match order_going_out {
+            Some(order_going_out) => {
+                self.cert_provider
+                    .provision_announcing_order(
+                        domain_name,
+                        challenge_type.clone(),
+                        user_email,
+                        order_going_out,
+                    )
+                    .await
+            }
+            None => {
+                self.cert_provider
+                    .provision(domain_name, challenge_type.clone(), user_email)
+                    .await
+            }
+        };
+        let provisioning_result = match provisioned {
             Ok(result) => result,
             Err(e) => {
                 // Previously this error propagated via `?` straight out of the
@@ -1018,6 +1103,34 @@ impl DomainService {
         }
     }
 
+    /// Issue `domain_name`'s certificate over HTTP-01, whatever challenge
+    /// its record was created or configured with: the caller has made the
+    /// name reach this ingress on port 80 and asked for HTTP-01, so a DNS-01
+    /// policy on an existing record must not turn it into a DNS order nobody
+    /// publishes. A certificate the CA issues outright (it still held a valid
+    /// authorization) is already stored; only a pending challenge is
+    /// finalized.
+    pub async fn issue_over_http01(
+        &self,
+        domain_name: &str,
+        user_email: &str,
+    ) -> Result<(), DomainServiceError> {
+        let challenge = self
+            .request_challenge_with(
+                DomainLookup::Name(domain_name),
+                user_email,
+                true,
+                Some(ChallengeType::Http01),
+                None,
+            )
+            .await?;
+        if challenge.status == "completed" {
+            return Ok(());
+        }
+        self.complete_challenge(domain_name, user_email).await?;
+        Ok(())
+    }
+
     /// [`Self::request_challenge`] for the row with id `domain_id`.
     ///
     /// For callers that own a specific row: a hostname can be deleted and
@@ -1029,7 +1142,7 @@ impl DomainService {
         domain_id: i32,
         user_email: &str,
     ) -> Result<ChallengeData, DomainServiceError> {
-        self.request_challenge_with(DomainLookup::Id(domain_id), user_email, true, None)
+        self.request_challenge_with(DomainLookup::Id(domain_id), user_email, true, None, None)
             .await
     }
 
@@ -1289,13 +1402,11 @@ impl DomainService {
                 // Keep orders carrying provider record receipts until the
                 // handler completes (or explicitly skips) external DNS
                 // cleanup. A transient provider failure can then be retried
-                // without reissuing the certificate.
+                // without reissuing the certificate. Only the order finalized
+                // here goes: one placed while the CA was answering (a new
+                // provision request) is still waiting to be finalized.
                 if !retain_order_for_dns_cleanup {
-                    if let Some(order) =
-                        self.repository.find_acme_order_by_domain(domain_id).await?
-                    {
-                        self.repository.delete_acme_order(&order.order_url).await?;
-                    }
+                    self.repository.delete_acme_order(&order.order_url).await?;
                 }
 
                 info!(
@@ -1475,7 +1586,7 @@ impl DomainService {
         direction: DomainSortDirection,
     ) -> Result<(Vec<domains::Model>, u64), DomainServiceError> {
         let query = sorted_domains_query(search, sort, direction);
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
 
         let paginator = query.paginate(self.db.as_ref(), page_size);
@@ -1691,6 +1802,12 @@ impl DomainService {
     /// `letsencrypt.email` settings (falling back to the first user) before
     /// calling, mirroring `TlsService::get_acme_email`.
     ///
+    /// `budget` is the proxy's hourly cap on certificate orders. A slot is
+    /// taken only for an attempt that will send an order: a hostname a
+    /// certificate already covers, a stored backoff, a failed DNS preflight or
+    /// an error before the CA is reached gives it back. With no slot left
+    /// nothing is attempted ([`DomainServiceError::OnDemandOrderCapReached`]).
+    ///
     /// # Caller invariant (security)
     ///
     /// This method enforces only `is_valid_domain` + wildcard rejection. It does
@@ -1707,6 +1824,7 @@ impl DomainService {
         &self,
         hostname: &str,
         email: &str,
+        budget: &dyn AcmeOrderBudget,
     ) -> Result<(), DomainServiceError> {
         let started = Utc::now();
         info!(
@@ -1748,7 +1866,20 @@ impl DomainService {
             }
         }
 
-        // 1. Create or reuse the domains row, transitioning into the issuing state.
+        // 1. Reserve an order slot from the proxy's hourly cap. It is spent
+        //    when the provider sends the order, and given back on every path
+        //    that ends without sending one.
+        let Some(slot) = OrderSlot::take(budget) else {
+            info!(
+                hostname = %hostname,
+                "on-demand TLS: hourly cap on certificate orders reached, not contacting the CA"
+            );
+            return Err(DomainServiceError::OnDemandOrderCapReached {
+                hostname: hostname.to_string(),
+            });
+        };
+
+        // 2. Create or reuse the domains row, transitioning into the issuing state.
         //    HTTP-01 is the only supported on-demand challenge (wildcards/DNS-01
         //    are explicitly out of scope per ADR §2).
         match self.begin_on_demand_issuing(hostname).await {
@@ -1774,9 +1905,9 @@ impl DomainService {
             Ok(_) => {}
         }
 
-        // 2. Run the ACME order: request_challenge persists the order + serves the
+        // 3. Run the ACME order: request_challenge persists the order + serves the
         //    token, complete_challenge finalizes and stores cert+key as "active".
-        match self.issue_on_demand(hostname, email).await {
+        match self.issue_on_demand(hostname, email, &slot).await {
             Ok(()) => {
                 let duration_ms = Self::elapsed_ms(started);
                 info!(
@@ -1786,10 +1917,11 @@ impl DomainService {
                     duration_ms,
                     "on-demand TLS: certificate issued"
                 );
+                let order_sent = slot.order_sent();
                 self.record_on_demand_outcome(
                     hostname,
-                    true,
-                    true,
+                    order_sent,
+                    order_sent,
                     Some("200".to_string()),
                     None,
                     started,
@@ -1828,9 +1960,11 @@ impl DomainService {
                     duration_ms,
                     "on-demand TLS: issuance failed"
                 );
-                // acme_request_sent is true whenever we reached request_challenge;
-                // a DNS preflight failure never reached the CA.
-                let reached_ca = !Self::is_dns_preflight_failure(&e);
+                // acme_request_sent is true when the order was sent: the
+                // same signal that kept the order slot spent. A failure
+                // before it (the DNS preflight, a database read, loading the
+                // ACME account) never reached the CA.
+                let reached_ca = slot.order_sent();
                 let acme_status = Self::acme_status_for(&e);
                 self.record_on_demand_outcome(
                     hostname,
@@ -1885,12 +2019,19 @@ impl DomainService {
         }
     }
 
-    /// Run the optional DNS preflight, then the ACME order.
-    async fn issue_on_demand(&self, hostname: &str, email: &str) -> Result<(), DomainServiceError> {
+    /// Run the optional DNS preflight, then the ACME order. `slot` is spent
+    /// only when the provider is about to send the order; a failure before
+    /// that leaves it to be given back.
+    async fn issue_on_demand(
+        &self,
+        hostname: &str,
+        email: &str,
+        slot: &OrderSlot<'_>,
+    ) -> Result<(), DomainServiceError> {
         if self.dns_preflight {
             Self::preflight_dns(hostname).await?;
         }
-        self.run_on_demand_acme(hostname, email).await
+        self.run_on_demand_acme(hostname, email, slot).await
     }
 
     /// Fail fast when `hostname` has no DNS records at all.
@@ -1936,22 +2077,18 @@ impl DomainService {
         }
     }
 
-    fn is_dns_preflight_failure(err: &DomainServiceError) -> bool {
-        matches!(
-            err,
-            DomainServiceError::OnDemandIssuanceFailed { error_chain, .. }
-                if error_chain.starts_with(DNS_PREFLIGHT_MARKER)
-        )
-    }
-
     /// Of `hostnames`, return those a serving certificate already covers: a
-    /// `domains` row for the host itself, or for its one-level wildcard parent
-    /// (`app.example.com` -> `*.example.com`), holding both certificate and key.
+    /// `domains` row for the host itself, for its one-level wildcard parent
+    /// (`app.example.com` -> `*.example.com`), or for the wildcard named after
+    /// the host when that certificate lists the host (`example.com` ->
+    /// `*.example.com`, which Temps orders with its base name), holding both
+    /// certificate and key.
     ///
     /// This is the same rule the proxy's certificate loader applies at handshake
-    /// time (exact match first, then the wildcard), so "covered" here means
-    /// exactly "the handshake would be served". One query regardless of how many
-    /// hostnames are passed.
+    /// time (exact match first, then the wildcard, then the base-name wildcard),
+    /// so "covered" here means exactly "the handshake would be served". One
+    /// query per chunk of hostnames, plus one that reads the certificates of
+    /// the base-name wildcards only for the hosts nothing else covers.
     pub async fn find_covered_hostnames(
         &self,
         hostnames: &[String],
@@ -1965,12 +2102,11 @@ impl DomainService {
 
         // Chunked so a large route table never builds an unbounded IN list.
         for chunk in hostnames.chunks(500) {
-            let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 2);
+            let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 3);
             for host in chunk {
                 candidates.push(host.clone());
-                if let Some(wildcard) = wildcard_parent(host) {
-                    candidates.push(wildcard);
-                }
+                candidates.extend(wildcard_parent(host));
+                candidates.extend(domains::base_name_wildcard(host));
             }
             candidates.sort();
             candidates.dedup();
@@ -1987,9 +2123,49 @@ impl DomainService {
                 .into_iter()
                 .collect();
 
+            // Hosts only a base-name wildcard could cover, by that wildcard.
+            let mut by_base_name: Vec<(&String, String)> = Vec::new();
             for host in chunk {
                 let by_wildcard = wildcard_parent(host).is_some_and(|w| served.contains(&w));
                 if served.contains(host) || by_wildcard {
+                    covered.insert(host.clone());
+                } else if let Some(wildcard) =
+                    domains::base_name_wildcard(host).filter(|w| served.contains(w))
+                {
+                    by_base_name.push((host, wildcard));
+                }
+            }
+            if by_base_name.is_empty() {
+                continue;
+            }
+
+            let mut wildcards: Vec<String> = by_base_name.iter().map(|(_, w)| w.clone()).collect();
+            wildcards.sort();
+            wildcards.dedup();
+            // Only an unexpired certificate covers the base name: an expired
+            // (or undated) one must not stop the apex getting its own order,
+            // which is what happened before the base-name rule existed.
+            let now = Utc::now();
+            let certificates: std::collections::HashMap<String, String> = domains::Entity::find()
+                .select_only()
+                .column(domains::Column::Domain)
+                .column(domains::Column::Certificate)
+                .column(domains::Column::ExpirationTime)
+                .filter(domains::Column::Domain.is_in(wildcards))
+                .filter(domains::Column::Certificate.is_not_null())
+                .filter(domains::Column::PrivateKey.is_not_null())
+                .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .filter(|(_, _, expires)| expires.is_some_and(|at| at > now))
+                .map(|(domain, pem, _)| (domain, pem))
+                .collect();
+            for (host, wildcard) in by_base_name {
+                let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
+                    temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+                });
+                if lists_host {
                     covered.insert(host.clone());
                 }
             }
@@ -2082,6 +2258,7 @@ impl DomainService {
         &self,
         hostname: &str,
         email: &str,
+        slot: &OrderSlot<'_>,
     ) -> Result<(), DomainServiceError> {
         // Step 1: create + persist a fresh ACME order. This sets the HTTP-01
         // token on the domains row, which the proxy serves.
@@ -2093,6 +2270,7 @@ impl DomainService {
                 email,
                 true,
                 Some(ChallengeType::Http01),
+                Some(&|| slot.order_going_out()),
             )
             .await
             .map_err(|e| Self::map_acme_error(hostname, e))?;
@@ -2228,7 +2406,9 @@ impl DomainService {
     /// Map a `DomainServiceError` from the on-demand flow to a coarse
     /// `error_category` for the audit row plus an optional rate-limit
     /// `Retry-After` deadline. Categories: `rate_limited`, `dns_failure`,
-    /// `acme_order_expired`, `challenge_mismatch`, `timeout`, `internal`.
+    /// `acme_order_expired`, `unreachable`, `challenge_mismatch`, `timeout`,
+    /// `invalid_contact` (the CA refused the saved ACME contact email),
+    /// `internal`.
     fn categorize_on_demand_error(err: &DomainServiceError) -> (String, Option<DateTime<Utc>>) {
         if let DomainServiceError::OnDemandRateLimited { retry_after, .. } = err {
             // ADR §4 Layer 4: honor the LE Retry-After window when present, else
@@ -2238,6 +2418,13 @@ impl DomainService {
         }
 
         let chain = error_chain_string(err);
+        // A refused contact email is fixed by changing the saved contact, not
+        // by retrying; name it instead of filing it as `internal`. The CA's
+        // problem types are consulted first inside, so a challenge failure
+        // that merely quotes "invalid contact" keeps its challenge category.
+        if crate::failure_cause::is_contact_rejection(&chain) {
+            return ("invalid_contact".to_string(), None);
+        }
         // The CA's problem type, when the error carries one, is exact. The
         // keyword fallback below misread HTTP-01 failures: their text always
         // contains `/.well-known/acme-challenge/`, and a hostname may contain
@@ -2257,8 +2444,10 @@ impl DomainService {
         } else if chain.contains("incorrect")
             || chain.contains("invalid response")
             || chain.contains("key authorization")
-            || chain.contains("challenge")
         {
+            // Not the bare word "challenge": a CA that offered no HTTP-01
+            // challenge ("Unsupported challenge type") says nothing about what
+            // answers on port 80.
             "challenge_mismatch"
         } else {
             "internal"
@@ -2554,6 +2743,7 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+mod challenge_locks;
 mod dns01;
 mod dns01_provider;
 #[cfg(test)]
@@ -2587,7 +2777,7 @@ mod tests {
             .await
             .unwrap();
         service
-            .provision_on_demand(hostname, "ops@example.test")
+            .provision_on_demand(hostname, "ops@example.test", &TestBudget::unlimited())
             .await
             .unwrap();
         let issued = domain_row(db.as_ref(), hostname).await;
@@ -2641,6 +2831,64 @@ mod tests {
     use temps_core::EncryptionService;
 
     use super::*;
+
+    /// An order budget for tests: `cap` slots, counting what is taken and
+    /// given back.
+    struct TestBudget {
+        cap: u32,
+        taken: std::sync::atomic::AtomicU32,
+        given_back: std::sync::atomic::AtomicU32,
+        sent: std::sync::atomic::AtomicU32,
+    }
+
+    impl TestBudget {
+        fn unlimited() -> Self {
+            Self::with_cap(u32::MAX)
+        }
+
+        fn with_cap(cap: u32) -> Self {
+            Self {
+                cap,
+                taken: Default::default(),
+                given_back: Default::default(),
+                sent: Default::default(),
+            }
+        }
+
+        /// Slots taken and not given back: the orders sent.
+        fn spent(&self) -> u32 {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst)
+                - self.given_back.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn taken(&self) -> u32 {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Slots spent at the moment an order went out.
+        fn sent(&self) -> u32 {
+            self.sent.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl AcmeOrderBudget for TestBudget {
+        fn try_take(&self) -> bool {
+            if self.spent() >= self.cap {
+                return false;
+            }
+            self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+
+        fn spend(&self) {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn give_back(&self) {
+            self.given_back
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     use chrono::Datelike;
     use std::sync::Arc;
 
@@ -3069,6 +3317,9 @@ mod tests {
     enum OnDemandMockMode {
         ImmediateCert,
         Fail(String),
+        /// Fails before the order goes out, as loading or creating the ACME
+        /// account does: the provider never announces an order.
+        FailBeforeOrder(String),
     }
 
     struct OnDemandMockProvider {
@@ -3103,8 +3354,23 @@ mod tests {
                 OnDemandMockMode::ImmediateCert => {
                     Ok(ProvisioningResult::Certificate(mock_certificate(domain)))
                 }
-                OnDemandMockMode::Fail(msg) => Err(crate::tls::ProviderError::Acme(msg.clone())),
+                OnDemandMockMode::Fail(msg) | OnDemandMockMode::FailBeforeOrder(msg) => {
+                    Err(crate::tls::ProviderError::Acme(msg.clone()))
+                }
             }
+        }
+
+        async fn provision_announcing_order(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            email: &str,
+            order_going_out: &(dyn Fn() + Send + Sync),
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            if !matches!(self.mode, OnDemandMockMode::FailBeforeOrder(_)) {
+                order_going_out();
+            }
+            self.provision(domain, challenge, email).await
         }
 
         async fn complete_challenge(
@@ -3115,7 +3381,9 @@ mod tests {
         ) -> Result<crate::tls::models::Certificate, crate::tls::ProviderError> {
             match &self.mode {
                 OnDemandMockMode::ImmediateCert => Ok(mock_certificate(domain)),
-                OnDemandMockMode::Fail(msg) => Err(crate::tls::ProviderError::Acme(msg.clone())),
+                OnDemandMockMode::Fail(msg) | OnDemandMockMode::FailBeforeOrder(msg) => {
+                    Err(crate::tls::ProviderError::Acme(msg.clone()))
+                }
             }
         }
 
@@ -3208,10 +3476,21 @@ mod tests {
         };
         let hostname = "app.1-2-3-4.sslip.io";
 
+        let budget = TestBudget::unlimited();
         service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &budget)
             .await
             .expect("on-demand issuance should succeed via cached-auth fast path");
+        assert_eq!(budget.spent(), 1, "one order, one slot");
+
+        // F-tls-1: asked again once the certificate is active (a handshake
+        // before the proxy loads it), no order is sent and no slot spent.
+        service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect("an active certificate needs no order");
+        assert_eq!(budget.spent(), 1, "the covered host spent nothing");
+        assert_eq!(budget.taken(), 1, "nor even reserved a slot");
 
         // domains row is active with cert material populated.
         let domain = domains::Entity::find()
@@ -3251,7 +3530,7 @@ mod tests {
         let hostname = "broken.1-2-3-4.sslip.io";
 
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect_err("on-demand issuance should fail");
         assert!(matches!(
@@ -3323,7 +3602,7 @@ mod tests {
         let mut rungs = Vec::new();
         for _ in 0..6 {
             let err = service
-                .provision_on_demand(hostname, "ops@example.com")
+                .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
                 .await
                 .expect_err("issuance keeps failing");
             let DomainServiceError::OnDemandIssuanceFailed {
@@ -3386,7 +3665,7 @@ mod tests {
         };
         let hostname = "held.1-2-3-4.sslip.io";
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
         // Another process's failure stored a longer deadline meanwhile.
         let held_until = (Utc::now() + Duration::hours(24)).trunc_subsecs(6);
@@ -3406,10 +3685,12 @@ mod tests {
             .await
             .unwrap();
 
+        let refused = TestBudget::unlimited();
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &refused)
             .await
             .expect_err("a running backoff refuses the attempt");
+        assert_eq!(refused.spent(), 0, "the refusal gives its slot back");
         assert!(
             matches!(
                 &err,
@@ -3438,7 +3719,7 @@ mod tests {
         // Once the deadline passes the next attempt runs again.
         expire_on_demand_backoff(db.as_ref(), hostname).await;
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect_err("issuance still fails");
         assert!(
@@ -3498,7 +3779,7 @@ mod tests {
         let hostname = "flaky.1-2-3-4.sslip.io";
         for _ in 0..3 {
             let _ = service
-                .provision_on_demand(hostname, "ops@example.com")
+                .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
                 .await;
             expire_on_demand_backoff(db.as_ref(), hostname).await;
         }
@@ -3512,7 +3793,7 @@ mod tests {
 
         // A certificate is issued: the streak ends with it.
         on_demand_service_on(db.clone(), OnDemandMockMode::ImmediateCert)
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect("issuance succeeds");
         let issued = domains::Entity::find()
@@ -3534,7 +3815,7 @@ mod tests {
         cleared.private_key = Set(None);
         cleared.update(db.as_ref()).await.unwrap();
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
         let row = domains::Entity::find()
             .filter(domains::Column::Domain.eq(hostname))
@@ -3567,7 +3848,7 @@ mod tests {
         };
         let hostname = "mydns.1-2-3-4.sslip.io";
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
 
         let row = domains::Entity::find()
@@ -3577,16 +3858,15 @@ mod tests {
             .unwrap()
             .expect("domains row exists");
         assert_eq!(row.failure_cause.as_deref(), Some("unreachable"));
-        assert_eq!(row.last_error_type.as_deref(), Some("challenge_mismatch"));
+        // A refused connection is not a wrong answer: the category says so,
+        // and the console asks whether port 80 can be reached.
+        assert_eq!(row.last_error_type.as_deref(), Some("unreachable"));
         let attempt = service
             .latest_on_demand_attempt(hostname)
             .await
             .unwrap()
             .expect("the failure is audited");
-        assert_eq!(
-            attempt.error_category.as_deref(),
-            Some("challenge_mismatch")
-        );
+        assert_eq!(attempt.error_category.as_deref(), Some("unreachable"));
     }
 
     #[tokio::test]
@@ -3602,7 +3882,7 @@ mod tests {
         let hostname = "limited.1-2-3-4.sslip.io";
 
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect_err("rate-limited issuance should fail");
         match err {
@@ -3656,7 +3936,7 @@ mod tests {
         };
         let ok_host = "ok.1-2-3-4.sslip.io";
         service
-            .provision_on_demand(ok_host, "ops@example.com")
+            .provision_on_demand(ok_host, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect("success issuance");
 
@@ -3700,7 +3980,7 @@ mod tests {
         };
         let hostname = "status.1-2-3-4.sslip.io";
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
 
         let status = service
@@ -3786,6 +4066,134 @@ mod tests {
             .is_empty());
     }
 
+    /// Seed a served row whose certificate lists `names`, valid for 60 days.
+    async fn insert_served_cert_listing(db: &DatabaseConnection, domain: &str, names: &[&str]) {
+        insert_served_cert_listing_expiring(
+            db,
+            domain,
+            names,
+            Some(Utc::now() + Duration::days(60)),
+        )
+        .await;
+    }
+
+    /// Seed a served row whose certificate lists `names` and expires at `expires`.
+    async fn insert_served_cert_listing_expiring(
+        db: &DatabaseConnection,
+        domain: &str,
+        names: &[&str],
+        expires: Option<DateTime<Utc>>,
+    ) {
+        let issued = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("generate a test certificate");
+        let now = Utc::now();
+        domains::ActiveModel {
+            domain: Set(domain.to_string()),
+            certificate: Set(Some(issued.cert.pem())),
+            private_key: Set(Some("KEY".to_string())),
+            status: Set("active".to_string()),
+            is_wildcard: Set(domain.starts_with("*.")),
+            verification_method: Set("dns-01".to_string()),
+            expiration_time: Set(expires),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed domains row");
+    }
+
+    /// #2407: an apex counts as covered by the wildcard certificate that
+    /// lists it, so on-demand TLS does not order a second certificate for it,
+    /// and only by one that lists it.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_counts_the_base_name_a_wildcard_lists() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert_listing(
+            db.as_ref(),
+            "*.example.com",
+            &["*.example.com", "example.com"],
+        )
+        .await;
+        // Imported without its base name.
+        insert_served_cert_listing(db.as_ref(), "*.example.net", &["*.example.net"]).await;
+
+        let hosts: Vec<String> = [
+            "example.com",
+            "example.net",
+            "example.org",
+            "web.example.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+
+        assert!(covered.contains("example.com"));
+        assert!(covered.contains("web.example.com"));
+        assert!(!covered.contains("example.net"));
+        assert!(!covered.contains("example.org"));
+    }
+
+    /// An expired (or undated) wildcard certificate that lists the base name
+    /// does not cover it, so on-demand TLS still orders the apex its own
+    /// certificate, as it did before the base-name rule.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_ignores_an_expired_base_name_listing() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert_listing_expiring(
+            db.as_ref(),
+            "*.example.com",
+            &["*.example.com", "example.com"],
+            Some(Utc::now() - Duration::days(1)),
+        )
+        .await;
+        insert_served_cert_listing_expiring(
+            db.as_ref(),
+            "*.example.net",
+            &["*.example.net", "example.net"],
+            None,
+        )
+        .await;
+        insert_served_cert_listing(
+            db.as_ref(),
+            "*.example.org",
+            &["*.example.org", "example.org"],
+        )
+        .await;
+
+        let hosts: Vec<String> = ["example.com", "example.net", "example.org"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+
+        assert!(!covered.contains("example.com"), "expired listing");
+        assert!(!covered.contains("example.net"), "undated listing");
+        assert!(
+            covered.contains("example.org"),
+            "valid listing still covers"
+        );
+    }
+
     #[tokio::test]
     async fn test_provision_on_demand_skips_wildcard_covered_host() {
         // Fail mode: any attempt to reach the provider would surface as an error.
@@ -3798,10 +4206,12 @@ mod tests {
         };
         insert_served_cert(db.as_ref(), "*.apps.example.com", true).await;
 
+        let budget = TestBudget::unlimited();
         service
-            .provision_on_demand("web.apps.example.com", "ops@example.com")
+            .provision_on_demand("web.apps.example.com", "ops@example.com", &budget)
             .await
             .expect("a wildcard-covered host needs no order");
+        assert_eq!(budget.taken(), 0, "a covered host takes no order slot");
 
         let row = domains::Entity::find()
             .filter(domains::Column::Domain.eq("web.apps.example.com"))
@@ -3816,6 +4226,100 @@ mod tests {
             .is_none());
     }
 
+    /// F-tls-1: at the hourly cap on certificate orders nothing is attempted:
+    /// no order, no domains row, no audit row, no failure streak.
+    #[tokio::test]
+    async fn test_provision_on_demand_at_the_order_cap_attempts_nothing() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::Fail(
+            "the CA must not be contacted past the cap".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        let hostname = "late.1-2-3-4.sslip.io";
+
+        let budget = TestBudget::with_cap(0);
+        let err = service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect_err("no slot left");
+        assert!(
+            matches!(&err, DomainServiceError::OnDemandOrderCapReached { hostname: h } if h == hostname),
+            "{err:?}"
+        );
+        assert_eq!(budget.spent(), 0);
+
+        let row = domains::Entity::find()
+            .filter(domains::Column::Domain.eq(hostname))
+            .one(db.as_ref())
+            .await
+            .unwrap();
+        assert!(row.is_none(), "the row is not touched");
+        assert!(service
+            .latest_on_demand_attempt(hostname)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// The order slot is spent where the provider sends the order: a failure
+    /// before that (loading or creating the ACME account) gives it back and
+    /// records that no request reached the CA, and a failure after it keeps
+    /// the charge.
+    #[tokio::test]
+    async fn only_an_order_that_went_out_keeps_its_slot() {
+        let Some((service, _db, _guard)) = on_demand_service(OnDemandMockMode::FailBeforeOrder(
+            "could not load the ACME account: connection reset".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        let hostname = "before-order.example.com";
+        let budget = TestBudget::unlimited();
+        service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect_err("the account could not be loaded");
+        assert_eq!(
+            (budget.taken(), budget.spent(), budget.sent()),
+            (1, 0, 0),
+            "reserved, then given back: no order was sent"
+        );
+        let attempt = service
+            .latest_on_demand_attempt(hostname)
+            .await
+            .unwrap()
+            .expect("the failure is recorded");
+        assert_eq!(attempt.acme_request_sent, Some(false));
+
+        let Some((service, _db, _guard)) = on_demand_service(OnDemandMockMode::Fail(
+            "urn:ietf:params:acme:error:connection: Connection refused".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        let hostname = "after-order.example.com";
+        let budget = TestBudget::unlimited();
+        service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect_err("the CA could not validate");
+        assert_eq!(
+            (budget.taken(), budget.spent(), budget.sent()),
+            (1, 1, 1),
+            "the order went out: the slot stays spent"
+        );
+        let attempt = service
+            .latest_on_demand_attempt(hostname)
+            .await
+            .unwrap()
+            .expect("the failure is recorded");
+        assert_eq!(attempt.acme_request_sent, Some(true));
+    }
+
     #[tokio::test]
     async fn test_provision_on_demand_dns_preflight_fails_without_reaching_ca() {
         let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
@@ -3826,10 +4330,16 @@ mod tests {
         // `.invalid` is reserved (RFC 6761) and never resolves.
         let hostname = "custom.no-such-host.invalid";
 
+        let budget = TestBudget::unlimited();
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &budget)
             .await
             .expect_err("an unresolvable host must fail the preflight");
+        assert_eq!(
+            budget.spent(),
+            0,
+            "no order was sent: the slot is given back"
+        );
         assert!(matches!(
             &err,
             DomainServiceError::OnDemandIssuanceFailed { category, .. } if category == "dns_failure"
@@ -3895,6 +4405,8 @@ mod tests {
         provisions: std::sync::atomic::AtomicUsize,
         completions: std::sync::atomic::AtomicUsize,
         mode: std::sync::Mutex<CompletionMode>,
+        /// The challenge each `provision` asked for, in order.
+        challenges: std::sync::Mutex<Vec<ChallengeType>>,
     }
 
     impl ScriptedProvider {
@@ -3905,6 +4417,7 @@ mod tests {
                 provisions: std::sync::atomic::AtomicUsize::new(0),
                 completions: std::sync::atomic::AtomicUsize::new(0),
                 mode: std::sync::Mutex::new(mode),
+                challenges: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -3925,6 +4438,7 @@ mod tests {
             challenge: ChallengeType,
             _email: &str,
         ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            self.challenges.lock().unwrap().push(challenge.clone());
             if self
                 .fail_provision
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -4293,6 +4807,49 @@ mod tests {
         assert_eq!(kept.order_url, url);
         assert_eq!(kept.status, "valid");
         assert_eq!(cleanup_receipt_of(&kept), Some(receipt));
+    }
+
+    /// A record created for DNS-01 is still ordered over HTTP-01 when the
+    /// caller asks for it, and finalized once.
+    #[tokio::test]
+    async fn issue_over_http01_orders_http01_whatever_the_record_says() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "renewed.example.com";
+        service.create_domain(name, "dns-01").await.unwrap();
+        service
+            .issue_over_http01(name, "ops@example.com")
+            .await
+            .expect("issued over HTTP-01");
+        assert_eq!(
+            *provider.challenges.lock().unwrap(),
+            vec![ChallengeType::Http01]
+        );
+        assert_eq!(provider.completions(), 1);
+    }
+
+    /// A certificate the CA issues outright is not finalized again, which
+    /// would fail for want of a pending order.
+    #[tokio::test]
+    async fn issue_over_http01_accepts_a_certificate_issued_outright() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "cached-http.example.com";
+        service.create_domain(name, "http-01").await.unwrap();
+        provider
+            .immediate_certificate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        service
+            .issue_over_http01(name, "ops@example.com")
+            .await
+            .expect("a certificate issued outright is success");
+        assert_eq!(provider.completions(), 0);
     }
 
     #[tokio::test]
@@ -4677,11 +5234,13 @@ mod tests {
             // hostname or the token path.
             (
                 "[mydns.example.com Http01] urn:ietf:params:acme:error:connection: Fetching http://mydns.example.com/.well-known/acme-challenge/x: Connection refused",
-                "challenge_mismatch",
+                "unreachable",
             ),
+            // A connect timeout during HTTP-01 is the CA failing to reach
+            // port 80, not a wrong answer on it.
             (
                 "[app.example.com Http01] urn:ietf:params:acme:error:connection: Timeout during connect (likely firewall problem)",
-                "challenge_mismatch",
+                "unreachable",
             ),
             (
                 "[app.example.com Http01] urn:ietf:params:acme:error:dns: DNS problem: NXDOMAIN looking up A for app.example.com",
@@ -4694,6 +5253,65 @@ mod tests {
             let (category, _) = DomainService::categorize_on_demand_error(&err);
             assert_eq!(category, expected, "message: {msg}");
         }
+    }
+
+    /// Regression: a CA refusing the contact email was filed as `internal`, so
+    /// the installer could only say "Reason: internal".
+    #[test]
+    fn a_rejected_contact_email_gets_its_own_category() {
+        let err = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "API error: Error validating contact(s) :: contact email has forbidden domain \"example.com\""
+                .to_string(),
+        ));
+        let (category, backoff) = DomainService::categorize_on_demand_error(&err);
+        assert_eq!(category, "invalid_contact");
+        assert!(backoff.is_none());
+    }
+
+    #[test]
+    fn a_challenge_failure_quoting_invalid_contact_keeps_its_category() {
+        let err = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"invalid contact\""
+                .to_string(),
+        ));
+        let (category, _) = DomainService::categorize_on_demand_error(&err);
+        assert_eq!(category, "challenge_mismatch");
+    }
+
+    /// The audit row's category agrees with the stored cause: the CA refusing
+    /// the ACME account (`unauthorized`, the same type as a wrong answer on
+    /// port 80) is a configuration problem, and a CA that offered no HTTP-01
+    /// challenge says nothing about what answers on port 80.
+    #[test]
+    fn an_account_refusal_or_a_missing_challenge_is_not_a_port_80_mismatch() {
+        let refused = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "Failed to create order: urn:ietf:params:acme:error:unauthorized: Account is not valid, has status \"deactivated\""
+                .to_string(),
+        ));
+        let (category, _) = DomainService::categorize_on_demand_error(&refused);
+        assert_eq!(category, "internal");
+        assert_eq!(
+            category,
+            crate::failure_cause::classify(&error_chain_string(&refused)).legacy_category(),
+            "the audit category and the stored cause agree"
+        );
+
+        let no_http01 =
+            DomainServiceError::Provider(crate::tls::ProviderError::UnsupportedChallenge(
+                "No HTTP-01 challenge found".to_string(),
+            ));
+        let (category, _) = DomainService::categorize_on_demand_error(&no_http01);
+        assert_ne!(category, "challenge_mismatch");
+
+        // A wrong answer on port 80 still is one.
+        let wrong_answer = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: 522"
+                .to_string(),
+        ));
+        assert_eq!(
+            DomainService::categorize_on_demand_error(&wrong_answer).0,
+            "challenge_mismatch"
+        );
     }
 
     #[test]
@@ -5160,12 +5778,12 @@ mod tests {
         use testcontainers::core::{IntoContainerPort, WaitFor};
         use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
-        // ── Install rustls ring provider ──────────────────────────────────────
+        // ── Install the rustls crypto provider ────────────────────────────────
         // rustls 0.23 requires an explicit process-level CryptoProvider when no
-        // single default-feature crate provides one automatically. `ring` is used
-        // by hyper-rustls here; install it idempotently so parallel test runs
-        // don't fail with "CryptoProvider already installed".
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // single default-feature crate provides one automatically. Installing
+        // the workspace's is idempotent, so parallel test runs don't fail with
+        // "CryptoProvider already installed".
+        temps_core::tls_provider::install_default();
 
         // ── 0. Guard: skip gracefully when Docker is not available ────────────
         let docker = match docker_available().await {
@@ -5472,7 +6090,7 @@ mod tests {
         );
 
         service
-            .provision_on_demand(test_hostname, test_email)
+            .provision_on_demand(test_hostname, test_email, &TestBudget::unlimited())
             .await
             .unwrap_or_else(|e| {
                 // Print full error chain for diagnosis.
@@ -5635,11 +6253,11 @@ mod tests {
         use testcontainers::core::{IntoContainerPort, WaitFor};
         use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
-        // ── Install rustls ring provider (idempotent) ─────────────────────────
+        // ── Install the rustls crypto provider (idempotent) ───────────────────
         // See the HTTP-01 test for the full rationale: with both `ring` and
         // `aws-lc-rs` compiled into rustls 0.23, the process-level CryptoProvider
         // must be installed explicitly or `ClientConfig::builder()` panics.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
 
         // ── 0. Guard: skip gracefully when Docker is not available ────────────
         let docker = match docker_available().await {
@@ -6274,6 +6892,145 @@ mod tests {
         assert_eq!(
             copies, 0,
             "the certificate and its private key are not stored without their row"
+        );
+    }
+
+    /// A provider whose CA "issues" only after a new provision request placed
+    /// a replacement order for the same domain.
+    struct ReplacedWhileFinalizingProvider {
+        db: Arc<DatabaseConnection>,
+        repository: Arc<dyn CertificateRepository>,
+    }
+
+    const REPLACEMENT_ORDER_URL: &str = "https://ca.example.test/order/2";
+
+    #[async_trait::async_trait]
+    impl CertificateProvider for ReplacedWhileFinalizingProvider {
+        async fn provision(
+            &self,
+            domain: &str,
+            challenge: ChallengeType,
+            _email: &str,
+        ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            Ok(ProvisioningResult::Challenge(
+                crate::tls::models::ChallengeData {
+                    challenge_type: challenge,
+                    domain: domain.to_string(),
+                    token: "token".to_string(),
+                    key_authorization: "token.key".to_string(),
+                    validation_url: Some("https://ca.example.test/chall/1".to_string()),
+                    dns_txt_records: vec![],
+                    order_url: Some("https://ca.example.test/order/1".to_string()),
+                },
+            ))
+        }
+
+        async fn complete_challenge(
+            &self,
+            domain: &str,
+            _challenge_data: &crate::tls::models::ChallengeData,
+            _email: &str,
+        ) -> Result<crate::tls::models::Certificate, crate::tls::ProviderError> {
+            let failed = |e: String| crate::tls::ProviderError::Acme(e);
+            let row = domains::Entity::find()
+                .filter(domains::Column::Domain.eq(domain))
+                .one(self.db.as_ref())
+                .await
+                .map_err(|e| failed(e.to_string()))?
+                .ok_or_else(|| failed(format!("no row for {domain}")))?;
+            let mut replacement = self
+                .repository
+                .find_acme_order_by_domain(row.id)
+                .await
+                .map_err(|e| failed(e.to_string()))?
+                .ok_or_else(|| failed(format!("no order for {domain}")))?;
+            replacement.order_url = REPLACEMENT_ORDER_URL.to_string();
+            self.repository
+                .save_acme_order(replacement)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            Ok(mock_certificate(domain))
+        }
+
+        fn supported_challenges(&self) -> Vec<ChallengeType> {
+            vec![ChallengeType::Http01]
+        }
+
+        async fn validate_prerequisites(
+            &self,
+            _domain: &str,
+            _email: &str,
+        ) -> Result<crate::tls::models::ValidationResult, crate::tls::ProviderError> {
+            Ok(crate::tls::models::ValidationResult {
+                is_valid: true,
+                errors: vec![],
+                warnings: vec![],
+            })
+        }
+
+        async fn cancel_order(&self, _domain: &str) -> Result<(), crate::tls::ProviderError> {
+            Ok(())
+        }
+    }
+
+    /// Finalizing one order removes that order only: a replacement placed
+    /// while the CA was answering is still there to be finalized.
+    #[tokio::test]
+    async fn finalizing_an_order_keeps_the_one_that_replaced_it() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping order cleanup test: {e}");
+                return;
+            }
+        };
+        let db = test_db.db.clone();
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("encryption service"),
+        );
+        let repository: Arc<dyn CertificateRepository> =
+            Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+                db.clone(),
+                encryption_service.clone(),
+            ));
+        let service = DomainService::new(
+            db.clone(),
+            Arc::new(ReplacedWhileFinalizingProvider {
+                db: db.clone(),
+                repository: repository.clone(),
+            }),
+            repository.clone(),
+            encryption_service,
+        );
+        let row = service
+            .create_domain("replaced-order.example.org", "http-01")
+            .await
+            .expect("create domain");
+        service
+            .request_challenge_for_id(row.id, "ops@example.com")
+            .await
+            .expect("order");
+
+        service
+            .complete_challenge_for_id(row.id, "ops@example.com")
+            .await
+            .expect("the first order is finalized");
+
+        let finalized = repository
+            .find_acme_order_by_url("https://ca.example.test/order/1")
+            .await
+            .expect("look up the finalized order");
+        assert!(finalized.is_none(), "the finalized order is removed");
+        let replacement = repository
+            .find_acme_order_by_url(REPLACEMENT_ORDER_URL)
+            .await
+            .expect("look up the replacement order");
+        assert!(
+            replacement.is_some(),
+            "the replacement order is left to be finalized"
         );
     }
 }

@@ -12,6 +12,7 @@ mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
+mod cluster_restore;
 mod cluster_superuser;
 mod crud;
 mod env_overrides;
@@ -34,6 +35,7 @@ mod node_loss;
 mod pending_removals;
 mod persistence;
 mod project_links;
+mod project_postgres_login;
 mod readiness;
 mod remote;
 mod restore_network;
@@ -52,6 +54,8 @@ mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub(crate) use cluster_lifecycle::ClusterRetries;
+pub use cluster_restore::in_place_cluster_restore_refusal;
 pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
@@ -84,7 +88,7 @@ pub use restored_databases::{
 pub use s3_reach::{
     BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
 };
-pub(super) use server_tls::ServiceTlsLocks;
+pub(super) use server_tls::ServiceLocks;
 pub use service_addresses::StandaloneAddressFollower;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,

@@ -69,7 +69,8 @@ fn span(
     }
 }
 
-/// A trace with six identical queries under its root: one N+1.
+/// A trace with six identical queries in a row under its root, 120 ms in
+/// all: one N+1.
 fn n_plus_one_trace(project_id: i32, trace: &str, start: DateTime<Utc>) -> Vec<SpanRecord> {
     let mut spans = vec![span(project_id, trace, "root", None, start, 400)];
     for n in 0..6 {
@@ -78,8 +79,8 @@ fn n_plus_one_trace(project_id: i32, trace: &str, start: DateTime<Utc>) -> Vec<S
             trace,
             &format!("q{n}"),
             Some("root"),
-            start + Duration::milliseconds(n * 10),
-            5,
+            start + Duration::milliseconds(n * 25),
+            20,
         );
         query
             .attributes
@@ -279,4 +280,99 @@ async fn the_list_separates_performance_issues_from_errors() {
         error.to_string().contains("error or performance"),
         "{error}"
     );
+}
+
+/// A slow trace with nothing to report: one root span.
+fn slow_trace(project_id: i32, trace: &str, start: DateTime<Utc>) -> Vec<SpanRecord> {
+    vec![span(project_id, trace, "root", None, start, 5_000)]
+}
+
+#[tokio::test]
+async fn random_sampling_reads_a_fast_trace_the_slowest_set_leaves_out() {
+    let test_db = test_db!("performance scanner sampling");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let now = Utc::now();
+    let storage = Arc::new(MockOtelStorage::new());
+    let random = (TRACES_PER_PROJECT as usize / 4).min(RANDOM_TRACES_PER_PROJECT);
+    assert!(random > 0);
+    {
+        let mut spans = storage.spans.lock().expect("spans");
+        // Enough slow traces, none with an N+1, to fill the whole budget:
+        // reading only the slowest would never reach a fast one.
+        for n in 0..TRACES_PER_PROJECT as i64 {
+            spans.extend(slow_trace(
+                project,
+                &format!("slow-{n}"),
+                now - Duration::minutes(10) + Duration::seconds(n),
+            ));
+        }
+        // A frequent, fast endpoint with an N+1.
+        for n in 0..100 {
+            spans.extend(n_plus_one_trace(
+                project,
+                &format!("fast-{n}"),
+                now - Duration::minutes(9) + Duration::seconds(n),
+            ));
+        }
+    }
+    let tracking = Arc::new(ErrorTrackingService::new(db.clone()));
+    let report = PerformanceScanner::new(db.clone(), storage, tracking)
+        .tick(now)
+        .await
+        .expect("tick");
+    assert_eq!(report.traces, TRACES_PER_PROJECT as usize);
+    let groups = performance_groups(db.as_ref(), project).await;
+    // The random picks come from about a hundred candidates, of which only
+    // the slow traces the slowest share left over are not fast ones.
+    assert_eq!(groups.len(), 1, "the fast endpoint's N+1 is found");
+    assert!(
+        (1..=random as i32).contains(&groups[0].total_count),
+        "{} fast traces read",
+        groups[0].total_count
+    );
+}
+
+#[tokio::test]
+async fn a_project_s_thresholds_apply_to_its_traces() {
+    let test_db = test_db!("performance scanner thresholds");
+    let db = test_db.connection_arc();
+    let strict = create_project(db.as_ref()).await;
+    let default = create_project(db.as_ref()).await;
+    thresholds::set_performance_thresholds(
+        db.as_ref(),
+        strict,
+        thresholds::PerformanceThresholds {
+            n_plus_one_min_repeats: 10,
+            n_plus_one_min_total_ms: 50,
+        },
+    )
+    .await
+    .expect("save thresholds");
+    let now = Utc::now();
+    let storage = Arc::new(MockOtelStorage::new());
+    {
+        let mut spans = storage.spans.lock().expect("spans");
+        spans.extend(n_plus_one_trace(
+            strict,
+            "strict-trace",
+            now - Duration::minutes(3),
+        ));
+        spans.extend(n_plus_one_trace(
+            default,
+            "default-trace",
+            now - Duration::minutes(3),
+        ));
+    }
+    let tracking = Arc::new(ErrorTrackingService::new(db.clone()));
+    let report = PerformanceScanner::new(db.clone(), storage, tracking)
+        .tick(now)
+        .await
+        .expect("tick");
+    assert_eq!(report.traces, 2);
+    assert!(
+        performance_groups(db.as_ref(), strict).await.is_empty(),
+        "six iterations are under this project's ten"
+    );
+    assert_eq!(performance_groups(db.as_ref(), default).await.len(), 1);
 }

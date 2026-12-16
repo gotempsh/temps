@@ -18,6 +18,8 @@ sea-orm = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# Only to assert the CHECK bound matches the one the API enforces.
+temps-workload = { path = "../temps-workload" }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 bollard = { workspace = true }

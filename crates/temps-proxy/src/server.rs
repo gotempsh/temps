@@ -18,7 +18,7 @@ use pingora_core::listeners::tls::TlsSettings;
 use pingora_core::listeners::{L4BufferSettings, ListenerConfig, TlsAccept};
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::server::configuration::Opt;
-use pingora_openssl::ssl::NameType;
+use pingora_openssl::ssl::{NameType, SslContextBuilder};
 use pingora_proxy::ProxyServiceBuilder;
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,37 +49,41 @@ const FORWARDED_IP_TRUST_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Cost: 2.6 KB more per open connection than Pingora's default.
 const DOWNSTREAM_WRITE_BUFFER: usize = 4 * 1024;
 
-/// Bytes a plain-HTTP client connection buffers in front of its reads: none.
+/// Bytes a client connection buffers in front of its reads: none.
 ///
 /// Pingora's default gives every connection a 64 KiB read buffer, allocated
 /// at accept and held for the connection's life, idle or not: 64 GB for a
-/// million keep-alive connections. Over plain HTTP it buys little. Pingora
-/// reads request headers and bodies into its own buffers, and a read larger
-/// than the buffer bypasses it anyway, so without one a read goes straight
-/// into Pingora's buffer, one copy fewer.
-const DOWNSTREAM_PLAIN_READ_BUFFER: usize = 0;
-
-/// Bytes a TLS client connection buffers in front of its reads: one record.
+/// million keep-alive connections.
 ///
-/// OpenSSL reads a record's 5-byte header and then its body. Buffered, both
-/// usually come from one `recv`; unbuffered, every record costs two. A
-/// record carries at most 16 KiB of data, so 16 KiB keeps that saving for a
-/// quarter of Pingora's default.
-const DOWNSTREAM_TLS_READ_BUFFER: usize = 16 * 1024;
+/// Over plain HTTP it buys little. Pingora reads request headers and bodies
+/// into its own buffers, and a read larger than the buffer bypasses it
+/// anyway, so without one a read goes straight into Pingora's buffer, one
+/// copy fewer.
+///
+/// Over TLS a buffer saves a `recv`: OpenSSL asks for a record's 5-byte
+/// header and then for its body. But OpenSSL has a record-sized buffer of its
+/// own, which it frees while the connection has nothing to read, and
+/// [`read_records_in_one_recv`] makes it fill that from the socket in one go.
+/// That is the saving without a second buffer held on every open connection.
+const DOWNSTREAM_READ_BUFFER: usize = 0;
 
 /// Buffering for a client-facing listener.
-fn downstream_l4_buffer(tls: bool) -> L4BufferSettings {
-    let read = if tls {
-        DOWNSTREAM_TLS_READ_BUFFER
-    } else {
-        DOWNSTREAM_PLAIN_READ_BUFFER
-    };
-    L4BufferSettings::new(read, DOWNSTREAM_WRITE_BUFFER)
+fn downstream_l4_buffer() -> L4BufferSettings {
+    L4BufferSettings::new(DOWNSTREAM_READ_BUFFER, DOWNSTREAM_WRITE_BUFFER)
+}
+
+/// Make OpenSSL read whatever the socket has ready, up to its record buffer,
+/// instead of exactly the bytes it needs next: one `recv` for a record's
+/// header and body, and often for several records, where it otherwise makes
+/// two for each. TLS listeners depend on it: they have no read buffer of their
+/// own ([`DOWNSTREAM_READ_BUFFER`]).
+fn read_records_in_one_recv(context: &mut SslContextBuilder) {
+    context.set_read_ahead(true);
 }
 
 /// A plain TCP client-facing listener.
 fn downstream_tcp_listener(address: &str) -> ListenerConfig {
-    ListenerConfig::tcp(address).l4_buffer(downstream_l4_buffer(false))
+    ListenerConfig::tcp(address).l4_buffer(downstream_l4_buffer())
 }
 
 /// Apply setup's TLS ownership before accepting requests. External proxies
@@ -90,13 +94,19 @@ async fn load_https_redirect_policy(
     config_service: &temps_config::ConfigService,
     explicitly_disabled: bool,
 ) -> Result<bool> {
-    let external_tls = config_service
+    Ok(explicitly_disabled || load_external_tls(config_service).await?)
+}
+
+/// Whether TLS ends in front of this proxy. Kept apart from the redirect gate
+/// because an explicit `console_force_https` outranks the operator's
+/// `--disable-https-redirect` switch, but never this.
+async fn load_external_tls(config_service: &temps_config::ConfigService) -> Result<bool> {
+    config_service
         .external_tls_enabled()
         .await
         .map_err(|error| {
             anyhow::anyhow!("Cannot start proxy: failed to load external TLS policy: {error}")
-        })?;
-    Ok(explicitly_disabled || external_tls)
+        })
 }
 
 /// `None` means the settings read failed. Keep the last known value until a
@@ -348,10 +358,11 @@ impl TlsAccept for DynamicCertLoader {
                 // through and return `Ok(None)` immediately. We never block the
                 // handshake here — the first request fails fast; the client's
                 // retry succeeds once the cert is `active`. The gate (zone +
-                // route + dedup + backoff + rate caps) is O(1) and runs inline.
-                // Peer IP isn't readily available in the OpenSSL TLS callback, so
-                // the per-IP novelty limiter is passed `None`; the zone, route,
-                // dedup, backoff, and global hourly-cap checks remain in force.
+                // route + one job per host + backoff) is O(1), does no I/O and
+                // runs inline. Peer IP isn't readily available in the OpenSSL
+                // TLS callback, so the per-IP novelty limiter is passed `None`.
+                // The global hourly cap applies to certificate orders, in the
+                // issuance job, not to handshakes.
                 if policy == SniCertPolicy::Default {
                     if let Some(ref manager) = self.on_demand_cert_manager {
                         let _ = manager.try_enqueue(&sni, None);
@@ -768,6 +779,7 @@ pub fn setup_proxy_server(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let mut lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -782,6 +794,7 @@ pub fn setup_proxy_server(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
     .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
@@ -980,16 +993,14 @@ pub fn setup_proxy_server(
         });
 
         // Create TLS settings with dynamic certificate callback and HTTP/2 support
-        let mut tls_settings = TlsSettings::with_callbacks(tls_callbacks)
+        let tls_settings = public_tls_settings(tls_callbacks)
             .map_err(|e| anyhow::anyhow!("Failed to create TLS settings: {}", e))?;
 
-        // Enable HTTP/2 via ALPN (Application-Layer Protocol Negotiation)
-        tls_settings.enable_h2();
-
+        // HTTP/2 via ALPN and read-ahead are set in `public_tls_settings`.
         proxy_service.add_listener(
             ListenerConfig::tcp(tls_address)
                 .tls(tls_settings)
-                .l4_buffer(downstream_l4_buffer(true)),
+                .l4_buffer(downstream_l4_buffer()),
         );
         // Runs only on TLS endpoints: Pingora calls it before the handshake.
         proxy_service.endpoints().set_pre_tls_callback(ja4_hook);
@@ -1036,6 +1047,30 @@ pub fn setup_proxy_server(
 
     Ok(())
 }
+
+/// The TLS settings of the public HTTPS listener: the certificate is chosen
+/// per handshake by `callbacks`, HTTP/2 is offered through ALPN, and OpenSSL
+/// reads whole records per `recv` ([`read_records_in_one_recv`]).
+///
+/// No key exchange group list is set, on purpose: the listener then offers
+/// what the linked OpenSSL offers by default, which for the vendored OpenSSL
+/// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
+/// (ADR-129). `public_tls_tests` holds both halves of that against a real
+/// listener, so setting a group list here, or linking an OpenSSL without the
+/// hybrid, fails a test instead of silently dropping it.
+fn public_tls_settings(
+    callbacks: Box<dyn TlsAccept + Send + Sync>,
+) -> pingora::Result<TlsSettings> {
+    let mut tls_settings = TlsSettings::with_callbacks(callbacks)?;
+    // HTTP/2 via ALPN (Application-Layer Protocol Negotiation).
+    tls_settings.enable_h2();
+    // The listener has no read buffer of its own (`DOWNSTREAM_READ_BUFFER`).
+    read_records_in_one_recv(&mut tls_settings);
+    Ok(tls_settings)
+}
+
+#[cfg(test)]
+mod public_tls_tests;
 
 /// Bind every configured proxy listener address, holding all of them open
 /// simultaneously until every check has run, so a port conflict is reported
@@ -1313,6 +1348,7 @@ pub fn create_proxy_service(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -1327,6 +1363,7 @@ pub fn create_proxy_service(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
     .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
@@ -1432,6 +1469,27 @@ mod preflight_bind_tests {
         }
     }
 
+    /// The startup read that feeds `LoadBalancer::with_external_tls` is the
+    /// settings value alone: the operator's `--disable-https-redirect` flag
+    /// must not leak into it, or `console_force_https` could never tell "TLS
+    /// ends in front" apart from "redirect switched off".
+    #[tokio::test]
+    async fn startup_external_tls_is_the_setting_and_not_the_kill_switch() {
+        for stored in [true, false] {
+            let row = settings::Model {
+                id: 1,
+                data: serde_json::json!({ "external_tls": stored }),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[row]])
+                .into_connection();
+            let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+            assert_eq!(load_external_tls(&service).await.unwrap(), stored);
+        }
+    }
+
     #[tokio::test]
     async fn external_tls_policy_must_be_loaded_before_the_proxy_starts() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1442,6 +1500,16 @@ mod preflight_bind_tests {
             .await
             .unwrap_err();
         assert!(error
+            .to_string()
+            .contains("Cannot start proxy: failed to load external TLS policy"));
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("settings unavailable".to_string())])
+            .into_connection();
+        let service = temps_config::ConfigService::new(test_config(), Arc::new(db));
+        assert!(load_external_tls(&service)
+            .await
+            .unwrap_err()
             .to_string()
             .contains("Cannot start proxy: failed to load external TLS policy"));
     }
@@ -1625,21 +1693,15 @@ mod preflight_bind_tests {
     fn a_header_and_a_small_body_fit_one_downstream_write() {
         let header = 400;
         let small_body = 2_500;
-        for tls in [false, true] {
-            assert!(downstream_l4_buffer(tls).write_capacity() >= header + small_body);
-        }
+        assert!(downstream_l4_buffer().write_capacity() >= header + small_body);
     }
 
-    /// An idle connection holds no read buffer over plain HTTP and one TLS
-    /// record's worth over TLS, instead of Pingora's 64 KiB on every one.
+    /// An idle connection holds no read buffer, over plain HTTP or TLS,
+    /// instead of Pingora's 64 KiB on every one.
     #[test]
-    fn idle_connections_hold_at_most_one_tls_record_of_read_buffer() {
-        assert_eq!(downstream_l4_buffer(false).read_capacity(), 0);
-        assert_eq!(downstream_l4_buffer(true).read_capacity(), 16 * 1024);
-        assert!(
-            downstream_l4_buffer(true).read_capacity()
-                < L4BufferSettings::default().read_capacity()
-        );
+    fn idle_connections_hold_no_read_buffer() {
+        assert_eq!(downstream_l4_buffer().read_capacity(), 0);
+        assert!(L4BufferSettings::default().read_capacity() > 0);
     }
 
     /// Pingora allocates the future that serves a request when the
@@ -1893,3 +1955,5 @@ mod sni_cert_policy_tests {
 
 #[cfg(test)]
 mod tls_identity_tests;
+#[cfg(test)]
+mod tls_read_tests;

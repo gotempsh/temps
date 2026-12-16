@@ -221,7 +221,7 @@ pub async fn list_saved_searches(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    let page = params.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(params.page);
     let page_size = params.page_size.unwrap_or(20).clamp(1, 100);
     let (items, total) = state
         .saved_search_service

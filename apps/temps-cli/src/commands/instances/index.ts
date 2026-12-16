@@ -15,7 +15,6 @@ import { printTable, type TableColumn } from '../../ui/table.js'
 import {
   success,
   info,
-  warning,
   newline,
   header,
   icons,
@@ -23,6 +22,7 @@ import {
   keyValue,
   json as jsonOutput,
   error as errorOutput,
+  cancelled,
 } from '../../ui/output.js'
 
 interface TempsInstanceDisplay {
@@ -96,7 +96,7 @@ async function removeAction(name: string): Promise<void> {
   })
 
   if (!confirmed) {
-    info('Cancelled')
+    cancelled()
     return
   }
 

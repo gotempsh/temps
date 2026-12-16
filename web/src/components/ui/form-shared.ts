@@ -45,3 +45,40 @@ export type FormItemContextValue = {
 export const FormItemContext = React.createContext<FormItemContextValue>(
   {} as FormItemContextValue
 )
+
+/** Keys of a react-hook-form error that are not a nested field's error. */
+const ERROR_OWN_KEYS = new Set(['message', 'type', 'types', 'ref', 'root'])
+
+/**
+ * What a field's error says, never a bare `undefined`. A field holding an
+ * object or a record (`values.<key>`) gets its children's errors, not one of
+ * its own: each is named (`label(path)`, else its path) with what is wrong.
+ * An error that says nothing still names the field.
+ */
+export function fieldErrorText(
+  error: unknown,
+  name: string,
+  label?: (path: string) => string | undefined
+): string | null {
+  if (!error || typeof error !== 'object') return null
+  const own = (error as { message?: unknown }).message
+  if (typeof own === 'string' && own.trim()) return own
+  const nested: string[] = []
+  const walk = (node: object, path: string[]) => {
+    for (const [key, child] of Object.entries(node)) {
+      if (ERROR_OWN_KEYS.has(key) || !child || typeof child !== 'object')
+        continue
+      const at = [...path, key]
+      const message = (child as { message?: unknown }).message
+      if (typeof message === 'string' && message.trim()) {
+        const joined = at.join('.')
+        nested.push(`${label?.(joined) ?? joined}: ${message}`)
+      } else {
+        walk(child, at)
+      }
+    }
+  }
+  walk(error, [])
+  if (nested.length > 0) return nested.join(' ')
+  return `${label?.(name) ?? name} is not valid.`
+}

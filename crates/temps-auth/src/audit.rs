@@ -180,6 +180,7 @@ pub struct EmailVerifiedAudit {
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiKeyCreatedAudit {
     pub context: AuditContext,
+    pub owner_user_id: i32,
     pub api_key_id: i32,
     pub api_key_name: String,
     pub project_id: Option<i32>,

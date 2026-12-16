@@ -5,14 +5,22 @@ import {
   getAiHarnessStatusOptions,
   getProjectsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
-import { getEnvironments, getProjects } from '@/api/client/sdk.gen'
+import {
+  getEnvironments,
+  getLastDeployment,
+  getProjectBySlug,
+  getProjects,
+} from '@/api/client/sdk.gen'
+import { SampleDeployCard } from '@/components/first-deploy/SampleDeployCard'
+import { SampleDeployTracker } from '@/components/first-deploy/SampleDeployTracker'
 import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
 import { problemDetail } from '@/lib/api-problem'
+import { firstDeployPhase, sampleStartError } from '@/lib/first-deploy'
 import { Button, Callout } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useNavigate, useSearchParams } from 'react-router'
 import { ChoiceList } from './ChoiceList'
 import { LATER_REASONS, deployAppPrompt } from './onboarding'
 import {
@@ -23,25 +31,82 @@ import {
 } from './ship'
 import { useUpdateOnboarding } from './useOnboarding'
 
-type Source = 'agent' | 'project'
+type Source = 'sample' | 'agent' | 'project'
 
 const QUESTION = 'What should go live first?'
 
+/** The search parameter holding the sample being followed, across reloads. */
+const SAMPLE_PARAM = 'sample'
+
+/** How often the step checks whether the sample is live. */
+const SAMPLE_LIVE_POLL_MS = 3000
+
 /**
- * Step 4: your own app live, two ways. The agent connected in step 3 deploys
- * it from a prompt, and the step watches for the project it creates; or the
- * New project page, which already does repositories, templates and images,
- * rather than a second copy of it here.
+ * Step 1: something live before anything is configured, three ways. The
+ * sample deploys in one click and is followed here until it is live; the
+ * agent deploys your own app from a prompt that logs it in first, and the
+ * step watches for the project it creates; or the New project page, which
+ * already does repositories, templates and images, rather than a second copy
+ * of it here.
  */
-export function ShipStep() {
+export function ShipStep({ onContinue }: { onContinue: () => void }) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const updateOnboarding = useUpdateOnboarding()
   const harness = useQuery(getAiHarnessStatusOptions())
   const agentConnected = harness.data?.status === 'connected'
-  // Until the user picks, the agent leads when one is connected.
+  // The sample project once its deployment was asked for. Its slug is in
+  // the URL, so a reload keeps following it instead of offering another;
+  // why it did not start is only known to the visit that started it.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const sampleSlug = searchParams.get(SAMPLE_PARAM)
+  const [startError, setStartError] = useState<string | undefined>()
+  const sample = sampleSlug ? { slug: sampleSlug, startError } : null
+  const followSample = (slug: string, error: string | undefined) => {
+    setStartError(error)
+    setSearchParams(
+      (params) => {
+        params.set(SAMPLE_PARAM, slug)
+        return params
+      },
+      { replace: true }
+    )
+  }
+
+  // Until the user picks, the agent leads when one is connected, and the
+  // sample otherwise (or when one is already being followed): one click to
+  // something live.
   const [picked, setPicked] = useState<Source | null>(null)
-  const source: Source = picked ?? (agentConnected ? 'agent' : 'project')
+  const source: Source =
+    picked ?? (agentConnected && !sample ? 'agent' : 'sample')
+  // Live once its deployment completed, the moment the tracker shows its
+  // URL. Not the environment's current deployment: that is set before the
+  // proxy confirms the route, and set back if it never does. Polling goes on
+  // while it failed, so a retry from the tracker is followed too.
+  const sampleLive = useQuery({
+    queryKey: ['welcome', 'ship', 'sample-live', sample?.slug],
+    enabled: sample !== null,
+    queryFn: async ({ signal }) => {
+      const slug = sample?.slug ?? ''
+      const { data: project } = await getProjectBySlug({
+        path: { slug },
+        signal,
+        throwOnError: true,
+      })
+      const { data } = await getLastDeployment({
+        path: { id: project.id },
+        signal,
+        throwOnError: true,
+      })
+      return firstDeployPhase(data.deployment?.status) === 'succeeded'
+    },
+    refetchInterval: (query) =>
+      query.state.data === true ? false : SAMPLE_LIVE_POLL_MS,
+  })
+  const finishSample = useMutation({
+    mutationFn: () => updateOnboarding.mutateAsync({ done: ['app'] }),
+    onSuccess: onContinue,
+  })
 
   const origin = window.location.origin
   const prompt = deployAppPrompt(origin)
@@ -101,28 +166,43 @@ export function ShipStep() {
     mutationFn: () => updateOnboarding.mutateAsync({ completed: true }),
     onSuccess: () => navigate('/projects/new'),
   })
+  // The first step: putting it off goes on to the next one.
   const later = useMutation({
     mutationFn: () =>
       updateOnboarding.mutateAsync({
         later: [{ step: 'app', reason: LATER_REASONS.app }],
-        completed: true,
       }),
-    onSuccess: () => navigate('/projects'),
+    onSuccess: onContinue,
   })
 
   const pending =
-    openCreated.isPending || goToNewProject.isPending || later.isPending
-  const error = openCreated.error ?? goToNewProject.error ?? later.error
+    openCreated.isPending ||
+    goToNewProject.isPending ||
+    later.isPending ||
+    finishSample.isPending
+  const error =
+    openCreated.error ??
+    goToNewProject.error ??
+    later.error ??
+    finishSample.error
 
   return (
     <div className="space-y-6">
       <h2 className="text-lg font-semibold">{QUESTION}</h2>
       <ChoiceList<Source>
         label={QUESTION}
-        columns={2}
         value={source}
         onChange={setPicked}
         choices={[
+          {
+            id: 'sample',
+            label: 'A sample app',
+            detail:
+              'One click, no code: a small web page live at its own address in about a minute. Delete it whenever you like.',
+            badge: agentConnected ? undefined : (
+              <Badge variant="secondary">Fastest</Badge>
+            ),
+          },
           {
             id: 'agent',
             label: 'Ask your agent',
@@ -133,7 +213,7 @@ export function ShipStep() {
             ) : undefined,
             note: agentConnected
               ? undefined
-              : 'No agent is connected yet: the step before connects one.',
+              : 'No agent is connected yet: the prompt connects yours first.',
           },
           {
             id: 'project',
@@ -143,6 +223,24 @@ export function ShipStep() {
           },
         ]}
       />
+
+      {/* Hidden, not unmounted, while another choice is picked: the card
+          owns the request that creates the sample, and a fresh one would
+          offer a second sample while the first is still being made. */}
+      <div hidden={source !== 'sample'}>
+        {sample ? (
+          <SampleDeployTracker
+            projectSlug={sample.slug}
+            startError={sample.startError}
+          />
+        ) : (
+          <SampleDeployCard
+            onStarted={(result) =>
+              followSample(result.projectSlug, sampleStartError(result))
+            }
+          />
+        )}
+      </div>
 
       {source === 'agent' && (
         <div className="space-y-2">
@@ -221,6 +319,45 @@ export function ShipStep() {
       ) : null}
 
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        {source === 'sample' && sample && (
+          <>
+            <Button
+              busy={finishSample.isPending}
+              busyLabel="Saving…"
+              aria-disabled={pending || sampleLive.data !== true || undefined}
+              aria-describedby="ship-sample-status"
+              onClick={() =>
+                !pending && sampleLive.data === true && finishSample.mutate()
+              }
+            >
+              Continue
+            </Button>
+            <span
+              id="ship-sample-status"
+              role="status"
+              className="text-sm text-muted-foreground"
+            >
+              {sampleLive.data === true
+                ? 'The sample is live.'
+                : sampleLive.isError
+                  ? problemDetail(
+                      sampleLive.error,
+                      'Could not check whether the sample is live.'
+                    )
+                  : 'Continue opens once the sample is live.'}
+            </span>
+            {sampleLive.isError && sampleLive.data !== true && (
+              <Button
+                variant="outline"
+                busy={sampleLive.isFetching}
+                busyLabel="Checking…"
+                onClick={() => void sampleLive.refetch()}
+              >
+                Check again
+              </Button>
+            )}
+          </>
+        )}
         {source === 'agent' && appeared.length === 0 && (
           <Button aria-disabled aria-describedby="ship-agent-status">
             Open the project

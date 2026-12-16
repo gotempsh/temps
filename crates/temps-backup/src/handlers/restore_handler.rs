@@ -146,6 +146,11 @@ impl From<RestoreError> for Problem {
             RestoreError::StagedRestoreStillRunning { restore_run_id, .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Restore download still active")
                 .with_detail(format!("The staged download for restore run {restore_run_id} could not be confirmed stopped.")),
+            RestoreError::InPlaceHelpersNotStopped { restore_run_id, ref service_name, .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Restore helper still active")
+                .with_detail(format!(
+                    "Restore run {restore_run_id} into service '{service_name}' stopped and a restore helper could not be confirmed stopped; the run keeps the service until it is."
+                )),
             RestoreError::NewServiceHelpersNotStopped { restore_run_id, ref service_name, .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Restore helper still active")
                 .with_detail(format!(

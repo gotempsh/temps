@@ -3,6 +3,7 @@
 
 //! Serving static deployments from disk or the object store, and their cache and validator policy.
 
+use super::compression::StaticCompression;
 use super::*;
 
 // A 304 merges into a cached response: omitting a formerly present marker
@@ -24,8 +25,88 @@ fn static_validator_matches(value: &str, etag: &str, expose: bool) -> bool {
         value
             .split(',')
             .map(str::trim)
-            .any(|candidate| candidate == etag)
+            .any(|candidate| etags_match_weakly(candidate, etag))
     }
+}
+
+/// How the file answering this request is encoded for its client.
+fn static_compression(
+    session: &PingoraSession,
+    ctx: &ProxyContext,
+    content_type: &str,
+    size_bytes: u64,
+) -> StaticCompression {
+    let request = session.req_header();
+    // A Markdown request had its header rewritten for an upstream, which a
+    // static file does not have; the client's own value was kept.
+    let accept_encoding = match ctx.markdown_fallback_accept_encoding.as_deref() {
+        Some(original) => Some(std::borrow::Cow::Borrowed(original.as_bytes())),
+        None => super::compression::accept_encoding(request),
+    };
+    StaticCompression::choose(
+        request,
+        accept_encoding.as_deref(),
+        content_type,
+        size_bytes,
+    )
+}
+
+/// Write exactly `size_bytes` of `body`, in bounded chunks, through `encoder`
+/// when there is one, and end the response. `source` names the file in errors.
+///
+/// Holds one chunk of the file and the encoder's own window, whatever the
+/// size of the file. Each compressed chunk gives the worker back, so a large
+/// file read from memory does not keep other connections waiting.
+async fn stream_static_body<R>(
+    session: &mut PingoraSession,
+    body: &mut R,
+    size_bytes: u64,
+    mut encoder: Option<ResponseCompressionCtx>,
+    source: impl Fn() -> String,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+    let mut remaining = size_bytes;
+    while remaining > 0 {
+        let mut chunk = read_static_chunk(body).await.map_err(|error| {
+            Error::because(
+                pingora::ErrorType::FileOpenError,
+                format!("Failed to stream {}", source()),
+                error,
+            )
+        })?;
+        if chunk.is_empty() {
+            return Err(Error::because(
+                pingora::ErrorType::FileOpenError,
+                format!("{} ended before its opened length", source()),
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "static file shrank while streaming",
+                ),
+            ));
+        }
+        remaining -= cap_static_chunk(&mut chunk, remaining);
+        if let Some(encoder) = encoder.as_mut() {
+            // The header already promised this encoding, so a failed encoder
+            // ends the response instead of continuing with raw bytes.
+            chunk = encoder
+                .response_body_filter(Some(&chunk), remaining == 0)
+                .ok_or_else(|| {
+                    Error::explain(
+                        pingora::ErrorType::InternalError,
+                        format!("Failed to compress {}", source()),
+                    )
+                })?;
+            tokio::task::yield_now().await;
+        }
+        // An encoder may hold a chunk back, and an empty write would end a
+        // chunked body.
+        if !chunk.is_empty() {
+            session.write_response_body(Some(chunk), false).await?;
+        }
+    }
+    session.write_response_body(None, true).await
 }
 
 impl LoadBalancer {
@@ -197,6 +278,7 @@ impl LoadBalancer {
             expose,
         );
         let is_not_found_page = opened.matched == StaticFileMatch::NotFoundPage;
+        let compression = static_compression(session, ctx, content_type, opened.metadata.len());
 
         // Check If-None-Match header for 304 Not Modified response. A 404 has
         // no validator, so the deployment's 404 page is always sent in full.
@@ -219,6 +301,7 @@ impl LoadBalancer {
                     header::CACHE_CONTROL,
                     Self::static_cache_control(&ctx.path, opened.matched),
                 )?;
+                compression.describe(&mut resp)?;
 
                 // CRITICAL: Set tracking cookies even for 304 responses to keep sessions alive
                 // Without this, visitors won't get cookies on cached root URLs (/) and events will fail
@@ -246,43 +329,28 @@ impl LoadBalancer {
         // HEAD has the same metadata as GET and intentionally never reads a body.
         let outcome = Self::static_served_outcome(opened.matched);
         self.protect_probe_response(session, &mut resp)?;
-        session.write_response_header(Box::new(resp), false).await?;
         if ctx.method == "HEAD" {
+            compression.describe_head(&mut resp)?;
+            session.write_response_header(Box::new(resp), false).await?;
             session.write_response_body(None, true).await?;
             return Ok(outcome);
         }
-
-        let mut remaining = opened.metadata.len();
-        while remaining > 0 {
-            let mut chunk = read_static_chunk(&mut opened.file).await.map_err(|error| {
-                Error::because(
-                    pingora::ErrorType::FileOpenError,
-                    format!(
-                        "Failed to stream static file '{}' for request '{}'",
-                        opened.canonical_path.display(),
-                        ctx.path
-                    ),
-                    error,
+        let encoder = compression.start(&mut resp)?;
+        session.write_response_header(Box::new(resp), false).await?;
+        stream_static_body(
+            session,
+            &mut opened.file,
+            opened.metadata.len(),
+            encoder,
+            || {
+                format!(
+                    "static file '{}' for request '{}'",
+                    opened.canonical_path.display(),
+                    bounded_log_value(&ctx.path)
                 )
-            })?;
-            if chunk.is_empty() {
-                return Err(Error::because(
-                    pingora::ErrorType::FileOpenError,
-                    format!(
-                        "Static file '{}' ended before its opened length for request '{}'",
-                        opened.canonical_path.display(),
-                        bounded_log_value(&ctx.path)
-                    ),
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "static file shrank while streaming",
-                    ),
-                ));
-            }
-            remaining -= cap_static_chunk(&mut chunk, remaining);
-            session.write_response_body(Some(chunk), false).await?;
-        }
-        session.write_response_body(None, true).await?;
+            },
+        )
+        .await?;
 
         Ok(outcome)
     }
@@ -484,6 +552,7 @@ impl LoadBalancer {
 
         let expose = self.expose_probe_markers(session);
         let etag = static_response_etag(object_etag(&resolved_key, opened.size_bytes), expose);
+        let compression = static_compression(session, ctx, content_type, opened.size_bytes);
 
         if let Some(if_none_match) = session
             .req_header()
@@ -502,6 +571,7 @@ impl LoadBalancer {
                     header::CACHE_CONTROL,
                     Self::static_cache_control(&ctx.path, matched),
                 )?;
+                compression.describe(&mut resp)?;
                 self.set_tracking_cookies(session, &mut resp, ctx).await?;
                 self.protect_probe_response(session, &mut resp)?;
                 session.write_response_header(Box::new(resp), false).await?;
@@ -521,77 +591,36 @@ impl LoadBalancer {
 
         let outcome = Self::static_served_outcome(matched);
         self.protect_probe_response(session, &mut resp)?;
-        session.write_response_header(Box::new(resp), false).await?;
         if ctx.method == "HEAD" {
+            compression.describe_head(&mut resp)?;
+            session.write_response_header(Box::new(resp), false).await?;
             session.write_response_body(None, true).await?;
             return Ok(outcome);
         }
-
-        let mut remaining = opened.size_bytes;
-        while remaining > 0 {
-            let mut chunk = read_static_chunk(opened.reader.as_mut())
-                .await
-                .map_err(|error| {
-                    Error::because(
-                        pingora::ErrorType::FileOpenError,
-                        format!(
-                            "Failed to stream static object '{}' for request '{}'",
-                            bounded_log_value(&resolved_key),
-                            bounded_log_value(&ctx.path)
-                        ),
-                        error,
-                    )
-                })?;
-            if chunk.is_empty() {
-                return Err(Error::because(
-                    pingora::ErrorType::FileOpenError,
-                    format!(
-                        "Static object '{}' ended before its opened length for request '{}'",
-                        bounded_log_value(&resolved_key),
-                        bounded_log_value(&ctx.path)
-                    ),
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "static object shrank while streaming",
-                    ),
-                ));
-            }
-            remaining -= cap_static_chunk(&mut chunk, remaining);
-            session.write_response_body(Some(chunk), false).await?;
-        }
-        session.write_response_body(None, true).await?;
+        let encoder = compression.start(&mut resp)?;
+        session.write_response_header(Box::new(resp), false).await?;
+        stream_static_body(
+            session,
+            opened.reader.as_mut(),
+            opened.size_bytes,
+            encoder,
+            || {
+                format!(
+                    "static object '{}' for request '{}'",
+                    bounded_log_value(&resolved_key),
+                    bounded_log_value(&ctx.path)
+                )
+            },
+        )
+        .await?;
 
         Ok(outcome)
     }
 
-    /// Infer content type from file extension
+    /// Infer content type from file extension, with the table the edge
+    /// cache uses too ([`temps_core::static_files::static_content_type`]).
     pub fn infer_content_type(file_path: &str) -> &'static str {
-        let extension = std::path::Path::new(file_path)
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("");
-
-        match extension.to_lowercase().as_str() {
-            "html" => "text/html; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
-            "json" => "application/json; charset=utf-8",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            "woff" => "font/woff",
-            "woff2" => "font/woff2",
-            "ttf" => "font/ttf",
-            "eot" => "application/vnd.ms-fontobject",
-            "pdf" => "application/pdf",
-            "txt" | "log" => "text/plain; charset=utf-8",
-            "xml" => "application/xml; charset=utf-8",
-            "zip" => "application/zip",
-            _ => "application/octet-stream",
-        }
+        temps_core::static_files::static_content_type(file_path)
     }
 
     /// Serve a static asset from CAS via the in-memory lookup cache.
@@ -685,6 +714,7 @@ impl LoadBalancer {
         }
 
         let content_type = Self::infer_content_type(url_path);
+        let compression = static_compression(session, ctx, content_type, opened.size_bytes);
         if let Some(if_none_match) = session
             .req_header()
             .headers
@@ -695,6 +725,7 @@ impl LoadBalancer {
                 let mut resp = ResponseHeader::build(StatusCode::NOT_MODIFIED, None)?;
                 resp.insert_header("ETag", &etag)?;
                 resp.insert_header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")?;
+                compression.describe(&mut resp)?;
                 resp.insert_header("X-Request-ID", &ctx.request_id)?;
                 mark_served_by_proxy(&mut resp, expose)?;
                 self.mark_response_source(session, &mut resp, ResponseSource::Application)?;
@@ -706,24 +737,7 @@ impl LoadBalancer {
             }
         }
 
-        // HEAD uses opened-file metadata but performs no body read.
-        if ctx.method == "HEAD" {
-            let mut resp = ResponseHeader::build(StatusCode::OK, None)?;
-            resp.insert_header(header::CONTENT_TYPE, content_type)?;
-            resp.insert_header(header::CONTENT_LENGTH, asset.size_bytes.to_string())?;
-            resp.insert_header("ETag", &etag)?;
-            resp.insert_header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")?;
-            resp.insert_header("X-Request-ID", &ctx.request_id)?;
-            mark_served_by_proxy(&mut resp, expose)?;
-            self.mark_response_source(session, &mut resp, ResponseSource::Application)?;
-            self.set_tracking_cookies(session, &mut resp, ctx).await?;
-            self.protect_probe_response(session, &mut resp)?;
-            session.write_response_header(Box::new(resp), false).await?;
-            session.write_response_body(None, true).await?;
-            return Ok(true);
-        }
-
-        let mut resp = ResponseHeader::build(200, None)?;
+        let mut resp = ResponseHeader::build(StatusCode::OK, None)?;
         resp.insert_header(header::CONTENT_TYPE, content_type)?;
         resp.insert_header(header::CONTENT_LENGTH, opened.size_bytes.to_string())?;
         resp.insert_header("ETag", &etag)?;
@@ -732,40 +746,29 @@ impl LoadBalancer {
         mark_served_by_proxy(&mut resp, expose)?;
         self.mark_response_source(session, &mut resp, ResponseSource::Application)?;
         self.set_tracking_cookies(session, &mut resp, ctx).await?;
-
         self.protect_probe_response(session, &mut resp)?;
-        session.write_response_header(Box::new(resp), false).await?;
-        let mut remaining = opened.size_bytes;
-        while remaining > 0 {
-            let mut chunk = read_static_chunk(opened.reader.as_mut())
-                .await
-                .map_err(|error| {
-                    Error::because(
-                        pingora::ErrorType::FileOpenError,
-                        format!(
-                            "Failed to stream CAS static asset for request '{}'",
-                            bounded_log_value(url_path)
-                        ),
-                        error,
-                    )
-                })?;
-            if chunk.is_empty() {
-                return Err(Error::because(
-                    pingora::ErrorType::FileOpenError,
-                    format!(
-                        "CAS static asset ended before its opened length for request '{}'",
-                        bounded_log_value(url_path)
-                    ),
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "CAS static asset shrank while streaming",
-                    ),
-                ));
-            }
-            remaining -= cap_static_chunk(&mut chunk, remaining);
-            session.write_response_body(Some(chunk), false).await?;
+        // HEAD uses opened-file metadata but performs no body read.
+        if ctx.method == "HEAD" {
+            compression.describe_head(&mut resp)?;
+            session.write_response_header(Box::new(resp), false).await?;
+            session.write_response_body(None, true).await?;
+            return Ok(true);
         }
-        session.write_response_body(None, true).await?;
+        let encoder = compression.start(&mut resp)?;
+        session.write_response_header(Box::new(resp), false).await?;
+        stream_static_body(
+            session,
+            opened.reader.as_mut(),
+            opened.size_bytes,
+            encoder,
+            || {
+                format!(
+                    "CAS static asset for request '{}'",
+                    bounded_log_value(url_path)
+                )
+            },
+        )
+        .await?;
 
         Ok(true)
     }
@@ -870,6 +873,25 @@ mod static_response_policy_tests {
             LoadBalancer::static_served_outcome(StaticFileMatch::CanonicalRedirect),
             StaticFileServeOutcome::Redirected
         );
+    }
+
+    /// Static deployments use the shared table: Markdown and WebAssembly
+    /// used to fall through to `application/octet-stream`.
+    #[test]
+    fn static_deployments_serve_common_types_with_their_real_content_type() {
+        for (path, expected) in [
+            ("SKILL.md", "text/markdown; charset=utf-8"),
+            ("pkg/module.wasm", "application/wasm"),
+            ("site.webmanifest", "application/manifest+json"),
+            ("hero.avif", "image/avif"),
+            ("intro.mp4", "video/mp4"),
+            ("intro.webm", "video/webm"),
+            ("export.csv", "text/csv; charset=utf-8"),
+            ("README.MD", "text/markdown; charset=utf-8"),
+            ("index.html", "text/html; charset=utf-8"),
+        ] {
+            assert_eq!(LoadBalancer::infer_content_type(path), expected, "{path}");
+        }
     }
 
     #[test]

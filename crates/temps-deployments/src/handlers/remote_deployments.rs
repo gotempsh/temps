@@ -2560,7 +2560,7 @@ pub async fn list_remote_external_images(
         })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     Ok(Json(PaginatedExternalImagesResponse {
         data: images
@@ -2715,7 +2715,7 @@ pub async fn list_static_bundles(
         })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     Ok(Json(PaginatedStaticBundlesResponse {
         data: bundles

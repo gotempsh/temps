@@ -17,6 +17,8 @@ pub struct Model {
     pub key_hash: String,
     pub key_prefix: String, // First 8 characters for identification
     pub user_id: i32,
+    /// Creator of a key issued for another user. Absent for self-issued and legacy keys.
+    pub created_by_user_id: Option<i32>,
     pub role_type: String,           // Role enum as string
     pub permissions: Option<String>, // JSON array of permission strings for custom roles
     pub is_active: bool,

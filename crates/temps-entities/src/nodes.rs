@@ -296,6 +296,15 @@ impl Model {
         )
     }
 
+    /// Why this node cannot take deployments although it is online: an
+    /// almost full disk, or an address app ports are never published on.
+    /// `None` when it can. Roles (build-only, edge, dedicated) and the node's
+    /// status are the caller's to check.
+    pub fn placement_block(&self) -> Option<temps_core::node_placement::NodePlacementBlock> {
+        temps_core::node_placement::address_block(self.data_address())
+            .or_else(|| temps_core::node_placement::disk_block(&self.capacity))
+    }
+
     /// A Mac worker (ADR 090): it reports so in its heartbeat. It goes
     /// offline while the Mac sleeps and reconnects on its own.
     pub fn is_mac_worker(&self) -> bool {
@@ -424,6 +433,29 @@ mod tests {
         );
         // Until it registers on the mesh there is nothing else to use.
         assert_eq!(node("203.0.113.10", None).data_address(), "203.0.113.10");
+    }
+
+    #[test]
+    fn only_the_address_workloads_are_published_on_can_block_placement() {
+        // A public address blocks until the node has its mesh address.
+        let block = node("203.0.113.10", None)
+            .placement_block()
+            .expect("a public address blocks");
+        assert_eq!(block.code(), "NodeAddressNotPrivate");
+        assert_eq!(
+            node("203.0.113.10", Some("10.201.0.2")).placement_block(),
+            None
+        );
+        assert_eq!(node("10.0.0.5", None).placement_block(), None);
+
+        let mut full = node("10.0.0.5", None);
+        full.capacity = serde_json::json!({
+            "disk_used_bytes": 40_000_000_000_u64, "disk_total_bytes": 40_000_000_000_u64,
+        });
+        assert_eq!(
+            full.placement_block().map(|block| block.code()),
+            Some("NodeDiskFull")
+        );
     }
 
     #[test]

@@ -41,6 +41,14 @@ pub struct Model {
     /// Last error message if any operation failed
     pub last_error: Option<String>,
 
+    /// The names Temps may write through this provider: each entry and
+    /// everything under it (`apps.example.com` admits `apps.example.com`,
+    /// `myapp.apps.example.com` and `_acme-challenge.myapp.apps.example.com`,
+    /// never `example.com` or `evilapps.example.com`). Stored lowercase,
+    /// without a trailing dot. `None` (the default): every name in the zones
+    /// the provider manages, as before the column existed.
+    pub record_scope: Option<Vec<String>>,
+
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

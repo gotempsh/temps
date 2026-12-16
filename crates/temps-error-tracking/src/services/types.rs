@@ -160,6 +160,19 @@ pub enum ErrorTrackingError {
     #[error("Error event not found")]
     EventNotFound,
 
+    /// No event of the project stored in the last `searched_days` days
+    /// carries the event ID an SDK returned. Maps to HTTP 404 Not Found.
+    #[error(
+        "No error event with SDK event ID {event_id} in project {project_id} \
+         in the last {searched_days} days; an event is findable once it has \
+         been processed, usually within seconds"
+    )]
+    SdkEventNotFound {
+        project_id: i32,
+        event_id: String,
+        searched_days: i32,
+    },
+
     /// An attachment id that is not one of the project's, or whose stored
     /// object is gone (ADR 111, D4). Maps to HTTP 404 Not Found.
     #[error("Attachment {attachment_id} not found in project {project_id}")]
@@ -251,6 +264,20 @@ pub enum ErrorTrackingError {
     AlertRuleEnvironmentNotFound {
         project_id: i32,
         environment_id: i32,
+    },
+
+    /// An alert rule asks to open an issue when it fires, but the project
+    /// has no repository issues can be opened in, so the rule would alert
+    /// and never open one. Maps to HTTP 400 with the settings page that
+    /// connects a repository.
+    #[error(
+        "Alert rule of project {project_id} cannot open issues: {reason}. Connect the \
+         project's repository first, or save the rule without open_issue"
+    )]
+    AlertRuleIssueRepositoryMissing {
+        project_id: i32,
+        reason: String,
+        setup_path: Option<String>,
     },
 
     /// Another rule of the project already has this name. Maps to HTTP 409.
@@ -396,6 +423,12 @@ pub struct CreateErrorEventData {
     /// is stored once.
     #[serde(default)]
     pub dedup_key: Option<String>,
+    /// When the server accepted the event, for an event digested from the
+    /// ingest spool, so a backlog does not shift `last_seen` and the trends
+    /// to the time it was drained. `None` means now. Never read from a
+    /// payload: only the spool digester sets it, from the record it stored.
+    #[serde(skip)]
+    pub received_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Grouping key used instead of the computed fingerprint: occurrences
     /// with the same key land in the same group.
     #[serde(default)]
@@ -502,6 +535,11 @@ pub struct CreateErrorEventData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorGroupDomain {
     pub id: i32,
+    /// Per-project sequential number of the group.
+    pub short_id_number: Option<i32>,
+    /// `SLUG-12`: the project slug and `short_id_number`, for commits and
+    /// chats. Filled for the page served; `None` while the number is unset.
+    pub short_id: Option<String>,
     pub title: String,
     pub error_type: String,
     pub message_template: Option<String>,
@@ -764,25 +802,50 @@ pub struct GroupListRefinement {
     pub issue_type: Option<String>,
 }
 
-/// A group resolved in the next release (ADR 111, D1.5).
+/// A group resolved in the next release (ADR 111, D1.5), in a given
+/// release (by a commit message that names it), or automatically after a
+/// window without events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GroupResolutionState {
-    /// Always true; the field exists so clients can test one value.
+    /// Resolved in the next release.
     pub in_next_release: bool,
     /// Id of the release the group was resolved after; events from a newer
     /// release reopen it.
     pub after_release_id: Option<i32>,
     /// That release's version, filled in on the single-group read.
     pub after_release: Option<String>,
+    /// Resolved in this release (a commit SHA for a git deployment); events
+    /// from this release or a newer one reopen it.
+    #[serde(default)]
+    pub in_release: Option<String>,
+    /// Resolved automatically after this many hours without an event (the
+    /// project's auto-resolve window when it ran). A new event reopens it.
+    #[serde(default)]
+    pub auto_resolved_after_hours: Option<i32>,
 }
 
 impl GroupResolutionState {
-    /// The state of a group resolved in the next release; `None` otherwise.
+    /// The state of a group resolved in the next release or in a given
+    /// release; `None` otherwise.
     pub fn from_group(group: &temps_entities::error_groups::Model) -> Option<Self> {
-        (group.status == "resolved" && group.resolved_in_next_release).then_some(Self {
+        if group.status != "resolved" {
+            return None;
+        }
+        if let Some(release) = &group.resolved_in_release {
+            return Some(Self {
+                in_next_release: false,
+                after_release_id: None,
+                after_release: None,
+                in_release: Some(release.clone()),
+                auto_resolved_after_hours: None,
+            });
+        }
+        group.resolved_in_next_release.then_some(Self {
             in_next_release: true,
             after_release_id: group.resolved_in_release_after_id,
             after_release: None,
+            in_release: None,
+            auto_resolved_after_hours: None,
         })
     }
 }

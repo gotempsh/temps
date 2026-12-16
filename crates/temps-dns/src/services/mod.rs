@@ -23,6 +23,8 @@ pub mod hostname_sync;
 pub mod managed_records;
 pub mod observability;
 pub mod provider_service;
+#[cfg(test)]
+mod provider_telemetry_tests;
 pub mod record_service;
 
 pub use address_follow::{ServiceAddressDrift, ServiceAddressFollowError, ServiceAddressFollower};

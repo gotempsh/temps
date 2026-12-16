@@ -470,6 +470,7 @@ fn application_workspace_reuse_requires_server_attestation() {
         preview_password_hint: None,
         preview_access: Default::default(),
         preview_allowed_cidrs: Vec::new(),
+        public_access: Default::default(),
         egress_policy: Default::default(),
         egress_recording: false,
         lifecycle: "workspace".to_string(),
@@ -578,6 +579,28 @@ fn preview_test_service(
     );
     let service = preview_test_service_with_db(db.clone());
     (service, db)
+}
+
+/// A service with no queued query results, for the telemetry tests.
+pub(crate) fn preview_test_service_for_telemetry() -> (SandboxService, Arc<DatabaseConnection>) {
+    preview_test_service(Vec::new())
+}
+
+/// A service answering `query_results` in order, for the telemetry tests.
+pub(crate) fn preview_test_service_with_rows(
+    query_results: Vec<Vec<sandboxes::Model>>,
+) -> (SandboxService, Arc<DatabaseConnection>) {
+    preview_test_service(query_results)
+}
+
+/// A password-protected sandbox owned by `user_id`, for the telemetry tests.
+pub(crate) fn protected_preview_row_for_telemetry(user_id: i32) -> sandboxes::Model {
+    protected_preview_row(user_id)
+}
+
+/// A running sandbox owned by user 1, for the telemetry tests.
+pub(crate) fn preview_row_for_telemetry() -> sandboxes::Model {
+    agent_run_row(None)
 }
 
 /// Start tracking a create on `service`, as `create_sandbox` does, for
@@ -794,6 +817,7 @@ fn agent_run_row(run_id: Option<i32>) -> sandboxes::Model {
         preview_password_hint: None,
         preview_access: Default::default(),
         preview_allowed_cidrs: Vec::new(),
+        public_access: Default::default(),
         egress_policy: Default::default(),
         egress_recording: false,
         lifecycle: "ephemeral".to_string(),
@@ -1160,6 +1184,7 @@ fn summary_from_model_copies_fields() {
         preview_password_hint: None,
         preview_access: Default::default(),
         preview_allowed_cidrs: Vec::new(),
+        public_access: Default::default(),
         egress_policy: Default::default(),
         egress_recording: false,
         lifecycle: "ephemeral".to_string(),

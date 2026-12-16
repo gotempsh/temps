@@ -150,33 +150,67 @@ test('merge needs at least two groups and reports the request', () => {
   expect(merges).toBe(1)
 })
 
-test('resolve in next release is offered next to resolve', async () => {
-  const calls: Array<[BulkTriageAction, boolean | undefined]> = []
-  render(
-    <BulkTriageBar
-      pageGroupIds={[4]}
-      selectedGroupIds={[4]}
-      onSelectionChange={() => {}}
-      onAction={(action, _ignore, inNextRelease) =>
-        calls.push([action, inNextRelease])
-      }
-      onMerge={() => {}}
-      isPending={false}
-    />
-  )
-
-  fireEvent.click(screen.getByRole('button', { name: 'Resolve' }))
+const openResolveMenu = async () => {
   await act(async () => {
     fireEvent.pointerDown(
       screen.getByRole('button', { name: 'More ways to close the group' }),
       { button: 0, ctrlKey: false }
     )
   })
+}
+
+function renderResolvable(calls: Array<[BulkTriageAction, unknown]>) {
+  render(
+    <BulkTriageBar
+      pageGroupIds={[4]}
+      selectedGroupIds={[4]}
+      onSelectionChange={() => {}}
+      onAction={(action, _ignore, target) => calls.push([action, target])}
+      onMerge={() => {}}
+      isPending={false}
+    />
+  )
+}
+
+test('resolve in the next or current release is offered next to resolve', async () => {
+  const calls: Array<[BulkTriageAction, unknown]> = []
+  renderResolvable(calls)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Resolve' }))
+  await openResolveMenu()
   await act(async () => {
     fireEvent.click(await screen.findByText('Resolve in next release'))
   })
+  await openResolveMenu()
+  await act(async () => {
+    fireEvent.click(await screen.findByText('Resolve in current release'))
+  })
   expect(calls).toEqual([
-    ['resolve', false],
-    ['resolve', true],
+    ['resolve', { kind: 'now' }],
+    ['resolve', { kind: 'next_release' }],
+    ['resolve', { kind: 'current_release' }],
   ])
+})
+
+test('resolve in a named release asks for the release first', async () => {
+  const calls: Array<[BulkTriageAction, unknown]> = []
+  renderResolvable(calls)
+
+  await openResolveMenu()
+  await act(async () => {
+    fireEvent.click(await screen.findByText('Resolve in a release…'))
+  })
+  const input = await screen.findByLabelText('Release')
+  // An empty release is refused in the dialog, not sent.
+  await act(async () => {
+    fireEvent.submit(input.closest('form') as HTMLFormElement)
+  })
+  await screen.findByText('Enter a version or commit SHA.')
+  expect(calls).toEqual([])
+
+  fireEvent.change(input, { target: { value: ' 2.4.1 ' } })
+  await act(async () => {
+    fireEvent.submit(input.closest('form') as HTMLFormElement)
+  })
+  expect(calls).toEqual([['resolve', { kind: 'release', release: '2.4.1' }]])
 })

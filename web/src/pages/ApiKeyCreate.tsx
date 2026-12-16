@@ -1,35 +1,31 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArrowLeft, Check } from 'lucide-react'
+import { toast } from 'sonner'
 import {
+  type AvailablePermissions,
   type CreateApiKeyRequest,
   type CreateApiKeyResponse,
 } from '@/api/client'
-import { createApiKeyMutation } from '@/api/client/@tanstack/react-query.gen'
-import { useApiKeyPermissions } from '@/components/api-keys/useApiKeyPermissions'
-import { PageHeader } from '@/components/layout/PageContainer'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+  createApiKeyMutation,
+  getApiKeyPermissionsOptions,
+  getEnvironmentsOptions,
+} from '@/api/client/@tanstack/react-query.gen'
+import { PermissionPicker } from '@/components/api-keys/PermissionPicker'
+import { PageHeader } from '@/components/layout/PageContainer'
+import { ProjectSelect } from '@/components/project/ProjectSelect'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Separator } from '@/components/ui/separator'
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible'
-import { cn } from '@/lib/utils'
-import { ProjectSelect } from '@/components/project/ProjectSelect'
+import { ReadFailure } from '@/components/ui/read-failure'
 import {
   Select,
   SelectContent,
@@ -37,208 +33,329 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { getEnvironmentsOptions } from '@/api/client/@tanstack/react-query.gen'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
-import {
-  AlertCircle,
-  ArrowLeft,
-  Calendar,
-  Check,
-  Key,
-  Shield,
-  ChevronRight,
-  Edit,
-} from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router'
-import { toast } from 'sonner'
-import { usePageTitle } from '@/hooks/usePageTitle'
+import { Skeleton } from '@/components/ui/skeleton'
 import { useCurrentUserRole } from '@/hooks/useCurrentUserRole'
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
 import { sensitiveActionErrorMessage } from '@/lib/sensitiveActionProblem'
+import { cn } from '@/lib/utils'
+import { Callout, HelpPopover } from '@temps-sdk/ds'
 import {
   canGrantPermission,
   canGrantRole,
   permissionCeiling,
 } from './api-key-ceiling'
 import { earliestExpiryDate, expiryFromDateInput } from './api-key-expiry'
+import {
+  API_KEY_EXPIRY_LABELS,
+  API_KEY_EXPIRY_PRESETS,
+  DEFAULT_API_KEY_EXPIRY,
+  MAX_API_KEY_NAME_LENGTH,
+  buildApiKeyLinkQuery,
+  cutText,
+  hasIgnored,
+  highRiskGrants,
+  parseApiKeyLink,
+  expiryFromPreset,
+  type ApiKeyExpiryPreset,
+  type ApiKeyLinkAccess,
+  type ApiKeyLinkIgnored,
+  type ApiKeyLinkPrefill,
+} from './api-key-link'
 
-export default function ApiKeyCreate() {
-  usePageTitle('Create API key')
+export const API_KEY_CREATE_PATH = '/settings/keys/new'
+const CUSTOM_DATE = 'custom'
+/** How many names a notice or warning lists before "and N more". */
+const LIST_LIMIT = 12
+
+function safeReturnTo(raw: string | null): string {
+  return raw?.startsWith('/') && !raw.startsWith('//') ? raw : '/settings/keys'
+}
+
+function NameList({ names }: { names: readonly string[] }) {
+  const shown = names.slice(0, LIST_LIMIT)
+  return (
+    <>
+      {shown.map((name, index) => (
+        <span key={name}>
+          {index > 0 && ', '}
+          <code className="font-mono text-xs [overflow-wrap:anywhere]">
+            {name}
+          </code>
+        </span>
+      ))}
+      {names.length > LIST_LIMIT && ` and ${names.length - LIST_LIMIT} more`}
+    </>
+  )
+}
+
+/** What the link asked for that the form did not take. */
+function LinkNotice({ ignored }: { ignored: ApiKeyLinkIgnored }) {
+  if (!hasIgnored(ignored)) return null
+  return (
+    <Callout tone="warning" title="Part of this link was not applied">
+      {ignored.tooLong || ignored.malformed ? (
+        <p>
+          The link was {ignored.tooLong ? 'too long' : 'garbled'}, so the form
+          starts empty.
+        </p>
+      ) : (
+        <ul className="list-disc space-y-1 pl-4">
+          {ignored.unknownPermissions.length > 0 && (
+            <li>
+              Unknown permissions:{' '}
+              <NameList names={ignored.unknownPermissions} />
+            </li>
+          )}
+          {ignored.notHeldPermissions.length > 0 && (
+            <li>
+              Permissions you don&apos;t hold, so a key of yours can&apos;t
+              have: <NameList names={ignored.notHeldPermissions} />
+            </li>
+          )}
+          {ignored.role !== null && (
+            <li>
+              Access level <code className="text-xs">{ignored.role}</code>: not
+              one you can grant
+            </li>
+          )}
+          {ignored.permissionsWithRole && (
+            <li>Permissions listed with a role: the role carries its own</li>
+          )}
+          {ignored.nameCut && (
+            <li>Name cut to {MAX_API_KEY_NAME_LENGTH} characters</li>
+          )}
+          {ignored.invalid.map((item) => (
+            <li key={item.param}>
+              <code className="text-xs">{item.param}</code>: {item.reason}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Callout>
+  )
+}
+
+function LinkHelp() {
+  return (
+    <HelpPopover label="Link parameters">
+      <div className="space-y-2 text-sm">
+        <p>A link to this page can fill the form; you still press Create.</p>
+        <ul className="space-y-1 text-xs">
+          <li>
+            <code>name</code>: the key name
+          </li>
+          <li>
+            <code>expires_in</code>: {API_KEY_EXPIRY_PRESETS.join(', ')}
+          </li>
+          <li>
+            <code>scope</code>: <code>account</code> or{' '}
+            <code>project:&lt;id&gt;</code>, with optional{' '}
+            <code>environment=&lt;id&gt;</code>
+          </li>
+          <li>
+            <code>access</code>: <code>full</code>, <code>custom</code> or a
+            role name
+          </li>
+          <li>
+            <code>permissions</code>: one comma-separated list, e.g.{' '}
+            <code>projects:read,deployments:read</code>
+          </li>
+        </ul>
+      </div>
+    </HelpPopover>
+  )
+}
+
+interface HighRiskBannerProps {
+  role: string | null
+  permissions: readonly string[]
+  acknowledged: boolean
+  onAcknowledge: (value: boolean) => void
+}
+
+/**
+ * Shown when a link prefilled admin access or permissions beyond reading:
+ * Create stays disabled until the user confirms they have seen them.
+ */
+function HighRiskBanner({
+  role,
+  permissions,
+  acknowledged,
+  onAcknowledge,
+}: HighRiskBannerProps) {
+  return (
+    <Callout tone="error" title="This link asks for high-risk access">
+      <div className="space-y-2">
+        {role && (
+          <p>
+            Role <code className="text-xs">{role}</code> can administer this
+            Temps instance.
+          </p>
+        )}
+        {permissions.length > 0 && (
+          <p>
+            {permissions.length} permission
+            {permissions.length === 1 ? '' : 's'} beyond reading:{' '}
+            <NameList names={permissions} />
+          </p>
+        )}
+        <div className="flex items-center gap-2 pt-1">
+          <Checkbox
+            id="high-risk-ack"
+            checked={acknowledged}
+            onCheckedChange={(checked) => onAcknowledge(checked === true)}
+          />
+          <Label htmlFor="high-risk-ack" className="font-normal">
+            I have reviewed this access
+          </Label>
+        </div>
+      </div>
+    </Callout>
+  )
+}
+
+interface ApiKeyCreateFormProps {
+  catalog: AvailablePermissions
+  ceiling: ReadonlySet<string> | undefined
+  userRole: string | undefined
+  prefill: ApiKeyLinkPrefill
+  returnTo: string
+  onCreated: (key: CreateApiKeyResponse) => void
+}
+
+function ApiKeyCreateForm({
+  catalog,
+  ceiling,
+  userRole,
+  prefill,
+  returnTo,
+  onCreated,
+}: ApiKeyCreateFormProps) {
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const requestedReturnTo = searchParams.get('returnTo')
-  const returnTo =
-    requestedReturnTo?.startsWith('/') && !requestedReturnTo.startsWith('//')
-      ? requestedReturnTo
-      : '/settings/keys'
-  const isHarnessSetup = returnTo === '/setup/ai'
-  const [step, setStep] = useState(1)
-  const [keyName, setKeyName] = useState(searchParams.get('name') ?? '')
-  const [projectId, setProjectId] = useState<number | null>(null)
-  const [environmentId, setEnvironmentId] = useState<number | null>(null)
+  const queryClient = useQueryClient()
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
+
+  const [name, setName] = useState(prefill.name)
+  const [expiry, setExpiry] = useState<ApiKeyExpiryPreset | typeof CUSTOM_DATE>(
+    prefill.expiresIn ?? DEFAULT_API_KEY_EXPIRY
+  )
+  const [customDate, setCustomDate] = useState('')
+  const [projectId, setProjectId] = useState<number | null>(
+    prefill.scope?.kind === 'project' ? prefill.scope.projectId : null
+  )
+  const [environmentId, setEnvironmentId] = useState<number | null>(
+    prefill.scope?.kind === 'project' ? prefill.scope.environmentId : null
+  )
+  const [access, setAccess] = useState<ApiKeyLinkAccess | null>(prefill.access)
+  const [selected, setSelected] = useState<Set<string>>(() => {
+    const initial = prefill.access
+    if (initial?.kind === 'role') {
+      const role = catalog.roles.find((r) => r.name === initial.role)
+      return new Set(role?.permissions ?? [])
+    }
+    return new Set(prefill.permissions)
+  })
+  const [acknowledged, setAcknowledged] = useState<string | null>(null)
+  const isSubmittingRef = useRef(false)
+  const copyLinkNoteId = useId()
+
   const environments = useQuery({
     ...getEnvironmentsOptions({ path: { project_id: projectId ?? 0 } }),
     enabled: projectId !== null,
   })
-  const [expiresAt, setExpiresAt] = useState('')
-  const [requestedRole, setSelectedRole] = useState<string>(
-    searchParams.get('role') ?? ''
-  )
-  const [selectedPermissions, setSelectedPermissions] = useState<Set<string>>(
-    new Set()
-  )
-  const [useCustomPermissions, setUseCustomPermissions] = useState(false)
-  // The created key as the server stored it. The success summary reads from
-  // this, never from the form: the form stays editable while the request is in
-  // flight, so it may no longer describe the key that was created.
-  const [createdKey, setCreatedKey] = useState<CreateApiKeyResponse | null>(
-    null
-  )
-  const newKeySecret = createdKey?.api_key ?? null
-  const [openCategories, setOpenCategories] = useState<Set<string>>(new Set())
-  const isSubmittingRef = useRef(false)
-  const resultHeadingRef = useRef<HTMLDivElement | null>(null)
 
-  // The form unmounts when the key is created, which would drop keyboard focus
-  // onto <body>. Move it to the result so the one-time secret is announced and
-  // reachable without searching the page.
-  useEffect(() => {
-    if (newKeySecret) resultHeadingRef.current?.focus()
-  }, [newKeySecret])
-
-  const { data: permissionsData, isLoading: isLoadingPermissions } =
-    useApiKeyPermissions()
-  const { handleSensitiveActionError, verificationDialog } =
-    useSensitiveActionVerification()
-  const userRole = useCurrentUserRole()
-  const ceiling = permissionCeiling(permissionsData?.roles, userRole)
-
-  // A `?role=` link can preselect a role this user may not grant; treat it as
-  // unselected instead of letting the wizard run to a refusal on the last step.
-  const requestedRoleInfo = permissionsData?.roles.find(
-    (r) => r.name === requestedRole
+  const grantable = useMemo(
+    () =>
+      catalog.permissions.filter((p) => canGrantPermission(p.name, ceiling)),
+    [catalog.permissions, ceiling]
   )
-  const selectedRole =
-    requestedRoleInfo && !canGrantRole(requestedRoleInfo, ceiling)
-      ? ''
-      : requestedRole
 
-  const queryClient = useQueryClient()
+  const permissions = useMemo(() => [...selected], [selected])
+  const risk = highRiskGrants(access, permissions)
+  // Only a link can preset this access without the user picking it.
+  const needsAcknowledgement =
+    prefill.fromLink && (risk.role !== null || risk.permissions.length > 0)
+  const riskSignature = `${risk.role ?? ''}|${risk.permissions.join(',')}`
+  const isAcknowledged = acknowledged === riskSignature
+
   const createMutation = useMutation({
     ...createApiKeyMutation(),
-    meta: {
-      errorTitle: 'Failed to create API key',
-    },
+    meta: { errorTitle: 'Failed to create API key' },
     onSuccess: (response) => {
-      setCreatedKey(response)
       void invalidateApiKeyQueries(queryClient)
-      setStep(4) // Show success step
-      toast.success('API key created successfully')
+      toast.success('API key created')
+      onCreated(response)
     },
     onError: (error, variables) => {
       if (
         handleSensitiveActionError(error, () =>
           createMutation.mutate(variables)
         )
-      ) {
+      )
         return
-      }
       toast.error(
         sensitiveActionErrorMessage(error, 'Failed to create API key')
       )
     },
   })
 
-  const handleRoleSelect = (role: string) => {
-    const info = permissionsData?.roles.find((r) => r.name === role)
-    if (info && !canGrantRole(info, ceiling)) return
-    setSelectedRole(role)
-    setUseCustomPermissions(false)
-    const selectedRoleInfo = permissionsData?.roles.find((r) => r.name === role)
-    if (selectedRoleInfo?.permissions) {
-      setSelectedPermissions(new Set(selectedRoleInfo.permissions))
-    }
+  const chooseRole = (roleName: string) => {
+    const role = catalog.roles.find((r) => r.name === roleName)
+    if (!role || !canGrantRole(role, ceiling)) return
+    setAccess({ kind: 'role', role: role.name })
+    setSelected(new Set(role.permissions))
   }
 
-  const togglePermission = (permission: string) => {
-    const newPermissions = new Set(selectedPermissions)
-    if (newPermissions.has(permission)) {
-      newPermissions.delete(permission)
-    } else {
-      newPermissions.add(permission)
-    }
-    setSelectedPermissions(newPermissions)
-    setUseCustomPermissions(true)
-    setSelectedRole('')
+  const chooseCustom = () => setAccess({ kind: 'custom' })
+
+  // Editing the list makes the key custom: a role carries its fixed list.
+  const changePermissions = (next: Set<string>) => {
+    setSelected(next)
+    setAccess({ kind: 'custom' })
   }
 
-  const toggleCategory = (category: string) => {
-    const newOpenCategories = new Set(openCategories)
-    if (newOpenCategories.has(category)) {
-      newOpenCategories.delete(category)
-    } else {
-      newOpenCategories.add(category)
-    }
-    setOpenCategories(newOpenCategories)
-  }
+  const trimmedName = name.trim()
+  const customDateValid =
+    expiry !== CUSTOM_DATE ||
+    (customDate !== '' && customDate >= earliestExpiryDate())
+  const accessReady =
+    access?.kind === 'role' || (access?.kind === 'custom' && selected.size > 0)
+  const canCreate =
+    trimmedName !== '' &&
+    accessReady &&
+    customDateValid &&
+    (!needsAcknowledgement || isAcknowledged) &&
+    !createMutation.isPending
 
-  const toggleCategoryPermissions = (categoryPermissions: any[]) => {
-    const categoryPermissionNames = categoryPermissions.map((p) => p.name)
-    const allSelected = categoryPermissionNames.every((name) =>
-      selectedPermissions.has(name)
-    )
-
-    const newPermissions = new Set(selectedPermissions)
-
-    if (allSelected) {
-      // Deselect all permissions in this category
-      categoryPermissionNames.forEach((name) => newPermissions.delete(name))
-    } else {
-      // Select all permissions in this category
-      categoryPermissionNames.forEach((name) => newPermissions.add(name))
-    }
-
-    setSelectedPermissions(newPermissions)
-    setUseCustomPermissions(true)
-    setSelectedRole('')
-  }
+  const blockedReason = !trimmedName
+    ? 'Name the key'
+    : !accessReady
+      ? 'Choose an access level or at least one permission'
+      : !customDateValid
+        ? 'Choose an expiration date after today'
+        : needsAcknowledgement && !isAcknowledged
+          ? 'Confirm you have reviewed the high-risk access above'
+          : undefined
 
   const handleSubmit = () => {
-    const trimmedName = keyName.trim()
-    if (!trimmedName || isSubmittingRef.current || createMutation.isPending) {
-      return
-    }
-    if (expiresAt && expiresAt < earliestExpiryDate()) {
-      toast.error('Choose an expiration date after today', {
-        description:
-          'A key expires at the start of its expiration date (UTC), so today would create a key that is already expired.',
-      })
-      return
-    }
-    // A role chosen before the catalogue arrived can turn out to be one this
-    // user may not grant. Go back to choosing instead of sending an empty role.
-    if (!useCustomPermissions && !selectedRole) {
-      setStep(2)
-      return
-    }
+    if (!canCreate || isSubmittingRef.current || !access) return
     isSubmittingRef.current = true
-
-    const data: CreateApiKeyRequest = {
+    const body: CreateApiKeyRequest = {
       name: trimmedName,
       project_id: projectId,
       environment_id: projectId === null ? null : environmentId,
-      role_type: useCustomPermissions ? 'custom' : selectedRole,
-      permissions: useCustomPermissions
-        ? Array.from(selectedPermissions)
-        : undefined,
-      expires_at: expiryFromDateInput(expiresAt) ?? undefined,
+      role_type: access.kind === 'role' ? access.role : 'custom',
+      permissions: access.kind === 'custom' ? permissions : undefined,
+      expires_at:
+        expiry === CUSTOM_DATE
+          ? (expiryFromDateInput(customDate) ?? undefined)
+          : expiryFromPreset(expiry),
     }
     createMutation.mutate(
-      {
-        body: data,
-      },
+      { body },
       {
         onSettled: () => {
           isSubmittingRef.current = false
@@ -247,656 +364,467 @@ export default function ApiKeyCreate() {
     )
   }
 
-  const canProceed = () => {
-    if (step === 1) return keyName.trim().length > 0
-    if (step === 2)
-      // Not before the catalogue is known: a role preselected from the link is
-      // only checked against the user's own permissions once it has loaded.
-      return (
-        !isLoadingPermissions &&
-        (selectedRole || (useCustomPermissions && selectedPermissions.size > 0))
-      )
-    return true
-  }
-
-  // Group permissions by category
-  const permissionsByCategory = permissionsData?.permissions.reduce(
-    (acc, perm) => {
-      if (!canGrantPermission(perm.name, ceiling)) return acc
-      if (!acc[perm.category]) {
-        acc[perm.category] = []
-      }
-      acc[perm.category].push(perm)
-      return acc
-    },
-    {} as Record<string, typeof permissionsData.permissions>
-  )
-
-  if (newKeySecret) {
-    return (
-      <div className="w-full min-w-0 space-y-6">
-        <Card>
-          <CardHeader>
-            <div className="flex items-center justify-between">
-              <div className="space-y-1">
-                <CardTitle
-                  ref={resultHeadingRef}
-                  tabIndex={-1}
-                  className="text-2xl focus-visible:outline-none"
-                >
-                  API key created
-                </CardTitle>
-                <CardDescription>
-                  Your API key has been created. Copy it now as it won&apos;t be
-                  shown again.
-                </CardDescription>
-              </div>
-              <div className="rounded-full bg-green-100 dark:bg-green-900/20 p-3">
-                <Check className="h-6 w-6 text-green-600 dark:text-green-400" />
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-6">
-            <Alert>
-              <AlertCircle className="h-4 w-4" />
-              <AlertDescription>
-                Make sure to copy your API key now. For security reasons, we
-                won&apos;t show it again.
-              </AlertDescription>
-            </Alert>
-
-            <div className="space-y-2">
-              <Label>Your API key</Label>
-              <div className="flex gap-2">
-                <Input
-                  aria-label="Your API key"
-                  value={newKeySecret}
-                  readOnly
-                  className="font-mono text-sm"
-                />
-                <CopyButton
-                  value={newKeySecret}
-                  variant="outline"
-                  size="icon"
-                  label="Copy API key"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-4 p-4 bg-muted rounded-lg">
-              <div className="text-sm">
-                <strong>Name:</strong> {createdKey?.name}
-              </div>
-              <div className="text-sm">
-                <strong>Scope:</strong>{' '}
-                {apiKeyScopeLabel(
-                  createdKey?.project_id ?? null,
-                  createdKey?.environment_id ?? null
-                )}
-              </div>
-              <div className="text-sm">
-                <strong>Access level:</strong>{' '}
-                {createdKey?.role_type === 'custom'
-                  ? `Custom (${createdKey.permissions?.length ?? 0} permissions)`
-                  : createdKey?.role_type}
-              </div>
-              {createdKey?.expires_at && (
-                <div className="text-sm">
-                  <strong>Expires:</strong>{' '}
-                  {new Date(createdKey.expires_at).toLocaleDateString()}
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end gap-3">
-              {createdKey && (
-                <Button
-                  variant="outline"
-                  onClick={() => navigate(`/settings/keys/${createdKey.id}`)}
-                >
-                  <Edit className="mr-2 h-4 w-4" />
-                  Edit permissions
-                </Button>
-              )}
-              <Button onClick={() => navigate(returnTo)}>
-                {isHarnessSetup ? 'Continue harness setup' : 'Go to API keys'}
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-    )
-  }
+  // A link carries a preset (`expires_in`), never a fixed date that would go
+  // stale; with a custom date selected, Copy link is disabled and says why.
+  const linkQuery = buildApiKeyLinkQuery({
+    name,
+    expiresIn: expiry === CUSTOM_DATE ? null : expiry,
+    scope:
+      projectId === null
+        ? { kind: 'account' }
+        : { kind: 'project', projectId, environmentId },
+    access,
+    permissions,
+  })
+  const shareLink = `${window.location.origin}${API_KEY_CREATE_PATH}?${linkQuery}`
 
   return (
-    <div className="w-full min-w-0 space-y-6">
+    <>
+      {/* Outside the form: the dialog's own form submits through the React
+          tree, portal or not, and would send another create request. */}
       {verificationDialog}
-      <div className="flex items-start gap-4">
-        <Button
-          aria-label="Back"
-          variant="ghost"
-          size="icon"
-          onClick={() => navigate(returnTo)}
-        >
-          <ArrowLeft className="h-4 w-4" />
-        </Button>
-        <PageHeader
-          className="min-w-0 flex-1"
-          title="Create API key"
-          description="Generate a new API key for programmatic access"
-        />
-      </div>
+      <form
+        className="space-y-6"
+        onSubmit={(event) => {
+          event.preventDefault()
+          handleSubmit()
+        }}
+      >
+        <LinkNotice ignored={prefill.ignored} />
 
-      {isHarnessSetup && (
-        <Alert className="border-primary/20 bg-primary/5">
-          <Shield className="h-4 w-4" />
-          <AlertDescription>
-            This creates the dedicated admin credential requested by AI harness
-            setup. After copying the key, you&apos;ll return to the skill and
-            verification steps.
-          </AlertDescription>
-        </Alert>
-      )}
-
-      {/* Progress Steps */}
-      <div className="flex items-center justify-center mb-8">
-        {[
-          { number: 1, name: 'Basic info' },
-          { number: 2, name: 'Permissions' },
-          { number: 3, name: 'Review' },
-        ].map((s, index) => (
-          <div key={s.number} className="flex items-center">
-            <div className="flex flex-col items-center">
-              <div
-                className={cn(
-                  'w-10 h-10 rounded-full flex items-center justify-center font-medium mb-2',
-                  step >= s.number
-                    ? 'bg-primary text-primary-foreground'
-                    : 'bg-muted text-muted-foreground'
-                )}
-              >
-                {step > s.number ? <Check className="h-5 w-5" /> : s.number}
-              </div>
-              <span
-                className={cn(
-                  'text-xs font-medium whitespace-nowrap',
-                  step >= s.number ? 'text-foreground' : 'text-muted-foreground'
-                )}
-              >
-                {s.name}
-              </span>
-            </div>
-            {index < 2 && (
-              <div
-                className={cn(
-                  'w-24 h-1 mx-4 mb-6',
-                  step > s.number ? 'bg-primary' : 'bg-muted'
-                )}
-              />
-            )}
-          </div>
-        ))}
-      </div>
-
-      {/* Step 1: Basic Information */}
-      {step === 1 && (
         <Card>
           <CardHeader>
-            <CardTitle>Basic information</CardTitle>
-            <CardDescription>
-              Give your API key a descriptive name and set an optional
-              expiration date
-            </CardDescription>
+            <CardTitle className="text-base">Details</CardTitle>
           </CardHeader>
-          <CardContent>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                if (canProceed()) setStep(2)
-              }}
-              className="space-y-6"
-            >
-              <div className="space-y-2">
-                <Label htmlFor="name">API key name *</Label>
+          <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="space-y-2 md:col-span-2">
+              <Label htmlFor="name">Name</Label>
+              <Input
+                id="name"
+                placeholder="ci-runner-1"
+                value={name}
+                maxLength={MAX_API_KEY_NAME_LENGTH}
+                onChange={(event) => setName(event.target.value)}
+                className="md:max-w-md"
+                autoFocus
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="expires-in">Expires in</Label>
+              <Select
+                value={expiry}
+                onValueChange={(value) =>
+                  setExpiry(value as ApiKeyExpiryPreset | typeof CUSTOM_DATE)
+                }
+              >
+                <SelectTrigger id="expires-in" className="w-full sm:w-[240px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {API_KEY_EXPIRY_PRESETS.map((preset) => (
+                    <SelectItem key={preset} value={preset}>
+                      {API_KEY_EXPIRY_LABELS[preset]}
+                    </SelectItem>
+                  ))}
+                  <SelectItem value={CUSTOM_DATE}>Custom date</SelectItem>
+                </SelectContent>
+              </Select>
+              {expiry === CUSTOM_DATE && (
                 <Input
-                  id="name"
-                  placeholder="e.g., Production Server Key"
-                  value={keyName}
-                  onChange={(e) => setKeyName(e.target.value)}
-                  className="max-w-md"
-                  autoFocus
-                />
-                <p className="text-sm text-muted-foreground">
-                  Choose a name that helps you remember what this key is used
-                  for
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <Label>Deployment scope</Label>
-                <ProjectSelect
-                  ariaLabel="API key project scope"
-                  value={projectId}
-                  allLabel="Account-wide access"
-                  onValueChange={(id) => {
-                    setProjectId(id)
-                    setEnvironmentId(null)
-                  }}
-                />
-                <p className="text-xs text-muted-foreground">
-                  Project keys are confined to deployment and environment APIs.
-                  Scope cannot be changed after creation.
-                </p>
-              </div>
-              {projectId !== null && (
-                <div className="space-y-2">
-                  <Label htmlFor="environment-scope">Environment scope</Label>
-                  <Select
-                    value={
-                      environmentId === null ? 'all' : String(environmentId)
-                    }
-                    onValueChange={(value) =>
-                      setEnvironmentId(value === 'all' ? null : Number(value))
-                    }
-                  >
-                    <SelectTrigger id="environment-scope">
-                      <SelectValue placeholder="All environments" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">
-                        All environments in this project
-                      </SelectItem>
-                      {environments.data?.map((env) => (
-                        <SelectItem key={env.id} value={String(env.id)}>
-                          {env.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  {environments.isError && (
-                    <div role="alert" className="text-sm text-destructive">
-                      Could not load environments.
-                      <Button
-                        type="button"
-                        variant="link"
-                        aria-disabled={environments.isFetching}
-                        onClick={() => {
-                          if (!environments.isFetching)
-                            void environments.refetch()
-                        }}
-                      >
-                        Retry
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <Label htmlFor="expires">
-                  <Calendar className="inline h-4 w-4 mr-2" />
-                  Expiration date (optional)
-                </Label>
-                <Input
-                  id="expires"
+                  aria-label="Expiration date"
                   type="date"
-                  value={expiresAt}
-                  onChange={(e) => setExpiresAt(e.target.value)}
-                  // Today would mean 00:00 UTC today: a key already expired.
+                  value={customDate}
                   min={earliestExpiryDate()}
-                  className="max-w-md"
+                  onChange={(event) => setCustomDate(event.target.value)}
+                  className="w-full sm:w-[240px]"
                 />
-                <p className="text-sm text-muted-foreground">
-                  Keys with expiration dates are more secure. Leave empty for no
-                  expiration.
-                </p>
-              </div>
-
-              <div className="flex justify-end gap-3">
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => navigate(returnTo)}
+              )}
+            </div>
+            <div className="space-y-2">
+              <Label>Scope</Label>
+              <ProjectSelect
+                ariaLabel="API key project scope"
+                value={projectId}
+                allLabel="Account-wide access"
+                onValueChange={(id) => {
+                  setProjectId(id)
+                  setEnvironmentId(null)
+                }}
+                className="w-full sm:w-[240px]"
+              />
+              {projectId !== null && (
+                <Select
+                  value={environmentId === null ? 'all' : String(environmentId)}
+                  onValueChange={(value) =>
+                    setEnvironmentId(value === 'all' ? null : Number(value))
+                  }
                 >
-                  Cancel
-                </Button>
-                <Button type="submit" disabled={!canProceed()}>
-                  Next: Permissions
-                </Button>
-              </div>
-            </form>
+                  <SelectTrigger
+                    aria-label="Environment scope"
+                    className="w-full sm:w-[240px]"
+                  >
+                    <SelectValue placeholder="All environments" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All environments</SelectItem>
+                    {environments.data?.map((env) => (
+                      <SelectItem key={env.id} value={String(env.id)}>
+                        {env.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+              {environments.isError && (
+                <p role="alert" className="text-sm text-destructive">
+                  Could not load environments.{' '}
+                  <Button
+                    type="button"
+                    variant="link"
+                    className="h-auto p-0"
+                    onClick={() => void environments.refetch()}
+                  >
+                    Retry
+                  </Button>
+                </p>
+              )}
+              <p className="text-xs text-muted-foreground">
+                Fixed once the key is created.
+              </p>
+            </div>
           </CardContent>
         </Card>
-      )}
 
-      {/* Step 2: Permissions */}
-      {step === 2 && (
-        <div className="space-y-6">
-          {/* Predefined Roles */}
-          <Card>
-            <CardHeader>
-              <CardTitle>
-                <Shield className="inline h-5 w-5 mr-2" />
-                Choose access level
-              </CardTitle>
-              <CardDescription>
-                Select a predefined role or customize permissions
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              {isLoadingPermissions ? (
-                <div className="text-center py-8">
-                  Loading roles and permissions...
-                </div>
-              ) : (
-                <div className="grid gap-4">
-                  {permissionsData?.roles.map((role) => {
-                    const grantable = canGrantRole(role, ceiling)
-                    return (
-                      <div
-                        key={role.name}
-                        aria-disabled={grantable ? undefined : true}
-                        className={cn(
-                          'p-4 rounded-lg border-2 transition-colors',
-                          !grantable && 'cursor-not-allowed opacity-60',
-                          grantable && 'cursor-pointer',
-                          selectedRole === role.name
-                            ? 'border-primary bg-primary/5'
-                            : grantable
-                              ? 'border-border hover:border-primary/50'
-                              : 'border-border'
-                        )}
-                        onClick={() => handleRoleSelect(role.name)}
-                      >
-                        <div className="flex items-start justify-between">
-                          <div className="space-y-1">
-                            <div className="font-medium">{role.name}</div>
-                            <div className="text-sm text-muted-foreground">
-                              {role.description}
-                            </div>
-                            {!grantable && (
-                              <div className="text-sm text-muted-foreground">
-                                Not available: it includes permissions your own
-                                role{userRole ? ` (${userRole})` : ''} does not
-                                have, and a key cannot grant more than you hold.
-                              </div>
-                            )}
-                            <div className="flex flex-wrap gap-1 mt-2">
-                              {role.permissions.slice(0, 5).map((p) => (
-                                <Badge
-                                  key={p}
-                                  variant="secondary"
-                                  className="text-xs"
-                                >
-                                  {p}
-                                </Badge>
-                              ))}
-                              {role.permissions.length > 5 && (
-                                <Badge variant="outline" className="text-xs">
-                                  +{role.permissions.length - 5} more
-                                </Badge>
-                              )}
-                            </div>
-                          </div>
-                          <div className="mt-1">
-                            <div
-                              className={cn(
-                                'w-5 h-5 rounded-full border-2',
-                                selectedRole === role.name
-                                  ? 'border-primary bg-primary'
-                                  : 'border-muted-foreground'
-                              )}
-                            >
-                              {selectedRole === role.name && (
-                                <Check className="h-3 w-3 text-primary-foreground m-auto" />
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          {/* Custom Permissions */}
-          <Card>
-            <CardHeader>
-              <CardTitle>
-                <Key className="inline h-5 w-5 mr-2" />
-                Custom permissions
-              </CardTitle>
-              <CardDescription>
-                Select specific permissions for fine-grained access control
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {permissionsByCategory &&
-                Object.entries(permissionsByCategory).map(
-                  ([category, perms]) => {
-                    const categoryPermissions = perms as any[]
-                    const allSelected = categoryPermissions.every((p) =>
-                      selectedPermissions.has(p.name)
-                    )
-                    const someSelected = categoryPermissions.some((p) =>
-                      selectedPermissions.has(p.name)
-                    )
-
-                    return (
-                      <Collapsible
-                        key={category}
-                        open={openCategories.has(category)}
-                        onOpenChange={() => toggleCategory(category)}
-                      >
-                        <div className="border rounded-lg">
-                          {/* The select-all checkbox and the expander are
-                              sibling controls: a trigger that is a `div`
-                              wrapping a checkbox is unreachable from the
-                              keyboard and nests one control in another. */}
-                          <div className="flex items-center gap-3 p-4 hover:bg-muted/50">
-                            <Checkbox
-                              aria-label={`Select all ${category} permissions`}
-                              checked={allSelected}
-                              ref={(ref) => {
-                                if (ref) {
-                                  const element = ref as any
-                                  element.indeterminate =
-                                    someSelected && !allSelected
-                                }
-                              }}
-                              onCheckedChange={() => {
-                                toggleCategoryPermissions(categoryPermissions)
-                              }}
-                            />
-                            <CollapsibleTrigger asChild>
-                              <button
-                                type="button"
-                                className="flex flex-1 items-center justify-between gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                              >
-                                <span>
-                                  <span className="block text-sm font-medium">
-                                    {category}
-                                  </span>
-                                  <span className="block text-xs text-muted-foreground">
-                                    {categoryPermissions.length} permission
-                                    {categoryPermissions.length !== 1
-                                      ? 's'
-                                      : ''}
-                                    {someSelected &&
-                                      ` • ${categoryPermissions.filter((p) => selectedPermissions.has(p.name)).length} selected`}
-                                  </span>
-                                </span>
-                                <ChevronRight
-                                  aria-hidden="true"
-                                  className={cn(
-                                    'h-4 w-4 transition-transform',
-                                    openCategories.has(category) && 'rotate-90'
-                                  )}
-                                />
-                              </button>
-                            </CollapsibleTrigger>
-                          </div>
-                          <CollapsibleContent>
-                            <div className="border-t p-4 space-y-3">
-                              {categoryPermissions.map((perm: any) => (
-                                <div
-                                  key={perm.name}
-                                  className="flex items-start space-x-3 p-2 rounded-lg hover:bg-muted/50"
-                                >
-                                  <Checkbox
-                                    id={perm.name}
-                                    checked={selectedPermissions.has(perm.name)}
-                                    onCheckedChange={() =>
-                                      togglePermission(perm.name)
-                                    }
-                                  />
-                                  <div className="flex-1">
-                                    <label
-                                      htmlFor={perm.name}
-                                      className="text-sm font-medium leading-none cursor-pointer"
-                                    >
-                                      {perm.name}
-                                    </label>
-                                    <p className="text-xs text-muted-foreground mt-1">
-                                      {perm.description}
-                                    </p>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </CollapsibleContent>
-                        </div>
-                      </Collapsible>
-                    )
-                  }
-                )}
-            </CardContent>
-          </Card>
-
-          <div className="flex justify-between">
-            <Button variant="outline" onClick={() => setStep(1)}>
-              Back
-            </Button>
-            <div className="flex gap-3">
-              <Button variant="outline" onClick={() => navigate(returnTo)}>
-                Cancel
-              </Button>
-              <Button onClick={() => setStep(3)} disabled={!canProceed()}>
-                Next: Review
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Step 3: Review and Create */}
-      {step === 3 && (
         <Card>
           <CardHeader>
-            <CardTitle>Review and create</CardTitle>
-            <CardDescription>
-              Review your API key configuration before creating
-            </CardDescription>
+            <CardTitle className="text-base">Access level</CardTitle>
           </CardHeader>
           <CardContent className="space-y-6">
-            <div className="space-y-4">
-              <div>
-                <Label className="text-muted-foreground">Name</Label>
-                <p className="font-medium">{keyName.trim()}</p>
-              </div>
-
-              <Separator />
-
-              <div>
-                <Label className="text-muted-foreground">Scope</Label>
-                <p>{apiKeyScopeLabel(projectId, environmentId)}</p>
-              </div>
-              <div className="space-y-2">
-                <Label className="text-muted-foreground">Access level</Label>
-                <p className="font-medium">
-                  {useCustomPermissions ? 'Custom permissions' : selectedRole}
-                </p>
-              </div>
-
-              <Separator />
-
-              <div>
-                <Label className="text-muted-foreground">Permissions</Label>
-                <div className="flex flex-wrap gap-1 mt-2">
-                  {Array.from(selectedPermissions)
-                    .slice(0, 10)
-                    .map((p) => (
-                      <Badge key={p} variant="secondary" className="text-xs">
-                        {p}
-                      </Badge>
-                    ))}
-                  {selectedPermissions.size > 10 && (
-                    <Badge variant="outline" className="text-xs">
-                      +{selectedPermissions.size - 10} more
-                    </Badge>
+            <div
+              role="radiogroup"
+              aria-label="Access level"
+              className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
+            >
+              {catalog.roles.map((role) => {
+                const allowed = canGrantRole(role, ceiling)
+                const checked =
+                  access?.kind === 'role' && access.role === role.name
+                return (
+                  <button
+                    key={role.name}
+                    type="button"
+                    role="radio"
+                    aria-checked={checked}
+                    aria-disabled={allowed ? undefined : true}
+                    title={
+                      allowed
+                        ? undefined
+                        : `Includes permissions your role${userRole ? ` (${userRole})` : ''} does not have`
+                    }
+                    onClick={() => chooseRole(role.name)}
+                    className={cn(
+                      'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      checked
+                        ? 'border-primary bg-primary/5'
+                        : 'hover:border-primary/50',
+                      !allowed && 'cursor-not-allowed opacity-60'
+                    )}
+                  >
+                    <span className="flex items-center justify-between gap-2 font-medium">
+                      {role.name}
+                      {checked && (
+                        <Check aria-hidden="true" className="size-4" />
+                      )}
+                    </span>
+                    <span className="block text-xs text-muted-foreground">
+                      {allowed
+                        ? `${role.description} · ${role.permissions.length} permissions`
+                        : 'Not available: above your own role'}
+                    </span>
+                  </button>
+                )
+              })}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={access?.kind === 'custom'}
+                onClick={chooseCustom}
+                className={cn(
+                  'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  access?.kind === 'custom'
+                    ? 'border-primary bg-primary/5'
+                    : 'hover:border-primary/50'
+                )}
+              >
+                <span className="flex items-center justify-between gap-2 font-medium">
+                  custom
+                  {access?.kind === 'custom' && (
+                    <Check aria-hidden="true" className="size-4" />
                   )}
-                </div>
-                <p className="text-sm text-muted-foreground mt-2">
-                  Total: {selectedPermissions.size} permission
-                  {selectedPermissions.size !== 1 ? 's' : ''}
-                </p>
-              </div>
-
-              {expiresAt && (
-                <>
-                  <Separator />
-                  <div>
-                    <Label className="text-muted-foreground">Expires</Label>
-                    <p className="font-medium">
-                      {new Date(expiresAt).toLocaleDateString()}
-                    </p>
-                  </div>
-                </>
-              )}
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  Only the permissions picked below
+                </span>
+              </button>
             </div>
 
-            <Alert>
-              <AlertCircle className="h-4 w-4" />
-              <AlertDescription>
-                After creating this API key, you&apos;ll receive a secret token.
-                Make sure to copy and store it securely as it won&apos;t be
-                shown again.
-              </AlertDescription>
-            </Alert>
-
-            <div className="flex justify-between">
-              <Button variant="outline" onClick={() => setStep(2)}>
-                Back
-              </Button>
-              <div className="flex gap-3">
-                <Button variant="outline" onClick={() => navigate(returnTo)}>
-                  Cancel
-                </Button>
-                <Button
-                  onClick={handleSubmit}
-                  disabled={createMutation.isPending}
-                >
-                  {createMutation.isPending ? 'Creating...' : 'Create API key'}
-                </Button>
-              </div>
-            </div>
+            <PermissionPicker
+              permissions={grantable}
+              selected={selected}
+              onChange={changePermissions}
+              hiddenCount={catalog.permissions.length - grantable.length}
+            />
           </CardContent>
         </Card>
-      )}
+
+        {needsAcknowledgement && (
+          <HighRiskBanner
+            role={risk.role}
+            permissions={risk.permissions}
+            acknowledged={isAcknowledged}
+            onAcknowledge={(value) =>
+              setAcknowledged(value ? riskSignature : null)
+            }
+          />
+        )}
+
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-1">
+            <CopyButton
+              type="button"
+              value={shareLink}
+              variant="ghost"
+              size="sm"
+              label="Copy link"
+              title="Copy a link that opens this form with the current configuration"
+              disabled={expiry === CUSTOM_DATE}
+              aria-describedby={
+                expiry === CUSTOM_DATE ? copyLinkNoteId : undefined
+              }
+            >
+              Copy link
+            </CopyButton>
+            <LinkHelp />
+            {expiry === CUSTOM_DATE && (
+              <p id={copyLinkNoteId} className="text-xs text-muted-foreground">
+                Links carry a preset expiry, not a date
+              </p>
+            )}
+          </div>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => navigate(returnTo)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              aria-disabled={!canCreate}
+              title={blockedReason}
+              className={cn(!canCreate && 'opacity-50')}
+            >
+              {createMutation.isPending ? 'Creating…' : 'Create key'}
+            </Button>
+          </div>
+        </div>
+        {blockedReason && trimmedName && (
+          <p className="text-right text-xs text-muted-foreground">
+            {blockedReason}
+          </p>
+        )}
+      </form>
+    </>
+  )
+}
+
+function scopeLabel(key: CreateApiKeyResponse): string {
+  if (!key.project_id) return 'Account-wide'
+  return `Project #${key.project_id} · ${
+    key.environment_id
+      ? `Environment #${key.environment_id}`
+      : 'All environments'
+  }`
+}
+
+/** The one-time secret, shown on the page that created it. */
+function CreatedKey({
+  createdKey,
+  returnTo,
+}: {
+  createdKey: CreateApiKeyResponse
+  returnTo: string
+}) {
+  const navigate = useNavigate()
+  const headingRef = useRef<HTMLHeadingElement | null>(null)
+  // The form unmounts when the key is created; move focus to the result so
+  // the secret is announced and reachable.
+  useEffect(() => headingRef.current?.focus(), [])
+  const isHarnessSetup = returnTo === '/setup/ai'
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle
+          ref={headingRef}
+          tabIndex={-1}
+          className="text-xl focus-visible:outline-none"
+        >
+          API key created
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <Callout tone="warning" title="Copy it now">
+          You won&apos;t see this key again once you leave this page.
+        </Callout>
+        <div className="space-y-2">
+          <Label htmlFor="new-api-key">Your API key</Label>
+          <div className="flex gap-2">
+            <Input
+              id="new-api-key"
+              value={createdKey.api_key}
+              readOnly
+              autoComplete="off"
+              spellCheck={false}
+              className="font-mono text-sm"
+              onFocus={(event) => event.currentTarget.select()}
+            />
+            <CopyButton
+              value={createdKey.api_key}
+              variant="outline"
+              size="icon"
+              label="Copy API key"
+            />
+          </div>
+        </div>
+        <dl className="grid grid-cols-1 gap-2 rounded-md bg-muted p-3 text-sm sm:grid-cols-[max-content_1fr] sm:gap-x-4">
+          <dt className="text-muted-foreground">Name</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {cutText(createdKey.name ?? '', MAX_API_KEY_NAME_LENGTH)}
+          </dd>
+          <dt className="text-muted-foreground">Scope</dt>
+          <dd>{scopeLabel(createdKey)}</dd>
+          <dt className="text-muted-foreground">Access level</dt>
+          <dd>
+            {createdKey.role_type === 'custom'
+              ? `custom · ${createdKey.permissions?.length ?? 0} permissions`
+              : createdKey.role_type}
+          </dd>
+          {createdKey.expires_at && (
+            <>
+              <dt className="text-muted-foreground">Expires</dt>
+              <dd>{new Date(createdKey.expires_at).toLocaleDateString()}</dd>
+            </>
+          )}
+        </dl>
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button
+            variant="outline"
+            onClick={() => navigate(`/settings/keys/${createdKey.id}`)}
+          >
+            View key
+          </Button>
+          <Button onClick={() => navigate(returnTo)}>
+            {isHarnessSetup ? 'Continue harness setup' : 'All API keys'}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function FormSkeleton() {
+  return (
+    <div className="space-y-6" aria-hidden>
+      {[0, 1].map((i) => (
+        <Card key={i}>
+          <CardHeader>
+            <Skeleton className="h-5 w-32" />
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <Skeleton className="h-9 w-full max-w-md" />
+            <Skeleton className="h-9 w-60" />
+          </CardContent>
+        </Card>
+      ))}
     </div>
   )
 }
 
-function apiKeyScopeLabel(
-  projectId: number | null,
-  environmentId: number | null
-): string {
-  if (projectId === null) return 'Account-wide'
-  const environment =
-    environmentId === null
-      ? 'All environments'
-      : `Environment #${environmentId}`
-  return `Project #${projectId} · ${environment}`
+export default function ApiKeyCreate() {
+  usePageTitle('Create API key')
+  const navigate = useNavigate()
+  const location = useLocation()
+  // Read once: the link that opened the page. After creation the query is
+  // cleared from history, and the form must not re-read it.
+  const [opened] = useState(() => ({
+    search: location.search,
+    returnTo: safeReturnTo(
+      new URLSearchParams(location.search).get('returnTo')
+    ),
+  }))
+  const [createdKey, setCreatedKey] = useState<CreateApiKeyResponse | null>(
+    null
+  )
+  const catalogQuery = useQuery(getApiKeyPermissionsOptions({}))
+  const userRole = useCurrentUserRole()
+  const catalog = catalogQuery.data
+  const ceiling = permissionCeiling(catalog?.roles, userRole)
+  // Parsed once per catalogue and role; the form then keeps its own state.
+  const prefill = useMemo(
+    () =>
+      catalog
+        ? parseApiKeyLink(
+            opened.search,
+            catalog,
+            permissionCeiling(catalog.roles, userRole)
+          )
+        : null,
+    [catalog, opened.search, userRole]
+  )
+
+  const handleCreated = (key: CreateApiKeyResponse) => {
+    setCreatedKey(key)
+    // Drop the prefill query from this history entry, so reloading the page
+    // shows an empty form instead of the configuration that was just created.
+    navigate(location.pathname, { replace: true })
+  }
+
+  return (
+    <div className="w-full min-w-0 space-y-6">
+      <div className="flex items-start gap-4">
+        <Button
+          aria-label="Back to API keys"
+          variant="ghost"
+          size="icon"
+          onClick={() => navigate(opened.returnTo)}
+        >
+          <ArrowLeft className="h-4 w-4" />
+        </Button>
+        <PageHeader className="min-w-0 flex-1" title="Create API key" />
+      </div>
+      {createdKey ? (
+        <CreatedKey createdKey={createdKey} returnTo={opened.returnTo} />
+      ) : catalogQuery.isError && !catalog ? (
+        <ReadFailure
+          resource="API key permissions"
+          error={catalogQuery.error}
+          onRetry={() => void catalogQuery.refetch()}
+          retrying={catalogQuery.isFetching}
+        />
+      ) : !catalog || !prefill ? (
+        <FormSkeleton />
+      ) : (
+        <ApiKeyCreateForm
+          key={opened.search}
+          catalog={catalog}
+          ceiling={ceiling}
+          userRole={userRole}
+          prefill={prefill}
+          returnTo={opened.returnTo}
+          onCreated={handleCreated}
+        />
+      )}
+    </div>
+  )
 }

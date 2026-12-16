@@ -226,7 +226,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAllVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        temps_core::tls_provider::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -978,8 +978,7 @@ fn ip_is_private(ip: std::net::IpAddr) -> bool {
 async fn connect_with_verified_tls(
     config: &tokio_postgres::Config,
 ) -> std::result::Result<Client, tokio_postgres::Error> {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    temps_core::tls_provider::install_default();
 
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -1006,12 +1005,10 @@ pub async fn connect_with_self_signed_tls_config(
     // `ClientConfig::builder()` panics when no process-wide CryptoProvider
     // is installed AND the rustls features can't auto-pick one (e.g. both
     // `aws-lc-rs` and `ring` enabled, or neither). The main binary
-    // installs ring's provider during setup, but tests and short-lived
-    // tools that exercise this code path without going through setup
-    // would crash. Install lazily here — `install_default` returns Err if
-    // a provider is already installed, which we deliberately ignore.
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    // installs the workspace's provider at startup, but tests and
+    // short-lived tools that exercise this code path without going through
+    // it would crash. Install lazily here; a second install changes nothing.
+    temps_core::tls_provider::install_default();
 
     let rustls_config = rustls::ClientConfig::builder()
         .dangerous()
@@ -1091,8 +1088,13 @@ impl PostgresSource {
                 // which the driver cannot bind a String to — the query then
                 // fails silently and every table falls back to the full scan
                 // this function exists to avoid.
-                "SELECT reltuples, pg_total_relation_size($1::text::regclass) \
-                 FROM pg_class WHERE oid = $1::text::regclass",
+                // Whole-table estimates and bytes are only meaningful when
+                // the caller can read the whole table. Otherwise use the
+                // bounded count below, which runs under the caller's policy.
+                "SELECT c.reltuples, pg_catalog.pg_total_relation_size(c.oid) \
+                 FROM pg_catalog.pg_class c WHERE c.oid = $1::text::regclass \
+                   AND pg_catalog.has_table_privilege(c.oid, 'SELECT') \
+                   AND NOT pg_catalog.row_security_active(c.oid)",
                 &[&qualified],
             )
             .await
@@ -1838,7 +1840,9 @@ impl DataSource for PostgresSource {
                 pg_total_relation_size(c.oid) AS total_bytes
             FROM information_schema.tables t
             LEFT JOIN pg_namespace n ON n.nspname = t.table_schema
-            LEFT JOIN pg_class c ON c.relname = t.table_name AND c.relnamespace = n.oid
+            LEFT JOIN pg_catalog.pg_class c ON c.relname = t.table_name AND c.relnamespace = n.oid
+                AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+                AND NOT pg_catalog.row_security_active(c.oid)
             WHERE t.table_schema = $1
               AND t.table_type IN ('BASE TABLE', 'VIEW')
             ORDER BY t.table_name
@@ -2180,10 +2184,17 @@ impl Queryable for PostgresSource {
             // resting on that.
             let sort_by = sort_by.trim();
             Self::validate_sort_field(sort_by)?;
-            if !schema.fields.iter().any(|field| field.name == sort_by) {
+            let Some(column) = columns.iter().find(|column| column.name == sort_by) else {
                 return Err(DataError::InvalidQuery(format!(
                     "Sort field '{}' is not present in table '{}.{}'",
                     sort_by, schema_name, entity_name
+                )));
+            };
+            // Fields projected as NULL must not influence row order either.
+            if pg_column_admission(column, options.budget.max_bytes).is_none() {
+                return Err(DataError::InvalidQuery(format!(
+                    "Sorting by unsupported column '{}' is disabled",
+                    sort_by
                 )));
             }
             let sort_order = match options.sort_order.as_deref() {
@@ -3466,6 +3477,7 @@ mod tests {
                 "extension_rows",
                 None,
                 QueryOptions {
+                    sort_by: Some("id".into()),
                     limit: Some(1),
                     budget,
                     ..QueryOptions::default()
@@ -3475,6 +3487,19 @@ mod tests {
             .expect("unsupported extension field must not hide supported row fields");
         assert_eq!(extension_row.rows[0]["id"], serde_json::json!(1));
         assert_eq!(extension_row.rows[0]["payload"], serde_json::Value::Null);
+        let unsupported_sort = source
+            .query(
+                &ContainerPath::from_slice(&["postgres", "public"]),
+                "extension_rows",
+                None,
+                QueryOptions {
+                    sort_by: Some("payload".into()),
+                    budget,
+                    ..QueryOptions::default()
+                },
+            )
+            .await;
+        assert!(matches!(unsupported_sort, Err(DataError::InvalidQuery(_))));
 
         source
             .client
@@ -3892,6 +3917,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn entity_statistics_respect_the_connected_roles_visibility() {
+        let Some(fixture) = BrowserFixture::start("entity statistics visibility test").await else {
+            return;
+        };
+        fixture
+            .admin_execute(
+                "INSERT INTO public.items SELECT generate_series(1, 60000);
+                 ANALYZE public.items;
+                 ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
+                 CREATE POLICY visible_item ON public.items FOR SELECT TO browser USING (id = 1);",
+            )
+            .await;
+        let path = ContainerPath::from_slice(&["postgres", "public"]);
+        let full = fixture.admin.get_entity_info(&path, "items").await.unwrap();
+        assert!(full.row_count.unwrap() >= 50_000);
+        assert!(full.size_bytes.unwrap() > 0);
+
+        let listing = fixture.browser.list_entities(&path).await.unwrap();
+        let item = listing.iter().find(|item| item.name == "items").unwrap();
+        assert_eq!((item.row_count, item.size_bytes), (None, None));
+        let visible = fixture
+            .browser
+            .get_entity_info(&path, "items")
+            .await
+            .unwrap();
+        assert_eq!((visible.row_count, visible.size_bytes), (Some(1), None));
+
+        fixture
+            .admin_execute(
+                "ALTER TABLE public.items DISABLE ROW LEVEL SECURITY;
+                 REVOKE SELECT ON public.items FROM browser;
+                 GRANT INSERT ON public.items TO browser;",
+            )
+            .await;
+        let restricted = fixture
+            .browser
+            .get_entity_info(&path, "items")
+            .await
+            .unwrap();
+        assert_eq!((restricted.row_count, restricted.size_bytes), (None, None));
     }
 
     #[tokio::test]

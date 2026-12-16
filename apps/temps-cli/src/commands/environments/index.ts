@@ -9,6 +9,7 @@ import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { parseEnvFile } from '../../lib/env-file.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   getEnvironments,
   createEnvironment,
@@ -29,7 +30,7 @@ import type { EnvironmentResponse, EnvironmentVariableResponse, CronInfo, CronEx
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptConfirm, promptSelect, promptCheckbox } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput, failure, cancelled } from '../../ui/output.js'
 import { formatMicrocores, parseMillicores } from '../../lib/cpu.js'
 import { registerEnvironmentWorkloadCommands } from './workload.js'
 import { registerEnvironmentRecordingCommands } from './recording.js'
@@ -205,6 +206,16 @@ export function registerEnvironmentsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .action(forceHttpsCmd)
 
+  // Container exec (terminal) subcommand
+  environments
+    .command('container-exec <environment>')
+    .description('View, allow or refuse running commands and terminals in an environment\'s containers')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--enable', 'Allow the container exec and terminal API (needs environments:write and containers:exec)')
+    .option('--disable', 'Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec)')
+    .option('--json', 'Output in JSON format')
+    .action(containerExecCmd)
+
   // Scale subcommand
   environments
     .command('scale')
@@ -370,7 +381,7 @@ async function deleteEnvironmentCmd(
   }
 
   if (environment === 'production') {
-    warning('Cannot delete production environment')
+    failure('Cannot delete production environment')
     return
   }
 
@@ -380,7 +391,7 @@ async function deleteEnvironmentCmd(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -412,7 +423,7 @@ async function listEnvVars(
     info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
   }
 
-  const [vars, environments] = await withSpinner('Fetching environment variables...', async () => {
+  const [projectId, vars, environments] = await withSpinner('Fetching environment variables...', async () => {
     const projectId = await getProjectId(project)
 
     const [varsResult, envsResult] = await Promise.all([
@@ -429,11 +440,12 @@ async function listEnvVars(
     if (varsResult.error) throw new Error(getErrorMessage(varsResult.error))
     if (envsResult.error) throw new Error(getErrorMessage(envsResult.error))
 
-    return [varsResult.data ?? [], envsResult.data ?? []] as const
+    return [projectId, varsResult.data ?? [], envsResult.data ?? []] as const
   })
 
   // Filter by environment if specified
   let filteredVars = vars
+  let targetEnvId: number | undefined
   if (options.environment) {
     const targetEnv = environments.find(
       e => e.name.toLowerCase() === options.environment!.toLowerCase() ||
@@ -444,13 +456,44 @@ async function listEnvVars(
       info(`Available environments: ${environments.map(e => e.name).join(', ')}`)
       return
     }
+    targetEnvId = targetEnv.id
     filteredVars = vars.filter(v =>
       v.environments.some(e => e.id === targetEnv.id)
     )
   }
 
+  // The list masks every regular value as `***`, so --show-values reveals
+  // each one through the audited per-key endpoint, as `vars get` and
+  // `export` do. Without the flag nothing is revealed (and nothing audited).
+  const revealed = new Map<number, string>()
+  const unreadable: string[] = []
+  if (options.showValues) {
+    const readable = filteredVars.filter(v => !v.is_secret)
+    if (readable.length > 0) {
+      const { resolved, failed } = await withSpinner('Resolving values...', () =>
+        resolveEnvVarValues(projectId, readable, targetEnvId)
+      )
+      for (const [id, value] of resolved) revealed.set(id, value)
+      unreadable.push(...failed)
+    }
+  }
+  const reportUnreadable = (): void => {
+    if (unreadable.length === 0) return
+    failure(
+      `Could not read ${unreadable.length} value(s): ${unreadable.join(', ')}. ` +
+        'Reading plaintext needs the secrets:read or environments:write permission.'
+    )
+  }
+
   if (options.json) {
-    json(filteredVars)
+    // Never pass the `***` placeholder off as a value: a revealed value
+    // replaces it, and one that could not be read becomes null.
+    json(
+      options.showValues
+        ? filteredVars.map(v => ({ ...v, value: v.is_secret ? v.value : (revealed.get(v.id) ?? null) }))
+        : filteredVars
+    )
+    reportUnreadable()
     return
   }
 
@@ -475,9 +518,13 @@ async function listEnvVars(
       // Secrets come back with no value at all — the API never returns their
       // plaintext — so --show-values must say so rather than print an empty cell.
       accessor: (v) =>
-        v.is_secret ? '(secret)' : options.showValues ? (v.value ?? '') : '••••••••',
+        v.is_secret
+          ? '(secret)'
+          : options.showValues
+            ? (revealed.get(v.id) ?? UNREADABLE_VALUE)
+            : '••••••••',
       color: (v) =>
-        v === '(secret)'
+        v === '(secret)' || v === UNREADABLE_VALUE
           ? colors.warning(v)
           : options.showValues
             ? colors.primary(v)
@@ -502,7 +549,11 @@ async function listEnvVars(
     info(`Use ${colors.bold('--show-values')} to reveal actual values`)
   }
   newline()
+  reportUnreadable()
 }
+
+/** Shown by `vars list --show-values` for a value the reveal endpoint refused. */
+const UNREADABLE_VALUE = '(not readable)'
 
 /**
  * Render an env var's value for display. Secrets carry no value at all — the
@@ -956,7 +1007,7 @@ async function deleteEnvVar(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1062,6 +1113,7 @@ async function importEnvVars(
   let created = 0
   let updated = 0
   let skipped = 0
+  let failed = 0
 
   for (const [key, value] of Object.entries(variables)) {
     const existing = existingVars.find(v => v.key === key)
@@ -1081,7 +1133,8 @@ async function importEnvVars(
           })
           updated++
         } catch (e) {
-          warning(`Failed to update ${key}: ${getErrorMessage(e)}`)
+          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
+          failed++
         }
       } else {
         skipped++
@@ -1100,13 +1153,16 @@ async function importEnvVars(
         })
         created++
       } catch (e) {
-        warning(`Failed to create ${key}: ${getErrorMessage(e)}`)
+        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
+        failed++
       }
     }
   }
 
   newline()
-  success(`Import complete: ${created} created, ${updated} updated, ${skipped} skipped`)
+  const summary = `${created} created, ${updated} updated, ${skipped} skipped`
+  if (failed > 0) failure(`Import incomplete: ${summary}, ${failed} failed`)
+  else success(`Import complete: ${summary}`)
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }
@@ -1742,6 +1798,96 @@ async function forceHttpsCmd(environment: string, options: ForceHttpsOptions): P
     warning('Plain HTTP requests are served as-is — clients can reach this environment without TLS')
   } else {
     info('Following the proxy default: redirect only when the host has an active certificate')
+  }
+  newline()
+}
+
+// ============ Container Exec Command ============
+
+interface ContainerExecOptions {
+  project?: string
+  enable?: boolean
+  disable?: boolean
+  json?: boolean
+}
+
+export function describeContainerExec(enabled: boolean | null | undefined): string {
+  return enabled === true
+    ? colors.warning('allowed (exec and terminal sessions open a shell in the containers)')
+    : colors.muted('refused')
+}
+
+async function containerExecCmd(environment: string, options: ContainerExecOptions): Promise<void> {
+  if (options.enable && options.disable) {
+    errorOutput('Pass only one of --enable or --disable')
+    return
+  }
+
+  await requireAuth()
+  await setupClient()
+
+  // `--project 4` is the project with ID 4, not a slug lookup for "4".
+  const resolved = await resolveProjectFlag(options.project)
+  const projectId = resolved.id
+
+  const envs = await withSpinner('Fetching environments...', async () => {
+    const { data, error } = await getEnvironments({
+      client,
+      path: { project_id: projectId },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data ?? []
+  })
+
+  const targetEnv = envs.find(
+    e => e.slug === environment || e.name.toLowerCase() === environment.toLowerCase()
+  )
+  if (!targetEnv) {
+    errorOutput(`Environment "${environment}" not found`)
+    info(`Available environments: ${envs.map(e => e.slug).join(', ')}`)
+    return
+  }
+
+  if (!options.enable && !options.disable) {
+    const enabled = targetEnv.deployment_config?.containerExecEnabled ?? false
+    if (options.json) {
+      json({ environment: targetEnv.slug, container_exec_enabled: enabled })
+      return
+    }
+    newline()
+    header(`${icons.folder} Container exec for ${resolved.slug}/${targetEnv.slug}`)
+    newline()
+    keyValue('Exec and terminal', describeContainerExec(enabled))
+    newline()
+    info('Set it with --enable or --disable')
+    newline()
+    return
+  }
+
+  const nextValue = options.enable === true
+  const updatedEnv = await withSpinner('Updating container exec...', async () => {
+    const { data, error } = await updateEnvironmentSettings({
+      client,
+      path: { project_id: projectId, env_id: targetEnv.id },
+      body: { container_exec_enabled: nextValue },
+    })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+  const enabled = updatedEnv?.deployment_config?.containerExecEnabled ?? nextValue
+
+  if (options.json) {
+    json({ environment: updatedEnv?.slug ?? targetEnv.slug, container_exec_enabled: enabled })
+    return
+  }
+
+  newline()
+  success(`Container exec ${enabled ? 'allowed' : 'refused'} for ${resolved.slug}/${targetEnv.slug}`)
+  newline()
+  keyValue('Exec and terminal', describeContainerExec(enabled))
+  if (enabled) {
+    newline()
+    info(`Containers of this environment now accept ${colors.muted('POST /api/projects/{id}/environments/{env}/containers/{container_id}/exec')} and the terminal WebSocket`)
   }
   newline()
 }

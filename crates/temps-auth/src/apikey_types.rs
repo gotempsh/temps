@@ -61,6 +61,7 @@ impl PermissionInfo {
             Permission::EnvironmentsCreate => "Create new environments",
             Permission::AnalyticsRead => "View analytics and metrics",
             Permission::AnalyticsWrite => "Modify analytics settings",
+            Permission::AnalyticsPersonsDelete => "Delete a person and all their analytics data",
             Permission::UsersRead => "View user information",
             Permission::UsersWrite => "Modify user settings",
             Permission::UsersDelete => "Delete users",

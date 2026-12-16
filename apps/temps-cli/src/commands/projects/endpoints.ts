@@ -17,12 +17,14 @@ import {
   getEnvironmentDomains,
   getEnvironmentVariable,
   getProjectIngestSetup,
+  getProjectPostgresLogin,
   getProjectServiceTemplate,
   getProjectStatistics,
   getResolvedEnvironmentVariableValue,
   getResolvedEnvironmentVariables,
   reinstallGithubWebhook,
   reinstallGitlabWebhook,
+  setProjectPostgresLogin,
   teardownEnvironment,
   updateAutomaticDeploy,
   updateComposeSecurity,
@@ -90,6 +92,21 @@ export function registerProjectsEndpoints(program: Command): void {
     path: { project_id: 'project' },
     body: {
       automatic_deploy: 'bool!',
+    },
+  })
+
+  endpoint(group, getProjectPostgresLogin, {
+    name: 'get-postgres-login',
+    description: 'Show which PostgreSQL login the project will use on its next deployment',
+    path: { project_id: 'project' },
+  })
+
+  endpoint(group, setProjectPostgresLogin, {
+    name: 'set-postgres-login',
+    description: 'Change which PostgreSQL login the project will use on its next deployment',
+    path: { project_id: 'project' },
+    body: {
+      enabled: { kind: 'bool!', help: 'Use a login scoped to this project' },
     },
   })
 

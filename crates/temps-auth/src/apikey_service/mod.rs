@@ -24,15 +24,69 @@ use serde::{Deserialize, Serialize};
 
 use utoipa::ToSchema;
 
+/// How many days before its expiry an active key counts as expiring soon.
+pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
+
+/// A key's enabled and expiry state at the time of the response, computed by
+/// the service so every client classifies a key the same way. `active` does
+/// not by itself mean a request with the key is accepted: validation also
+/// checks the key's owner and scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyStatus {
+    /// Enabled by its owner and not expired.
+    Active,
+    /// Its expiry has passed. Takes precedence over `inactive`: activating
+    /// an expired key does not clear it.
+    Expired,
+    /// Deactivated by its owner and not yet expired.
+    Inactive,
+}
+
+impl ApiKeyStatus {
+    /// The status a key has at `now`. A key expires at the instant of its
+    /// `expires_at`, matching the `expires_at > now` check in validation.
+    pub fn at(is_active: bool, expires_at: Option<UtcDateTime>, now: UtcDateTime) -> Self {
+        if expires_at.is_some_and(|expires_at| expires_at <= now) {
+            Self::Expired
+        } else if is_active {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
+/// An active key whose expiry falls within the next
+/// [`API_KEY_EXPIRING_SOON_DAYS`] days.
+pub fn api_key_expiring_soon(
+    status: ApiKeyStatus,
+    expires_at: Option<UtcDateTime>,
+    now: UtcDateTime,
+) -> bool {
+    status == ApiKeyStatus::Active
+        && expires_at.is_some_and(|expires_at| {
+            expires_at <= now + chrono::Duration::days(API_KEY_EXPIRING_SOON_DAYS)
+        })
+}
+
 // Response DTOs
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyResponse {
     pub id: i32,
+    /// ID of the instance admin who issued this key for its owner, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by_user_id: Option<i32>,
     pub name: String,
     pub key_prefix: String,
     pub role_type: String,
     pub permissions: Option<Vec<String>>,
+    /// Whether the owner has enabled the key. `status` combines this with
+    /// the expiry: an enabled key past its expiry is `expired`.
     pub is_active: bool,
+    pub status: ApiKeyStatus,
+    /// Active and expiring within `ApiKeySummary.expiring_soon_days` days.
+    pub expiring_soon: bool,
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<UtcDateTime>,
     #[schema(value_type = Option<String>, format = "date-time", example = "2024-01-01T00:00:00Z")]
@@ -44,10 +98,13 @@ pub struct ApiKeyResponse {
     pub environment_id: Option<i32>,
 }
 
-impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
-    fn from(model: temps_entities::api_keys::Model) -> Self {
+impl ApiKeyResponse {
+    /// Builds the response with the key's status as of `now`.
+    pub fn from_model_at(model: temps_entities::api_keys::Model, now: UtcDateTime) -> Self {
+        let status = ApiKeyStatus::at(model.is_active, model.expires_at, now);
         Self {
             id: model.id,
+            created_by_user_id: model.created_by_user_id,
             project_id: model.project_id,
             environment_id: model.environment_id,
             name: model.name,
@@ -57,6 +114,8 @@ impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
                 .permissions
                 .and_then(|p| serde_json::from_str(&p).ok()),
             is_active: model.is_active,
+            status,
+            expiring_soon: api_key_expiring_soon(status, model.expires_at, now),
             expires_at: model.expires_at,
             last_used_at: model.last_used_at,
             created_at: model.created_at,
@@ -64,9 +123,18 @@ impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
     }
 }
 
+impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
+    fn from(model: temps_entities::api_keys::Model) -> Self {
+        Self::from_model_at(model, Utc::now())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateApiKeyResponse {
     pub id: i32,
+    /// ID of the instance admin who issued this key for its owner, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by_user_id: Option<i32>,
     pub name: String,
     pub key_prefix: String,
     pub role_type: String,
@@ -81,10 +149,42 @@ pub struct CreateApiKeyResponse {
     pub environment_id: Option<i32>,
 }
 
+/// Counts over all of the caller's keys, not just the returned page. Every key
+/// is exactly one of `active`, `expired` or `inactive`, so they add up to the
+/// list's `total`; `expiring_soon` is the part of `active` that expires within
+/// `expiring_soon_days` days.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiKeySummary {
+    pub active: u64,
+    pub expired: u64,
+    pub inactive: u64,
+    pub expiring_soon: u64,
+    pub expiring_soon_days: i64,
+}
+
+impl ApiKeySummary {
+    /// Every key counted, the sum of the three statuses.
+    pub fn total(&self) -> u64 {
+        self.active
+            .saturating_add(self.expired)
+            .saturating_add(self.inactive)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyListResponse {
     pub api_keys: Vec<ApiKeyResponse>,
+    /// Every key the caller owns, across all pages.
     pub total: u64,
+    pub summary: ApiKeySummary,
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct ApiKeySummaryRow {
+    active: i64,
+    expired: i64,
+    inactive: i64,
+    expiring_soon: i64,
 }
 
 // Request DTOs
@@ -213,6 +313,21 @@ pub enum ApiKeyServiceError {
          future expires_at to extend it"
     )]
     ExpiryRequired { api_key_id: i32 },
+
+    #[error("API key owner user {owner_user_id} does not exist")]
+    OwnerNotFound { owner_user_id: i32 },
+
+    #[error("API key owner user {owner_user_id} is inactive")]
+    OwnerInactive { owner_user_id: i32 },
+
+    #[error("A key for user {owner_user_id} must use role_type custom with explicit permissions")]
+    OwnerRequiresCustomRole { owner_user_id: i32 },
+
+    #[error("Cannot grant permission '{permission}': API key owner user {owner_user_id} does not hold it")]
+    OwnerPermissionExceeded {
+        owner_user_id: i32,
+        permission: Permission,
+    },
 }
 
 impl ApiKeyServiceError {
@@ -266,6 +381,31 @@ impl ApiKeyServiceError {
                     .title("Validation Error")
                     .detail(self.to_string())
                     .value("error_code", "VALIDATION_ERROR")
+                    .build()
+            }
+            ApiKeyServiceError::OwnerNotFound { .. } => ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/api-key-owner-not-found")
+                .title("API Key Owner Not Found")
+                .detail(self.to_string())
+                .build(),
+            ApiKeyServiceError::OwnerInactive { .. } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/api-key-owner-inactive")
+                .title("API Key Owner Inactive")
+                .detail(self.to_string())
+                .build(),
+            ApiKeyServiceError::OwnerRequiresCustomRole { .. } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .type_("https://temps.sh/probs/api-key-owner-requires-custom-role")
+                    .title("Custom Role Required")
+                    .detail(self.to_string())
+                    .build()
+            }
+            ApiKeyServiceError::OwnerPermissionExceeded { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/permission-ceiling-exceeded")
+                    .title("Forbidden")
+                    .detail(self.to_string())
+                    .value("error_code", "PERMISSION_CEILING_EXCEEDED")
                     .build()
             }
             ApiKeyServiceError::PermissionsImmutable { .. } => {
@@ -373,6 +513,29 @@ impl ApiKeyService {
         user_id: i32,
         request: CreateApiKeyRequest,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        self.create_key(user_id, None, request).await
+    }
+
+    /// Issue a custom key for another user after the caller passes the instance admin guard.
+    pub(crate) async fn create_api_key_for_user(
+        &self,
+        owner_user_id: i32,
+        creator_user_id: i32,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        if request.role_type != "custom" {
+            return Err(ApiKeyServiceError::OwnerRequiresCustomRole { owner_user_id });
+        }
+        self.create_key(owner_user_id, Some(creator_user_id), request)
+            .await
+    }
+
+    async fn create_key(
+        &self,
+        user_id: i32,
+        created_by_user_id: Option<i32>,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         let name = normalize_key_name(&request.name)?;
         let request = CreateApiKeyRequest { name, ..request };
         // Validate role type and permissions
@@ -430,6 +593,34 @@ impl ApiKeyService {
             },
         )?;
         let txn = self.db.begin().await?;
+        if created_by_user_id.is_some() {
+            let owner = users::Entity::find_by_id(user_id)
+                .lock_shared()
+                .one(&txn)
+                .await?
+                .ok_or(ApiKeyServiceError::OwnerNotFound {
+                    owner_user_id: user_id,
+                })?;
+            if owner.deleted_at.is_some() {
+                return Err(ApiKeyServiceError::OwnerInactive {
+                    owner_user_id: user_id,
+                });
+            }
+            let owner_role = current_owner_role(&txn, user_id).await?;
+            for permission in request
+                .permissions
+                .iter()
+                .flatten()
+                .filter_map(|name| Permission::from_str(name))
+            {
+                if !owner_role.has_permission(&permission) {
+                    return Err(ApiKeyServiceError::OwnerPermissionExceeded {
+                        owner_user_id: user_id,
+                        permission,
+                    });
+                }
+            }
+        }
         Self::validate_scope(
             &txn,
             &request.name,
@@ -469,6 +660,7 @@ impl ApiKeyService {
             key_hash: Set(key_hash),
             key_prefix: Set(key_prefix.clone()),
             user_id: Set(user_id),
+            created_by_user_id: Set(created_by_user_id),
             role_type: Set(request.role_type.clone()),
             permissions: Set(permissions_json),
             is_active: Set(true),
@@ -484,6 +676,7 @@ impl ApiKeyService {
 
         Ok(CreateApiKeyResponse {
             id: api_key_model.id,
+            created_by_user_id: api_key_model.created_by_user_id,
             project_id: api_key_model.project_id,
             environment_id: api_key_model.environment_id,
             name: api_key_model.name,
@@ -504,22 +697,71 @@ impl ApiKeyService {
         page: u64,
         page_size: u64,
     ) -> Result<ApiKeyListResponse, ApiKeyServiceError> {
+        let now = Utc::now();
         let paginator = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
             .order_by_desc(temps_entities::api_keys::Column::CreatedAt)
             .paginate(self.db.as_ref(), page_size);
 
-        let total = paginator.num_items().await?;
         let api_keys_models = paginator
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
         let api_keys = api_keys_models
             .into_iter()
-            .map(ApiKeyResponse::from)
+            .map(|model| ApiKeyResponse::from_model_at(model, now))
             .collect();
 
-        Ok(ApiKeyListResponse { api_keys, total })
+        // `total` comes from the same aggregate as the summary, so the counts
+        // always add up even when a key is created between the two queries.
+        let summary = self.summarize_api_keys(user_id, now).await?;
+        let total = summary.total();
+
+        Ok(ApiKeyListResponse {
+            api_keys,
+            total,
+            summary,
+        })
+    }
+
+    /// Counts the user's keys by status at `now` in one aggregate query, with
+    /// the same rules as [`ApiKeyStatus::at`] and [`api_key_expiring_soon`].
+    async fn summarize_api_keys(
+        &self,
+        user_id: i32,
+        now: UtcDateTime,
+    ) -> Result<ApiKeySummary, ApiKeyServiceError> {
+        use sea_orm::{FromQueryResult, Statement};
+
+        let soon = now + chrono::Duration::days(API_KEY_EXPIRING_SOON_DAYS);
+        let statement = Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            r#"SELECT
+                COUNT(*) FILTER (WHERE is_active AND (expires_at IS NULL OR expires_at > $2)) AS active,
+                COUNT(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at <= $2) AS expired,
+                COUNT(*) FILTER (WHERE NOT is_active AND (expires_at IS NULL OR expires_at > $2)) AS inactive,
+                COUNT(*) FILTER (WHERE is_active AND expires_at > $2 AND expires_at <= $3) AS expiring_soon
+            FROM api_keys
+            WHERE user_id = $1"#,
+            [user_id.into(), now.into(), soon.into()],
+        );
+        let row = ApiKeySummaryRow::find_by_statement(statement)
+            .one(self.db.as_ref())
+            .await?;
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        Ok(row.map_or_else(
+            || ApiKeySummary {
+                expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+                ..ApiKeySummary::default()
+            },
+            |row| ApiKeySummary {
+                active: count(row.active),
+                expired: count(row.expired),
+                inactive: count(row.inactive),
+                expiring_soon: count(row.expiring_soon),
+                expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+            },
+        ))
     }
 
     pub async fn get_api_key(
@@ -950,6 +1192,7 @@ impl ApiKeyService {
 
         Ok(CreateApiKeyResponse {
             id: updated.id,
+            created_by_user_id: updated.created_by_user_id,
             project_id: updated.project_id,
             environment_id: updated.environment_id,
             name: updated.name,

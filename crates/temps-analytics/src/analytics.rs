@@ -305,6 +305,23 @@ const PAGE_VISITORS_SESSION_LOOKAHEAD_MINUTES: i64 = 30;
 /// retention removes those sessions' events.
 const ANALYTICS_ROW_CLOCK_SLACK_HOURS: i32 = 24;
 
+/// A caller-supplied `limit` for a SQL `LIMIT`: `default` when absent,
+/// otherwise at most `max`. An explicit `0` stays `0` (`LIMIT 0` is valid and
+/// returns no rows, which callers have always been able to ask for). A
+/// negative value is rejected by Postgres ("LIMIT must not be negative"), so
+/// it becomes the smallest real page, `1`, and never reaches the query.
+fn bounded_limit(limit: Option<i32>, default: i32, max: i32) -> i32 {
+    match limit.unwrap_or(default) {
+        negative if negative < 0 => 1,
+        requested => requested.min(max),
+    }
+}
+
+/// A caller-supplied `offset` for a SQL `OFFSET`: 0 when absent or negative.
+fn bounded_offset(offset: Option<i32>) -> i32 {
+    offset.unwrap_or(0).max(0)
+}
+
 /// `ts` minus [`ANALYTICS_ROW_CLOCK_SLACK_HOURS`], saturated at the minimum
 /// timestamp.
 fn earliest_row_time(ts: UtcDateTime) -> UtcDateTime {
@@ -1534,7 +1551,7 @@ impl Analytics for AnalyticsService {
             param_index += 1;
         }
 
-        let limit_val = limit.unwrap_or(20).min(100);
+        let limit_val = bounded_limit(limit, 20, 100);
 
         // Build GROUP BY clause based on breakdown option
         let (group_by_field, select_field) = match breakdown {
@@ -1710,8 +1727,8 @@ impl Analytics for AnalyticsService {
             }
         }
 
-        let limit_val = limit.unwrap_or(50).min(100);
-        let offset_val = offset.unwrap_or(0);
+        let limit_val = bounded_limit(limit, 50, 100);
+        let offset_val = bounded_offset(offset);
 
         let where_clause = where_conditions.join(" AND ");
 
@@ -1901,7 +1918,7 @@ impl Analytics for AnalyticsService {
         per_facet_limit: Option<i32>,
         segment: crate::types::requests::VisitorSegmentFilters,
     ) -> Result<VisitorFacets, AnalyticsError> {
-        let per_facet_limit = per_facet_limit.unwrap_or(50).clamp(1, 200);
+        let per_facet_limit = bounded_limit(per_facet_limit, 50, 200);
 
         // Every dimension aggregates the visitor pool with all *other*
         // segment filters applied, so a selected dimension doesn't collapse
@@ -2338,7 +2355,7 @@ impl Analytics for AnalyticsService {
         visitor_id: i32,
         limit: Option<i32>,
     ) -> Result<Option<VisitorSessionsResponse>, AnalyticsError> {
-        let limit_val = limit.unwrap_or(100).min(500);
+        let limit_val = bounded_limit(limit, 100, 500);
 
         // First check if visitor exists
         let visitor = visitor::Entity::find_by_id(visitor_id)
@@ -2426,7 +2443,7 @@ impl Analytics for AnalyticsService {
             return Ok(None);
         };
 
-        let limit_sessions = limit_sessions.unwrap_or(50).min(100) as i64;
+        let limit_sessions = bounded_limit(limit_sessions, 50, 100) as i64;
 
         // Step 1: sessions with traffic source context, newest first.
 
@@ -2746,8 +2763,8 @@ impl Analytics for AnalyticsService {
                 AnalyticsError::SessionNotFound(format!("Session not found for id: {}", session_id))
             })?;
 
-        let limit_val = limit.unwrap_or(100).min(1000);
-        let offset_val = offset.unwrap_or(0);
+        let limit_val = bounded_limit(limit, 100, 1000);
+        let offset_val = bounded_offset(offset);
         let queries = session_events_queries(
             &request_session,
             project_id,
@@ -2847,8 +2864,10 @@ impl Analytics for AnalyticsService {
                 AnalyticsError::SessionNotFound(format!("Session not found for id: {}", session_id))
             })?;
 
-        let limit_val = limit.unwrap_or(100).min(1000) as u64;
-        let offset_val = offset.unwrap_or(0) as u64;
+        // A paginator needs a real page: `limit=0` would trip its non-zero
+        // page-size assertion and divide `offset / limit` by zero.
+        let limit_val = bounded_limit(limit, 100, 1000).max(1) as u64;
+        let offset_val = bounded_offset(offset) as u64;
 
         // Build query with filters using proxy_logs
         let mut query = temps_entities::proxy_logs::Entity::find()
@@ -3079,7 +3098,7 @@ impl Analytics for AnalyticsService {
         values.push(end.into());
         param_index += 1;
 
-        let limit_val = limit.unwrap_or(100).min(1000);
+        let limit_val = bounded_limit(limit, 100, 1000);
         let where_clause = where_conditions.join(" AND ");
 
         // Materialize session events in a CTE, then find each page_view's next
@@ -4198,7 +4217,7 @@ WHERE project_id = $1
         since_id: Option<i64>,
         limit: Option<i32>,
     ) -> Result<crate::types::responses::RecentActivityResponse, AnalyticsError> {
-        let limit = std::cmp::min(limit.unwrap_or(50), 100);
+        let limit = bounded_limit(limit, 50, 100);
 
         // If since_id is provided, fetch events newer than that ID.
         // Otherwise, fetch the most recent events from the last 60 seconds.
@@ -4590,8 +4609,8 @@ WHERE project_id = $1
         transitions_limit: Option<i32>,
         min_views_for_dropoff: Option<i32>,
     ) -> Result<PageFlowResponse, AnalyticsError> {
-        let limit = limit.unwrap_or(20).min(100) as i64;
-        let transitions_limit = transitions_limit.unwrap_or(50).min(200) as i64;
+        let limit = bounded_limit(limit, 20, 100) as i64;
+        let transitions_limit = bounded_limit(transitions_limit, 50, 200) as i64;
         let min_views = min_views_for_dropoff.unwrap_or(5) as i64;
 
         // Build WHERE clause

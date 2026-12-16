@@ -492,17 +492,54 @@ impl ManagedDnsRecordService {
         proxied_override: Option<bool>,
         scope: OwnershipScope,
     ) -> Result<DnsRecord, DnsError> {
-        self.set_managed_record_with_transaction(domain, request, proxied_override, scope, None)
+        self.set_managed_record_checked(domain, request, proxied_override, scope, None, None)
             .await
     }
 
+    /// [`Self::set_managed_record`] for a caller that derived
+    /// `request.name` from `expected_zone` earlier: refused with a conflict,
+    /// before anything is written, when `domain` now resolves to another
+    /// zone (one was added or removed in between), since the relative name
+    /// would then point at a different record.
+    pub async fn set_managed_record_in_zone(
+        &self,
+        expected_zone: &str,
+        domain: &str,
+        request: DnsRecordRequest,
+        proxied_override: Option<bool>,
+        scope: OwnershipScope,
+    ) -> Result<DnsRecord, DnsError> {
+        self.set_managed_record_checked(
+            domain,
+            request,
+            proxied_override,
+            scope,
+            None,
+            Some(expected_zone),
+        )
+        .await
+    }
+
     pub(crate) async fn set_managed_record_with_transaction(
+        &self,
+        domain: &str,
+        request: DnsRecordRequest,
+        proxied_override: Option<bool>,
+        scope: OwnershipScope,
+        transaction: Option<&DatabaseTransaction>,
+    ) -> Result<DnsRecord, DnsError> {
+        self.set_managed_record_checked(domain, request, proxied_override, scope, transaction, None)
+            .await
+    }
+
+    async fn set_managed_record_checked(
         &self,
         domain: &str,
         mut request: DnsRecordRequest,
         proxied_override: Option<bool>,
         scope: OwnershipScope,
         transaction: Option<&DatabaseTransaction>,
+        expected_zone: Option<&str>,
     ) -> Result<DnsRecord, DnsError> {
         self.validate_scope(scope).await?;
         let (provider_model, managed) = self
@@ -510,10 +547,11 @@ impl ManagedDnsRecordService {
             .find_provider_for_domain(domain)
             .await?
             .ok_or_else(|| DnsError::DomainNotManaged(domain.to_string()))?;
+        let zone = managed.domain.clone();
+        ensure_expected_zone(expected_zone, domain, &zone, &request)?;
         let provider = self
             .provider_service
             .create_provider_instance(&provider_model)?;
-        let zone = managed.domain.clone();
 
         request.name = Self::validate_record_request(&zone, &request)?;
         request.proxied = proxied_override.unwrap_or(managed.proxied_by_default);
@@ -998,8 +1036,9 @@ impl ManagedDnsRecordService {
                 RecordOwnership::OwnedByOther(_, _) => format!(
                     "a {sibling_type} record already exists at this name and is managed by another temps install; adding a {record_type} record next to it would split the name's traffic"
                 ),
-                RecordOwnership::Unmanaged(_) => format!(
-                    "a {sibling_type} record already exists at this name and is not managed by temps; adding a {record_type} record next to it would split the name's traffic"
+                RecordOwnership::Unmanaged(record) => format!(
+                    "a {sibling_type} record ({}) already exists at this name and is not managed by temps; adding a {record_type} record next to it would split the name's traffic",
+                    record.content.to_value_string()
                 ),
             };
             return Err(Self::record_conflict(zone, name, record_type, &reason));
@@ -1099,21 +1138,25 @@ impl ManagedDnsRecordService {
                 ));
             }
             (None, RegistryState::Absent) => {}
-            (Some(_), RegistryState::Absent) => {
-                return Err(Self::record_conflict(
-                    zone,
-                    &request.name,
-                    record_type,
-                    "an existing record with this name is not managed by temps, and temps never overwrites a record it does not manage; adopt the record explicitly or remove it at the provider, then retry",
-                ));
-            }
-            (Some(_), RegistryState::Occupied) => {
+            (Some(record), RegistryState::Absent) => {
                 return Err(Self::record_conflict(
                     zone,
                     &request.name,
                     record_type,
                     &format!(
-                        "an existing record with this name is not managed by temps, and a TXT record that is not a temps marker occupies its ownership registry name '{}'; remove that TXT record at the provider, then retry",
+                        "an existing record with this name ({}) is not managed by temps, and temps never overwrites a record it does not manage; adopt the record explicitly or remove it at the provider, then retry",
+                        record.content.to_value_string()
+                    ),
+                ));
+            }
+            (Some(record), RegistryState::Occupied) => {
+                return Err(Self::record_conflict(
+                    zone,
+                    &request.name,
+                    record_type,
+                    &format!(
+                        "an existing record with this name ({}) is not managed by temps, and a TXT record that is not a temps marker occupies its ownership registry name '{}'; remove that TXT record at the provider, then retry",
+                        record.content.to_value_string(),
                         registry_record_name(&request.name, record_type)
                     ),
                 ));
@@ -2001,6 +2044,29 @@ struct DeliveryCleanupTarget {
     name: String,
 }
 
+/// Refuse when `domain` resolves to a zone other than the one the caller
+/// derived `request.name` from.
+fn ensure_expected_zone(
+    expected_zone: Option<&str>,
+    domain: &str,
+    zone: &str,
+    request: &DnsRecordRequest,
+) -> Result<(), DnsError> {
+    match expected_zone {
+        Some(expected) if !crate::providers::traits::dns_names_equal(expected, zone) => {
+            Err(DnsError::RecordConflict {
+                domain: zone.to_string(),
+                name: request.name.clone(),
+                record_type: request.content.record_type().to_string(),
+                reason: format!(
+                    "{domain} is now in zone {zone}, not {expected} as planned (a managed zone was added or removed), so nothing was written. Check the plan again"
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2485,6 +2551,42 @@ mod tests {
         assert!(provider.has_record("_temps-owned-a.app", DnsRecordType::TXT));
     }
 
+    /// A name derived from one zone is never written into another: when
+    /// the domain resolves to a different zone than the caller planned
+    /// with, the write is a conflict naming both zones.
+    #[test]
+    fn a_record_planned_for_one_zone_is_not_written_in_another() {
+        let request = a_request("myapp.apps", false);
+        assert!(
+            ensure_expected_zone(None, "myapp.apps.example.com", "example.com", &request).is_ok()
+        );
+        assert!(ensure_expected_zone(
+            Some("Example.com."),
+            "myapp.apps.example.com",
+            "example.com",
+            &request
+        )
+        .is_ok());
+
+        let error = ensure_expected_zone(
+            Some("example.com"),
+            "myapp.apps.example.com",
+            "apps.example.com",
+            &request,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DnsError::RecordConflict { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("now in zone apps.example.com, not example.com"),
+            "{message}"
+        );
+        assert!(message.contains("A 'myapp.apps'"), "{message}");
+    }
+
     #[tokio::test]
     async fn set_refuses_to_overwrite_unmanaged_record() {
         // The core ADR-031 invariant: an existing record without a marker is
@@ -2507,6 +2609,11 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, DnsError::RecordConflict { .. }));
+        // The refusal names the record and what it holds now, so the
+        // operator can tell whose record is in the way.
+        let message = err.to_string();
+        assert!(message.contains("A 'app'"), "{message}");
+        assert!(message.contains("(203.0.113.1)"), "{message}");
         // Original record untouched
         assert_eq!(
             provider.record_value("app", DnsRecordType::A).unwrap(),

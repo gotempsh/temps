@@ -936,7 +936,7 @@ describe('mcp add --deploy-folder', () => {
       spyOn(probe, 'probeMcpEndpoint').mockResolvedValue({ supported: true }),
       spyOn(adapter, 'isClientSupported').mockResolvedValue(true),
       spyOn(console, 'log').mockImplementation(() => {}),
-      spyOn(output, 'warning').mockImplementation((message: string) => {
+      spyOn(output, 'failure').mockImplementation((message: string) => {
         warnings.push(message)
       }),
     ]

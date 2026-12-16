@@ -51,7 +51,7 @@ export function cookielessSnippets(): { react: string; script: string } {
 
 /** The fact line views that depend on returning visitors show in cookieless mode. */
 export function cookielessFactLine(
-  view: 'visitors' | 'journey' | 'replays'
+  view: 'visitors' | 'journey' | 'replays' | 'people'
 ): string {
   switch (view) {
     case 'visitors':
@@ -60,6 +60,8 @@ export function cookielessFactLine(
       return 'Cookieless tracking: a journey covers one day, since the visitor id changes daily.'
     case 'replays':
       return 'Cookieless tracking: session replay is off, because a replay needs an id stored on the device.'
+    case 'people':
+      return 'Cookieless tracking: a visitor lasts one day, so devices link only through your own user ID.'
   }
 }
 

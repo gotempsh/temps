@@ -27,7 +27,7 @@ impl MockJobQueue {
         }
     }
 
-    async fn get_jobs(&self) -> Vec<Job> {
+    pub(super) async fn get_jobs(&self) -> Vec<Job> {
         self.jobs.lock().unwrap().clone()
     }
 }
@@ -190,6 +190,37 @@ async fn reinstall_github_webhook_requires_a_git_connection() {
 
     assert!(
         matches!(result, Err(ProjectError::InvalidInput(ref msg)) if msg.contains("no git provider connection")),
+        "{result:?}"
+    );
+}
+
+/// A project created from a public repository has no git connection; asking
+/// to reinstall its GitLab webhook is the caller's mistake (400), not a 500.
+#[tokio::test]
+async fn reinstall_gitlab_webhook_requires_a_git_connection() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_reinstall_test_project(db.as_ref(), "no-gitlab-connection", None).await;
+
+    let result = service.reinstall_gitlab_webhook(project.id).await;
+
+    assert!(
+        matches!(result, Err(ProjectError::InvalidInput(ref msg))
+            if msg.contains("no git provider connection") && msg.contains(&project.id.to_string())),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn reinstall_gitlab_webhook_rejects_a_missing_project() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let service = create_test_services(test_db.db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let result = service.reinstall_gitlab_webhook(999_999).await;
+
+    assert!(
+        matches!(result, Err(ProjectError::NotFound(ref msg)) if msg.contains("999999")),
         "{result:?}"
     );
 }
@@ -530,6 +561,152 @@ async fn failed_github_webhook_reinstall_keeps_the_existing_hook() {
     assert_eq!(stored.github_webhook_signing_token, Some(old_secret));
 }
 
+/// #2465: deleting a project removes the repository webhook it registered on
+/// GitHub. Another project deploying from the same repository has a hook of
+/// its own, which stays.
+#[tokio::test]
+async fn deleting_a_project_removes_its_github_webhook_and_only_its_own() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let mut server = mockito::Server::new_async().await;
+    let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
+    let project = insert_project_with_github_hook(
+        db.as_ref(),
+        "delete-removes-hook",
+        connection_id,
+        11,
+        test_db_encrypt("secret"),
+    )
+    .await;
+    let neighbour = insert_project_with_github_hook(
+        db.as_ref(),
+        "delete-keeps-neighbour-hook",
+        connection_id,
+        12,
+        test_db_encrypt("neighbour-secret"),
+    )
+    .await;
+    let removal = server
+        .mock("DELETE", "/repos/example-owner/example-repository/hooks/11")
+        .with_status(204)
+        .expect(1)
+        .create_async()
+        .await;
+    let neighbour_removal = server
+        .mock("DELETE", "/repos/example-owner/example-repository/hooks/12")
+        .expect(0)
+        .create_async()
+        .await;
+
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+
+    removal.assert_async().await;
+    neighbour_removal.assert_async().await;
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    let neighbour = projects::Entity::find_by_id(neighbour.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the neighbour project survives");
+    assert_eq!(neighbour.github_webhook_id, Some(12));
+}
+
+/// A hook GitHub refuses to delete (revoked token, hook already removed)
+/// does not keep the project from being deleted.
+#[tokio::test]
+async fn a_github_webhook_that_cannot_be_removed_does_not_block_the_project_delete() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let mut server = mockito::Server::new_async().await;
+    let connection_id = insert_mock_github_pat_connection(db.as_ref(), server.url()).await;
+    let project = insert_project_with_github_hook(
+        db.as_ref(),
+        "delete-hook-refused",
+        connection_id,
+        11,
+        test_db_encrypt("secret"),
+    )
+    .await;
+    let removal = server
+        .mock("DELETE", "/repos/example-owner/example-repository/hooks/11")
+        .with_status(403)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"message":"Must have admin rights to Repository."}"#)
+        .expect_at_least(1)
+        .create_async()
+        .await;
+
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+
+    removal.assert_async().await;
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A settings save can clear a project's connection and keep its hook ID.
+/// That hook is still on the repository, so the delete must still see it (and
+/// warn that it needs removing by hand) rather than treat it as absent.
+#[tokio::test]
+async fn a_stored_github_webhook_without_a_connection_is_still_reported_on_delete() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_reinstall_test_project(db.as_ref(), "hook-without-connection", None).await;
+    let mut active: projects::ActiveModel = project.into();
+    active.github_webhook_id = Set(Some(11));
+    let project = active.update(db.as_ref()).await.unwrap();
+
+    let hook = service
+        .registered_github_webhook(project.id)
+        .await
+        .unwrap()
+        .expect("the stored hook is kept without a connection");
+
+    assert_eq!(hook.hook_id, 11);
+    assert_eq!(hook.connection_id, None);
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+}
+
+/// A connection that is no longer a PAT/OAuth GitHub connection sends no
+/// delete, and says so, so the caller does not report the hook as removed.
+#[tokio::test]
+async fn a_github_app_connection_reports_the_webhook_as_not_removed() {
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let connection_id = insert_github_connection(db.as_ref(), "github_app").await;
+
+    let removed = service
+        .delete_github_webhook_for_connection(
+            connection_id,
+            "example-owner",
+            "example-repository",
+            11,
+        )
+        .await
+        .unwrap();
+
+    assert!(!removed);
+}
+
 /// A Git settings save resends the connection ID with every edit. Only a
 /// change of repository replaces the hook: a branch change keeps it.
 #[tokio::test]
@@ -848,6 +1025,40 @@ async fn an_imported_project_is_deployed_only_when_it_is_started() {
             "start: {start}"
         );
     }
+}
+
+#[tokio::test]
+async fn deferred_git_deployment_preserves_admin_authority_without_granting_it_by_default() {
+    use temps_core::docker_socket_grant::{DeployCaller, DockerSocketGrant};
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let queue = Arc::new(MockJobQueue::new());
+    let mut service = create_test_services(test_db.db.clone(), queue.clone()).await;
+    let project = service
+        .create_imported_project(imported_project_request("Deferred service"), false)
+        .await
+        .unwrap();
+    service.docker_socket_grant = DockerSocketGrant::parse(Some(&project.slug));
+    assert!(matches!(
+        service.queue_initial_deployment(project.id).await,
+        Err(ProjectError::DockerSocketDeployRequiresAdmin { .. })
+    ));
+    service
+        .queue_initial_deployment_as(project.id, DeployCaller::InstanceAdmin)
+        .await
+        .unwrap();
+    let callers: Vec<_> = queue
+        .get_jobs()
+        .await
+        .into_iter()
+        .filter_map(|job| match job {
+            Job::GitPushEvent(push) => Some(push.effective_deploy_caller()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callers, vec![DeployCaller::InstanceAdmin]);
 }
 
 fn template_service_request(name: &str, slug: &str) -> CreateProjectRequest {
@@ -4542,7 +4753,7 @@ async fn preflight_guard_reserved_slug_ignores_an_unreserved_slug() {
         .expect("an unreserved slug is not a sensitive action for anyone");
 }
 
-fn create_request(name: &str) -> CreateProjectRequest {
+pub(super) fn create_request(name: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
@@ -4574,7 +4785,7 @@ fn create_request(name: &str) -> CreateProjectRequest {
     }
 }
 
-fn project_for_hosting_lock_test(slug: &str) -> projects::Model {
+pub(super) fn project_for_hosting_lock_test(slug: &str) -> projects::Model {
     serde_json::from_value(serde_json::json!({
         "id": 10, "name": "My project", "slug": slug,
         "repo_name": "repo", "repo_owner": "owner", "directory": "/",

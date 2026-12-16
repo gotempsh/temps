@@ -609,9 +609,25 @@ async fn handle_push_event(
     // A project that also has its own repository webhook (a non-App
     // connection on a repository where the App is installed) receives this
     // push twice; deployment creation coalesces deliveries of the same commit.
+    let commits = pushed_commits(
+        push_event
+            .commits
+            .iter()
+            .map(|commit| (commit.id.clone(), commit.message.clone())),
+    );
     if let Err(e) = state
         .git_provider_manager
-        .handle_push_event(repo_owner, repo_name, branch, tag, push_event.after.clone())
+        .handle_connection_push_event(
+            installation.connection_id,
+            crate::services::git_provider_manager::RepositoryPush {
+                owner: repo_owner,
+                repo: repo_name,
+                branch,
+                tag,
+                commit: push_event.after.clone(),
+            },
+            commits,
+        )
         .await
     {
         error!(
@@ -693,7 +709,41 @@ struct RepoWebhookPayload {
     git_ref: Option<String>,
     base_ref: Option<String>,
     after: Option<String>,
+    /// The commits of a push, for "Fixes APP-12" in their messages.
+    #[serde(default)]
+    commits: Vec<RepoWebhookCommit>,
 }
+
+#[derive(Deserialize)]
+struct RepoWebhookCommit {
+    id: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// The commits of a push, capped so one push cannot queue an unbounded
+/// amount of message text.
+pub(crate) fn pushed_commits<I>(commits: I) -> Vec<temps_core::PushedCommit>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    commits
+        .into_iter()
+        .take(MAX_PUSHED_COMMITS)
+        .map(|(sha, message)| temps_core::PushedCommit {
+            sha,
+            message: message
+                .chars()
+                .take(MAX_PUSHED_COMMIT_MESSAGE_CHARS)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Commits of one push kept for error tracking; providers list at most 20.
+const MAX_PUSHED_COMMITS: usize = 100;
+/// Characters of each commit message kept.
+const MAX_PUSHED_COMMIT_MESSAGE_CHARS: usize = 4096;
 
 #[derive(Deserialize)]
 struct RepoWebhookRepository {
@@ -855,10 +905,16 @@ async fn github_repo_webhook_events(
         payload.base_ref.as_deref(),
     );
     let commit = payload.after.unwrap_or_default();
+    let commits = pushed_commits(
+        payload
+            .commits
+            .into_iter()
+            .map(|commit| (commit.id, commit.message)),
+    );
 
     let triggered = state
         .git_provider_manager
-        .handle_push_event_for_projects(branch, tag, commit, projects)
+        .handle_push_event_for_projects_with_commits(branch, tag, commit, projects, commits)
         .await
         .map_err(|e| {
             error!(

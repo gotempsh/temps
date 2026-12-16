@@ -277,7 +277,7 @@ async fn get_slow_queries(
     permission_guard!(auth, ExternalServicesRead);
     super::metrics_handlers::assert_service_owned_by_caller(service_id, &auth, &state).await?;
 
-    let page = params.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page_u32(params.page.unwrap_or(1));
     let page_size = params
         .page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)

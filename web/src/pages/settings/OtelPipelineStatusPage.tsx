@@ -27,6 +27,7 @@ import {
 } from '@/components/ui/collapsible'
 
 import { Skeleton } from '@/components/ui/skeleton'
+import { StatCard } from '@/components/settings/StatCard'
 import {
   Table,
   TableBody,
@@ -455,40 +456,6 @@ function IngestErrorList({
           ))}
         </TableBody>
       </Table>
-    </div>
-  )
-}
-
-function StatCard({
-  label,
-  value,
-  warn,
-  description,
-}: {
-  label: string
-  value: number | undefined
-  warn?: boolean
-  description?: string
-}) {
-  return (
-    <div
-      className={`rounded-lg border p-4 ${warn && value ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/30' : 'bg-card'}`}
-    >
-      <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-        {label}
-      </p>
-      {value === undefined ? (
-        <Skeleton className="mt-2 h-7 w-20" />
-      ) : (
-        <p
-          className={`mt-1 text-2xl font-semibold tabular-nums ${warn && value > 0 ? 'text-amber-700 dark:text-amber-400' : ''}`}
-        >
-          {value.toLocaleString()}
-        </p>
-      )}
-      {description && (
-        <p className="mt-1 text-xs text-muted-foreground">{description}</p>
-      )}
     </div>
   )
 }

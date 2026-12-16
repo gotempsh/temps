@@ -19,6 +19,31 @@ pub const DEFAULT_PAGE_SIZE: u64 = 20;
 /// Largest `page_size` a list serves; larger requests are clamped to it.
 pub const MAX_PAGE_SIZE: u64 = 100;
 
+/// The `page_size` to serve for an optional caller-supplied value: the default
+/// when absent, otherwise clamped to `1..=MAX_PAGE_SIZE`. A size of 0 would
+/// trip the sea-orm paginator's `page_size != 0` assertion and panic the
+/// handler, so every list that paginates from a raw `Option<u64>` uses this.
+pub fn clamp_page_size(page_size: Option<u64>) -> u64 {
+    page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE)
+}
+
+/// The 1-based `page` to serve for an optional caller-supplied value: 1 when
+/// absent, otherwise clamped to `1..=MAX_PAGE`. Without the ceiling,
+/// `(page - 1) * page_size` overflows or fails to bind as PostgreSQL's
+/// `bigint` and panics the handler, so every list that pages from a raw
+/// `page` uses this (or [`PageQuery::normalize`], which does the same).
+pub fn clamp_page(page: Option<u64>) -> u64 {
+    page.unwrap_or(1).clamp(1, MAX_PAGE)
+}
+
+/// [`clamp_page`] for lists whose `page` is a `u32`, such as a Git
+/// provider's API pages. `MAX_PAGE` is `i32::MAX`, so the result always fits.
+pub fn clamp_page_u32(page: u32) -> u32 {
+    u32::try_from(clamp_page(Some(u64::from(page)))).unwrap_or(u32::MAX)
+}
+
 /// `page` and `page_size` query parameters of a paginated list.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -37,12 +62,7 @@ impl PageQuery {
     /// Handlers echo these values, so `page_size` in a response is what was
     /// served, not what was asked for.
     pub fn normalize(self) -> (u64, u64) {
-        let page = self.page.unwrap_or(1).clamp(1, MAX_PAGE);
-        let page_size = self
-            .page_size
-            .unwrap_or(DEFAULT_PAGE_SIZE)
-            .clamp(1, MAX_PAGE_SIZE);
-        (page, page_size)
+        (clamp_page(self.page), clamp_page_size(self.page_size))
     }
 
     /// Zero-based index of the page, for `Paginator::fetch_page`.
@@ -110,6 +130,81 @@ macro_rules! paginated_response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: `page_size=0` must never reach the sea-orm paginator.
+    #[test]
+    fn clamp_page_size_never_returns_zero_or_more_than_the_maximum() {
+        assert_eq!(clamp_page_size(None), DEFAULT_PAGE_SIZE);
+        assert_eq!(clamp_page_size(Some(0)), 1);
+        assert_eq!(clamp_page_size(Some(37)), 37);
+        assert_eq!(clamp_page_size(Some(u64::MAX)), MAX_PAGE_SIZE);
+    }
+
+    #[test]
+    fn clamp_page_keeps_every_page_inside_a_bindable_offset() {
+        assert_eq!(clamp_page(None), 1);
+        assert_eq!(clamp_page(Some(0)), 1);
+        assert_eq!(clamp_page(Some(7)), 7);
+        assert_eq!(clamp_page(Some(i64::MAX as u64)), MAX_PAGE);
+        assert_eq!(clamp_page(Some(u64::MAX)), MAX_PAGE);
+        assert_eq!(clamp_page_u32(0), 1);
+        assert_eq!(u64::from(clamp_page_u32(u32::MAX)), MAX_PAGE);
+        // The largest page at the largest size still binds as a bigint.
+        let offset = (clamp_page(Some(u64::MAX)) - 1) * MAX_PAGE_SIZE;
+        assert!(i64::try_from(offset).is_ok());
+    }
+
+    /// Every crate pages through [`clamp_page`] (or a helper built on it):
+    /// a local `page.unwrap_or(1).max(1)` has no ceiling, and a huge `page`
+    /// then panicked the handler when its offset was bound as a bigint.
+    #[test]
+    fn no_crate_pages_with_an_unbounded_page_number() {
+        let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        // Assembled at run time so this file does not match itself.
+        let max_one = [".max", "(1)"].concat();
+        let unbounded = [
+            format!(".unwrap_or(1){max_one}"),
+            format!("let page = page{max_one}"),
+            format!("page: page{max_one}"),
+            format!("query.page{max_one}"),
+        ];
+        let mut offenders = Vec::new();
+        let mut pending = vec![crates_dir];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|name| name != "target") {
+                        pending.push(path);
+                    }
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (index, line) in source.lines().enumerate() {
+                    if line.trim_start().starts_with("//") {
+                        continue;
+                    }
+                    let pages = line.contains("page.") || line.contains("page)");
+                    if pages && unbounded.iter().any(|pattern| line.contains(pattern)) {
+                        offenders.push(format!(
+                            "{}:{}: {}",
+                            path.display(),
+                            index + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "page numbers clamped without a ceiling; use temps_core::pagination::clamp_page:\n{}",
+            offenders.join("\n")
+        );
+    }
 
     #[test]
     fn defaults_and_clamps() {

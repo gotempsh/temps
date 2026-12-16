@@ -10,10 +10,13 @@
         reason = "tests read fixture configuration (database/service URLs) from the environment"
     )
 )]
+pub mod acme_order_budget;
 pub mod admin_gate;
 pub mod ai_tool_call;
+pub mod analytics_series;
 pub mod api_problems;
 pub mod audit;
+pub mod certificate_names;
 mod clickhouse_compression;
 pub mod client_ip;
 /// The seam the purchase-triggered Cloud telemetry activation crosses
@@ -32,6 +35,7 @@ pub mod error_metrics;
 pub mod escape;
 pub mod executor_endpoints;
 pub mod feature_maturity;
+pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
 pub mod http_client;
@@ -50,6 +54,7 @@ pub mod managed_backup_scoped_credentials;
 pub mod managed_service_pki;
 pub mod node_address;
 pub mod node_pki;
+pub mod node_placement;
 pub mod notifications;
 pub mod nullable;
 pub mod on_demand;
@@ -74,6 +79,7 @@ pub mod registry_prefix;
 #[cfg(test)]
 mod release_manifest;
 pub mod request_policy_gate;
+pub mod tls_provider;
 pub mod trusted_proxies;
 pub mod tunnel_origin;
 pub mod workflow_ingress;
@@ -96,6 +102,7 @@ pub mod same_origin;
 pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
+pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
 pub mod self_update;

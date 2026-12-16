@@ -56,7 +56,7 @@ import type {
 } from '../../api/types.gen.js'
 import { requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
-import { colors, header, icons, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
+import { colors, header, icons, info, json, keyValue, newline, success, warning, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptPassword, promptText } from '../../ui/prompts.js'
 import { setQuietMode, withSpinner } from '../../ui/spinner.js'
 import { parsePositiveInt, report, waitForInstantiation, waitTimeoutMs } from '../instantiations/index.js'
@@ -730,7 +730,7 @@ async function deleteAction(ref: string, options: { yes?: boolean }): Promise<vo
       default: false
     })
     if (!ok) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -876,7 +876,7 @@ async function routesRemoveAction(
       default: false,
     })
     if (!ok) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1003,7 +1003,7 @@ async function varsUnsetAction(
       default: false
     })
     if (!ok) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1144,7 +1144,7 @@ async function repoUnsetAction(ref: string, options: { yes?: boolean }): Promise
       default: false,
     })
     if (!ok) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

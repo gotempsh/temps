@@ -243,7 +243,7 @@ impl IncidentService {
         page_size: Option<u64>,
     ) -> Result<(Vec<IncidentResponse>, u64), StatusPageError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let mut query = status_incidents::Entity::find()
             .filter(status_incidents::Column::ProjectId.eq(project_id));
@@ -978,5 +978,25 @@ mod tests {
                 incident_id: 999_999
             })
         ));
+    }
+    /// #2435: `page_size=0` reached the sea-orm paginator and panicked; the
+    /// list serves the smallest page instead, for any `page` including 0.
+    #[tokio::test]
+    async fn a_zero_page_size_lists_incidents_without_panicking() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items".to_string(),
+                Value::BigInt(Some(0)),
+            )])]])
+            .append_query_results([Vec::<temps_entities::status_incidents::Model>::new()])
+            .into_connection();
+        let service = IncidentService::new(Arc::new(db));
+        let (items, total) = service
+            .list_incidents(1, None, None, Some(0), Some(0))
+            .await
+            .expect("page=0 and page_size=0 are served, not rejected");
+        assert_eq!((items.len(), total), (0, 0));
     }
 }

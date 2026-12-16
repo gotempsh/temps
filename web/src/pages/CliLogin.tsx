@@ -26,10 +26,10 @@ import {
   cliDeviceDenyMutation,
   cliDeviceLookupOptions,
 } from '@/api/client/@tanstack/react-query.gen'
-import { Check, X, AlertTriangle, Terminal } from 'lucide-react'
+import { Check, X, AlertTriangle, KeyRound } from 'lucide-react'
 
 /**
- * Browser-side approval screen for the CLI device-authorization flow.
+ * Browser-side approval screen for the device-authorization flow.
  *
  * The CLI prints `verification_uri_complete` (e.g. `/cli-login/ABCD-1234`)
  * and starts polling `/auth/cli/device/poll`. When the user lands here the
@@ -39,7 +39,7 @@ import { Check, X, AlertTriangle, Terminal } from 'lucide-react'
  * users; we just have to render device metadata + approve/deny.
  */
 export function CliLogin() {
-  usePageTitle('Authorize CLI')
+  usePageTitle('Authorize app')
   const { userCode: routeCode } = useParams<{ userCode?: string }>()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
@@ -69,7 +69,7 @@ export function CliLogin() {
     ...cliDeviceApproveMutation(),
     meta: { errorTitle: 'Approval failed' },
     onSuccess: async () => {
-      toast.success('CLI device authorized')
+      toast.success('App authorized')
       // Approval mints a `cli-device:` API key: refresh the key list and the
       // AI harness status, which counts that key once it is used.
       await Promise.all([
@@ -89,7 +89,7 @@ export function CliLogin() {
     ...cliDeviceDenyMutation(),
     meta: { errorTitle: 'Denial failed' },
     onSuccess: async () => {
-      toast.success('CLI device login denied')
+      toast.success('Sign-in request denied')
       await queryClient.invalidateQueries({ queryKey: lookupOptions.queryKey })
     },
   })
@@ -101,11 +101,11 @@ export function CliLogin() {
         <Card className="w-full max-w-lg shadow-lg">
           <CardHeader className="space-y-4 pb-5 text-center">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border bg-muted/50">
-              <Terminal className="h-6 w-6" />
+              <KeyRound className="h-6 w-6" />
             </div>
-            <CardTitle className="text-2xl">Authorize CLI</CardTitle>
+            <CardTitle className="text-2xl">Enter a sign-in code</CardTitle>
             <CardDescription>
-              Enter the code shown in your terminal.
+              Enter the code shown by the app you want to sign in to.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
@@ -165,12 +165,12 @@ export function CliLogin() {
       <Card className="w-full max-w-lg shadow-lg">
         <CardHeader className="space-y-4 pb-5 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border bg-muted/50">
-            <Terminal className="h-6 w-6" />
+            <KeyRound className="h-6 w-6" />
           </div>
-          <CardTitle className="text-2xl">Authorize the Temps CLI?</CardTitle>
+          <CardTitle className="text-2xl">Authorize this app?</CardTitle>
           <CardDescription>
-            A device is requesting access to your account. Verify the details
-            below match what is shown in your terminal.
+            An app is requesting access to your Temps account. Authorize only if
+            you started this sign-in and the code matches.
           </CardDescription>
         </CardHeader>
 
@@ -193,29 +193,29 @@ export function CliLogin() {
           ) : lookupErrorKind === 'not_found' ? (
             <ErrorRow
               title="Unknown code"
-              detail="This code is not recognized. Check the code shown in your terminal."
+              detail="Check the code shown by the app you want to sign in to."
             />
           ) : lookupErrorKind === 'expired' || status === 'expired' ? (
             <ErrorRow
               title="Code expired"
-              detail="Run the login command again in your terminal to get a fresh code."
+              detail="Start signing in from the app again to get a new code."
             />
           ) : status === 'approved' ? (
             <StatusRow
               icon={<Check className="h-5 w-5 text-emerald-500" />}
               title="Authorized"
-              detail="Your CLI is now signed in. You can close this tab."
+              detail="You can close this tab and return to the app."
             />
           ) : status === 'denied' ? (
             <StatusRow
               icon={<X className="h-5 w-5 text-destructive" />}
               title="Denied"
-              detail="The CLI login request was denied."
+              detail="The app was denied access to your account."
             />
           ) : (
             <dl className="grid grid-cols-1 gap-3 rounded-lg border p-4 text-sm">
               <Row label="Account" value={user?.email ?? '—'} mono />
-              <Row label="Device" value={clientName ?? 'unknown'} mono />
+              <Row label="App" value={clientName ?? 'unknown'} mono />
               <Row label="From IP" value={requestedIp ?? 'unknown'} mono />
               <Row
                 label="Expires"
@@ -263,7 +263,13 @@ function Row({
   return (
     <div className="flex justify-between gap-2">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className={mono ? 'font-mono text-foreground' : 'text-foreground'}>
+      <dd
+        className={
+          mono
+            ? 'text-right font-mono text-foreground [overflow-wrap:anywhere]'
+            : 'text-right text-foreground [overflow-wrap:anywhere]'
+        }
+      >
         {value}
       </dd>
     </div>

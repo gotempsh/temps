@@ -3910,6 +3910,14 @@ export function ProjectAgentActivity({
               endMs={endMs}
               onChange={selectTimeRange}
             />
+            <Button variant="outline" size="sm" asChild>
+              <Link
+                to={`/projects/${projectSlug}/analytics/insights/ai-cost`}
+                title="AI cost per person, per plan and per paying customer"
+              >
+                Cost per customer
+              </Link>
+            </Button>
           </div>
         </div>
       </div>

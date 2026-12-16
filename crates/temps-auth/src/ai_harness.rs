@@ -262,6 +262,7 @@ mod tests {
             key_hash: format!("hash-{id}"),
             key_prefix: format!("tk_{id:05}"),
             user_id: 7,
+            created_by_user_id: None,
             role_type: "admin".to_string(),
             permissions: None,
             is_active: true,

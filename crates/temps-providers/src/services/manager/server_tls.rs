@@ -1064,16 +1064,14 @@ fn status_unavailable(
     }
 }
 
-/// One async lock per service, held by a TLS mode change from reading the
-/// current mode through its rollback, and by every pass that switches a
-/// cluster's data nodes, so they run one at a time and none acts on a stale
-/// setting. One small entry per service whose TLS was changed or applied.
+/// One shared async lock per service for a family of operations that must
+/// serialize. Separate families use separate instances.
 #[derive(Debug, Default)]
-pub(crate) struct ServiceTlsLocks {
+pub(crate) struct ServiceLocks {
     locks: tokio::sync::Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-impl ServiceTlsLocks {
+impl ServiceLocks {
     /// The lock for one service; the same lock every time for the same id.
     pub(crate) async fn for_service(&self, service_id: i32) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
@@ -1278,7 +1276,7 @@ mod tests {
 
     #[tokio::test]
     async fn tls_passes_for_one_service_run_one_at_a_time() {
-        let locks = ServiceTlsLocks::default();
+        let locks = ServiceLocks::default();
         let first = locks.for_service(7).await;
         let held = first.lock().await;
         // A second pass for the same cluster waits for the first.

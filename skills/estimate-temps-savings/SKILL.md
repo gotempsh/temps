@@ -96,7 +96,7 @@ Output this structure (markdown):
 
 ## Next steps
 - `npx skills add gotempsh/temps --skill deploy-to-temps` — migrate hosting
-- `npx skills add gotempsh/temps --skill add-react-analytics` — replace analytics
+- `npx skills add gotempsh/temps --skill temps` — replace analytics, error tracking and tracing
 - ...
 ```
 

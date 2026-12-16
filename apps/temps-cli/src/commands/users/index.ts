@@ -21,7 +21,7 @@ import type { RouteUserWithRoles } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptConfirm, promptSelect } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 
 // Matches crates/temps-entities/src/types.rs's RoleType enum exactly --
@@ -245,7 +245,7 @@ async function createUserAction(options: CreateOptions): Promise<void> {
 
     const rolesResult = parseRolesInput(options.roles)
     if ('error' in rolesResult) {
-      warning(rolesResult.error)
+      failure(rolesResult.error)
       return
     }
     selectedRoles = rolesResult.roles
@@ -343,7 +343,7 @@ async function removeUser(options: RemoveOptions): Promise<void> {
 
   const id = parseUserId(options.id)
   if (id === null) {
-    warning(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
+    failure(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
     // Nothing was done: fail so scripts checking the exit status notice.
     process.exitCode = 1
     return
@@ -358,7 +358,7 @@ async function removeUser(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -383,7 +383,7 @@ async function restoreUserAction(options: RestoreOptions): Promise<void> {
 
   const id = parseUserId(options.id)
   if (id === null) {
-    warning(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
+    failure(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
     // Nothing was done: fail so scripts checking the exit status notice.
     process.exitCode = 1
     return
@@ -408,7 +408,7 @@ async function resetPasswordAction(options: ResetPasswordOptions): Promise<void>
 
   const id = parseUserId(options.id)
   if (id === null) {
-    warning(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
+    failure(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
     // Nothing was done: fail so scripts checking the exit status notice.
     process.exitCode = 1
     return
@@ -421,7 +421,7 @@ async function resetPasswordAction(options: ResetPasswordOptions): Promise<void>
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -457,7 +457,7 @@ async function resetMfaAction(options: ResetMfaOptions): Promise<void> {
 
   const id = parseUserId(options.id)
   if (id === null) {
-    warning(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
+    failure(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
     // Nothing was done: fail so scripts checking the exit status notice.
     process.exitCode = 1
     return
@@ -470,7 +470,7 @@ async function resetMfaAction(options: ResetMfaOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -509,7 +509,7 @@ async function manageRoles(options: RoleOptions): Promise<void> {
 
   const id = parseUserId(options.id)
   if (id === null) {
-    warning(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
+    failure(`Invalid user ID: ${options.id}. Expected a positive whole number.`)
     // Nothing was done: fail so scripts checking the exit status notice.
     process.exitCode = 1
     return
@@ -517,7 +517,7 @@ async function manageRoles(options: RoleOptions): Promise<void> {
 
   if (options.add) {
     if (!AVAILABLE_ROLES.includes(options.add)) {
-      warning(`Invalid role: ${options.add}. Available roles: ${AVAILABLE_ROLES.join(', ')}`)
+      failure(`Invalid role: ${options.add}. Available roles: ${AVAILABLE_ROLES.join(', ')}`)
       process.exitCode = 1
       return
     }
@@ -540,7 +540,7 @@ async function manageRoles(options: RoleOptions): Promise<void> {
 
   if (options.remove) {
     if (!AVAILABLE_ROLES.includes(options.remove)) {
-      warning(`Invalid role: ${options.remove}. Available roles: ${AVAILABLE_ROLES.join(', ')}`)
+      failure(`Invalid role: ${options.remove}. Available roles: ${AVAILABLE_ROLES.join(', ')}`)
       process.exitCode = 1
       return
     }

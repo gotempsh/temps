@@ -54,27 +54,64 @@ fn github_status_error(
     }
 }
 
+/// What a failed GitHub response says: its status, the rate limit it left,
+/// and GitHub's own message (or the status when the body carries none).
+struct GitHubErrorResponse {
+    status: reqwest::StatusCode,
+    rate_limit_remaining: Option<u64>,
+    message: String,
+}
+
+impl GitHubErrorResponse {
+    async fn read(response: reqwest::Response) -> Self {
+        let status = response.status();
+        let rate_limit_remaining = response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let message = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("message")
+                    .and_then(|message| message.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Self {
+            status,
+            rate_limit_remaining,
+            message,
+        }
+    }
+
+    fn into_error(
+        self,
+        operation: impl Into<String>,
+        required_permission: impl Into<String>,
+    ) -> GitProviderError {
+        github_status_error(
+            self.status,
+            self.rate_limit_remaining,
+            self.message,
+            operation,
+            required_permission,
+        )
+    }
+}
+
 async fn github_response_error(
     response: reqwest::Response,
     operation: impl Into<String>,
     required_permission: impl Into<String>,
 ) -> GitProviderError {
-    let status = response.status();
-    let rate_limit_remaining = response
-        .headers()
-        .get("x-ratelimit-remaining")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
-    let provider_message = response
-        .json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|body| {
-            body.get("message")
-                .and_then(|message| message.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| format!("HTTP {status}"));
+    let GitHubErrorResponse {
+        status,
+        rate_limit_remaining,
+        message: provider_message,
+    } = GitHubErrorResponse::read(response).await;
 
     github_status_error(
         status,
@@ -1766,6 +1803,17 @@ impl GitProviderService for GitHubProvider {
             .await?;
 
         if !response.status().is_success() {
+            // 404 (no such repo/ref) and 422 ("No commit found for SHA") are how
+            // GitHub answers a ref that does not exist.
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            ) {
+                return Err(GitProviderError::CommitNotFound {
+                    repository: format!("{}/{}", owner, repo),
+                    commit_sha: branch.to_string(),
+                });
+            }
             return Err(github_response_error(
                 response,
                 format!("read the latest commit from {owner}/{repo}@{branch}"),
@@ -2095,19 +2143,24 @@ impl GitProviderService for GitHubProvider {
             .await?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
+            // 404: the repository is not visible. 422 with "No commit found
+            // for SHA": the repository does not have the commit. Either way
+            // the commit cannot be deployed. Any other 422 (validation, abuse
+            // detection) is a provider error, not proof the commit is missing.
+            let failure = GitHubErrorResponse::read(response).await;
+            let commit_is_missing = failure.status == reqwest::StatusCode::NOT_FOUND
+                || (failure.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                    && failure.message.starts_with("No commit found"));
+            if commit_is_missing {
                 return Err(GitProviderError::CommitNotFound {
                     repository: format!("{}/{}", owner, repo),
                     commit_sha: reference.to_string(),
                 });
             }
-            return Err(github_response_error(
-                response,
+            return Err(failure.into_error(
                 format!("read commit {reference} from {owner}/{repo}"),
                 "Contents: read and access to the target repository",
-            )
-            .await);
+            ));
         }
 
         #[derive(Deserialize)]
@@ -3100,7 +3153,7 @@ mod tag_pagination_tests {
     use super::*;
 
     fn install_test_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
     }
 
     fn provider(api_url: String) -> GitHubProvider {
@@ -3110,6 +3163,69 @@ mod tag_pagination_tests {
                 token: "test-token".to_string(),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_commit_github_cannot_find_is_reported_as_not_found() {
+        install_test_crypto_provider();
+        let mut server = mockito::Server::new_async().await;
+        // GitHub answers 422 for a SHA that is not in the repository.
+        let unknown_sha = server
+            .mock("GET", "/repos/temps/example/commits/deadbeef")
+            .with_status(422)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":"No commit found for SHA: deadbeef"}"#)
+            .create_async()
+            .await;
+        let unknown_repo = server
+            .mock("GET", "/repos/temps/missing/commits/deadbeef")
+            .with_status(404)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":"Not Found"}"#)
+            .create_async()
+            .await;
+        let provider = provider(server.url());
+
+        for repo in ["example", "missing"] {
+            let error = provider
+                .get_commit("test-token", "temps", repo, "deadbeef")
+                .await
+                .expect_err("an unknown commit must fail");
+            assert!(
+                matches!(&error, GitProviderError::CommitNotFound { repository, commit_sha }
+                    if repository == &format!("temps/{repo}") && commit_sha == "deadbeef"),
+                "{error:?}"
+            );
+        }
+        unknown_sha.assert_async().await;
+        unknown_repo.assert_async().await;
+    }
+
+    /// A 422 that is not GitHub's "No commit found" (validation, abuse
+    /// detection) is not proof the commit is missing, and stays a provider
+    /// error that a caller does not cache as "missing".
+    #[tokio::test]
+    async fn an_unrelated_422_on_a_commit_lookup_is_not_reported_as_not_found() {
+        install_test_crypto_provider();
+        let mut server = mockito::Server::new_async().await;
+        let refused = server
+            .mock("GET", "/repos/temps/example/commits/deadbeef")
+            .with_status(422)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"message":"Validation Failed"}"#)
+            .create_async()
+            .await;
+        let provider = provider(server.url());
+
+        let error = provider
+            .get_commit("test-token", "temps", "example", "deadbeef")
+            .await
+            .expect_err("a refused lookup must fail");
+        assert!(
+            !matches!(error, GitProviderError::CommitNotFound { .. }),
+            "{error:?}"
+        );
+        refused.assert_async().await;
     }
 
     #[tokio::test]

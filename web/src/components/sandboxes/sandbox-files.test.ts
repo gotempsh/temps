@@ -90,6 +90,16 @@ describe('filesUnavailableReason', () => {
       'destroyed'
     )
   })
+
+  test('explains a sandbox whose removal is still in progress', () => {
+    // The sandbox API reports it as `stopping`.
+    expect(filesUnavailableReason({ status: 'stopping' })).toContain(
+      'being removed'
+    )
+    expect(filesUnavailableReason({ status: 'removal_pending' })).toContain(
+      'being removed'
+    )
+  })
 })
 
 describe('isEditableFile', () => {

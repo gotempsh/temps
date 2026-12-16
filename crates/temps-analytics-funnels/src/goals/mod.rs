@@ -13,5 +13,9 @@ pub mod service;
 pub mod types;
 
 pub use handlers::{routes, AnalyticsGoalsApiDoc, AnalyticsGoalsState};
+pub use query::{
+    goal_condition_sql, goal_match_sql, GoalConditionSql, GoalMatchSql, CONVERSION_TRAFFIC,
+    VISITOR_TRAFFIC,
+};
 pub use service::AnalyticsGoalService;
 pub use types::*;

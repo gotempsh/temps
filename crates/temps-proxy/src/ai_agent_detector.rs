@@ -438,6 +438,134 @@ pub fn detect(user_agent: Option<&str>) -> Option<AiAgentMatch> {
 mod tests {
     use super::*;
 
+    const BACKFILL_AGENTS: &[&str] = &[
+        "OpenAI/1.0",
+        "client OPENAI/2",
+        "openai/1",
+        "notopenai/1",
+        "x_openai/1",
+        "OAI-SearchBot/1 openai/2",
+        "Googlebot/2.1",
+    ];
+
+    #[tokio::test]
+    async fn postgres_bot_backfill_matches_live_detection() {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let db = match temps_test_utils::TestDatabase::new().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping PostgreSQL bot backfill test: {error}");
+                return;
+            }
+            Err(error) => panic!("create PostgreSQL bot backfill fixture: {error}"),
+        };
+        db.execute_sql(
+            "CREATE TABLE proxy_logs (
+                timestamp timestamptz DEFAULT now(), user_agent text,
+                bot_name text, is_bot boolean DEFAULT false
+            )",
+        )
+        .await
+        .unwrap();
+        for &ua in BACKFILL_AGENTS {
+            db.connection()
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO proxy_logs (user_agent) VALUES ($1)",
+                    [ua.into()],
+                ))
+                .await
+                .unwrap();
+        }
+        // Run the complete file so the optional preview must stay commented.
+        let script = include_str!("../../../scripts/backfill-ai-agent-bot-names.sql");
+        for _ in 0..2 {
+            db.execute_sql(script)
+                .await
+                .expect("run PostgreSQL backfill");
+            let rows = db
+                .query_sql("SELECT user_agent, bot_name, is_bot FROM proxy_logs")
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), BACKFILL_AGENTS.len());
+            for row in rows {
+                let ua: String = row.try_get("", "user_agent").unwrap();
+                let expected = detect(Some(&ua));
+                let name: Option<String> = row.try_get("", "bot_name").unwrap();
+                assert_eq!(name.as_deref(), expected.map(|m| m.agent), "{ua}");
+                assert_eq!(
+                    row.try_get::<bool>("", "is_bot").unwrap(),
+                    expected.is_some(),
+                    "{ua}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn clickhouse_bot_backfill_matches_live_detection() {
+        use crate::storage::clickhouse::tests::setup_clickhouse_store;
+
+        #[derive(::clickhouse::Row, serde::Deserialize)]
+        struct BotRow {
+            user_agent: String,
+            bot_name: String,
+            is_bot: Option<u8>,
+        }
+
+        let Some((store, _container)) = setup_clickhouse_store().await else {
+            return;
+        };
+        let client = store.client();
+        for &ua in BACKFILL_AGENTS {
+            client
+                .query(
+                    "INSERT INTO proxy_logs (timestamp, request_id, user_agent, is_bot)
+                 VALUES (now(), ?, ?, 0)",
+                )
+                .bind(ua)
+                .bind(ua)
+                .execute()
+                .await
+                .unwrap();
+        }
+        let script = include_str!("../../../scripts/backfill-ai-agent-bot-names-clickhouse.sql");
+        for _ in 0..2 {
+            // Keep the question marks in inline regex flags literal and wait
+            // for the mutation to finish before checking the stored values.
+            client
+                .query_raw(script)
+                .with_setting("mutations_sync", "1")
+                .execute()
+                .await
+                .expect("run ClickHouse backfill");
+            let rows = client
+                .query("SELECT user_agent, bot_name, is_bot FROM proxy_logs")
+                .fetch_all::<BotRow>()
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), BACKFILL_AGENTS.len());
+            for row in rows {
+                let expected = detect(Some(&row.user_agent));
+                assert_eq!(
+                    row.bot_name,
+                    expected.map_or("", |m| m.agent),
+                    "{}",
+                    row.user_agent
+                );
+                assert_eq!(
+                    row.is_bot,
+                    Some(u8::from(expected.is_some())),
+                    "{}",
+                    row.user_agent
+                );
+            }
+        }
+    }
+
     #[test]
     fn detects_gptbot() {
         let m = detect(Some(

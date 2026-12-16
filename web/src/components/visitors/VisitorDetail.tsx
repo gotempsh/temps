@@ -93,6 +93,9 @@ import {
   type ListReturnState,
 } from '@/components/table/list-navigation'
 import { useNavigate, useSearchParams } from 'react-router'
+import { PersonGone } from '@/components/people/PersonGone'
+import { isNotFound } from '@/components/people/person-timeline'
+import { ReadFailure } from '@/components/ui/read-failure'
 import { crawlerLabel } from '@/components/analytics/traffic-filters-shared'
 
 interface VisitorDetailProps {
@@ -245,6 +248,8 @@ export function VisitorDetail({
     data: visitorDetails,
     isLoading: isLoadingDetails,
     error: detailsError,
+    refetch: refetchDetails,
+    isFetching: isFetchingDetails,
   } = useQuery({
     ...getVisitorDetailsOptions({
       path: {
@@ -558,17 +563,15 @@ export function VisitorDetail({
             </Card>
           ))}
         </div>
+      ) : detailsError && isNotFound(detailsError) ? (
+        <PersonGone projectSlug={project.slug} />
       ) : detailsError ? (
-        <Card>
-          <CardContent className="flex flex-col items-center justify-center py-12">
-            <p className="text-muted-foreground mb-2">
-              Failed to load visitor details
-            </p>
-            <Button variant="outline" onClick={() => window.location.reload()}>
-              Try again
-            </Button>
-          </CardContent>
-        </Card>
+        <ReadFailure
+          resource="Visitor"
+          error={detailsError}
+          onRetry={() => void refetchDetails()}
+          retrying={isFetchingDetails}
+        />
       ) : visitorDetails ? (
         <>
           {/* Visitor Info Cards - Redesigned with better layout */}

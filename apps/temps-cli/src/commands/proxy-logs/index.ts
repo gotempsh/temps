@@ -15,7 +15,7 @@ import type { ProxyLogResponse, TimeBucketStats } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { promptText } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, info, warning, keyValue, formatRelativeTime, failure } from '../../ui/output.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { GetProxyLogsData, GetTimeBucketStatsData, GetTodayStatsData } from '../../api/types.gen.js'
 
@@ -246,7 +246,7 @@ async function showProxyLogAction(options: ShowOptions): Promise<void> {
   const id = parseInt(options.id, 10)
   const projectId = parseOptionalProjectId(options.projectId)
   if (isNaN(id)) {
-    warning('Invalid proxy log ID')
+    failure('Invalid proxy log ID')
     return
   }
 

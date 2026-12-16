@@ -20,6 +20,7 @@ import {
   info,
   warning,
   keyValue,
+  cancelled,
 } from '../../ui/output.js'
 import {
   resolveWorkspaceSource,
@@ -28,6 +29,7 @@ import {
 import { shellAction } from './shell.js'
 import { registerSandboxRecordingCommands } from './recording.js'
 import { registerSandboxProjectCommand } from './project.js'
+import { registerSandboxPublicAccessCommand } from './public-access.js'
 import {
   buildEgressPolicy,
   buildPreviewAccessBody,
@@ -672,6 +674,7 @@ export function registerSandboxCommands(program: Command): void {
 
   registerSandboxRecordingCommands(sandbox)
   registerSandboxProjectCommand(sandbox)
+  registerSandboxPublicAccessCommand(sandbox)
 
   // ── Filesystem subgroup ──
   const fs = sandbox.command('fs').description('Filesystem operations inside a sandbox')
@@ -1573,7 +1576,7 @@ async function nodesEvictAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1856,7 +1859,7 @@ async function rmAction(id: string, options: { force?: boolean }): Promise<void>
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -2434,7 +2437,7 @@ async function snapshotDeleteAction(snapId: string, options: { force?: boolean }
       default: false,
     })
     if (!confirmed) {
-      info('Aborted.')
+      cancelled('Aborted.')
       return
     }
   }

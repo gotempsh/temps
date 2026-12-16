@@ -3,7 +3,20 @@
 
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { IngestHealthBanner } from '@/components/error-tracking/IngestHealthBanner'
+import { AutoResolveHint } from '@/components/error-tracking/AutoResolveHint'
 import { ProjectResponse } from '@/api/client'
+import { resolveShortcut } from '@/components/error-tracking/resolve-shortcut'
+import {
+  parseSearchShortcut,
+  shortIdName,
+  shortcutLabel,
+  type SearchShortcut,
+} from '@/components/error-tracking/search-shortcut'
+import {
+  resolveReleaseFields,
+  type ResolveTarget,
+} from '@/components/error-tracking/resolve-target'
 import {
   getEnvironmentsOptions,
   getPerformanceIssueStatusOptions,
@@ -21,7 +34,7 @@ import {
   mergeErrorGroupsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { ErrorTimeSeriesChart } from '@/components/error-tracking/ErrorTimeSeriesChart'
-import { AnalyticsFilters } from '@/components/project/ProjectAnalytics'
+import { AnalyticsFilters } from '@/components/analytics/AnalyticsFilters'
 import { queryKeyPrefix } from '@/lib/refresh'
 import { useProjectTourActive } from '@/components/project/ProjectTour'
 import { useAuth } from '@/contexts/AuthContext'
@@ -85,6 +98,7 @@ import { BulkTriageBar } from './BulkTriageBar'
 import type { IgnoreConditions } from '@/components/error-tracking/ignore-presets'
 import { errorGroupSortQuery, EVENT_COUNT_SORT } from './error-group-sort'
 import { errorRowText } from './error-row-text'
+import { errorListEmptyCopy } from './error-list-empty'
 import { useWindowQuery } from '@/hooks/useWindowQuery'
 import { usePageInRange } from '@/hooks/usePageInRange'
 
@@ -243,6 +257,14 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   }
 
   // Fetch error groups for the project (only if we have errors)
+  const listFilters = {
+    status: statusFilter === 'all' ? null : statusFilter,
+    assignee: assigneeFilter === 'any' ? null : assigneeFilter,
+    search: search || null,
+    issue_type: issueType === 'all' ? null : issueType,
+    start_date: timeRange.startTime,
+    end_date: timeRange.endTime,
+  }
   const {
     data: errorGroupsResponse,
     isLoading: isLoadingGroups,
@@ -251,19 +273,28 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
     ...listErrorGroupsOptions({
       path: { project_id: project.id },
       query: {
+        ...listFilters,
         page,
         page_size: pageSize,
-        status: statusFilter === 'all' ? null : statusFilter,
-        assignee: assigneeFilter === 'any' ? null : assigneeFilter,
-        search: search || null,
-        issue_type: issueType === 'all' ? null : issueType,
-        start_date: timeRange.startTime,
-        end_date: timeRange.endTime,
         environment_id: environmentFilter,
         ...errorGroupSortQuery(groupSort),
       },
     }),
     enabled: hasErrors,
+  })
+  // Nothing in the selected environment: count what the same filters find
+  // in every environment, so the empty list can say the groups are there
+  // (a DSN not tied to an environment stores groups with none).
+  const listIsEmpty =
+    errorGroupsResponse !== undefined &&
+    !groupsArePlaceholder &&
+    errorGroupsResponse.pagination.total_count === 0
+  const inOtherEnvironments = useWindowQuery({
+    ...listErrorGroupsOptions({
+      path: { project_id: project.id },
+      query: { ...listFilters, page: 1, page_size: 1 },
+    }),
+    enabled: hasErrors && environmentFilter != null && listIsEmpty,
   })
   // Refresh keeps the page; a moved window can hold fewer groups.
   usePageInRange(
@@ -300,6 +331,9 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
     onSuccess: (response) => {
       setSelectedGroupIds([])
       const updated = response.updated
+      const inRelease = response.resolved_in_release
+        ? ` in ${response.resolved_in_release}`
+        : ''
       const verb =
         response.action === 'resolve'
           ? 'resolved'
@@ -308,8 +342,8 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
             : 'reopened'
       toast.success(
         updated === 1
-          ? `1 error group ${verb}`
-          : `${updated.toLocaleString()} error groups ${verb}`,
+          ? `1 error group ${verb}${inRelease}`
+          : `${updated.toLocaleString()} error groups ${verb}${inRelease}`,
         response.skipped > 0
           ? {
               description: `${response.skipped.toLocaleString()} already ${verb}.`,
@@ -341,7 +375,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
       toast.success(
         `${response.merged_group_ids.length + 1} error groups merged`,
         {
-          description: `Future events land in #${response.target_group_id}.`,
+          description: `Future events land in ${groupName(response.target_group_id)}.`,
         }
       )
       queryClient.invalidateQueries({
@@ -356,7 +390,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   const applyBulkAction = (
     action: 'resolve' | 'unresolve' | 'ignore',
     ignore?: IgnoreConditions,
-    inNextRelease?: boolean
+    resolveTarget?: ResolveTarget
   ) =>
     bulkMutation.mutate({
       path: { project_id: project.id },
@@ -364,7 +398,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
         action,
         group_ids: selectedGroupIds,
         ignore,
-        in_next_release: inNextRelease ?? false,
+        ...resolveReleaseFields(resolveTarget ?? { kind: 'now' }),
       },
     })
 
@@ -424,6 +458,23 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
 
   const handleErrorGroupClick = (groupId: string) => {
     navigate(`/projects/${project.slug}/errors/${groupId}`)
+  }
+
+  // Enter (or the "Open SHOP-12" button) on a pasted event ID or short ID
+  // jumps straight to it, across every status and time range; anything else
+  // stays a text search. The mutation's pending state guards a second jump.
+  const shortcut = parseSearchShortcut(searchText)
+  const jump = useMutation({
+    mutationFn: (target: SearchShortcut) => resolveShortcut(project, target),
+    onSuccess: (target) => {
+      if (target.kind === 'found') navigate(target.href)
+      else toast.error(target.message)
+    },
+    onError: () => toast.error('Could not look that ID up. Try again.'),
+  })
+  const handleSearchEnter = () => {
+    if (!shortcut || jump.isPending) return
+    jump.mutate(shortcut)
   }
 
   const getSeverityColor = (level: string) => {
@@ -493,6 +544,19 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   }
 
   const visibleGroupIds = (errorGroupsResponse?.data ?? []).map((g) => g.id)
+  // Merge copy names groups as people know them: SHOP-12, or #12 off-page.
+  const groupName = (id: number) =>
+    shortIdName(id, errorGroupsResponse?.data ?? [])
+  const emptyCopy = errorListEmptyCopy({
+    status: statusFilter,
+    rangeLabel,
+    environmentName:
+      environmentFilter == null
+        ? undefined
+        : (environments?.find((e) => e.id === environmentFilter)?.name ??
+          'the selected environment'),
+    elsewhere: inOtherEnvironments.data?.pagination.total_count,
+  })
   const trendDelta = dashboardStats?.total_errors_change_percent ?? 0
   const trendUp = trendDelta > 0
 
@@ -566,6 +630,15 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
                 {envName}
               </Badge>
             )}
+            {environmentFilter == null && group.environment_id == null && (
+              <Badge
+                variant="outline"
+                className="text-[10px] px-1.5 py-0 text-muted-foreground"
+                title="Its DSN is not tied to an environment"
+              >
+                No environment
+              </Badge>
+            )}
             {/* Basis 0 keeps the message on the badges' line, truncated, so
                 every row is the same height; it only wraps below when the
                 row is too narrow to give it 12rem. */}
@@ -592,6 +665,17 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
             </p>
           )}
           <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
+            {group.short_id && (
+              <span className="font-mono" title="Short ID">
+                {group.short_id}
+              </span>
+            )}
+            {group.status === 'resolved' &&
+              group.resolution?.auto_resolved_after_hours != null && (
+                <Badge variant="outline" className="text-[10px]">
+                  Auto-resolved
+                </Badge>
+              )}
             {group.last_seen && (
               <span>
                 Last <TimeAgo date={group.last_seen} />
@@ -726,6 +810,12 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
         }
       />
 
+      <IngestHealthBanner projectId={project.id} />
+
+      {hasErrors && statusFilter === 'unresolved' && (
+        <AutoResolveHint projectId={project.id} projectSlug={project.slug} />
+      )}
+
       {hasErrors && (
         <AnalyticsFilters
           project={project}
@@ -778,11 +868,28 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
               <Input
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
-                placeholder="Search title or message"
-                aria-label="Search error groups by title, type or message"
-                className="h-9 w-[200px]"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleSearchEnter()
+                }}
+                placeholder="Search, or paste an ID"
+                aria-label="Search error groups by title, type or message; press Enter on a short ID or event ID to open it"
+                title="Press Enter on a short ID (SHOP-12) or an event ID to open it"
+                aria-busy={jump.isPending}
+                className="h-9 w-full sm:w-[200px]"
                 maxLength={256}
               />
+              {shortcut && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-9"
+                  aria-disabled={jump.isPending || undefined}
+                  onClick={handleSearchEnter}
+                >
+                  {jump.isPending ? 'Opening…' : shortcutLabel(shortcut)}
+                </Button>
+              )}
               <Select
                 value={issueType}
                 onValueChange={(v) =>
@@ -938,7 +1045,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
                 title={`Merge ${selectedGroupIds.length} error groups`}
                 description={
                   mergeTarget !== null
-                    ? `Group #${mergeTarget} survives. The others keep their events and stop being listed, and their future events land in #${mergeTarget}. You can undo this from the surviving group.`
+                    ? `${groupName(mergeTarget)} survives. The others keep their events and stop being listed, and their future events land in ${groupName(mergeTarget)}. You can undo this from the surviving group.`
                     : ''
                 }
                 confirmLabel="Merge"
@@ -1009,17 +1116,17 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
             <EmptyState
               size="compact"
               icon={AlertTriangle}
-              title={
-                statusFilter === 'unresolved'
-                  ? 'No unresolved errors'
-                  : statusFilter === 'resolved'
-                    ? 'No resolved errors'
-                    : 'No errors in this period'
-              }
-              description={
-                statusFilter === 'unresolved'
-                  ? `Nothing needs attention in the ${rangeLabel}${environmentFilter != null ? ' for the selected environment' : ''}.`
-                  : `No ${statusFilter === 'all' ? '' : statusFilter + ' '}error groups found in the ${rangeLabel}${environmentFilter != null ? ' for the selected environment' : ''}.`
+              title={emptyCopy.title}
+              description={emptyCopy.description}
+              action={
+                emptyCopy.offerAllEnvironments && (
+                  <Button
+                    variant="outline"
+                    onClick={() => setEnvironmentFilter(undefined)}
+                  >
+                    All environments
+                  </Button>
+                )
               }
             />
           )

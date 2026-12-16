@@ -40,6 +40,7 @@ import {
   error as errorOutput,
   keyValue,
   formatRelativeTime,
+  cancelled,
 } from '../../ui/output.js'
 import { parseIntegerFlag } from '../../lib/command-kit.js'
 import { ValidationError } from '../../utils/errors.js'
@@ -318,7 +319,7 @@ async function restoreAction(options: RestoreOptions): Promise<void> {
       default: false,
     })
     if (!go) {
-      warning('Aborted.')
+      cancelled('Aborted.')
       return
     }
   }

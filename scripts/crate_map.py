@@ -181,6 +181,7 @@ LAYERS: dict[str, str] = {
     "temps-analytics-session-replay": "observability",
     "temps-deployment-logs": "observability",
     "temps-error-tracking": "observability",
+    "temps-insights": "observability",
     "temps-log-aggregator": "observability",
     "temps-metrics": "observability",
     "temps-observability": "observability",

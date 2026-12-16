@@ -121,6 +121,12 @@ fn classify_provider_result(
         Err(EmailError::ProviderDeliveryUnknown(reason)) => {
             ProviderDeliveryOutcome::Unknown(reason)
         }
+        // A deadline that fired after the payload left this process cannot
+        // prove the provider refused it, so it is ambiguous in exactly the
+        // same way and must never be retried either.
+        Err(error @ EmailError::ProviderTimeout { .. }) => {
+            ProviderDeliveryOutcome::Unknown(error.to_string())
+        }
         Err(error) => ProviderDeliveryOutcome::Rejected(error),
     }
 }
@@ -187,6 +193,10 @@ async fn send_with_retry(
             Err(EmailError::ProviderDeliveryUnknown(reason)) => {
                 // Ambiguous outcome — never retry.
                 return (ProviderDeliveryOutcome::Unknown(reason), 1u32);
+            }
+            Err(error @ EmailError::ProviderTimeout { .. }) => {
+                // The provider's own deadline fired: equally ambiguous.
+                return (ProviderDeliveryOutcome::Unknown(error.to_string()), 1u32);
             }
             Err(ref err)
                 if matches!(
@@ -1652,7 +1662,7 @@ impl EmailService {
         options: ListEmailsOptions,
     ) -> Result<(Vec<emails::Model>, u64), EmailError> {
         let page = options.page.unwrap_or(1);
-        let page_size = std::cmp::min(options.page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(options.page_size);
 
         let mut query = emails::Entity::find().order_by_desc(emails::Column::CreatedAt);
 
@@ -2009,6 +2019,7 @@ fn filter_suppressed_recipients(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
 
     #[test]
     fn ambiguous_provider_transport_error_is_never_retryable() {
@@ -2226,7 +2237,7 @@ mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()

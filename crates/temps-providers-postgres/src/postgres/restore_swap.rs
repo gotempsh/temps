@@ -478,6 +478,14 @@ impl PostgresService {
             );
         }
         self.wait_for_restored_database(postgres_config).await?;
+        super::project_login::ProjectLoginAccess::restore_database_rules(
+            &self.docker,
+            container_name,
+            &postgres_config.username,
+            &postgres_config.password,
+            &postgres_config.database,
+        )
+        .await?;
         let (mode, _) = self
             .active_archive_settings(postgres_config, "/bin/true")
             .await?;

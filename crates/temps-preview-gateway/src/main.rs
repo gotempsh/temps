@@ -27,6 +27,9 @@
 //! - `MAX_HEADER_BYTES`      default `16384`
 //! - `RUST_LOG`              standard tracing filter
 //!
+//! `temps-preview-gateway relay` runs the ingress relay instead: a plain TCP
+//! forwarder from the host-published port to this router (see [`relay`]).
+//!
 //! Build: `cargo build -p temps-preview-gateway --release`
 //! Docker image: see `Dockerfile` in this crate.
 
@@ -41,6 +44,8 @@ use anyhow::{anyhow, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, info, warn};
+
+mod relay;
 
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_SANDBOX_HOST_TEMPLATE: &str = "temps-sandbox-{sid}";
@@ -142,6 +147,11 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    if std::env::args().nth(1).as_deref() == Some(relay::RELAY_COMMAND) {
+        relay::run(relay::RelayConfig::from_env()?).await?;
+        return Ok(());
+    }
 
     let config = Config::from_env()?;
     info!(

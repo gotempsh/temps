@@ -26,7 +26,7 @@ import type { NotificationProviderResponse, NotificationRoute } from '../../api/
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptSelect, promptConfirm, promptNumber, promptCheckbox } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { ListNotificationProvidersData, ListNotificationRoutesData } from '../../api/types.gen.js'
@@ -922,7 +922,7 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -943,7 +943,7 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
   // Parse enabled flag if provided
   const parsedEnabled = parseEnabledFlag(options.enabled)
   if (parsedEnabled === 'invalid') {
-    warning('Invalid value for --enabled. Use "true" or "false"')
+    failure('Invalid value for --enabled. Use "true" or "false"')
     return
   }
   const enabled = parsedEnabled
@@ -1148,7 +1148,7 @@ async function enableProvider(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1180,7 +1180,7 @@ async function disableProvider(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1212,7 +1212,7 @@ async function showProvider(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1248,7 +1248,7 @@ async function removeProvider(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1259,7 +1259,7 @@ async function removeProvider(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !provider) {
-    warning(`Provider ${options.id} not found`)
+    failure(`Provider ${options.id} not found`)
     return
   }
 
@@ -1271,7 +1271,7 @@ async function removeProvider(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1295,7 +1295,7 @@ async function testProviderAction(options: TestOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1370,7 +1370,7 @@ async function showRoute(options: RouteShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid route ID')
+    failure('Invalid route ID')
     return
   }
 
@@ -1443,7 +1443,7 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
     default: 'debug',
   }))
   if (!minSeverity) {
-    warning('--min-severity is required with -y/--yes')
+    failure('--min-severity is required with -y/--yes')
     return
   }
 
@@ -1453,7 +1453,7 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
     default: 'emergency',
   }))
   if (!maxSeverity) {
-    warning('--max-severity is required with -y/--yes')
+    failure('--max-severity is required with -y/--yes')
     return
   }
 
@@ -1461,7 +1461,7 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
 
   const parsedEnabled = parseEnabledFlag(options.enabled)
   if (parsedEnabled === 'invalid') {
-    warning('Invalid value for --enabled. Use "true" or "false"')
+    failure('Invalid value for --enabled. Use "true" or "false"')
     return
   }
 
@@ -1496,13 +1496,13 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid route ID')
+    failure('Invalid route ID')
     return
   }
 
   const parsedEnabled = parseEnabledFlag(options.enabled)
   if (parsedEnabled === 'invalid') {
-    warning('Invalid value for --enabled. Use "true" or "false"')
+    failure('Invalid value for --enabled. Use "true" or "false"')
     return
   }
 
@@ -1538,13 +1538,13 @@ async function removeRoute(options: RouteRemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid route ID')
+    failure('Invalid route ID')
     return
   }
 
   const { data: route, error: getError } = await getNotificationRoute({ client, path: { id } })
   if (getError || !route) {
-    warning(`Route ${options.id} not found`)
+    failure(`Route ${options.id} not found`)
     return
   }
 
@@ -1556,7 +1556,7 @@ async function removeRoute(options: RouteRemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

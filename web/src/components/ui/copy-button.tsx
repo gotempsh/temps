@@ -24,6 +24,9 @@ interface CopyButtonProps extends ButtonProps {
   minimal?: boolean
   /** Overrides the tooltip text and the accessible label. */
   label?: string
+  /** Also confirm a copy with this toast, for a copy whose check mark is
+   * easy to miss (in a menu, say). */
+  copiedToast?: { title: string; description?: string }
 }
 
 /**
@@ -43,6 +46,8 @@ export function CopyButton({
   children,
   minimal = false,
   label = 'Copy to clipboard',
+  copiedToast,
+  onClick,
   ...props
 }: CopyButtonProps) {
   const [state, setState] = React.useState<'idle' | 'copied' | 'failed'>('idle')
@@ -57,6 +62,11 @@ export function CopyButton({
     try {
       await writeToClipboard(value)
       setState('copied')
+      if (copiedToast) {
+        toast.success(copiedToast.title, {
+          description: copiedToast.description,
+        })
+      }
     } catch (e) {
       // Both the icon and a toast: the icon alone is easy to miss, and the
       // reason (almost always an insecure origin) is not guessable.
@@ -83,8 +93,13 @@ export function CopyButton({
         state === 'failed' && 'text-destructive',
         className
       )}
-      onClick={() => void handleCopy()}
       {...props}
+      // A caller's handler runs first and can cancel the copy; it never
+      // replaces it (a menu item rendering this `asChild` passes its own).
+      onClick={(event) => {
+        onClick?.(event)
+        if (!event.defaultPrevented) void handleCopy()
+      }}
     >
       {children}
       <Icon className="h-4 w-4" />

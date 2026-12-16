@@ -47,6 +47,96 @@ async fn resolve_public_trigger_ref(
         .ok_or(PublicTriggerRefError::Missing(missing))
 }
 
+/// What a manual trigger asked to deploy, as named in its errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TriggerRefKind {
+    Branch,
+    Tag,
+    Commit,
+}
+
+impl TriggerRefKind {
+    fn label(self) -> &'static str {
+        match self {
+            TriggerRefKind::Branch => "Branch",
+            TriggerRefKind::Tag => "Tag",
+            TriggerRefKind::Commit => "Commit",
+        }
+    }
+}
+
+/// Whether a commit the caller named may be deployed, given what the
+/// project's git provider answered when asked for it. A commit the repository
+/// does not have is refused before any deployment is created; a provider that
+/// cannot look commits up (a generic Git host) leaves it to the clone, as
+/// before.
+fn explicit_commit_check(
+    project_id: i32,
+    commit: &str,
+    owner: &str,
+    repo: &str,
+    lookup: Result<
+        temps_git::services::git_provider::Commit,
+        temps_git::services::git_provider_manager::GitProviderManagerError,
+    >,
+) -> Result<(), ProjectError> {
+    use temps_git::services::git_provider::GitProviderError;
+    use temps_git::services::git_provider_manager::GitProviderManagerError;
+
+    match lookup {
+        Ok(_) => Ok(()),
+        Err(GitProviderManagerError::ProviderError(GitProviderError::NotImplemented)) => {
+            warn!(
+                project_id,
+                commit,
+                repository = %format!("{owner}/{repo}"),
+                "The project's git provider cannot look commits up; deploying the commit as given"
+            );
+            Ok(())
+        }
+        Err(error) => Err(ref_lookup_error(
+            project_id,
+            TriggerRefKind::Commit,
+            commit,
+            owner,
+            repo,
+            &error,
+        )),
+    }
+}
+
+/// The error for a ref the git provider could not resolve when a pipeline is
+/// triggered. A ref the repository does not have is the caller's mistake (400,
+/// naming the branch, tag or commit they asked for). Any other failure is ours
+/// or the provider's: its raw message can carry internal detail, so it is
+/// logged here and the caller gets a generic message.
+fn ref_lookup_error(
+    project_id: i32,
+    kind: TriggerRefKind,
+    lookup_ref: &str,
+    owner: &str,
+    repo: &str,
+    error: &temps_git::services::git_provider_manager::GitProviderManagerError,
+) -> ProjectError {
+    use temps_git::services::git_provider::GitProviderError;
+    use temps_git::services::git_provider_manager::GitProviderManagerError;
+
+    if let GitProviderManagerError::ProviderError(GitProviderError::CommitNotFound { .. }) = error {
+        return ProjectError::InvalidInput(format!(
+            "{} '{lookup_ref}' not found in {owner}/{repo}",
+            kind.label()
+        ));
+    }
+    error!(
+        project_id,
+        git_ref = lookup_ref,
+        repository = %format!("{owner}/{repo}"),
+        error = %error,
+        "Failed to resolve ref on the git provider before triggering the pipeline"
+    );
+    ProjectError::Other("Could not resolve the ref on the git provider; try again".to_string())
+}
+
 impl ProjectService {
     /// Load an active environment under the project the caller authorized.
     pub async fn get_pipeline_environment(
@@ -146,9 +236,31 @@ impl ProjectService {
         // branch tip.
         let mut tag = tag.filter(|tag| !tag.trim().is_empty());
 
-        // Fetch the latest commit from the branch if no commit was provided
-        let commit_to_use = if let Some(commit) = commit {
-            commit
+        // A commit the caller named is deployed as given, once the repository
+        // is known to have it; otherwise the branch or tag is resolved to its
+        // commit.
+        let commit = commit.filter(|commit| !commit.trim().is_empty());
+
+        let commit_to_use = if let (Some(commit), Some(connection_id)) =
+            (commit.as_ref(), project.git_provider_connection_id)
+        {
+            let lookup = self
+                .git_provider_manager
+                .get_commit_info(
+                    connection_id,
+                    &project.repo_owner,
+                    &project.repo_name,
+                    commit,
+                )
+                .await;
+            explicit_commit_check(
+                project_id,
+                commit,
+                &project.repo_owner,
+                &project.repo_name,
+                lookup,
+            )?;
+            commit.clone()
         } else if let Some(connection_id) = project.git_provider_connection_id {
             // The ref to resolve: the tag when one was asked for, otherwise
             // the branch. Providers resolve a branch, tag or commit id here.
@@ -172,11 +284,18 @@ impl ProjectService {
                     commit_info.sha
                 }
                 Err(e) => {
-                    warn!(
-                        "Failed to fetch latest commit from ref {}: {}, using placeholder",
-                        lookup_ref, e
-                    );
-                    format!("manual-trigger-{}", chrono::Utc::now().timestamp())
+                    return Err(ref_lookup_error(
+                        project_id,
+                        if tag.is_some() {
+                            TriggerRefKind::Tag
+                        } else {
+                            TriggerRefKind::Branch
+                        },
+                        lookup_ref,
+                        &project.repo_owner,
+                        &project.repo_name,
+                        &e,
+                    ));
                 }
             }
         } else if project.is_public_repo {
@@ -242,12 +361,18 @@ impl ProjectService {
             // templates pin either). One lookup per kind by name: listing
             // every branch stops at a safety cap and reports existing
             // branches of large repositories as missing.
+            // A named commit is looked up as given, without the tag: it is
+            // what gets deployed.
+            let (lookup_ref, lookup_tag) = match commit.as_deref() {
+                Some(commit) => (commit, None),
+                None => (branch_to_use.as_str(), tag.as_deref()),
+            };
             let resolved = resolve_public_trigger_ref(
                 provider.as_ref(),
                 &project.repo_owner,
                 &project.repo_name,
-                &branch_to_use,
-                tag.as_deref(),
+                lookup_ref,
+                lookup_tag,
             )
             .await
             .map_err(|e| match e {
@@ -260,7 +385,7 @@ impl ProjectService {
                 }
                 PublicTriggerRefError::Provider(e) => ProjectError::Other(format!(
                     "Failed to resolve '{}' in public repo {}/{}: {}. The repository may not exist, be private, or the provider API may be unavailable.",
-                    tag.as_deref().unwrap_or(&branch_to_use),
+                    lookup_tag.unwrap_or(lookup_ref),
                     project.repo_owner,
                     project.repo_name,
                     e
@@ -276,11 +401,21 @@ impl ProjectService {
                 project.repo_name,
                 resolved.commit_sha
             );
-            // Keep the tag on the deployment when the ref turned out to be one.
-            if resolved.kind == PublicRefKind::Tag && tag.is_none() {
-                tag = Some(resolved.name.clone());
+            match commit {
+                // The named commit is deployed as given.
+                Some(commit) => commit,
+                None => {
+                    // Keep the tag on the deployment when the ref turned out
+                    // to be one.
+                    if resolved.kind == PublicRefKind::Tag && tag.is_none() {
+                        tag = Some(resolved.name.clone());
+                    }
+                    resolved.commit_sha
+                }
             }
-            resolved.commit_sha
+        } else if let Some(commit) = commit {
+            // No provider to ask: the clone is the first to look it up.
+            commit
         } else {
             warn!("No git provider connection found for project, using placeholder commit");
             format!("manual-trigger-{}", chrono::Utc::now().timestamp())
@@ -297,6 +432,7 @@ impl ProjectService {
             // `trigger_pipeline` on the projects service is hit by the
             // "Deploy" button and the CLI — both are user-initiated.
             manual_trigger: true,
+            deploy_caller: caller,
             rollback_from_deployment_id: None,
             // The caller explicitly chose this environment — deploy there
             // directly rather than re-inferring the target from the branch
@@ -304,6 +440,7 @@ impl ProjectService {
             // environment doesn't have the branch configured).
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
 
         // Send the job to the queue
@@ -370,6 +507,205 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    mod ref_lookup_errors {
+        use super::*;
+        use temps_git::services::git_provider::GitProviderError;
+        use temps_git::services::git_provider_manager::GitProviderManagerError;
+
+        #[test]
+        fn a_missing_ref_is_a_400_naming_the_branch_or_tag() {
+            let missing =
+                GitProviderManagerError::ProviderError(GitProviderError::CommitNotFound {
+                    repository: "o/r".into(),
+                    commit_sha: "no-such-branch".into(),
+                });
+            let error = ref_lookup_error(
+                1,
+                TriggerRefKind::Branch,
+                "no-such-branch",
+                "o",
+                "r",
+                &missing,
+            );
+            assert!(
+                matches!(&error, ProjectError::InvalidInput(m) if m == "Branch 'no-such-branch' not found in o/r"),
+                "{error:?}"
+            );
+            let error = ref_lookup_error(1, TriggerRefKind::Tag, "v9.9.9", "o", "r", &missing);
+            assert!(
+                matches!(&error, ProjectError::InvalidInput(m) if m == "Tag 'v9.9.9' not found in o/r"),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn a_missing_commit_is_a_400_naming_the_commit_and_the_repository() {
+            let missing =
+                GitProviderManagerError::ProviderError(GitProviderError::CommitNotFound {
+                    repository: "o/r".into(),
+                    commit_sha: "deadbeef".into(),
+                });
+            let error = explicit_commit_check(1, "deadbeef", "o", "r", Err(missing))
+                .expect_err("a commit the repository does not have must be refused");
+            assert!(
+                matches!(&error, ProjectError::InvalidInput(m) if m == "Commit 'deadbeef' not found in o/r"),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn a_commit_the_provider_has_or_cannot_look_up_is_deployed() {
+            let found = temps_git::services::git_provider::Commit {
+                sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                message: "a commit".into(),
+                author: "someone".into(),
+                author_email: "someone@example.test".into(),
+                date: chrono::Utc::now(),
+            };
+            assert!(explicit_commit_check(1, "0123456", "o", "r", Ok(found)).is_ok());
+            // A generic Git host has no API to ask; the clone looks it up.
+            let unsupported =
+                GitProviderManagerError::ProviderError(GitProviderError::NotImplemented);
+            assert!(explicit_commit_check(1, "0123456", "o", "r", Err(unsupported)).is_ok());
+        }
+
+        #[test]
+        fn a_failed_commit_lookup_is_generic_and_hides_the_provider_message() {
+            let failure = GitProviderManagerError::ProviderError(GitProviderError::ApiError(
+                "internal-host.example:8443 refused".into(),
+            ));
+            let error = explicit_commit_check(1, "deadbeef", "o", "r", Err(failure))
+                .expect_err("a failed lookup must not deploy");
+            assert!(
+                matches!(&error, ProjectError::Other(m)
+                    if m == "Could not resolve the ref on the git provider; try again"),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn any_other_lookup_failure_is_generic_and_hides_the_provider_message() {
+            let failure = GitProviderManagerError::ProviderError(GitProviderError::ApiError(
+                "internal-host.example:8443 refused".into(),
+            ));
+            let error = ref_lookup_error(1, TriggerRefKind::Branch, "main", "o", "r", &failure);
+            let ProjectError::Other(message) = error else {
+                panic!("expected a generic error, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                "Could not resolve the ref on the git provider; try again"
+            );
+        }
+    }
+
+    mod rejected_refs_queue_no_job {
+        use super::super::super::tests::{
+            create_test_services, project_for_hosting_lock_test, MockJobQueue,
+        };
+        use super::*;
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        fn environment(project_id: i32) -> temps_entities::environments::Model {
+            serde_json::from_value(serde_json::json!({
+                "id": 3, "name": "production", "slug": "production",
+                "subdomain": "production.example.test", "host": "production.example.test",
+                "upstreams": [], "created_at": chrono::Utc::now(),
+                "updated_at": chrono::Utc::now(), "project_id": project_id,
+                "is_preview": false, "protected": false, "sleeping": false,
+                "shield_exempt_paths": [], "egress_recording": false,
+                "ingress_mode": "legacy", "workload_mode": "legacy"
+            }))
+            .expect("valid environment fixture")
+        }
+
+        async fn trigger(
+            project: temps_entities::projects::Model,
+            extra_results: Vec<Vec<temps_entities::git_provider_connections::Model>>,
+        ) -> (
+            Result<(i32, i32, Option<String>, Option<String>, Option<String>), ProjectError>,
+            usize,
+        ) {
+            trigger_commit(project, extra_results, None).await
+        }
+
+        async fn trigger_commit(
+            project: temps_entities::projects::Model,
+            extra_results: Vec<Vec<temps_entities::git_provider_connections::Model>>,
+            commit: Option<&str>,
+        ) -> (
+            Result<(i32, i32, Option<String>, Option<String>, Option<String>), ProjectError>,
+            usize,
+        ) {
+            let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![project.clone()]])
+                .append_query_results([vec![environment(project.id)]]);
+            for result in extra_results {
+                mock = mock.append_query_results([result]);
+            }
+            let queue = Arc::new(MockJobQueue::new());
+            let service =
+                create_test_services(Arc::new(mock.into_connection()), queue.clone()).await;
+            let result = service
+                .trigger_pipeline(
+                    project.id,
+                    3,
+                    Some("no-such-branch".into()),
+                    None,
+                    commit.map(str::to_string),
+                )
+                .await;
+            (result, queue.get_jobs().await.len())
+        }
+
+        #[tokio::test]
+        async fn a_ref_lookup_that_fails_on_the_provider_connection_is_generic_and_queues_nothing()
+        {
+            let mut project = project_for_hosting_lock_test("ordinary-app");
+            project.git_provider_connection_id = Some(5);
+            let (result, queued) = trigger(project, vec![Vec::new()]).await;
+            assert!(
+                matches!(&result, Err(ProjectError::Other(m))
+                    if m == "Could not resolve the ref on the git provider; try again"),
+                "{result:?}"
+            );
+            assert_eq!(queued, 0, "a rejected ref must not queue a pipeline job");
+        }
+
+        /// A named commit is looked up on the project's provider before
+        /// anything is queued, like a branch or a tag; it used to be queued
+        /// unchecked and fail later in the clone.
+        #[tokio::test]
+        async fn a_named_commit_is_checked_on_the_provider_before_anything_is_queued() {
+            let mut project = project_for_hosting_lock_test("ordinary-app");
+            project.git_provider_connection_id = Some(5);
+            let (result, queued) =
+                trigger_commit(project, vec![Vec::new()], Some("deadbeef")).await;
+            assert!(
+                matches!(&result, Err(ProjectError::Other(m))
+                    if m == "Could not resolve the ref on the git provider; try again"),
+                "{result:?}"
+            );
+            assert_eq!(
+                queued, 0,
+                "an unchecked commit must not queue a pipeline job"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_public_repo_on_an_unsupported_host_is_rejected_and_queues_nothing() {
+            let mut project = project_for_hosting_lock_test("ordinary-app");
+            project.is_public_repo = true;
+            project.git_url = Some("https://git.example.test/owner/repo.git".into());
+            let (result, queued) = trigger(project, Vec::new()).await;
+            assert!(
+                matches!(&result, Err(ProjectError::InvalidInput(m)) if m.contains("Unknown git provider")),
+                "{result:?}"
+            );
+            assert_eq!(queued, 0);
+        }
     }
 
     // ------------------------------------------------------------------

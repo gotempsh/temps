@@ -10,7 +10,7 @@ import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { getPerformanceIssueStatus } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { header, info, json, keyValue, warning, formatRelativeTime } from '../../ui/output.js'
+import { header, info, json, keyValue, warning, formatRelativeTime, failure } from '../../ui/output.js'
 
 export const ISSUE_TYPES = ['error', 'performance'] as const
 
@@ -42,7 +42,7 @@ async function statusAction(options: StatusOptions): Promise<void> {
   await setupClient()
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
   const status = await withSpinner('Loading performance issue status...', async () => {

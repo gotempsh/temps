@@ -28,7 +28,7 @@ use temps_authz::{
 };
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
-use temps_core::RequestMetadata;
+use temps_core::{RequestMetadata, UtcDateTime};
 use tracing::debug;
 use utoipa::{OpenApi, ToSchema};
 
@@ -122,7 +122,8 @@ pub struct UpdateSessionDurationResponse {
 pub struct SessionReplayInfoDto {
     pub id: String,
     pub visitor_id: i32,
-    pub created_at: Option<String>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub created_at: Option<UtcDateTime>,
     pub user_agent: Option<String>,
     pub viewport_width: Option<i32>,
     pub viewport_height: Option<i32>,
@@ -154,7 +155,8 @@ pub struct SessionReplayWithVisitorDto {
     pub id: i32,
     pub session_replay_id: String,
     pub visitor_id: i32,
-    pub created_at: Option<String>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub created_at: Option<UtcDateTime>,
     pub user_agent: Option<String>,
     pub viewport_width: Option<i32>,
     pub viewport_height: Option<i32>,
@@ -174,8 +176,10 @@ pub struct SessionReplayWithVisitorDto {
     pub visitor_uuid: String,
     pub visitor_project_id: i32,
     pub visitor_environment_id: Option<i32>,
-    pub visitor_first_seen: String,
-    pub visitor_last_seen: String,
+    #[schema(value_type = String, format = DateTime)]
+    pub visitor_first_seen: UtcDateTime,
+    #[schema(value_type = String, format = DateTime)]
+    pub visitor_last_seen: UtcDateTime,
     pub visitor_is_crawler: bool,
     pub visitor_crawler_name: Option<String>,
     pub visitor_custom_data: Option<serde_json::Value>,
@@ -262,7 +266,7 @@ impl From<SessionReplayInfo> for SessionReplayInfoDto {
         Self {
             id: info.session_replay_id,
             visitor_id: info.visitor_id,
-            created_at: info.created_at.map(|dt| dt.to_rfc3339()),
+            created_at: info.created_at,
             user_agent: info.user_agent,
             viewport_width: info.viewport_width,
             viewport_height: info.viewport_height,
@@ -340,7 +344,7 @@ impl From<SessionReplayWithVisitor> for SessionReplayWithVisitorDto {
             id: replay.id,
             session_replay_id: replay.session_replay_id,
             visitor_id: replay.visitor_id,
-            created_at: replay.created_at.map(|dt| dt.to_rfc3339()),
+            created_at: replay.created_at,
             user_agent: replay.user_agent,
             viewport_width: replay.viewport_width,
             viewport_height: replay.viewport_height,
@@ -360,8 +364,8 @@ impl From<SessionReplayWithVisitor> for SessionReplayWithVisitorDto {
             visitor_uuid: replay.visitor_uuid,
             visitor_project_id: replay.visitor_project_id,
             visitor_environment_id: replay.visitor_environment_id,
-            visitor_first_seen: replay.visitor_first_seen.to_string(),
-            visitor_last_seen: replay.visitor_last_seen.to_string(),
+            visitor_first_seen: replay.visitor_first_seen,
+            visitor_last_seen: replay.visitor_last_seen,
             visitor_is_crawler: replay.visitor_is_crawler,
             visitor_crawler_name: replay.visitor_crawler_name,
             visitor_custom_data: replay.visitor_custom_data,
@@ -453,7 +457,7 @@ pub async fn get_project_session_replays(
     debug!("Getting session replays for project: {}", query.project_id);
 
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100); // Cap at 100 items per page
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match state
         .session_replay_service
@@ -515,7 +519,7 @@ pub async fn get_visitor_sessions(
     debug!("Getting session replays for visitor: {}", visitor_id);
 
     let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(100); // Cap at 100 items per page
+    let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
 
     match state
         .session_replay_service
@@ -1227,6 +1231,60 @@ mod tests {
         let dto: SessionReplayInfoDto = session_info.into();
         assert_eq!(dto.id, "test-session");
         assert_eq!(dto.visitor_id, 123);
+    }
+
+    /// #2460: every timestamp in a replay is ISO 8601 with a `Z`, as
+    /// everywhere else in the API: not chrono's `... UTC` display form for
+    /// the visitor's times, and not `+00:00` for `created_at`.
+    #[test]
+    fn replay_timestamps_are_iso_8601_with_z() {
+        use chrono::TimeZone;
+        let at = |seconds: u32| {
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 13, 18, 34, seconds)
+                .single()
+                .expect("valid time")
+                + chrono::Duration::microseconds(484_080)
+        };
+        let replay = SessionReplayWithVisitor {
+            id: 1,
+            session_replay_id: "replay-1".to_string(),
+            visitor_id: 7,
+            created_at: Some(at(32)),
+            user_agent: None,
+            viewport_width: None,
+            viewport_height: None,
+            screen_width: None,
+            screen_height: None,
+            language: None,
+            timezone: None,
+            url: None,
+            duration: None,
+            browser: None,
+            browser_version: None,
+            operating_system: None,
+            operating_system_version: None,
+            device_type: None,
+            visitor_internal_id: 7,
+            visitor_user_agent: None,
+            visitor_uuid: "visitor-uuid".to_string(),
+            visitor_project_id: 1,
+            visitor_environment_id: None,
+            visitor_first_seen: at(30),
+            visitor_last_seen: at(34),
+            visitor_is_crawler: false,
+            visitor_crawler_name: None,
+            visitor_custom_data: None,
+            visitor_city: None,
+            visitor_country: None,
+            visitor_country_code: None,
+            visitor_region: None,
+        };
+        let json =
+            serde_json::to_value(SessionReplayWithVisitorDto::from(replay)).expect("serialize");
+        assert_eq!(json["created_at"], "2026-12-13T18:34:32.484080Z");
+        assert_eq!(json["visitor_first_seen"], "2026-12-13T18:34:30.484080Z");
+        assert_eq!(json["visitor_last_seen"], "2026-12-13T18:34:34.484080Z");
     }
 
     #[test]
@@ -2735,5 +2793,64 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         test_db.cleanup().await;
+    }
+    /// #2435: `per_page=0` is served and echoed as 1, `101` as 100.
+    #[tokio::test]
+    async fn the_project_replay_list_clamps_per_page() {
+        use axum::response::IntoResponse;
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "num_items".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let user = temps_entities::users::Model {
+                id: 1,
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                password_hash: None,
+                email_verified: true,
+                email_verification_token: None,
+                email_verification_expires: None,
+                password_reset_token: None,
+                password_reset_expires: None,
+                must_change_password: false,
+                deleted_at: None,
+                mfa_secret: None,
+                mfa_enabled: false,
+                mfa_recovery_codes: None,
+                oidc_subject: None,
+                oidc_provider_id: None,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            };
+            let response = get_project_session_replays(
+                RequireAuth(temps_authz::AuthContext::new_session(
+                    user,
+                    temps_authz::Role::Admin,
+                )),
+                State(build_state(db)),
+                Query(GetProjectSessionReplaysQuery {
+                    project_id: 1,
+                    environment_id: None,
+                    page: None,
+                    per_page: Some(requested),
+                }),
+            )
+            .await
+            .expect("served")
+            .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["per_page"], served, "requested {requested}");
+        }
     }
 }

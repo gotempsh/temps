@@ -35,8 +35,9 @@ use crate::{
     ServiceExecRequest, ServiceExecResponse, ServiceRestoreRequest, ServiceStatus,
 };
 use temps_service_protocol::{
-    NodeAttachment, NodeServiceError, RemoteHealthProbeRequest, RemoteHealthProbeResponse,
-    RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse, WorkloadCreateBody,
+    NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest, RemoteHealthProbeRequest,
+    RemoteHealthProbeResponse, RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse,
+    WorkloadCreateBody,
 };
 
 const SERVICE_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -1939,7 +1940,7 @@ pub async fn service_exec(
     tag = "Services",
     post,
     path = "/agent/services/runtime-env",
-    request_body = RemoteRuntimeEnvRequest,
+    request_body = ProvisionRuntimeEnvRequest,
     responses(
         (status = 200, description = "Runtime resource provisioned", body = AgentResponse<RemoteRuntimeEnvResponse>),
         (status = 401, description = "Unauthorized"),
@@ -1949,8 +1950,15 @@ pub async fn service_exec(
 )]
 pub async fn runtime_env(
     State(state): State<Arc<AgentState>>,
-    Json(request): Json<RemoteRuntimeEnvRequest>,
+    Json(request): Json<ProvisionRuntimeEnvRequest>,
 ) -> impl IntoResponse {
+    let (request, postgres_login) = match request {
+        ProvisionRuntimeEnvRequest::Legacy(request) => (request, None),
+        ProvisionRuntimeEnvRequest::ScopedPostgres {
+            request,
+            postgres_login,
+        } => (request, Some(postgres_login)),
+    };
     let service_name = request.service_config.name.clone();
     let service_type = request.service_config.service_type;
     tracing::info!(
@@ -1990,6 +1998,7 @@ pub async fn runtime_env(
             &request.environment_slug,
             docker,
             published_address,
+            postgres_login,
         )
         .await
     {
@@ -3622,9 +3631,12 @@ mod injected_engine_tests {
             environment_slug: "production".to_string(),
         };
 
-        let response = runtime_env(State(state), Json(request))
-            .await
-            .into_response();
+        let response = runtime_env(
+            State(state),
+            Json(ProvisionRuntimeEnvRequest::Legacy(request)),
+        )
+        .await
+        .into_response();
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(

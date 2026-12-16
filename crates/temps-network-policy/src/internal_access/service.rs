@@ -112,7 +112,7 @@ impl InternalAccessService {
         if let Some(environment_id) = environment_id {
             ensure_live_environment(db, project_id, environment_id).await?;
         }
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size
             .unwrap_or(DEFAULT_PAGE_SIZE)
             .clamp(1, MAX_PAGE_SIZE);

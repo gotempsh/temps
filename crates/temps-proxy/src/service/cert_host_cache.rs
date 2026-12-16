@@ -96,7 +96,16 @@ impl CertHostCache {
         let mut wildcard = HashSet::new();
 
         for row in rows {
-            if row.domain.starts_with("*.") {
+            if let Some(base) = row.domain.strip_prefix("*.") {
+                // The TLS loader serves a wildcard's base name from it when
+                // the certificate lists that name (`example.com` from
+                // `*.example.com`), so the redirect must agree. Parsed here,
+                // once per refresh, never per request.
+                if row.certificate.as_deref().is_some_and(|pem| {
+                    temps_core::certificate_names::pem_leaf_lists_dns_name(pem, base)
+                }) {
+                    exact.insert(base.to_string());
+                }
                 wildcard.insert(row.domain);
             } else {
                 exact.insert(row.domain);
@@ -335,5 +344,53 @@ mod tests {
         cache.refresh().await.expect("refresh should succeed");
 
         assert!(!cache.has_cert_for_host("example.com"));
+    }
+
+    fn wildcard_row(domain: &str, names: &[&str]) -> domains::Model {
+        let issued = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("generate a test certificate");
+        let mut row = cert_domain(domain);
+        row.certificate = Some(issued.cert.pem());
+        row
+    }
+
+    /// #2407: a wildcard certificate that lists its base name serves it, so
+    /// plain HTTP to the apex is sent on to HTTPS like any covered host.
+    #[tokio::test]
+    async fn test_refresh_counts_the_base_name_a_wildcard_lists() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![wildcard_row(
+                "*.example.com",
+                &["*.example.com", "example.com"],
+            )]])
+            .into_connection();
+        let cache = CertHostCache::new(Arc::new(db));
+        cache.refresh().await.expect("refresh should succeed");
+
+        assert!(cache.has_cert_for_host("example.com"));
+        assert!(cache.has_cert_for_host("api.example.com"));
+        assert!(!cache.has_cert_for_host("example.org"));
+    }
+
+    /// A wildcard certificate that does not list its base name does not cover
+    /// it: no redirect to a handshake that would fail.
+    #[tokio::test]
+    async fn test_refresh_ignores_a_base_name_the_wildcard_omits() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![wildcard_row(
+                "*.example.com",
+                &["*.example.com"],
+            )]])
+            .into_connection();
+        let cache = CertHostCache::new(Arc::new(db));
+        cache.refresh().await.expect("refresh should succeed");
+
+        assert!(!cache.has_cert_for_host("example.com"));
+        assert!(cache.has_cert_for_host("api.example.com"));
     }
 }

@@ -32,7 +32,7 @@ struct IndexedList {
     published_at: i64,
     max_age_secs: Option<u64>,
     v4: Ranges<u32>,
-    v6: Ranges<u128>,
+    v6: V6Ranges,
 }
 
 /// Sorted networks, with the prefixes apart from the addresses: next to a
@@ -60,6 +60,56 @@ impl<T: Copy + Ord> Ranges<T> {
     }
 }
 
+/// Sorted IPv6 networks. Nearly every network a feed publishes is a /64 or
+/// shorter, which the top half of its address identifies, so those are kept
+/// by that half: 8 bytes each instead of 16. A feed of unallocated IPv6 space
+/// alone is over a hundred thousand of them.
+struct V6Ranges {
+    /// Networks of at most 64 bits, by the top half of their first address.
+    wide: Ranges<u64>,
+    /// Every other network, by its first address.
+    narrow: Ranges<u128>,
+}
+
+impl V6Ranges {
+    /// `networks` must be disjoint, as [`collapse`] leaves them.
+    fn new(networks: Vec<(u128, u8)>) -> Self {
+        let (wide, narrow): (Vec<_>, Vec<_>) = networks
+            .into_iter()
+            .partition(|&(start, prefix)| prefix <= 64 && top_half(start).is_some());
+        Self {
+            wide: Ranges::new(
+                wide.into_iter()
+                    .filter_map(|(start, prefix)| Some((top_half(start)?, prefix)))
+                    .collect(),
+            ),
+            narrow: Ranges::new(narrow),
+        }
+    }
+
+    /// The network holding `address`. The networks are disjoint, so in each
+    /// half only the last one starting at or before the address can.
+    fn find(&self, address: u128) -> Option<(u128, u8)> {
+        let wide = u64::try_from(address >> 64)
+            .ok()
+            .and_then(|top| self.wide.before(top))
+            .map(|(start, prefix)| (u128::from(start) << 64, prefix));
+        [wide, self.narrow.before(address)]
+            .into_iter()
+            .flatten()
+            .find(|&(start, prefix)| address & mask6(prefix) == start)
+    }
+}
+
+/// The top 64 bits of `start`, as the value [`V6Ranges`] keeps, when the
+/// bottom 64 are zero: what the first address of a /64 or shorter looks like.
+fn top_half(start: u128) -> Option<u64> {
+    if start.trailing_zeros() < 64 {
+        return None;
+    }
+    u64::try_from(start >> 64).ok()
+}
+
 struct IndexedJa4 {
     source: Arc<str>,
     verdict: ListVerdict,
@@ -81,7 +131,7 @@ impl IndexedList {
             published_at: list.published_at,
             max_age_secs: list.max_age_secs,
             v4: Ranges::new(v4),
-            v6: Ranges::new(v6),
+            v6: V6Ranges::new(v6),
         }
     }
 
@@ -92,8 +142,8 @@ impl IndexedList {
                 (x & mask4(prefix) == start).then_some(Network::V4 { start, prefix })
             }
             Address::V6(x) => {
-                let (start, prefix) = self.v6.before(x)?;
-                (x & mask6(prefix) == start).then_some(Network::V6 { start, prefix })
+                let (start, prefix) = self.v6.find(x)?;
+                Some(Network::V6 { start, prefix })
             }
         }
     }
@@ -350,6 +400,103 @@ mod tests {
             index.evaluate(ip("::ffff:10.2.3.4"), NOW).action,
             Action::Block
         );
+    }
+
+    /// Every IPv6 lookup must answer as a scan of the list would, whichever
+    /// half of the index a network is kept in: networks of every length,
+    /// asked at their first and last address, one either side, and at
+    /// addresses that share only their top or only their bottom half.
+    #[test]
+    fn ipv6_networks_of_every_length_are_found_as_a_scan_finds_them() {
+        // xorshift64*: the same lists and addresses on every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut wide = move || (u128::from(next()) << 64) | u128::from(next());
+
+        for round in 0..40 {
+            let mut networks: Vec<(u128, u8)> = (0..200)
+                .map(|i| {
+                    // Short prefixes are rare in a feed and swallow the rest.
+                    let prefix = match (round + i) % 5 {
+                        0 => 16 + u8::try_from(wide() % 49).unwrap(),
+                        1 => 64,
+                        2 => 65 + u8::try_from(wide() % 64).unwrap(),
+                        3 => 128,
+                        _ => 32 + u8::try_from(wide() % 33).unwrap(),
+                    };
+                    // Cluster the networks so neighbours share a top half.
+                    let base = (wide() & mask6(20)) | (wide() & !mask6(56));
+                    (base & mask6(prefix), prefix)
+                })
+                .collect();
+            collapse(&mut networks, |(start, prefix), x| {
+                x & mask6(prefix) == start
+            });
+            let ranges = V6Ranges::new(networks.clone());
+            assert_eq!(
+                ranges.wide.starts.len() + ranges.narrow.starts.len(),
+                networks.len()
+            );
+            assert!(!ranges.wide.starts.is_empty() && !ranges.narrow.starts.is_empty());
+
+            let scan = |address: u128| {
+                networks
+                    .iter()
+                    .copied()
+                    .find(|&(start, prefix)| address & mask6(prefix) == start)
+            };
+            let mut asked = 0;
+            for &(start, prefix) in &networks {
+                let last = start | !mask6(prefix);
+                for address in [
+                    start,
+                    last,
+                    start.wrapping_sub(1),
+                    last.wrapping_add(1),
+                    start ^ 1,
+                    start ^ (1 << 64),
+                    (start & mask6(64)) | (wide() & !mask6(64)),
+                    wide(),
+                ] {
+                    assert_eq!(
+                        ranges.find(address),
+                        scan(address),
+                        "{:?} in round {round}",
+                        std::net::Ipv6Addr::from(address)
+                    );
+                    asked += 1;
+                }
+            }
+            assert!(asked > 0);
+        }
+    }
+
+    /// A network of at most 64 bits is kept by the top half of its address.
+    #[test]
+    fn an_ipv6_network_of_at_most_64_bits_takes_half_the_space() {
+        let start = |text: &str| u128::from(text.parse::<std::net::Ipv6Addr>().unwrap());
+        let ranges = V6Ranges::new(vec![
+            (0, 8),
+            (start("2001:db8::"), 32),
+            (start("2001:db8:1:2::"), 64),
+            (start("2001:db8:1:3::"), 65),
+            (start("2001:db8:1:3:8000::1"), 128),
+        ]);
+        assert_eq!(
+            ranges.wide.starts.as_ref(),
+            [0, 0x2001_0db8_0000_0000, 0x2001_0db8_0001_0002]
+        );
+        assert_eq!(ranges.wide.prefixes.as_ref(), [8, 32, 64]);
+        assert_eq!(
+            ranges.narrow.starts.as_ref(),
+            [start("2001:db8:1:3::"), start("2001:db8:1:3:8000::1")]
+        );
+        assert_eq!(std::mem::size_of_val(ranges.wide.starts.as_ref()), 3 * 8);
     }
 
     #[test]

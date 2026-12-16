@@ -276,6 +276,53 @@ impl EnrollmentState {
         Ok(Some(legacy))
     }
 
+    /// Whether the state file at `path` would load with `encryption`,
+    /// without migrating or rewriting it as [`Self::load_encrypted`] does.
+    ///
+    /// `Ok(None)` when there is no file. `Ok(Some(false))` only when the
+    /// file is encrypted state that `encryption` cannot decrypt: it was
+    /// written under another instance key, which is what a restore onto a
+    /// host with its own earlier install leaves behind. Any other problem is
+    /// an error, so a caller never mistakes a corrupt file for a foreign one.
+    pub fn decrypts_with(
+        path: &Path,
+        encryption: &temps_core::EncryptionService,
+    ) -> Result<Option<bool>, StateError> {
+        let Some(raw) = read_state_file(path)? else {
+            return Ok(None);
+        };
+        if let Ok(envelope) = serde_json::from_str::<EncryptedEnrollmentState>(&raw) {
+            if envelope.version != ENCRYPTED_STATE_VERSION {
+                return Err(StateError::Corrupt {
+                    path: path.display().to_string(),
+                    reason: format!("unsupported encrypted state version {}", envelope.version),
+                });
+            }
+            // Only a failed authentication check means another key. A
+            // ciphertext that is not base64, or too short to hold a nonce,
+            // is a damaged file, whatever key reads it.
+            return match encryption.decrypt(&envelope.ciphertext) {
+                Err(temps_core::EncryptionError::Decrypt) => Ok(Some(false)),
+                Err(error) => Err(StateError::Corrupt {
+                    path: path.display().to_string(),
+                    reason: format!("encrypted state is malformed: {error}"),
+                }),
+                Ok(plaintext) => serde_json::from_slice::<Self>(&plaintext)
+                    .map(|_| Some(true))
+                    .map_err(|error| StateError::Corrupt {
+                        path: path.display().to_string(),
+                        reason: format!("decrypted state is invalid: {error}"),
+                    }),
+            };
+        }
+        serde_json::from_str::<Self>(&raw)
+            .map(|_| Some(true))
+            .map_err(|error| StateError::Corrupt {
+                path: path.display().to_string(),
+                reason: error.to_string(),
+            })
+    }
+
     /// Persist atomically.
     pub fn save(&self, path: &Path) -> Result<(), StateError> {
         let write_err = |reason: String| StateError::Write {
@@ -638,5 +685,73 @@ mod tests {
         let s = EnrollmentState::new("https://cloud.test");
         assert!(!s.is_linked());
         assert!(s.token.is_none());
+    }
+
+    #[test]
+    fn decrypts_with_tells_a_foreign_key_apart_without_touching_the_file() {
+        let (_directory, path) = temp();
+        assert!(matches!(
+            EnrollmentState::decrypts_with(
+                &path,
+                &temps_core::EncryptionService::new_from_password("any-key")
+            ),
+            Ok(None)
+        ));
+
+        let target_key = temps_core::EncryptionService::new_from_password("target-host-key");
+        let restored_key = temps_core::EncryptionService::new_from_password("restored-key");
+        EnrollmentState::new("https://cloud.test")
+            .save_encrypted(&path, &target_key)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        assert_eq!(
+            EnrollmentState::decrypts_with(&path, &restored_key).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            EnrollmentState::decrypts_with(&path, &target_key).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "the check is read-only"
+        );
+
+        // Legacy plaintext is readable under any key and is not migrated.
+        EnrollmentState::new("https://cloud.test")
+            .save(&path)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            EnrollmentState::decrypts_with(&path, &restored_key).unwrap(),
+            Some(true)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // A corrupt file is an error, never reported as a foreign key.
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(matches!(
+            EnrollmentState::decrypts_with(&path, &restored_key),
+            Err(StateError::Corrupt { .. })
+        ));
+
+        // So is an envelope whose ciphertext no key could ever open: not
+        // base64, or too short to hold a nonce.
+        for ciphertext in ["!", "AAAA"] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"version":{ENCRYPTED_STATE_VERSION},"ciphertext":"{ciphertext}"}}"#),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    EnrollmentState::decrypts_with(&path, &restored_key),
+                    Err(StateError::Corrupt { .. })
+                ),
+                "ciphertext {ciphertext:?}"
+            );
+        }
     }
 }

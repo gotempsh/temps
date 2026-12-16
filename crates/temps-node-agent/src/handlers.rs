@@ -410,6 +410,11 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         // DockerUnavailable is returned when the control-plane node has no
         // Docker daemon; the caller should direct traffic to a worker node.
         temps_deployer::DeployerError::DockerUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        // This node's cluster DNS resolver is not answering; nothing was
+        // created and a later deploy can succeed once it is.
+        temps_deployer::DeployerError::ClusterDnsUnavailable { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     }
 }
 
@@ -543,6 +548,8 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         crate::ServiceExecRequest,
         crate::ServiceExecResponse,
         temps_service_protocol::RemoteRuntimeEnvRequest,
+        temps_service_protocol::ProvisionRuntimeEnvRequest,
+        temps_service_protocol::RuntimePostgresLogin,
         temps_service_protocol::RemoteRuntimeEnvResponse,
         temps_service_protocol::RemoteHealthProbeRequest,
         temps_service_protocol::RemoteHealthProbeResponse,

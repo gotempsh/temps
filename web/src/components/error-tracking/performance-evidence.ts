@@ -23,6 +23,16 @@ function record(value: unknown): Record<string, unknown> | null {
  * The evidence of a performance issue from a stored event's data
  * (`trace.extra.performance`), or `null` for an ordinary error event.
  */
+/**
+ * Service names that say no service was named: the placeholder a Sentry SDK
+ * transaction gets, and OpenTelemetry's `unknown_service` default.
+ */
+function namedService(service: string): string {
+  return service === 'sentry' || service.startsWith('unknown_service')
+    ? ''
+    : service
+}
+
 export function performanceEvidence(data: unknown): PerformanceEvidence | null {
   const perf = record(record(record(record(data)?.trace)?.extra)?.performance)
   if (!perf || typeof perf.trace_id !== 'string') return null
@@ -40,7 +50,7 @@ export function performanceEvidence(data: unknown): PerformanceEvidence | null {
     durationMs: num('duration_ms'),
     pattern: text('pattern'),
     operation: text('operation'),
-    service: text('service'),
+    service: namedService(text('service')),
   }
 }
 

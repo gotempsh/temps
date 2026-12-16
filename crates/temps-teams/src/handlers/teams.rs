@@ -285,7 +285,7 @@ pub async fn list_teams(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, UsersRead);
     let (items, total) = state.team_service.list_teams(q.page, q.page_size).await?;
-    let page = q.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(q.page);
     let page_size = q
         .page_size
         .unwrap_or(crate::service::DEFAULT_PAGE_SIZE)

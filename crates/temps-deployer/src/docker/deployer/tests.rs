@@ -273,6 +273,7 @@ async fn test_container_lifecycle() {
                 project_slug: None,
                 control_plane_grants_socket: false,
                 allowed_capabilities: Vec::new(),
+                cluster_dns_hosts: Vec::new(),
             };
 
             let deploy_result = runtime.deploy_container(deploy_request).await;
@@ -366,6 +367,7 @@ async fn test_resource_limits_none_means_uncapped() {
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        cluster_dns_hosts: Vec::new(),
     };
 
     let inspect_caps = |id: String| {
@@ -463,6 +465,7 @@ fn labelled_request(container_name: &str, deploy_id: Option<&str>) -> DeployRequ
         project_slug: None,
         control_plane_grants_socket: false,
         allowed_capabilities: Vec::new(),
+        cluster_dns_hosts: Vec::new(),
     }
 }
 

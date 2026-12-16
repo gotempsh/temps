@@ -595,6 +595,11 @@ const AutofixCredentialDetail = lazy(() =>
     default: m.AgentSandboxProviderDetail,
   }))
 )
+const ErrorIngestStatusPage = lazy(() =>
+  import('./pages/settings/ErrorIngestStatusPage').then((m) => ({
+    default: m.ErrorIngestStatusPage,
+  }))
+)
 const OtelPipelineStatusPage = lazy(() =>
   import('./pages/settings/OtelPipelineStatusPage').then((m) => ({
     default: m.OtelPipelineStatusPage,
@@ -1126,6 +1131,10 @@ const FullAppRoutes = () => {
                           <Route
                             path="otel-pipeline"
                             element={<OtelPipelineStatusPage />}
+                          />
+                          <Route
+                            path="error-ingest"
+                            element={<ErrorIngestStatusPage />}
                           />
                           <Route
                             path="traefik-discovery"

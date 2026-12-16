@@ -72,6 +72,9 @@ a question, decide who sees it, or summarise the answers.
 
 ### D2. Experiments
 
+> Amended by [ADR-126](./126-integrated-analytics-for-agents.md) D7: per-variant
+> safety checks and a project-configurable automatic stop to the control.
+
 **Missing.** Temps cannot run an A/B test: no variants, no exposure record, no
 comparison, no statistics.
 

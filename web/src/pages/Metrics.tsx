@@ -12,6 +12,7 @@ import DashboardsRouter from './DashboardsRouter'
 import AlertsRouter from './AlertsRouter'
 import { ruleStatus, useAlertStatus } from '@/components/metrics/alert-status'
 import { alertSummary, StatusDot } from '@/components/metrics/alert-format'
+import { analyticsSourceLabel } from '@/lib/alert-analytics'
 import { firingRuleLinks } from '@/components/metrics/firing-rule-links'
 import { Skeleton } from '@/components/ui/skeleton'
 
@@ -135,7 +136,10 @@ function FiringRows({
               <span className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-baseline sm:gap-2">
                 <span className="truncate font-medium">{rule.name}</span>
                 <span className="truncate font-mono text-xs text-muted-foreground">
-                  {alertSummary(rule)}
+                  {alertSummary(
+                    rule,
+                    analyticsSourceLabel(rule.source, () => undefined)
+                  )}
                 </span>
               </span>
             </Link>

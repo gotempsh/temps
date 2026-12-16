@@ -21,6 +21,8 @@ interface FunnelVisualizationProps {
   conversionRate: number
   averageCompletionTime: number
   stepValue?: number // Value per step completion in dollars
+  /** Opens the explanation of the drop-off after a step (from 1). */
+  onExplainDropOff?: (step: number) => void
 }
 
 interface CumulativeDataItem extends StepConversionResponse {
@@ -40,6 +42,7 @@ interface ViewProps {
   stepValue: number
   maxValue: number
   cumulativeData: CumulativeDataItem[]
+  onExplainDropOff?: (step: number) => void
 }
 
 // Modern Funnel View (Default)
@@ -51,6 +54,7 @@ function FunnelView({
   maxValue,
   cumulativeData,
   averageCompletionTime,
+  onExplainDropOff,
 }: ViewProps) {
   return (
     <div className="relative">
@@ -130,7 +134,7 @@ function FunnelView({
             : performanceColor
 
           return (
-            <div key={step.step_id} className="relative">
+            <div key={step.step_order} className="relative">
               {/* Connector with drop-off - only show after first step */}
               {!isFirstStep && (
                 <div className="relative h-8 flex items-center justify-center">
@@ -142,6 +146,15 @@ function FunnelView({
                         {step.dropoffRate.toFixed(1)}%)
                       </span>
                     </div>
+                    {onExplainDropOff ? (
+                      <button
+                        type="button"
+                        onClick={() => onExplainDropOff(index)}
+                        className="text-xs font-medium text-primary hover:text-primary/80"
+                      >
+                        Explain drop-off
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               )}
@@ -305,7 +318,7 @@ function HorizontalView({ totalEntries, cumulativeData }: ViewProps) {
 
           {/* Steps */}
           {cumulativeData.map((step, _index) => (
-            <React.Fragment key={step.step_id}>
+            <React.Fragment key={step.step_order}>
               {/* Connector */}
               <div className="flex-shrink-0 flex flex-col items-center">
                 <ChevronRight className="h-6 w-6 text-muted-foreground" />
@@ -355,6 +368,7 @@ export function FunnelVisualization({
   conversionRate,
   averageCompletionTime,
   stepValue = 0,
+  onExplainDropOff,
 }: FunnelVisualizationProps) {
   const [viewMode, setViewMode] = React.useState<'funnel' | 'horizontal'>(
     'funnel'
@@ -401,6 +415,7 @@ export function FunnelVisualization({
     stepValue,
     maxValue,
     cumulativeData,
+    onExplainDropOff,
   }
 
   return (

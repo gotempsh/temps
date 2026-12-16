@@ -41,6 +41,7 @@ import {
   info,
   success,
   warning,
+  cancelled,
 } from '../../ui/output.js'
 
 // ============================================================================
@@ -649,7 +650,7 @@ async function meshHubSetAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -666,7 +667,7 @@ async function meshHubUnsetAction(options: { yes?: boolean; json?: boolean }): P
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -720,7 +721,7 @@ async function meshEnableAction(options: {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -759,7 +760,7 @@ async function meshDisableAction(options: { yes?: boolean; json?: boolean }): Pr
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -879,7 +880,7 @@ async function pairCancelAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

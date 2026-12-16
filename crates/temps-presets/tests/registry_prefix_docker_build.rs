@@ -150,19 +150,40 @@ fn a_registry_mirror_prefixed_dockerfile_actually_builds() {
     }
 }
 
-/// Extracts the docker-hub image references a `FROM {prefix}/...` rewrite
-/// produced, so the test can seed exactly those images into the local
-/// registry before building -- rather than guessing what autopack chose.
+/// Extracts the docker-hub image references the rewrite sent through
+/// `prefix` -- every `FROM {prefix}/...` base image and the `# syntax=` frontend
+/// image BuildKit pulls before it reads the rest of the file -- so the test can
+/// seed exactly those images into the local registry before building, rather
+/// than guessing what autopack chose.
 fn images_rewritten_through(rewritten: &str, prefix: &str) -> HashSet<String> {
-    let needle = format!("FROM {prefix}/");
+    let from = format!("FROM {prefix}/");
+    let syntax = format!("# syntax={prefix}/");
     rewritten
         .lines()
         .filter_map(|line| {
-            let rest = line.trim_start().strip_prefix(&needle)?;
+            let line = line.trim_start();
+            let rest = line
+                .strip_prefix(&from)
+                .or_else(|| line.strip_prefix(&syntax))?;
             // A stage reference is "<image> AS <name>" -- keep only the image.
             rest.split_whitespace().next().map(str::to_string)
         })
         .collect()
+}
+
+#[test]
+fn the_seeded_images_include_the_syntax_frontend() {
+    let rewritten = "# syntax=localhost:5000/docker/dockerfile:1.14\n\
+                     FROM localhost:5000/node:22-slim AS build\n\
+                     FROM localhost:5000/node:22-slim\n";
+    let images = images_rewritten_through(rewritten, "localhost:5000");
+    assert_eq!(
+        images,
+        HashSet::from([
+            "docker/dockerfile:1.14".to_string(),
+            "node:22-slim".to_string()
+        ])
+    );
 }
 
 fn wait_for_tcp(port: u16, timeout: Duration) -> bool {

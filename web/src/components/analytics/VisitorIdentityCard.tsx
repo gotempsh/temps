@@ -59,13 +59,15 @@ export function VisitorIdentityCard({ project }: { project: ProjectResponse }) {
       await queryClient.invalidateQueries({ queryKey: options.queryKey })
     },
     onError: (error) =>
-      toast.error(problemDetail(error, 'Could not change the visitor identity mode')),
+      toast.error(
+        problemDetail(error, 'Could not change the visitor identity mode')
+      ),
   })
 
   const snippets = cookielessSnippets()
 
   return (
-    <Card>
+    <Card id="visitor-identity" className="scroll-mt-4">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldCheck className="h-4 w-4" aria-hidden="true" />
@@ -81,7 +83,10 @@ export function VisitorIdentityCard({ project }: { project: ProjectResponse }) {
           <Skeleton className="h-28 w-full" />
         ) : settings.isError ? (
           <p className="text-sm text-muted-foreground">
-            {problemDetail(settings.error, 'The identity settings could not be loaded.')}
+            {problemDetail(
+              settings.error,
+              'The identity settings could not be loaded.'
+            )}
           </p>
         ) : (
           <RadioGroup
@@ -98,7 +103,11 @@ export function VisitorIdentityCard({ project }: { project: ProjectResponse }) {
                   htmlFor={id}
                   className="flex cursor-pointer items-start gap-3 rounded-md border p-3 has-[[data-state=checked]]:border-primary"
                 >
-                  <RadioGroupItem id={id} value={option.value} className="mt-0.5" />
+                  <RadioGroupItem
+                    id={id}
+                    value={option.value}
+                    className="mt-0.5"
+                  />
                   <span className="space-y-1">
                     <span className="block text-sm font-medium">
                       {option.title}

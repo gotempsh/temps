@@ -43,7 +43,8 @@ use crate::services::events_service::{calculate_trend_percentage, EventsError};
 use crate::services::queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, DashboardProjectsSpec, EventTypeBreakdownSpec,
     EventsCountSpec, EventsTimelineSpec, HasEventsSpec, HourlyVisitsSpec, PropertyBreakdownSpec,
-    PropertyTimelineSpec, SessionEventsSpec, UniqueCountsSpec,
+    PropertyTimelineSpec, SessionBounceSpec, SessionEventsSpec, UniqueCountsSpec,
+    VisitorBucketsSpec,
 };
 use crate::services::traits::AnalyticsEvents;
 use crate::types::{
@@ -51,7 +52,7 @@ use crate::types::{
     AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse, EventCount, EventTimeline,
     EventTypeBreakdown, ProjectDashboardAnalytics, PropertyBreakdownItem,
     PropertyBreakdownResponse, PropertyColumn, PropertyTimelineItem, PropertyTimelineResponse,
-    SessionEvent, UniqueCountsResponse,
+    SessionBounceCounts, SessionEvent, UniqueCountsResponse, VisitorBucket,
 };
 
 /// ClickHouse-backed analytics read implementation.
@@ -60,11 +61,14 @@ use crate::types::{
 /// and the matching client. Cheap to clone — wraps an `Arc<Client>`.
 pub struct ClickHouseEventsBackend {
     client: Arc<clickhouse::Client>,
+    /// Postgres, for the project's own hosts (not replicated to ClickHouse),
+    /// which the referrer breakdown needs to drop self-referrals.
+    db: Arc<sea_orm::DatabaseConnection>,
 }
 
 impl ClickHouseEventsBackend {
-    pub fn new(client: Arc<clickhouse::Client>) -> Self {
-        Self { client }
+    pub fn new(client: Arc<clickhouse::Client>, db: Arc<sea_orm::DatabaseConnection>) -> Self {
+        Self { client, db }
     }
 }
 
@@ -170,9 +174,9 @@ fn ch_err(query: &str, err: clickhouse::error::Error) -> EventsError {
 /// `ch_fanout::row_to_ch` — so we never need a JOIN at query time.
 ///
 /// Returns the SQL expression alongside the default sentinel string used
-/// when the column is empty. Matches the Postgres impl's `'Direct'` for
-/// referrer_hostname and `'Unknown'` for everything else, so dashboard
-/// labels stay identical across backends.
+/// when the column is empty. `'Unknown'` for everything else; the referrer
+/// column keeps the raw empty key so a real hostname cannot merge into the
+/// no-referrer bucket (the "Direct" label is applied to the response).
 fn property_column_expr(col: PropertyColumn) -> (&'static str, &'static str) {
     use PropertyColumn::*;
     match col {
@@ -187,7 +191,8 @@ fn property_column_expr(col: PropertyColumn) -> (&'static str, &'static str) {
         UtmCampaign => ("utm_campaign", "Unknown"),
         UtmTerm => ("utm_term", "Unknown"),
         UtmContent => ("utm_content", "Unknown"),
-        ReferrerHostname => ("referrer_hostname", "Direct"),
+        // Empty key; labelled "Direct" only when the response is built.
+        ReferrerHostname => ("referrer_hostname", ""),
         Language => ("language", "Unknown"),
         EventType => ("event_type", "Unknown"),
         EventName => ("event_name", "Unknown"),
@@ -398,10 +403,82 @@ fn event_type_breakdown_sql(level_expr: &str) -> String {
     )
 }
 
+/// Build the `query_property_timeline` SQL. `interval`, `col`, `sentinel`
+/// and `count_sql` are fixed allowlisted strings. With
+/// `exclude_self_referrals` it takes one more bind, the site hosts, after the
+/// event-name filter's.
+fn property_timeline_sql(
+    interval: &str,
+    col: &str,
+    sentinel: &str,
+    count_sql: &str,
+    exclude_self_referrals: bool,
+) -> String {
+    let self_referral_clause = if exclude_self_referrals {
+        format!(
+            "AND {}",
+            crate::services::referrer_scope::CH_EXCLUDE_SELF_REFERRALS
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"
+            SELECT
+                toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(timestamp, {interval}), 3, 'UTC')) AS bucket_ms,
+                if({col} = '', '{sentinel}', {col}) AS value,
+                {count_sql} AS count
+            FROM events FINAL
+            WHERE project_id = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+              -- Same crawler gate as the breakdown, so the chart and the table
+              -- rendered next to it count the same population.
+              AND (? = 1 OR is_crawler = 0)
+              AND (? = 0 OR environment_id = ?)
+              AND (? = 0 OR deployment_id = ?)
+              AND (? = 0 OR event_name = ?)
+              {self_referral_clause}
+            GROUP BY bucket_ms, value
+            ORDER BY bucket_ms ASC, count DESC
+            "#
+    )
+}
+
+/// One `query_property_timeline` item. The referrer column groups on the raw
+/// empty key ([`property_column_expr`]); the "Direct" label is applied here,
+/// as in the breakdown, so both responses name the no-referrer bucket alike.
+fn timeline_item(
+    bucket_ms: i64,
+    value: String,
+    count: u64,
+    is_referrer: bool,
+) -> PropertyTimelineItem {
+    PropertyTimelineItem {
+        // Match Timescale impl: ISO-8601 with timezone (`to_rfc3339`).
+        timestamp: from_unix_milli(bucket_ms).to_rfc3339(),
+        value: crate::services::referrer_scope::label_if_referrer(is_referrer, value),
+        count: count as i64,
+    }
+}
+
 /// Build the `query_property_breakdown` SQL. `col`/`sentinel` come from the
 /// allowlisted [`property_column_expr`] and `count_sql` from [`count_expr_str`]
 /// — all three are fixed strings, never raw user input.
-fn property_breakdown_sql(col: &str, sentinel: &str, count_sql: &str) -> String {
+fn property_breakdown_sql(
+    col: &str,
+    sentinel: &str,
+    count_sql: &str,
+    exclude_self_referrals: bool,
+) -> String {
+    let self_referral_clause = if exclude_self_referrals {
+        format!(
+            "AND {}",
+            crate::services::referrer_scope::CH_EXCLUDE_SELF_REFERRALS
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"
             WITH value_counts AS (
@@ -423,9 +500,11 @@ fn property_breakdown_sql(col: &str, sentinel: &str, count_sql: &str) -> String 
                   AND (? = 0 OR browser = ?)
                   AND (? = 0 OR operating_system = ?)
                   AND (? = 0 OR channel = ?)
+                  AND (? = 0 OR ifNull(event_name, '') NOT IN ('', 'page_view', 'page_leave', 'heartbeat'))
                   AND (? = 0
                        OR (? = 1 AND referrer_hostname = ?)
                        OR (? = 2 AND referrer_hostname = ''))
+                  {self_referral_clause}
                 GROUP BY value
                 HAVING count > 0
             ),
@@ -463,9 +542,61 @@ struct BucketRow {
     count: u64,
 }
 
+/// One exported event; see [`crate::types::ExportEvent`].
+#[derive(Row, Deserialize)]
+struct EventPageRow {
+    event_id: i64,
+    ts_ms: i64,
+    environment_id: Option<i32>,
+    session_id: String,
+    visitor_id: Option<i32>,
+    event_type: String,
+    event_name: String,
+    pathname: String,
+    page_title: String,
+    referrer_hostname: String,
+    channel: String,
+    utm_source: String,
+    utm_medium: String,
+    utm_campaign: String,
+    browser: String,
+    operating_system: String,
+    device_type: String,
+    country: String,
+    language: String,
+    props: String,
+}
+
 #[derive(Row, Deserialize)]
 struct ScalarU64 {
     value: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct VisitorBucketRow {
+    b: i64,
+    visitors: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct RetentionSizeRow {
+    cohort: i64,
+    segment: Option<String>,
+    visitors: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct RetentionCellRow {
+    cohort: i64,
+    segment: Option<String>,
+    period: i64,
+    visitors: u64,
+}
+
+#[derive(Row, Deserialize)]
+struct BounceRow {
+    sessions: u64,
+    bounced_sessions: u64,
 }
 
 #[derive(Row, Deserialize)]
@@ -768,13 +899,21 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             Some(other) => (1, other.to_string()),
         };
 
-        // NOTE on parity gap (documented divergence from PG):
-        // - The PG impl applies a self-referral filter against
-        //   `project_custom_domains` when grouping by referrer_hostname.
-        //   We don't have that table replicated to CH. Apps that drill
-        //   into referrer breakdowns will see their own domain in the
-        //   list. Acceptable v1; flagged in the runbook.
-        let sql = property_breakdown_sql(col, sentinel, count_sql);
+        // Self-referrals (the project's own hosts, subdomains and per-event
+        // hostname) are dropped for the referrer breakdown, with the same
+        // dot-boundary rule as channel classification, for the referrer
+        // breakdown and the drill-down under one referrer; the same gate as
+        // the Postgres path.
+        let is_referrer = matches!(q.group_by_column, PropertyColumn::ReferrerHostname);
+        let exclude_self_referrals =
+            crate::services::referrer_scope::excludes_self_referrals(is_referrer, &f);
+        let site_hosts = crate::services::referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            q.scope.project_id,
+        )
+        .await?;
+        let sql = property_breakdown_sql(col, sentinel, count_sql, exclude_self_referrals);
 
         #[derive(Row, Deserialize)]
         struct BreakdownRow {
@@ -784,7 +923,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             total_count: u64,
         }
 
-        let rows = self
+        let mut query = self
             .client
             .query(&sql)
             .bind(q.scope.project_id)
@@ -809,12 +948,22 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .bind(&f_os_value)
             .bind(f_channel_flag)
             .bind(&f_channel_value)
+            .bind(i32::from(f.custom_events_only))
             // Referrer filter has three states (none / equality / direct-only)
             // so it gets three params; matched by the (? = 0 OR …) chain.
             .bind(f_referrer_flag)
             .bind(f_referrer_flag)
             .bind(&f_referrer_value)
-            .bind(f_referrer_flag)
+            .bind(f_referrer_flag);
+        if exclude_self_referrals {
+            query = query.bind(&site_hosts);
+        }
+        if let Some(size) =
+            crate::services::referrer_scope::ch_max_query_size_for(&sql, &site_hosts)
+        {
+            query = query.with_setting("max_query_size", size.to_string());
+        }
+        let rows = query
             .bind(q.limit as u32)
             .fetch_all::<BreakdownRow>()
             .await
@@ -826,7 +975,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             items: rows
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: r.value,
+                    value: crate::services::referrer_scope::label_if_referrer(is_referrer, r.value),
                     count: r.count as i64,
                     percentage: r.percentage,
                 })
@@ -842,6 +991,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         let (col, sentinel) = property_column_expr(q.group_by_column.clone());
         let count_sql = count_expr_str(&q.aggregation_level);
         let group_by_str = q.group_by_column.as_str().to_string();
+        let is_referrer = matches!(q.group_by_column, PropertyColumn::ReferrerHostname);
 
         // Bucket auto-detection mirrors the Postgres impl so dashboards
         // pick the same granularity at the same range widths.
@@ -868,26 +1018,19 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         let start_ms = to_unix_milli(q.range.start);
         let end_ms = to_unix_milli(q.range.end);
 
-        let sql = format!(
-            r#"
-            SELECT
-                toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(timestamp, {interval}), 3, 'UTC')) AS bucket_ms,
-                if({col} = '', '{sentinel}', {col}) AS value,
-                {count_sql} AS count
-            FROM events FINAL
-            WHERE project_id = ?
-              AND timestamp >= fromUnixTimestamp64Milli(?)
-              AND timestamp <= fromUnixTimestamp64Milli(?)
-              -- Same crawler gate as the breakdown, so the chart and the table
-              -- rendered next to it count the same population.
-              AND (? = 1 OR is_crawler = 0)
-              AND (? = 0 OR environment_id = ?)
-              AND (? = 0 OR deployment_id = ?)
-              AND (? = 0 OR event_name = ?)
-            GROUP BY bucket_ms, value
-            ORDER BY bucket_ms ASC, count DESC
-            "#
+        // Same self-referral rule as the breakdown, so the referrer chart and
+        // the table beside it count the same events. No channel filter here.
+        let exclude_self_referrals = crate::services::referrer_scope::excludes_self_referrals(
+            is_referrer,
+            &crate::types::PropertyBreakdownFilters::default(),
         );
+        let site_hosts = crate::services::referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            q.scope.project_id,
+        )
+        .await?;
+        let sql = property_timeline_sql(interval, col, sentinel, count_sql, exclude_self_referrals);
 
         #[derive(Row, Deserialize)]
         struct TimelineRow {
@@ -896,7 +1039,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             count: u64,
         }
 
-        let rows = self
+        let mut query = self
             .client
             .query(&sql)
             .bind(q.scope.project_id)
@@ -909,7 +1052,16 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .bind(dep_filter_flag)
             .bind(dep_filter_value)
             .bind(event_filter_flag)
-            .bind(&event_filter_value)
+            .bind(&event_filter_value);
+        if exclude_self_referrals {
+            query = query.bind(&site_hosts);
+        }
+        if let Some(size) =
+            crate::services::referrer_scope::ch_max_query_size_for(&sql, &site_hosts)
+        {
+            query = query.with_setting("max_query_size", size.to_string());
+        }
+        let rows = query
             .fetch_all::<TimelineRow>()
             .await
             .map_err(|e| ch_err("query_property_timeline", e))?;
@@ -919,12 +1071,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             bucket_size: bucket_label,
             items: rows
                 .into_iter()
-                .map(|r| PropertyTimelineItem {
-                    // Match Timescale impl: ISO-8601 with timezone (`to_rfc3339`).
-                    timestamp: from_unix_milli(r.bucket_ms).to_rfc3339(),
-                    value: r.value,
-                    count: r.count as i64,
-                })
+                .map(|r| timeline_item(r.bucket_ms, r.value, r.count, is_referrer))
                 .collect(),
         })
     }
@@ -995,6 +1142,396 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                 count: r.count as i64,
             })
             .collect())
+    }
+
+    async fn query_visitor_buckets(
+        &self,
+        q: VisitorBucketsSpec,
+    ) -> Result<Vec<VisitorBucket>, EventsError> {
+        if q.bucket_secs <= 0 {
+            return Err(EventsError::Validation(format!(
+                "bucket_secs must be positive (got {})",
+                q.bucket_secs
+            )));
+        }
+        let env_filter_flag: i32 = q.scope.environment_id.map(|_| 1).unwrap_or(0);
+        let env_filter_value: i32 = q.scope.environment_id.unwrap_or(0);
+        // `uniqExact`, not `uniq`: the counts must match Timescale's.
+        let sql = r#"
+            SELECT intDiv(toInt64(toUnixTimestamp(timestamp)), ?) AS b,
+                   uniqExact(visitor_id) AS visitors
+            FROM events FINAL
+            WHERE project_id = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp < fromUnixTimestamp64Milli(?)
+              AND event_type = 'page_view'
+              AND is_crawler = 0
+              AND visitor_id IS NOT NULL
+              AND (? = 0 OR environment_id = ?)
+            GROUP BY b
+            ORDER BY b
+        "#;
+        let rows = self
+            .client
+            .query(sql)
+            .bind(q.bucket_secs)
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.range.start))
+            .bind(to_unix_milli(q.range.end))
+            .bind(env_filter_flag)
+            .bind(env_filter_value)
+            .fetch_all::<VisitorBucketRow>()
+            .await
+            .map_err(|e| ch_err("query_visitor_buckets", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| VisitorBucket {
+                bucket_start_secs: r.b.saturating_mul(q.bucket_secs),
+                visitors: r.visitors as i64,
+            })
+            .collect())
+    }
+
+    async fn count_event_pages(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+        cap: u64,
+    ) -> Result<u64, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        let (after_flag, after_ms, after_id) = match q.after {
+            Some((at, id)) => (1i32, to_unix_milli(at), id),
+            None => (0, 0, 0),
+        };
+        let count = self
+            .client
+            .query(
+                "SELECT count() FROM ( \
+                     SELECT 1 FROM events FINAL \
+                     WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+                       AND timestamp < fromUnixTimestamp64Milli(?) \
+                       AND (? = 0 OR environment_id = ?) AND (? = 0 OR event_name = ?) \
+                       AND (? = 1 OR is_crawler = 0) \
+                       AND (? = 0 OR (timestamp, event_id) > (fromUnixTimestamp64Milli(?), ?)) \
+                     LIMIT ? \
+                 )",
+            )
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.start))
+            .bind(to_unix_milli(q.end))
+            .bind(i32::from(q.scope.environment_id.is_some()))
+            .bind(q.scope.environment_id.unwrap_or(0))
+            .bind(i32::from(q.event_name.is_some()))
+            .bind(q.event_name.clone().unwrap_or_default())
+            .bind(i32::from(q.include_crawlers))
+            .bind(after_flag)
+            .bind(after_ms)
+            .bind(after_id)
+            .bind(cap)
+            .fetch_one::<u64>()
+            .await
+            .map_err(|e| ch_err("count_event_pages", e))?;
+        Ok(count)
+    }
+
+    async fn query_event_page(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+    ) -> Result<Vec<crate::types::ExportEvent>, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        // The sort key is (project_id, timestamp, event_name, event_id), so
+        // a page is a range read in order; FINAL folds re-ingested rows.
+        let sql = format!(
+            "SELECT event_id, toUnixTimestamp64Milli(timestamp) AS ts_ms, environment_id, \
+                    session_id, visitor_id, toString(event_type) AS event_type, \
+                    toString(event_name) AS event_name, pathname, page_title, referrer_hostname, \
+                    toString(channel) AS channel, toString(utm_source) AS utm_source, \
+                    toString(utm_medium) AS utm_medium, toString(utm_campaign) AS utm_campaign, \
+                    toString(browser) AS browser, toString(operating_system) AS operating_system, \
+                    toString(device_type) AS device_type, toString(country) AS country, \
+                    toString(language) AS language, props \
+             FROM events FINAL \
+             WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+               AND timestamp < fromUnixTimestamp64Milli(?) \
+               AND (? = 0 OR environment_id = ?) AND (? = 0 OR event_name = ?) \
+               AND (? = 1 OR is_crawler = 0) \
+               AND (? = 0 OR (timestamp, event_id) > (fromUnixTimestamp64Milli(?), ?)) \
+             ORDER BY timestamp, event_id \
+             LIMIT {}",
+            q.limit
+        );
+        let (after_flag, after_ms, after_id) = match q.after {
+            Some((at, id)) => (1i32, to_unix_milli(at), id),
+            None => (0, 0, 0),
+        };
+        let rows = self
+            .client
+            .query(&sql)
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.start))
+            .bind(to_unix_milli(q.end))
+            .bind(i32::from(q.scope.environment_id.is_some()))
+            .bind(q.scope.environment_id.unwrap_or(0))
+            .bind(i32::from(q.event_name.is_some()))
+            .bind(q.event_name.clone().unwrap_or_default())
+            .bind(i32::from(q.include_crawlers))
+            .bind(after_flag)
+            .bind(after_ms)
+            .bind(after_id)
+            .fetch_all::<EventPageRow>()
+            .await
+            .map_err(|e| ch_err("query_event_page", e))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                crate::types::ExportEvent {
+                    id: r.event_id,
+                    timestamp: from_unix_milli(r.ts_ms),
+                    environment_id: r.environment_id,
+                    session_id: Some(r.session_id),
+                    visitor_id: r.visitor_id,
+                    event_type: r.event_type,
+                    event_name: Some(r.event_name),
+                    pathname: r.pathname,
+                    page_title: Some(r.page_title),
+                    referrer_hostname: Some(r.referrer_hostname),
+                    channel: Some(r.channel),
+                    utm_source: Some(r.utm_source),
+                    utm_medium: Some(r.utm_medium),
+                    utm_campaign: Some(r.utm_campaign),
+                    browser: Some(r.browser),
+                    operating_system: Some(r.operating_system),
+                    device_type: Some(r.device_type),
+                    country: Some(r.country),
+                    language: Some(r.language),
+                    properties: Some(r.props),
+                }
+                .normalized()
+            })
+            .collect())
+    }
+
+    async fn query_retention(
+        &self,
+        q: crate::services::queries::RetentionSpec,
+    ) -> Result<crate::types::RetentionMatrix, EventsError> {
+        use crate::services::queries::{
+            RetentionSplit, RETENTION_PERIOD_SECS, RETENTION_SAMPLE_MODULUS,
+            RETENTION_SAMPLE_MULTIPLIER,
+        };
+        q.validate().map_err(EventsError::Validation)?;
+        let flag_key =
+            match &q.split {
+                None => None,
+                Some(RetentionSplit::FlagVariant { flag_key }) => Some(flag_key.clone()),
+                Some(RetentionSplit::ErrorInFirstSession) => return Err(EventsError::Validation(
+                    "Retention split by errors in the first session is not supported when events \
+                     are read from ClickHouse: error events live in PostgreSQL"
+                        .into(),
+                )),
+            };
+        // Numbers are validated and inlined; strings are bound.
+        let t0 = q.start.timestamp();
+        let week = RETENTION_PERIOD_SECS;
+        let start_ms = to_unix_milli(q.start);
+        let cohort_end_ms = to_unix_milli(q.cohort_end());
+        let read_end_ms = to_unix_milli(q.read_end());
+        let env_flag: i32 = q.scope.environment_id.map(|_| 1).unwrap_or(0);
+        let env_value: i32 = q.scope.environment_id.unwrap_or(0);
+        let start_named: i32 = i32::from(q.start_event.is_some());
+        let return_named: i32 = i32::from(q.return_event.is_some());
+        // `uniqExact` and `min`, so the counts match Timescale's.
+        let all_cohort_sql = format!(
+            "SELECT assumeNotNull(visitor_id) AS vid, min(timestamp) AS first_at, \
+                    intDiv(toInt64(toUnixTimestamp(min(timestamp))) - {t0}, {week}) AS cohort \
+             FROM events FINAL \
+             WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+               AND timestamp < fromUnixTimestamp64Milli(?) \
+               AND is_crawler = 0 AND visitor_id IS NOT NULL AND (? = 0 OR environment_id = ?) \
+               AND ((? = 0 AND event_type = 'page_view') OR (? = 1 AND event_name = ?)) \
+             GROUP BY vid"
+        );
+        // A split reads at most `split_visitor_cap` visitors, in the hash
+        // order the Timescale backend also uses (the same integers).
+        let cohort_sql = match q.sample_limit() {
+            Some(cap) => format!(
+                "SELECT * FROM ({all_cohort_sql}) \
+                 ORDER BY (toInt64(vid) * {RETENTION_SAMPLE_MULTIPLIER}) % {RETENTION_SAMPLE_MODULUS}, vid \
+                 LIMIT {cap}"
+            ),
+            None => all_cohort_sql.clone(),
+        };
+        let (segment_join, segment_expr) = if flag_key.is_some() {
+            (
+                "LEFT JOIN ( \
+                     SELECT assumeNotNull(visitor_id) AS vid, \
+                            argMin(JSONExtractString(props, 'variant'), timestamp) AS segment \
+                     FROM events FINAL \
+                     WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+                       AND timestamp < fromUnixTimestamp64Milli(?) AND visitor_id IS NOT NULL \
+                       AND (? = 0 OR environment_id = ?) \
+                       AND event_name = 'flag_exposure' \
+                       AND JSONExtractString(props, 'flag_key') = ? \
+                     GROUP BY vid \
+                 ) AS s ON s.vid = c.vid",
+                "s.segment",
+            )
+        } else {
+            ("", "CAST(NULL, 'Nullable(String)')")
+        };
+        let bind_cohort = |query: clickhouse::query::Query| {
+            query
+                .bind(q.scope.project_id)
+                .bind(start_ms)
+                .bind(cohort_end_ms)
+                .bind(env_flag)
+                .bind(env_value)
+                .bind(start_named)
+                .bind(start_named)
+                .bind(q.start_event.clone().unwrap_or_default())
+        };
+        let bind_segment = |query: clickhouse::query::Query| match &flag_key {
+            Some(key) => query
+                .bind(q.scope.project_id)
+                .bind(start_ms)
+                .bind(read_end_ms)
+                .bind(env_flag)
+                .bind(env_value)
+                .bind(key.clone()),
+            None => query,
+        };
+
+        let sizes_sql = format!(
+            "SELECT c.cohort AS cohort, {segment_expr} AS segment, uniqExact(c.vid) AS visitors \
+             FROM ({cohort_sql}) AS c {segment_join} \
+             GROUP BY cohort, segment \
+             SETTINGS join_use_nulls = 1"
+        );
+        let sizes = bind_segment(bind_cohort(self.client.query(&sizes_sql)))
+            .fetch_all::<RetentionSizeRow>()
+            .await
+            .map_err(|e| ch_err("query_retention sizes", e))?;
+
+        let periods = q.periods;
+        let cells_sql = format!(
+            "SELECT c.cohort AS cohort, {segment_expr} AS segment, e.week - c.cohort AS period, \
+                    uniqExact(c.vid) AS visitors \
+             FROM ({cohort_sql}) AS c \
+             INNER JOIN ( \
+                 SELECT assumeNotNull(visitor_id) AS vid, timestamp AS ts, \
+                        intDiv(toInt64(toUnixTimestamp(timestamp)) - {t0}, {week}) AS week \
+                 FROM events FINAL \
+                 WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
+                   AND timestamp < fromUnixTimestamp64Milli(?) \
+                   AND is_crawler = 0 AND visitor_id IS NOT NULL \
+                   AND (? = 0 OR environment_id = ?) \
+                   AND ((? = 0 AND event_type = 'page_view') OR (? = 1 AND event_name = ?)) \
+             ) AS e ON e.vid = c.vid \
+             {segment_join} \
+             WHERE e.ts >= c.first_at \
+             GROUP BY cohort, segment, period \
+             HAVING period >= 0 AND period <= {periods} \
+             SETTINGS join_use_nulls = 1"
+        );
+        let cells = bind_segment(
+            bind_cohort(self.client.query(&cells_sql))
+                .bind(q.scope.project_id)
+                .bind(start_ms)
+                .bind(read_end_ms)
+                .bind(env_flag)
+                .bind(env_value)
+                .bind(return_named)
+                .bind(return_named)
+                .bind(q.return_event.clone().unwrap_or_default()),
+        )
+        .fetch_all::<RetentionCellRow>()
+        .await
+        .map_err(|e| ch_err("query_retention cells", e))?;
+
+        let visitors_total = match q.sample_limit() {
+            Some(_) => {
+                let total = bind_cohort(
+                    self.client
+                        .query(&format!("SELECT count() FROM ({all_cohort_sql})")),
+                )
+                .fetch_one::<u64>()
+                .await
+                .map_err(|e| ch_err("query_retention total", e))?;
+                i64::try_from(total).unwrap_or(i64::MAX)
+            }
+            None => sizes.iter().map(|r| r.visitors as i64).sum(),
+        };
+        let sampled = q
+            .sample_limit()
+            .is_some_and(|cap| visitors_total > i64::from(cap));
+        Ok(crate::types::RetentionMatrix {
+            visitors_total,
+            sampled,
+            sizes: sizes
+                .into_iter()
+                .map(|r| crate::types::RetentionCohortSize {
+                    cohort: r.cohort.max(0) as u32,
+                    segment: r.segment,
+                    visitors: r.visitors as i64,
+                })
+                .collect(),
+            cells: cells
+                .into_iter()
+                .map(|r| crate::types::RetentionCell {
+                    cohort: r.cohort.max(0) as u32,
+                    segment: r.segment,
+                    period: r.period.max(0) as u32,
+                    visitors: r.visitors as i64,
+                })
+                .collect(),
+        }
+        .sorted())
+    }
+
+    async fn query_session_bounce(
+        &self,
+        q: SessionBounceSpec,
+    ) -> Result<SessionBounceCounts, EventsError> {
+        let env_filter_flag: i32 = q.scope.environment_id.map(|_| 1).unwrap_or(0);
+        let env_filter_value: i32 = q.scope.environment_id.unwrap_or(0);
+        let dep_filter_flag: i32 = q.scope.deployment_id.map(|_| 1).unwrap_or(0);
+        let dep_filter_value: i32 = q.scope.deployment_id.unwrap_or(0);
+        // Exact counts (not `uniq`), so the numbers match the Timescale
+        // implementation row for row.
+        let sql = r#"
+            SELECT count() AS sessions, countIf(page_views = 1) AS bounced_sessions
+            FROM (
+                SELECT if(startsWith(session_id, 'v2|'), splitByChar('|', session_id)[2], session_id)
+                           AS session_key,
+                       count() AS page_views
+                FROM events FINAL
+                WHERE project_id = ?
+                  AND timestamp >= fromUnixTimestamp64Milli(?)
+                  AND timestamp < fromUnixTimestamp64Milli(?)
+                  AND event_type = 'page_view'
+                  AND is_crawler = 0
+                  AND notEmpty(session_id)
+                  AND (? = 0 OR environment_id = ?)
+                  AND (? = 0 OR deployment_id = ?)
+                GROUP BY session_key
+            )
+        "#;
+        let row = self
+            .client
+            .query(sql)
+            .bind(q.scope.project_id)
+            .bind(to_unix_milli(q.range.start))
+            .bind(to_unix_milli(q.range.end))
+            .bind(env_filter_flag)
+            .bind(env_filter_value)
+            .bind(dep_filter_flag)
+            .bind(dep_filter_value)
+            .fetch_one::<BounceRow>()
+            .await
+            .map_err(|e| ch_err("query_session_bounce", e))?;
+        Ok(SessionBounceCounts {
+            sessions: row.sessions as i64,
+            bounced_sessions: row.bounced_sessions as i64,
+        })
     }
 
     async fn query_unique_counts(
@@ -1410,6 +1947,12 @@ mod tests {
     use crate::services::traits::AnalyticsEvents;
     use crate::types::{AggregationLevel, PropertyColumn};
 
+    /// Postgres stand-in for the container tests: they never exercise the
+    /// project-host lookup, so an empty mock is enough.
+    fn test_db() -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection())
+    }
+
     /// Bring up a ClickHouse container, run migrations, and return a
     /// connected backend ready to query against. Returns `None` if Docker
     /// isn't reachable so the test can skip without failing CI on
@@ -1500,7 +2043,7 @@ mod tests {
             .expect("apply_migrations failed against testcontainer ClickHouse");
 
         let client = Arc::new(client);
-        let backend = ClickHouseEventsBackend::new(Arc::clone(&client));
+        let backend = ClickHouseEventsBackend::new(Arc::clone(&client), test_db());
         Some((backend, client, Box::new(container)))
     }
 
@@ -2474,7 +3017,7 @@ mod tests {
 
     #[test]
     fn property_breakdown_sql_wraps_nullable_percentage_and_total() {
-        let sql = property_breakdown_sql("channel", "Unknown", "count()");
+        let sql = property_breakdown_sql("channel", "Unknown", "count()", false);
         assert_no_bare_nullable_output(&sql);
         // total_count is the raw scalar subquery — it MUST be wrapped, since a
         // bare `(SELECT t FROM total)` is `Nullable(UInt64)` and the
@@ -2497,11 +3040,56 @@ mod tests {
     /// guard the zero-count group still comes back in the top-N list.
     #[test]
     fn property_breakdown_sql_filters_zero_count_groups() {
-        let sql = property_breakdown_sql("referrer_hostname", "Direct", "uniq(visitor_id)");
+        let sql = property_breakdown_sql("referrer_hostname", "", "uniq(visitor_id)", true);
         assert!(
             sql.contains("HAVING count > 0"),
             "value_counts CTE must drop zero-count groups; SQL:\n{sql}"
         );
+    }
+
+    #[test]
+    fn property_breakdown_sql_self_referral_clause_is_opt_in_and_binds_in_order() {
+        let on = property_breakdown_sql("referrer_hostname", "", "count()", true);
+        let off = property_breakdown_sql("referrer_hostname", "", "count()", false);
+        assert!(on.contains("arrayExists"), "SQL:\n{on}");
+        assert!(!off.contains("arrayExists"), "SQL:\n{off}");
+        // The one extra placeholder sits after the referrer filter binds and
+        // before LIMIT's: `on` has exactly one more `?` than `off`.
+        assert_eq!(on.matches('?').count(), off.matches('?').count() + 1);
+        assert!(on.find("referrer_hostname = ''))").unwrap() < on.find("arrayExists").unwrap());
+        assert!(on.find("arrayExists").unwrap() < on.find("LIMIT ?").unwrap());
+    }
+
+    #[test]
+    fn property_timeline_sql_self_referral_clause_is_opt_in_and_last() {
+        let on = property_timeline_sql("INTERVAL 1 HOUR", "referrer_hostname", "", "count()", true);
+        let off =
+            property_timeline_sql("INTERVAL 1 HOUR", "referrer_hostname", "", "count()", false);
+        assert!(on.contains("arrayExists"), "SQL:\n{on}");
+        assert!(!off.contains("arrayExists"), "SQL:\n{off}");
+        // One extra placeholder, bound after the event-name filter's.
+        assert_eq!(on.matches('?').count(), off.matches('?').count() + 1);
+        assert!(on.find("event_name = ?)").unwrap() < on.find("arrayExists").unwrap());
+        assert!(on.find("arrayExists").unwrap() < on.find("GROUP BY").unwrap());
+    }
+
+    /// The referrer timeline groups on the raw empty key like the breakdown,
+    /// so it must label that bucket "Direct" too; other columns pass through.
+    #[test]
+    fn timeline_item_labels_only_the_empty_referrer_key() {
+        assert_eq!(timeline_item(0, String::new(), 3, true).value, "Direct");
+        assert_eq!(
+            timeline_item(0, "google.com".into(), 3, true).value,
+            "google.com"
+        );
+        assert_eq!(timeline_item(0, String::new(), 3, false).value, "");
+        assert_eq!(timeline_item(0, "Unknown".into(), 3, false).count, 3);
+    }
+
+    #[test]
+    fn referrer_breakdown_groups_on_empty_key_not_a_label() {
+        let (col, sentinel) = property_column_expr(PropertyColumn::ReferrerHostname);
+        assert_eq!((col, sentinel), ("referrer_hostname", ""));
     }
 
     /// Exhaustive guard across the allowlisted grouping columns: every
@@ -2527,7 +3115,7 @@ mod tests {
             let (expr, sentinel) = property_column_expr(col.clone());
             for level in ["events", "sessions", "visitors"] {
                 let count_sql = count_expr_str(level);
-                let sql = property_breakdown_sql(expr, sentinel, count_sql);
+                let sql = property_breakdown_sql(expr, sentinel, count_sql, true);
                 assert_no_bare_nullable_output(&sql);
                 assert!(
                     sql.contains("assumeNotNull((SELECT t FROM total)) AS total_count"),
@@ -2644,5 +3232,536 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mode} mode: second pass failed: {e}"));
             assert!(again.applied.is_empty(), "{mode} mode");
         }
+    }
+
+    /// Same seed and expectations as
+    /// `event_pages_resume_after_the_last_event_without_gaps` on Timescale.
+    #[tokio::test]
+    async fn ch_event_pages_match_the_timescale_export() {
+        use crate::services::events_service::tests::{
+            all_event_pages, assert_event_count_expectations, assert_event_page_expectations,
+            EVENT_PAGE_SEED,
+        };
+        use crate::services::queries::EventPageSpec;
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let start = now - Duration::hours(1);
+        let rows: Vec<SeedRow> = EVENT_PAGE_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, (session, secs, name, crawler, props))| {
+                let mut row = make_row(
+                    n as i64 + 1,
+                    41,
+                    session,
+                    None,
+                    if *name == "page_view" {
+                        "page_view"
+                    } else {
+                        "custom"
+                    },
+                    name,
+                    (start + Duration::seconds(*secs)).timestamp_millis(),
+                );
+                row.is_crawler = u8::from(*crawler);
+                if let Some(p) = props {
+                    row.props = p.to_string();
+                }
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let spec = |event_name: Option<&str>| EventPageSpec {
+            scope: AnalyticsScope::project(41),
+            start,
+            end: now,
+            event_name: event_name.map(str::to_string),
+            include_crawlers: false,
+            after: None,
+            limit: 2,
+        };
+        let all = all_event_pages(&backend, spec(None)).await;
+        let page_views = all_event_pages(&backend, spec(Some("page_view"))).await;
+        assert_event_page_expectations(&all, &page_views);
+        assert_event_count_expectations(&backend, spec(None), spec(Some("page_view"))).await;
+    }
+
+    /// Same seed and expectations as
+    /// `retention_counts_weekly_cohorts_and_their_returns` on Timescale.
+    #[tokio::test]
+    async fn ch_retention_matches_the_timescale_definition() {
+        use crate::services::events_service::tests::{
+            assert_retention_expectations, RETENTION_SEED,
+        };
+        use crate::services::queries::{RetentionSpec, RetentionSplit};
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let start = now - Duration::days(21);
+        let rows: Vec<SeedRow> = RETENTION_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, (key, name, days, crawler, variant))| {
+                let at =
+                    start + Duration::days(*days) + Duration::minutes(i64::from(variant.is_some()));
+                let mut row = make_row(
+                    n as i64 + 1,
+                    40,
+                    &format!("s-{key}-{days}"),
+                    Some(i32::from(*key)),
+                    if *name == "page_view" {
+                        "page_view"
+                    } else {
+                        "custom"
+                    },
+                    name,
+                    at.timestamp_millis(),
+                );
+                row.is_crawler = u8::from(*crawler);
+                if let Some(v) = variant {
+                    row.props =
+                        serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"})
+                            .to_string();
+                }
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let spec = |split| RetentionSpec {
+            scope: AnalyticsScope::project(40),
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split,
+            end: now,
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+        };
+        let plain = backend
+            .query_retention(spec(None))
+            .await
+            .expect("retention");
+        let split = backend
+            .query_retention(spec(Some(RetentionSplit::FlagVariant {
+                flag_key: "checkout".into(),
+            })))
+            .await
+            .expect("split retention");
+        assert_retention_expectations(&plain, &split);
+        let sampled = backend
+            .query_retention(RetentionSpec {
+                split_visitor_cap: 2,
+                ..spec(Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }))
+            })
+            .await
+            .expect("sampled split");
+        crate::services::events_service::tests::assert_sampled_retention(&sampled);
+        let errors = backend
+            .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
+            .await;
+        assert!(matches!(errors, Err(EventsError::Validation(m)) if m.contains("PostgreSQL")));
+    }
+
+    /// Same seed and expectation as
+    /// `a_custom_event_breakdown_leaves_out_the_tracker_s_events` on Timescale.
+    #[tokio::test]
+    async fn ch_custom_event_breakdown_leaves_out_the_tracker_s_events() {
+        use crate::services::events_service::tests::{
+            assert_custom_events_only, custom_events_spec, CUSTOM_EVENT_SEED,
+        };
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let start = Utc::now() - Duration::hours(3);
+        let at = (start + Duration::hours(1)).timestamp_millis();
+        let rows: Vec<SeedRow> = CUSTOM_EVENT_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                let kind = if *name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                };
+                make_row(n as i64 + 1, 44, "s-1", Some(7), kind, name, at)
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let breakdown = backend
+            .query_property_breakdown(custom_events_spec(44, start))
+            .await
+            .expect("breakdown");
+        assert_custom_events_only(&breakdown);
+    }
+
+    /// Postgres stand-in answering the two project-host lookups of one
+    /// referrer breakdown per `(custom, environment)` pair.
+    fn site_hosts_db(rounds: Vec<(Vec<String>, Vec<String>)>) -> Arc<sea_orm::DatabaseConnection> {
+        let rows = |domains: Vec<String>| {
+            domains
+                .into_iter()
+                .map(|d| {
+                    std::collections::BTreeMap::from([(
+                        "domain".to_string(),
+                        sea_orm::Value::from(d),
+                    )])
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        for (custom, env) in rounds {
+            db = db.append_query_results([rows(custom), rows(env)]);
+        }
+        Arc::new(db.into_connection())
+    }
+
+    /// Referrer breakdown against a real ClickHouse: a sibling host under a
+    /// wildcard custom domain is a self-referral, an outside host is kept, the
+    /// empty key comes back as "Direct" (breakdown and timeline), and a
+    /// project with 20,000 domains still runs: nothing is dropped and the
+    /// inlined host array does not exceed the server's query-size limit.
+    #[tokio::test]
+    async fn ch_referrer_breakdown_drops_same_site_referrers() {
+        let Some((_, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let at = (Utc::now() - Duration::minutes(10)).timestamp_millis();
+        let rows: Vec<SeedRow> = [
+            "blog.example.test",
+            "search.example.invalid",
+            "",
+            "app.example.test",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, referrer)| {
+            let mut row = make_row(
+                n as i64 + 1,
+                78,
+                &format!("s-{n}"),
+                Some(n as i32 + 1),
+                "page_view",
+                "page_view",
+                at,
+            );
+            row.hostname = "app.example.test".into();
+            row.referrer_hostname = (*referrer).into();
+            row
+        })
+        .collect();
+        insert_rows(&client, &rows).await;
+
+        let wildcard = vec!["*.example.test".to_string()];
+        let mut many: Vec<String> = (0..20_000)
+            .map(|i| format!("site-{i:05}.example.invalid"))
+            .collect();
+        many.extend(wildcard.clone());
+        let backend = ClickHouseEventsBackend::new(
+            Arc::clone(&client),
+            // Breakdown, then timeline; each with the wildcard, then 20k hosts.
+            site_hosts_db(vec![
+                (wildcard.clone(), Vec::new()),
+                (Vec::new(), many.clone()),
+                (wildcard, Vec::new()),
+                (Vec::new(), many),
+            ]),
+        );
+        let spec = || {
+            PropertyBreakdownSpec::new(
+                full_range(),
+                project_scope(78),
+                None,
+                PropertyColumn::ReferrerHostname,
+                "events",
+                Some(20),
+                None,
+            )
+        };
+        for case in ["wildcard", "20k hosts"] {
+            let breakdown = backend
+                .query_property_breakdown(spec())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: breakdown failed: {e}"));
+            let mut values: Vec<(String, i64)> = breakdown
+                .items
+                .iter()
+                .map(|i| (i.value.clone(), i.count))
+                .collect();
+            values.sort();
+            assert_eq!(
+                values,
+                vec![
+                    ("Direct".to_string(), 1),
+                    ("search.example.invalid".to_string(), 1)
+                ],
+                "{case}"
+            );
+        }
+
+        // The timeline counts the same events as the breakdown: same-site
+        // referrers dropped, the empty key labelled "Direct".
+        for case in ["wildcard", "20k hosts"] {
+            let timeline = backend
+                .query_property_timeline(PropertyTimelineSpec {
+                    range: full_range(),
+                    scope: project_scope(78),
+                    event_name: None,
+                    group_by_column: PropertyColumn::ReferrerHostname,
+                    aggregation_level: "events".to_string(),
+                    bucket_size: Some("1 day".to_string()),
+                    include_crawlers: false,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{case}: timeline failed: {e}"));
+            let mut totals = std::collections::BTreeMap::<String, i64>::new();
+            for item in timeline.items {
+                *totals.entry(item.value).or_insert(0) += item.count;
+            }
+            assert_eq!(
+                totals,
+                std::collections::BTreeMap::from([
+                    ("Direct".to_string(), 1),
+                    ("search.example.invalid".to_string(), 1)
+                ]),
+                "{case}"
+            );
+        }
+    }
+
+    /// The pages under a referrer row count the same visitors as the row. No
+    /// configured domains: one visitor on `alpha.example.test` referred by
+    /// itself (same-site), one on `beta.example.test` referred by
+    /// `alpha.example.test` (an outside referrer for that site).
+    #[tokio::test]
+    async fn ch_referrer_drill_down_counts_the_row_s_population() {
+        let Some((_, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let at = (Utc::now() - Duration::minutes(10)).timestamp_millis();
+        let rows: Vec<SeedRow> = ["alpha.example.test", "beta.example.test"]
+            .iter()
+            .enumerate()
+            .map(|(n, host)| {
+                let mut row = make_row(
+                    n as i64 + 1,
+                    79,
+                    &format!("s-{n}"),
+                    Some(n as i32 + 1),
+                    "page_view",
+                    "page_view",
+                    at,
+                );
+                row.hostname = (*host).into();
+                row.referrer_hostname = "alpha.example.test".into();
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let backend = ClickHouseEventsBackend::new(
+            Arc::clone(&client),
+            site_hosts_db(vec![(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]),
+        );
+        let spec = |column, filters| {
+            PropertyBreakdownSpec::new(
+                full_range(),
+                project_scope(79),
+                None,
+                column,
+                "visitors",
+                Some(20),
+                filters,
+            )
+        };
+        let row = backend
+            .query_property_breakdown(spec(PropertyColumn::ReferrerHostname, None))
+            .await
+            .expect("referrer breakdown");
+        assert_eq!(row.items.len(), 1, "{:?}", row.items);
+        assert_eq!(row.items[0].value, "alpha.example.test");
+        assert_eq!(row.items[0].count, 1);
+
+        let pages = backend
+            .query_property_breakdown(spec(
+                PropertyColumn::Pathname,
+                Some(crate::types::PropertyBreakdownFilters {
+                    referrer: Some("alpha.example.test".to_string()),
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .expect("pages under the referrer");
+        let pages_total: i64 = pages.items.iter().map(|i| i.count).sum();
+        assert_eq!(pages_total, 1, "{:?}", pages.items);
+    }
+
+    /// Same seed and expectation as
+    /// `a_retention_flag_split_reads_exposures_of_the_report_environment` on
+    /// Timescale.
+    #[tokio::test]
+    async fn ch_retention_split_reads_one_environment() {
+        use crate::services::events_service::tests::{
+            assert_retention_reads_one_environment, RETENTION_ENVIRONMENT_SEED,
+        };
+        use crate::services::queries::{RetentionSpec, RetentionSplit};
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let start = Utc::now() - Duration::days(14);
+        let rows: Vec<SeedRow> = RETENTION_ENVIRONMENT_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, (env, minutes, name, variant))| {
+                let at = start + Duration::days(1) + Duration::minutes(*minutes);
+                let mut row = make_row(
+                    n as i64 + 1,
+                    43,
+                    "s-1",
+                    Some(7),
+                    if *name == "page_view" {
+                        "page_view"
+                    } else {
+                        "custom"
+                    },
+                    name,
+                    at.timestamp_millis(),
+                );
+                row.environment_id = Some(i32::from(*env));
+                if let Some(v) = variant {
+                    row.props =
+                        serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"})
+                            .to_string();
+                }
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let split = backend
+            .query_retention(RetentionSpec {
+                scope: AnalyticsScope {
+                    environment_id: Some(1),
+                    ..AnalyticsScope::project(43)
+                },
+                start,
+                cohorts: 2,
+                periods: 2,
+                start_event: None,
+                return_event: None,
+                split: Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }),
+                end: Utc::now(),
+                split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+            })
+            .await
+            .expect("split retention");
+        assert_retention_reads_one_environment(&split);
+    }
+
+    /// A resumed export counts and reads only what follows its `(timestamp,
+    /// id)` cursor, within one millisecond too.
+    #[tokio::test]
+    async fn ch_event_pages_resume_within_one_millisecond() {
+        use crate::services::queries::EventPageSpec;
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let at = (now - Duration::hours(1)).timestamp_millis();
+        let rows = [
+            make_row(1, 55, "s", Some(1), "page_view", "page_view", at),
+            make_row(2, 55, "s", Some(1), "page_view", "page_view", at),
+        ];
+        insert_rows(&client, &rows).await;
+        let start = chrono::DateTime::from_timestamp_millis(at).expect("timestamp");
+        let resumed = EventPageSpec {
+            scope: AnalyticsScope::project(55),
+            start,
+            end: now,
+            event_name: None,
+            include_crawlers: false,
+            after: Some((start, 1)),
+            limit: 1,
+        };
+        let count = backend
+            .count_event_pages(resumed.clone(), 10)
+            .await
+            .expect("count");
+        assert_eq!(count, 1);
+        let page = backend.query_event_page(resumed).await.expect("page");
+        assert_eq!(page.iter().map(|e| e.id).collect::<Vec<_>>(), vec![2]);
+    }
+
+    /// Same seed and expectations as
+    /// `session_bounce_counts_one_page_sessions_and_skips_crawlers` on
+    /// Timescale: the two implementations must agree.
+    #[tokio::test]
+    async fn ch_session_bounce_matches_the_timescale_definition() {
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let t = |mins_ago: i64| (now - Duration::minutes(mins_ago)).timestamp_millis();
+        let mut bot = make_row(6, 30, "s4", Some(4), "page_view", "page_view", t(10));
+        bot.is_crawler = 1;
+        let rows = [
+            make_row(1, 30, "v2|s1|a", Some(1), "page_view", "page_view", t(50)),
+            make_row(2, 30, "v2|s1|b", Some(1), "page_view", "page_view", t(40)),
+            make_row(3, 30, "s2", Some(2), "page_view", "page_view", t(30)),
+            make_row(4, 30, "s3", Some(3), "page_view", "page_view", t(20)),
+            make_row(5, 30, "s3", Some(3), "click", "click", t(19)),
+            bot,
+            make_row(7, 30, "s5", Some(5), "page_view", "page_view", t(300)),
+        ];
+        insert_rows(&client, &rows).await;
+        let counts = backend
+            .query_session_bounce(crate::services::queries::SessionBounceSpec {
+                range: TimeRange {
+                    start: now - Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(30),
+            })
+            .await
+            .expect("bounce");
+        assert_eq!(
+            counts,
+            SessionBounceCounts {
+                sessions: 3,
+                bounced_sessions: 2
+            }
+        );
+        let buckets = |bucket_secs| {
+            backend.query_visitor_buckets(crate::services::queries::VisitorBucketsSpec {
+                range: TimeRange {
+                    start: now - Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(30),
+                bucket_secs,
+            })
+        };
+        // One ten-year bucket holds the whole range: visitors 1, 2 and 3;
+        // the crawler and the 5-hour-old visit are out.
+        let whole = buckets(315_360_000).await.expect("buckets");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].visitors, 3);
+        let hours = buckets(3_600).await.expect("hour buckets");
+        assert!(hours
+            .iter()
+            .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
     }
 }

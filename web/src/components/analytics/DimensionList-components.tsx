@@ -46,6 +46,7 @@ import {
   type DimensionSortKey,
   dimensionRowHref,
 } from './DimensionList-shared'
+import { breakdownLimit } from './breakdown-export'
 import { useWindowQuery } from '@/hooks/useWindowQuery'
 
 /**
@@ -91,6 +92,8 @@ export function DimensionList({
   const [sortDirection, setSortDirection] =
     React.useState<SortDirection>('desc')
   const [insightsOpen, setInsightsOpen] = useInsightsOpen()
+  // Fewer rows when opened from a saved breakdown that keeps fewer.
+  const limit = breakdownLimit(searchParams.get('limit')) ?? MAX_ROWS
 
   const getRowHref = (value: string): string | undefined =>
     dimensionRowHref(project.slug, dimension, value, searchParams)
@@ -104,7 +107,7 @@ export function DimensionList({
         group_by: config.groupBy ?? 'event_name',
         environment_id: environment,
         aggregation_level: 'visitors',
-        limit: MAX_ROWS,
+        limit,
       },
     }),
     enabled:
@@ -118,7 +121,7 @@ export function DimensionList({
         start_date: startDate ? startDate.toISOString() : '',
         end_date: endDate ? endDate.toISOString() : '',
         environment_id: environment,
-        limit: MAX_ROWS,
+        limit,
       },
     }),
     enabled: !!startDate && !!endDate && !!config.useEventsCount,
@@ -149,7 +152,11 @@ export function DimensionList({
 
     const data = breakdownQuery.data
     if (!data) return []
-    const total = data.items.reduce((sum, item) => sum + item.count, 0)
+    // Of every value, not only the rows returned.
+    const total = Math.max(
+      data.total ?? 0,
+      data.items.reduce((sum, item) => sum + item.count, 0)
+    )
     return data.items
       .slice()
       .sort((a, b) => b.count - a.count)
@@ -194,15 +201,24 @@ export function DimensionList({
 
   const reachedCap = rows.length >= MAX_ROWS
 
+  const breakdownTotal = breakdownQuery.data?.total
   const insights = React.useMemo(
     () =>
       deriveBreakdownInsights({
         rows,
+        total: config.useEventsCount ? undefined : breakdownTotal,
         singular: config.singular,
         plural: config.plural,
         flavor: FLAVORS[dimension],
       }),
-    [rows, config.singular, config.plural, dimension]
+    [
+      rows,
+      breakdownTotal,
+      config.useEventsCount,
+      config.singular,
+      config.plural,
+      dimension,
+    ]
   )
 
   const aiContext = React.useMemo<AiInsightContext | undefined>(() => {

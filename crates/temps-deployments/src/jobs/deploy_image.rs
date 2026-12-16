@@ -486,13 +486,7 @@ fn private_remote_bind_address(address: &str) -> Result<String, WorkflowError> {
             "Worker private address '{address}' is not a valid IP address: {error}"
         ))
     })?;
-    let is_private = match ip {
-        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        std::net::IpAddr::V6(ip) => {
-            ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
-        }
-    };
-    if !is_private {
+    if !temps_core::node_placement::is_publishable_worker_ip(ip) {
         return Err(WorkflowError::JobExecutionFailed(format!(
             "Worker address '{address}' is public; refusing to publish an app container outside the Temps proxy"
         )));
@@ -611,6 +605,12 @@ pub struct DeploymentJobConfig {
     /// worker; one on the control plane still reaches a service there by
     /// container name over the shared bridge network.
     pub cross_node_service_blockers: Vec<crate::services::CrossNodeServiceBlocker>,
+    /// The `*.temps.local` names the planner rewrote linked services' hosts
+    /// to, per placement. A replica whose variables name any of them is
+    /// created only while the cluster DNS resolver of the host creating it
+    /// answers; otherwise that host refuses it with the reason, instead of
+    /// starting an app that can never resolve its database.
+    pub cluster_dns_hosts: crate::services::workflow_planner::ClusterDnsHosts,
     /// How this deployment's replicas on this host are sent through the
     /// egress recorder, from the environment's `egress_recording`. Replicas
     /// on a worker are never given this host's recorder.
@@ -689,6 +689,7 @@ impl Default for DeploymentJobConfig {
             allowed_capabilities: Vec::new(),
             remote_environment_variables: None,
             cross_node_service_blockers: Vec::new(),
+            cluster_dns_hosts: Default::default(),
             recorded_egress: Default::default(),
             anti_affinity: true,
             exclude_node_ids: Vec::new(),
@@ -1112,7 +1113,7 @@ impl std::fmt::Debug for DeployImageJob {
 
 /// Restarts after which a container that has not yet passed its readiness
 /// check is treated as crash-looping. Deployments run with
-/// `RestartPolicy::Always`, and Docker reports a restarting container as
+/// `RestartPolicy::UnlessStopped`, and Docker reports a restarting container as
 /// running, so without this an app that exits immediately would be retried
 /// until the whole readiness budget ran out and fail as a generic timeout.
 /// Docker backs restarts off exponentially (100 ms doubling), so five
@@ -3734,6 +3735,11 @@ impl DeployImageJob {
                     | crate::services::node_service::NodeError::DedicatedNodesNotPinned {
                         ..
                     }
+                    // Every worker that could take it has a full disk or an
+                    // address app ports are never published on.
+                    | crate::services::node_service::NodeError::WorkersBlocked {
+                        ..
+                    }
                     | crate::services::node_service::NodeError::Validation {
                         ..
                     }
@@ -5234,6 +5240,17 @@ impl DeployImageJobBuilder {
         blockers: Vec<crate::services::CrossNodeServiceBlocker>,
     ) -> Self {
         self.config.cross_node_service_blockers = blockers;
+        self
+    }
+
+    /// Set the internal DNS names the planner rewrote linked services to,
+    /// so the host creating a replica can refuse it while its cluster
+    /// resolver is not answering.
+    pub fn cluster_dns_hosts(
+        mut self,
+        hosts: crate::services::workflow_planner::ClusterDnsHosts,
+    ) -> Self {
+        self.config.cluster_dns_hosts = hosts;
         self
     }
 

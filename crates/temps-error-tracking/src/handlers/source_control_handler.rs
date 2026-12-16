@@ -165,6 +165,9 @@ pub struct IssueLinkList {
     /// After a refresh: how many issues could not be read (they keep their
     /// last state).
     pub failed_refreshes: usize,
+    /// An issue is being opened for the group (by a rule or a person) and
+    /// is not linked yet.
+    pub opening: bool,
 }
 
 /// Open an issue for a group in the project's repository.
@@ -383,9 +386,15 @@ pub async fn list_error_group_issues(
         .source_control
         .list_links(project_id, group_id)
         .await?;
+    let opening = state
+        .error_tracking_service
+        .source_control
+        .issue_opening(project_id, group_id)
+        .await?;
     Ok(Json(IssueLinkList {
         data: data.into_iter().map(Into::into).collect(),
         failed_refreshes: 0,
+        opening,
     }))
 }
 
@@ -532,9 +541,15 @@ pub async fn refresh_error_group_issues(
         .source_control
         .refresh_links(project_id, group_id)
         .await?;
+    let opening = state
+        .error_tracking_service
+        .source_control
+        .issue_opening(project_id, group_id)
+        .await?;
     Ok(Json(IssueLinkList {
         data: data.into_iter().map(Into::into).collect(),
         failed_refreshes: failed,
+        opening,
     }))
 }
 

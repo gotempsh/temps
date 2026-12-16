@@ -22,7 +22,7 @@ import {
 export type MonitoringFeature = IngestSignalName
 
 export const monitoringSetupSkills: Record<MonitoringFeature, string> = {
-  analytics: 'add-react-analytics',
+  analytics: 'temps',
   session_replay: 'add-session-recording',
   errors: 'add-error-tracking',
   logs: 'temps-best-practices',

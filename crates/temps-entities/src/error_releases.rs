@@ -23,6 +23,16 @@ pub struct Model {
     /// The Temps deployment that shipped the release, when one matches.
     pub deployment_id: Option<i32>,
     pub created_at: DBDateTime,
+    /// A deployment of the project carries this release (its commit SHA),
+    /// so `released_at` is a deployment time.
+    pub ordered_by_deployment: bool,
+    /// `package` of a `package@X.Y.Z` release.
+    pub package: Option<String>,
+    /// `{major, minor, patch, 1}`, or `0` last for a pre-release; `None`
+    /// when the version is not semantic. Filled by a database trigger.
+    pub semver: Option<Vec<i32>>,
+    /// The pre-release part of a semantic version (`rc.1`).
+    pub semver_pre: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

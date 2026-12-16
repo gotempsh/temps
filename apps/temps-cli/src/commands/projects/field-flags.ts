@@ -25,6 +25,7 @@ export const CREATE_PROJECT_EXTRA = fieldFlags<CreateProjectRequest>({
   cloudflare_enabled: { kind: 'bool', help: "Serve through Cloudflare (overrides the instance default)" },
   custom_domain: { kind: 'string', help: 'Custom domain to attach to the production environment' },
   expected_slug: { kind: 'string', help: 'Fail unless the project gets exactly this URL slug' },
+  git_url: { kind: 'string', help: 'Clone URL of a public repository (default: `https://github.com/<owner>/<name>.git`; needs --is-public-repo)' },
   is_on_demand: { kind: 'bool', help: 'Start containers on the first request and stop them when idle' },
   is_public_repo: { kind: 'bool', help: 'The repository is public (cloned without a git connection)' },
   is_web_app: { kind: 'bool', help: 'The app serves HTTP (false for a worker with no port)' },

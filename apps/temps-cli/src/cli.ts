@@ -4,9 +4,10 @@
 import { Command } from 'commander'
 import { registerPluginCommands } from './commands/plugin/index.js'
 import chalk from 'chalk'
-import { colors } from './ui/output.js'
+import { colors, icons } from './ui/output.js'
 import { setQuietMode } from './ui/spinner.js'
 import { handleError } from './utils/errors.js'
+import { EXIT_FAILURE, markFailed } from './utils/exit-status.js'
 import { createRequire } from 'module'
 import { listContexts, contextExists } from './config/contexts.js'
 import { announceCommandMaturity } from './lib/feature-maturity.js'
@@ -316,12 +317,36 @@ ${colors.bold('Support:')}
   return program
 }
 
-export async function run(): Promise<void> {
-  const program = createProgram()
+/** Printed when the process is about to exit while the command is still running. */
+export const UNFINISHED_COMMAND_MESSAGE =
+  'The command stopped before it finished: it was waiting for something that can no longer arrive ' +
+  '(for example an answer to a prompt, with no interactive terminal on stdin). ' +
+  'Pass the flags it asks for (and --yes where supported) to run it unattended.'
+
+/**
+ * Run the CLI. The exit status is decided here for every command (see
+ * `utils/exit-status.ts`): an error thrown by an action is reported and exits
+ * non-zero through `handleError`, a failure the action printed and returned
+ * from has already set `process.exitCode`, and an action whose promise can
+ * never settle — the event loop emptied while it was still waiting, which is
+ * what an unanswerable prompt does under Bun — exits 1 instead of 0.
+ */
+export async function run(argv: string[] = process.argv, program: Command = createProgram()): Promise<void> {
+  let finished = false
+  const onBeforeExit = (): void => {
+    process.removeListener('beforeExit', onBeforeExit)
+    if (finished) return
+    console.error(`\n${icons.error} ${colors.error(UNFINISHED_COMMAND_MESSAGE)}`)
+    markFailed(EXIT_FAILURE)
+  }
+  process.on('beforeExit', onBeforeExit)
 
   try {
-    await program.parseAsync(process.argv)
+    await program.parseAsync(argv)
   } catch (error) {
     handleError(error)
+  } finally {
+    finished = true
+    process.removeListener('beforeExit', onBeforeExit)
   }
 }

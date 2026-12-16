@@ -19,6 +19,7 @@ fn address(name: &str, state: ReachState, nothing_set_up: bool) -> AddressReacha
         network: None,
         nothing_set_up,
         findings: Vec::new(),
+        private_dns: None,
     }
 }
 
@@ -1627,6 +1628,7 @@ async fn a_certificate_that_expires_breaks_the_address_once_and_raises_one_alarm
                 expires: Some(expires),
                 updated_at: now - chrono::Duration::days(60),
                 failure: None,
+                lists_base_name: false,
             },
         )];
         judge_all(

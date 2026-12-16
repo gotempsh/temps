@@ -320,6 +320,166 @@ async fn test_has_traces() {
     );
 }
 
+/// A project Temps never deploys (External), with `production` and a
+/// `Staging` environment, returning `(project_id, production_id, staging_id)`.
+async fn insert_external_project_with_environments(
+    db: &sea_orm::DatabaseConnection,
+) -> (i32, i32, i32) {
+    use sea_orm::{ActiveModelTrait, Set};
+    let project_id = temps_entities::projects::ActiveModel {
+        name: Set("monitored-app".into()),
+        repo_name: Set(String::new()),
+        repo_owner: Set(String::new()),
+        directory: Set("/".into()),
+        main_branch: Set("main".into()),
+        preset: Set(temps_entities::preset::Preset::Dockerfile),
+        slug: Set("monitored-app".into()),
+        is_deleted: Set(false),
+        is_public_repo: Set(false),
+        attack_mode: Set(false),
+        error_source_context_enabled: Set(false),
+        error_source_root: Set(None),
+        enable_preview_environments: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert project")
+    .id;
+    let mut ids = Vec::new();
+    for (name, slug) in [("production", "production"), ("Staging", "staging")] {
+        let id = temps_entities::environments::ActiveModel {
+            project_id: Set(project_id),
+            name: Set(name.to_string()),
+            slug: Set(slug.to_string()),
+            subdomain: Set(format!("{slug}-{project_id}")),
+            host: Set(format!("{slug}-{project_id}.example.test")),
+            upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("insert environment")
+        .id;
+        ids.push(id);
+    }
+    (project_id, ids[0], ids[1])
+}
+
+/// An External project's telemetry has no deployment: its environment is
+/// only the `deployment.environment` resource attribute (OTLP) or the SDK's
+/// environment (Sentry). Filtering traces by that environment must find
+/// them, on every read path, and must not find the other environment's.
+#[tokio::test]
+async fn environment_filter_finds_spans_without_a_deployment_by_environment_name() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref()).await;
+
+    let in_environment = |trace: &str, environment: &str| {
+        let mut span = sample_span(
+            project_id,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            &format!("{trace}-op"),
+            SpanKind::Server,
+            SpanStatusCode::Ok,
+            10.0,
+        );
+        span.resource.deployment_environment = Some(environment.to_string());
+        span
+    };
+    storage
+        .store_spans(vec![
+            // The SDK sends the environment's slug; matching ignores case.
+            in_environment("trace_staging", "staging"),
+            in_environment("trace_production", "production"),
+        ])
+        .await
+        .unwrap();
+
+    let start = Utc::now() - Duration::hours(1);
+    let end = Utc::now() + Duration::minutes(1);
+    let query = |environment_id: i32| TraceQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        start_time: Some(start),
+        end_time: Some(end),
+        ..Default::default()
+    };
+
+    for (environment_id, expected_trace) in [
+        (staging_id, "trace_staging"),
+        (production_id, "trace_production"),
+    ] {
+        let spans = storage.query_spans(query(environment_id)).await.unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_trace],
+            "query_spans for environment {environment_id}"
+        );
+
+        // Summary table path.
+        let summaries = storage
+            .query_trace_summaries(query(environment_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_trace],
+            "trace summaries for environment {environment_id}"
+        );
+        assert_eq!(
+            storage.count_traces(query(environment_id)).await.unwrap(),
+            1
+        );
+
+        // Span-aggregation path (a name pattern forces it).
+        let by_name = TraceQuery {
+            name_pattern: Some("-op".into()),
+            ..query(environment_id)
+        };
+        let summaries = storage
+            .query_trace_summaries(by_name.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_trace],
+            "span-aggregated summaries for environment {environment_id}"
+        );
+        assert_eq!(storage.count_traces(by_name).await.unwrap(), 1);
+
+        let stats = storage
+            .query_span_stats(SpanStatsQuery {
+                environment_id: Some(environment_id),
+                ..stats_query(vec![project_id], start, end)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stats
+                .iter()
+                .map(|s| s.span_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![format!("{expected_trace}-op").as_str()],
+            "span stats for environment {environment_id}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_query_spans_filters() {
     let Some((_db, storage)) = setup_storage().await else {

@@ -16,13 +16,19 @@
 
 Temps ist ein einzelnes, selbst gehostetes Binary, das deine Apps deployt und alles drumherum betreibt: Datenbanken, Analytics, Error-Tracking, Traces, Logs, Uptime, E-Mail, KI-Sandboxes und ein KI-Gateway. Open Source, auf deinem eigenen Server.
 
+Füge das in deinen Coding-Agenten ein (Claude Code, Codex, Cursor, OpenCode…), um Temps auf diesem Computer, deinem Server oder einem neuen zu installieren:
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## Installation auf einem VPS
 
 ```bash
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-Führe es auf einem frischen Ubuntu-24.04- oder -22.04-Server aus. Es installiert Docker, falls es fehlt, betreibt PostgreSQL, richtet Temps als Dienst mit automatischem HTTPS ein und gibt die Konsolen-URL und das Admin-Passwort aus. Noch keine Domain? Wähle den Modus `quick` und du bekommst `https://console.<server-ip>.sslip.io`.
+Führe es auf einem frischen Ubuntu-24.04- oder -22.04-Server aus. Es installiert Docker, falls es fehlt, betreibt PostgreSQL, richtet Temps als Dienst mit automatischem HTTPS ein und gibt die Konsolen-URL und das Admin-Passwort aus. Noch keine Domain? Wähle den Modus `quick` und du bekommst `https://console.203-0-113-7.sslip.io` (die IP deines Servers, mit Bindestrichen geschrieben).
 
 [Schnellstart](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_de) · [Server wählen](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_de) · Lieber keinen Server betreiben? [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_de)
 

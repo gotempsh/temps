@@ -92,6 +92,26 @@ export interface TreeState {
   reach?: { tone: 'warn' | 'bad'; label: string }
 }
 
+const TONE_RANK: Record<TreeState['tone'], number> = {
+  idle: 0,
+  ok: 1,
+  warn: 2,
+  bad: 3,
+}
+
+/** The words a row's dot stands for: "Degraded", "Up · not reachable". */
+export function rowStateLabel(state: TreeState): string {
+  return state.reach ? `${state.label} · ${state.reach.label}` : state.label
+}
+
+/** The colour a row's dot takes: the worse of its two states. */
+export function rowStateTone(state: TreeState): TreeState['tone'] {
+  if (!state.reach) return state.tone
+  return TONE_RANK[state.reach.tone] > TONE_RANK[state.tone]
+    ? state.reach.tone
+    : state.tone
+}
+
 const state = (tone: TreeState['tone'], label: string): TreeState => ({
   tone,
   label,

@@ -20,7 +20,7 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, json, colors, success, info, warning, formatDate } from '../../ui/output.js'
+import { newline, json, colors, success, info, formatDate, failure } from '../../ui/output.js'
 
 /** The longest window the server accepts. */
 export const MAX_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
@@ -177,7 +177,7 @@ export function stateLabel(state: MaintenanceResponse['state']): string {
 function parseId(value: string, what: string): number | null {
   const id = parseInt(value, 10)
   if (isNaN(id)) {
-    warning(`Invalid ${what}`)
+    failure(`Invalid ${what}`)
     return null
   }
   return id
@@ -271,7 +271,7 @@ export function registerMaintenanceCommands(pages: Command): void {
       if (id === null) return
       const body = scheduleBody(options, new Date())
       if (typeof body === 'string') {
-        warning(body)
+        failure(body)
         return
       }
       const created = await run('Scheduling maintenance...', () =>
@@ -304,7 +304,7 @@ export function registerMaintenanceCommands(pages: Command): void {
       if (id === null || maintenanceId === null) return
       const body = updateBody(options, new Date())
       if (typeof body === 'string') {
-        warning(body)
+        failure(body)
         return
       }
       const updated = await run('Saving maintenance...', () =>

@@ -46,7 +46,7 @@ See the `temps` skill's edge rules how-to for the rule format and the CLI/MCP wo
 Temps replaces Sentry + Datadog/Honeycomb + PostHog with one ingestion surface. This section is the map across all five pillars — use it to decide *which* pillar a signal belongs in, and to find the concrete endpoint/auth/gotcha details for each. It complements, not replaces, the narrower setup skills:
 
 - **add-error-tracking** — step-by-step Sentry SDK init per language/framework
-- **add-react-analytics** — step-by-step `@temps-sdk/react-analytics` hook usage
+- **temps** — `@temps-sdk/react-analytics` setup and hooks, in `references/observability/react-analytics.md` (replaces the retired add-react-analytics skill)
 
 ## Quickstart: wire up any app end to end
 

@@ -108,6 +108,21 @@ async fn registration_errors_keep_operation_and_boot_context() {
     assert!(std::error::Error::source(&error).is_some());
 }
 
+/// The key algorithm is Temps' choice, not whatever `rcgen` defaults to.
+#[test]
+fn the_authority_has_a_p256_key() {
+    let (identity, _) = identity();
+    let store = empty_store();
+    let row = store.generate(None, &identity).unwrap();
+    let key = store.decrypt(row.id, &row.ca_key_encrypted).unwrap();
+    assert_eq!(
+        rcgen::KeyPair::try_from(key.as_slice())
+            .unwrap()
+            .algorithm(),
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    );
+}
+
 #[test]
 fn generated_keys_are_encrypted_and_debug_and_audit_exclude_material() {
     let (identity, _) = identity();

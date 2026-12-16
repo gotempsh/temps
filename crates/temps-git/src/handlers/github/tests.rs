@@ -669,3 +669,30 @@ async fn the_callback_never_logs_the_state_or_the_code() {
         "the code was logged: {logged}"
     );
 }
+
+#[test]
+fn pushed_commits_are_capped_in_count_and_message_length() {
+    let long_message = "x".repeat(MAX_PUSHED_COMMIT_MESSAGE_CHARS + 10);
+    let commits = pushed_commits(
+        (0..MAX_PUSHED_COMMITS + 5).map(|n| (format!("{n:040x}"), long_message.clone())),
+    );
+    assert_eq!(commits.len(), MAX_PUSHED_COMMITS);
+    assert_eq!(commits[0].sha, format!("{:040x}", 0));
+    assert_eq!(
+        commits[0].message.chars().count(),
+        MAX_PUSHED_COMMIT_MESSAGE_CHARS
+    );
+}
+
+#[test]
+fn a_repository_webhook_push_carries_its_commit_messages() {
+    let payload: RepoWebhookPayload = serde_json::from_str(
+        r#"{"ref":"refs/heads/main","after":"abc123",
+            "repository":{"name":"shop","owner":{"login":"example-owner"}},
+            "commits":[{"id":"abc123","message":"Fixes SHOP-4"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(payload.commits.len(), 1);
+    assert_eq!(payload.commits[0].id, "abc123");
+    assert_eq!(payload.commits[0].message, "Fixes SHOP-4");
+}

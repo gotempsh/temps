@@ -16,7 +16,7 @@ server, `http://` on a private address).
 
 | There is | Do |
 |---|---|
-| A project in this directory, or a path they gave | Deploy it, without asking. |
+| A project in this directory, or a path they gave | Unless they already asked to deploy it, name it in the step 1 message and ask once whether to deploy it: its source goes to the server and it gets a URL there. Their yes is the go-ahead; on a no, skip to step 5. |
 | No project, or several | Ask for a path. |
 | Nothing to deploy yet | Offer the console's New project page (`<console URL>/projects/new`): templates, a Git repository, or a Docker image. Do not invent a sample app. Skip to step 5. |
 

@@ -1619,15 +1619,16 @@ async fn test_available_tls_accepts_verified_tls_and_plaintext() {
                 )
                 .unwrap();
         }
-        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-        );
+        let tls =
+            tokio_postgres_rustls::MakeRustlsConnect::new(
+                rustls::ClientConfig::builder_with_provider(
+                    temps_core::tls_provider::crypto_provider(),
+                )
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+            );
         let base = format!("host=localhost port={port} user=app password=test-password dbname=app");
 
         // Verified TLS (chain + the `localhost` SAN), as `sslmode=require`

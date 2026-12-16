@@ -36,6 +36,50 @@ const ACCOUNT_REFUSALS: [&str; 3] = [
     "account is deactivated",
 ];
 
+/// How a CA words a rejected account contact, lowercase. Boulder-style CAs
+/// answer `Error validating contact(s) :: contact email has forbidden domain
+/// "example.com"` (or `... has invalid domain`), and the provider boundary
+/// keeps that text without the `invalidContact` URN, so the URN-based
+/// classification never sees it. Full phrases, not the word "contact".
+const CONTACT_REFUSALS: [&str; 5] = [
+    "error validating contact",
+    "invalid contact",
+    "contact email has forbidden domain",
+    "contact email has invalid",
+    "unsupported contact",
+];
+
+/// Whether `text` is the CA refusing the ACME account's contact email (a
+/// reserved domain such as `example.com`, a malformed or undeliverable
+/// address). Only the saved contact can fix it, so retrying cannot help.
+pub fn is_contact_rejection(text: &str) -> bool {
+    // The CA's own wording is whichever comes first in the text: a problem
+    // type it names, or a contact phrase. Anything after a recognised problem
+    // type is part of a fetched body or another detail (an `unauthorized`
+    // challenge failure whose body quotes `invalidContact` or says "invalid
+    // contact" keeps its challenge diagnosis), and a contact phrase that
+    // precedes a later, unrelated URN is still the CA's refusal.
+    let first_type = text
+        .match_indices(ACME_ERROR_URN)
+        .filter_map(|(at, _)| {
+            let kind = problem_types(&text[at..]).next()?;
+            (cause_of_problem_type(kind) != CertFailureCause::Unknown).then_some((at, kind))
+        })
+        .next();
+    let lower = text.to_ascii_lowercase();
+    let first_phrase = CONTACT_REFUSALS
+        .iter()
+        .filter_map(|phrase| lower.find(phrase))
+        .min();
+    match (first_type, first_phrase) {
+        (Some((_, kind)), None) => matches!(kind, "invalidContact" | "unsupportedContact"),
+        (Some((at, kind)), Some(phrase_at)) => {
+            phrase_at < at || matches!(kind, "invalidContact" | "unsupportedContact")
+        }
+        (None, phrase) => phrase.is_some(),
+    }
+}
+
 /// Why the last certificate attempt for a domain failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -123,11 +167,12 @@ impl CertFailureCause {
         match self {
             CertFailureCause::RateLimited => "rate_limited",
             CertFailureCause::DnsLookup | CertFailureCause::DnsRecordMismatch => "dns_failure",
-            // The console reads this one as "is port 80 open and reachable?",
-            // which is the question for both.
-            CertFailureCause::Unreachable | CertFailureCause::UpstreamAnswered => {
-                "challenge_mismatch"
-            }
+            // The CA could not connect at all (a connect timeout, a closed or
+            // filtered port): the hint is about reaching port 80.
+            CertFailureCause::Unreachable => "unreachable",
+            // Something answered, but not with the token: the hint is about
+            // what sits in front of port 80.
+            CertFailureCause::UpstreamAnswered => "challenge_mismatch",
             CertFailureCause::CaTransient => "timeout",
             CertFailureCause::CaaForbids | CertFailureCause::Config | CertFailureCause::Unknown => {
                 "internal"
@@ -186,8 +231,25 @@ fn problem_types(text: &str) -> impl Iterator<Item = &str> {
 /// A rate limit anywhere wins, because it says nothing more may be tried for
 /// now. Otherwise the first recognised per-challenge problem names the cause;
 /// an authorization can carry several, and the first is the one the CA hit.
+/// `unauthorized` is also how the CA refuses a deactivated or invalid account
+/// (RFC 8555 §7.3.6): nothing answered a challenge then, and the account must
+/// be fixed, so that reads as [`CertFailureCause::Config`]. Every caller (the
+/// stored cause and the on-demand audit category) gets that check here.
 /// `None` when the text carries no recognised ACME problem type.
 pub fn classify_problem(text: &str) -> Option<CertFailureCause> {
+    let cause = first_problem_cause(text)?;
+    if cause == CertFailureCause::UpstreamAnswered {
+        let lower = text.to_ascii_lowercase();
+        if ACCOUNT_REFUSALS.iter().any(|phrase| lower.contains(phrase)) {
+            return Some(CertFailureCause::Config);
+        }
+    }
+    Some(cause)
+}
+
+/// The cause named by the CA's problem types in `text`, before the account
+/// check of [`classify_problem`].
+fn first_problem_cause(text: &str) -> Option<CertFailureCause> {
     let mut first = None;
     for kind in problem_types(text) {
         let cause = cause_of_problem_type(kind);
@@ -223,18 +285,13 @@ pub fn classify_for(text: &str, challenge: &ChallengeType) -> CertFailureCause {
 /// found no DNS, the contact email is missing, the order poll gave up, or the
 /// CA could not be reached at all.
 pub fn classify(text: &str) -> CertFailureCause {
-    let lower = text.to_ascii_lowercase();
+    if is_contact_rejection(text) {
+        return CertFailureCause::Config;
+    }
     if let Some(cause) = classify_problem(text) {
-        // `unauthorized` is also how the CA refuses a deactivated or invalid
-        // account; nothing answered a challenge then, the account must be
-        // fixed.
-        if cause == CertFailureCause::UpstreamAnswered
-            && ACCOUNT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
-        {
-            return CertFailureCause::Config;
-        }
         return cause;
     }
+    let lower = text.to_ascii_lowercase();
 
     if text.contains(DNS_PREFLIGHT_PREFIX) {
         return CertFailureCause::DnsLookup;
@@ -258,9 +315,9 @@ pub fn classify(text: &str) -> CertFailureCause {
 
 /// The stored and logged name of the cause of a failed attempt: the
 /// `failure_cause` column and the `failure_cause` field of the on-demand
-/// failure log line, which must agree. Install scripts read the log line, and
-/// the legacy `error_category` beside it cannot tell "port 80 is closed" from
-/// "something else answered" (both are `challenge_mismatch`).
+/// failure log line, which must agree. Install scripts read the log line; the
+/// legacy `error_category` beside it is coarser (it folds a DNS lookup and a
+/// DNS record mismatch into `dns_failure`).
 pub fn failure_cause_label(text: &str) -> &'static str {
     classify(text).as_str()
 }
@@ -284,13 +341,13 @@ mod tests {
         assert_eq!(classify(NXDOMAIN), CertFailureCause::DnsLookup);
     }
 
-    /// A closed port 80 reads as `unreachable`, where the legacy category
-    /// says `challenge_mismatch`, so the log line carries both.
+    /// A closed port 80 reads as `unreachable` in both the cause and the
+    /// legacy category.
     #[test]
     fn the_logged_cause_tells_a_closed_port_from_a_wrong_answer() {
         assert_eq!(failure_cause_label(PORT_80_TIMEOUT), "unreachable");
         assert_eq!(failure_cause_label(PORT_80_REFUSED), "unreachable");
-        assert_eq!(
+        assert_ne!(
             CertFailureCause::Unreachable.legacy_category(),
             CertFailureCause::UpstreamAnswered.legacy_category()
         );
@@ -306,6 +363,37 @@ mod tests {
         // "challenge" in the token path as the cause.
         let text = "[mydns.example.com Http01] urn:ietf:params:acme:error:connection: Fetching http://mydns.example.com/.well-known/acme-challenge/abc: Connection refused";
         assert_eq!(classify(text), CertFailureCause::Unreachable);
+    }
+
+    /// Regression: a rejected contact email came back as `internal` because
+    /// the provider text carries no problem-type URN.
+    #[test]
+    fn a_rejected_contact_email_is_a_config_failure() {
+        let text = "Provider error: ACME error: API error: Error validating contact(s) :: contact email has forbidden domain \"example.com\"";
+        assert!(is_contact_rejection(text));
+        assert_eq!(classify(text), CertFailureCause::Config);
+        assert_eq!(failure_cause_label(text), "config");
+        assert!(!CertFailureCause::Config.is_transient());
+        assert!(is_contact_rejection(
+            "urn:ietf:params:acme:error:invalidContact: bad address"
+        ));
+        // A closed port 80 or a rate limit is not a contact problem.
+        assert!(!is_contact_rejection(PORT_80_TIMEOUT));
+        assert!(!is_contact_rejection(CDN_ERROR_PAGE));
+        // A challenge failure whose fetched body says "invalid contact" keeps
+        // its challenge diagnosis.
+        let echoed = "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"invalid contact\"";
+        assert!(!is_contact_rejection(echoed));
+        // ...and so does one whose body quotes the contact URN itself.
+        let quoted = "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"urn:ietf:params:acme:error:invalidContact\"";
+        assert!(!is_contact_rejection(quoted));
+        assert_eq!(classify(quoted), CertFailureCause::UpstreamAnswered);
+        // A contact phrase that comes before a later, unrelated URN is still
+        // the CA refusing the contact.
+        let phrase_first = "Error validating contact(s) :: contact email has forbidden domain \"example.com\" (see urn:ietf:params:acme:error:unauthorized)";
+        assert!(is_contact_rejection(phrase_first));
+        assert_eq!(classify(phrase_first), CertFailureCause::Config);
+        assert_eq!(classify(echoed), CertFailureCause::UpstreamAnswered);
     }
 
     #[test]
@@ -427,6 +515,11 @@ mod tests {
                        Account is not valid, has status \"deactivated\"";
         assert_eq!(classify(refused), CertFailureCause::Config);
         assert_eq!(
+            classify_problem(refused),
+            Some(CertFailureCause::Config),
+            "the problem classifier the audit category uses applies it too"
+        );
+        assert_eq!(
             classify_for(refused, &ChallengeType::Http01),
             CertFailureCause::Config
         );
@@ -472,8 +565,14 @@ mod tests {
 
     #[test]
     fn legacy_categories_keep_the_existing_console_labels() {
+        // A CA that cannot connect (a connect timeout, a closed port) is not
+        // a wrong answer on port 80: it gets its own category and label.
         assert_eq!(
             CertFailureCause::Unreachable.legacy_category(),
+            "unreachable"
+        );
+        assert_eq!(
+            CertFailureCause::UpstreamAnswered.legacy_category(),
             "challenge_mismatch"
         );
         assert_eq!(CertFailureCause::DnsLookup.legacy_category(), "dns_failure");

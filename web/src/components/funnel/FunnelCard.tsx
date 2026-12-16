@@ -152,7 +152,10 @@ export function FunnelCard({
                 {metrics.step_conversions
                   .sort((a, b) => a.step_order - b.step_order)
                   .map((step, index) => (
-                    <div key={step.step_id} className="flex items-center gap-1">
+                    <div
+                      key={step.step_order}
+                      className="flex items-center gap-1"
+                    >
                       <div className="flex items-center gap-1.5 rounded-md bg-muted/50 px-2.5 py-1.5 text-xs shrink-0">
                         <span className="font-medium">{step.step_name}</span>
                         <span className="text-muted-foreground">

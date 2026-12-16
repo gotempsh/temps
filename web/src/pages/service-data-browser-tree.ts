@@ -2,12 +2,70 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Pure helpers for the service data browser tree.
+ * Helpers for the service data browser tree and tabs.
  *
  * Kept out of `ServiceDataBrowser.tsx` so the rules for "what may I ask the
  * backend for when this node is expanded?" can be unit tested without
  * rendering the page.
  */
+
+export interface BrowserSelection {
+  filter?: unknown
+  sortField?: string
+  sortOrder?: 'asc' | 'desc'
+  page?: number
+}
+
+export interface FilterDraft {
+  filterInput: string
+  filterFormData: Record<string, unknown>
+}
+
+/**
+ * Only inactive tabs need a cached editor. Take the destination draft out of
+ * the cache so changing its tree target, clearing or applying a filter cannot
+ * resurrect an earlier edit. Omit the outgoing draft when closing that tab.
+ */
+export function switchFilterDraft(
+  inactive: Map<string, FilterDraft>,
+  from: string,
+  to: string,
+  outgoing?: FilterDraft
+) {
+  if (outgoing) inactive.set(from, outgoing)
+  const incoming = inactive.get(to)
+  inactive.delete(to)
+  return incoming
+}
+
+/** A fresh selection must explicitly clear the previous tab's query fields.
+ * A saved view or reopened tab may supply its own values.
+ */
+export function browserSelection(
+  path: string,
+  entity?: string,
+  saved?: BrowserSelection,
+  draft?: FilterDraft
+) {
+  const filter = saved?.filter
+  return {
+    tab: {
+      path,
+      entity: entity || undefined,
+      filter,
+      sortField: saved?.sortField || undefined,
+      sortOrder: saved?.sortField ? (saved.sortOrder ?? 'asc') : undefined,
+      page: saved?.page ?? 1,
+    },
+    filterInput:
+      draft?.filterInput ?? (typeof filter === 'string' ? filter : ''),
+    filterFormData:
+      draft?.filterFormData ??
+      (filter && typeof filter === 'object' && !Array.isArray(filter)
+        ? { ...filter }
+        : {}),
+  }
+}
 
 export interface PathNode {
   path: string

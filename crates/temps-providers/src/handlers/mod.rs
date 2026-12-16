@@ -11,6 +11,7 @@ pub mod healthcheck_handlers;
 pub mod link_database_handlers;
 pub mod metrics_handlers;
 pub mod pg_stat_statements_handlers;
+pub mod project_postgres_login_handlers;
 pub mod query_handlers;
 pub mod server_tls_handlers;
 pub mod types;

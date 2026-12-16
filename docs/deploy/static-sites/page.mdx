@@ -1,6 +1,6 @@
 export const metadata = {
   title: 'Deploy Static Sites',
-  description: 'Deploy static sites built with Vite, React, Astro, Vue, or Angular on Temps. Automatic SPA routing, gzip compression, and cache headers included.',
+  description: 'Deploy static sites built with Vite, React, Astro, Vue, or Angular on Temps. Automatic SPA routing, compression, and cache headers included.',
   alternates: {
     canonical: '/docs/static-sites',
   },
@@ -8,7 +8,7 @@ export const metadata = {
 
 # Deploy Static Sites
 
-Temps builds your frontend, extracts the static files, and serves them directly from the proxy — no running container at runtime. You get automatic SPA routing, gzip compression, cache headers, and ETag support out of the box. {{ className: 'lead' }}
+Temps builds your frontend, extracts the static files, and serves them directly from the proxy — no running container at runtime. You get automatic SPA routing, compression (zstd or gzip), cache headers, and ETag support out of the box. {{ className: 'lead' }}
 
 ---
 
@@ -20,7 +20,7 @@ Static deployments follow a different path than server deployments:
 2. **Extract** — The compiled output (`dist/`, `build/`, etc.) is copied from the container to the filesystem
 3. **Serve** — The Temps proxy serves the files directly. No container runs at runtime.
 
-This means your static site uses zero memory and zero CPU after the build completes. The proxy handles compression, caching, and routing.
+This means your static site has no container using memory or CPU after the build completes. The proxy handles compression, caching, and routing.
 
 No Git repository? A folder or HTML file of plain static files, with no build step, can be dropped into the console and is served the same way. See [Deploy from local files](/docs/deploy-from-local-files).
 
@@ -86,7 +86,7 @@ const apiUrl = import.meta.env.VITE_API_URL;
 ```
 
 <Note>
-  Variables without the `VITE_` prefix are available during the build step (they are passed as Docker build arguments) but are NOT included in the client bundle. This is a Vite security feature, not a Temps limitation.
+  Variables without the `VITE_` prefix are available during the build step (as Docker build arguments, or for a secret as a [secret mount](/docs/deploy/docker-containers#build-secrets)) but are NOT included in the client bundle. This is a Vite security feature, not a Temps limitation.
 </Note>
 
 ### Custom build output
@@ -185,13 +185,15 @@ If there is no `404.html`, unknown paths without an extension fall back to `inde
 
 The Temps proxy applies performance optimizations to all static file responses:
 
-### Gzip compression
+### Compression
 
-Text-based files larger than 1 KB are gzip-compressed automatically when the browser supports it. Compressed content types include:
+Files of 1 KB and more are compressed as they are sent, with zstd, or with gzip for a browser that does not accept zstd. These types are compressed:
 
-- `text/html`, `text/css`
-- `application/javascript`, `application/json`
-- `application/xml`, `image/svg+xml`
+- `text/*` (HTML, CSS, Markdown, CSV and plain text)
+- JavaScript, JSON, source maps, web manifests, XML and WebAssembly
+- `image/svg+xml`, and TTF and EOT fonts
+
+Other images, video, WOFF fonts, PDFs and archives are compressed already and are sent as they are. So are files requested with a `Range` header and over HTTP/1.0. A compressed response has no `Content-Length`, and every response of a compressible type carries `Vary: Accept-Encoding`, so a CDN in front of Temps keeps the versions apart.
 
 ### Cache headers
 

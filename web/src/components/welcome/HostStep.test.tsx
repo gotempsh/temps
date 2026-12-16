@@ -49,14 +49,14 @@ function renderStep(running: boolean) {
 test('a healthy machine continues', () => {
   const { view, continued } = renderStep(true)
   expect(view.getByRole('heading', { name: 'This is box-01' })).toBeTruthy()
-  fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+  fireEvent.click(view.getByRole('button', { name: 'Finish setup' }))
   expect(continued()).toBe(1)
   expect(view.queryByText(/Start Docker first/)).toBeNull()
 })
 
-test('with Docker stopped, Continue says why and does nothing', () => {
+test('with Docker stopped, Finish setup says why and does nothing', () => {
   const { view, continued } = renderStep(false)
-  const button = view.getByRole('button', { name: 'Continue' })
+  const button = view.getByRole('button', { name: 'Finish setup' })
   expect(button.getAttribute('aria-disabled')).toBe('true')
   // The reason is on the page, not only in a tooltip a phone can't show.
   const reason = view.getByText('Start Docker first: apps run as containers.')

@@ -2229,6 +2229,66 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn unsealed_lines_sharing_a_timestamp_page_without_loss() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(_) => {
+                println!("Docker/DB not available, skipping test");
+                return;
+            }
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        let cache = ChunkCache::open(Some(tmp.path().join("cache")), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        let writer = crate::services::ChunkWriterService::open(
+            storage.clone(),
+            manifests.clone(),
+            Some(tmp.path().join("wal")),
+            Some(cache.clone()),
+        )
+        .await
+        .unwrap();
+
+        let ts: DateTime<Utc> = "2026-03-01T00:00:00Z".parse().unwrap();
+        for i in 0..250 {
+            writer
+                .write_line(e2e_line(
+                    "aaaaaaaaaaaa1",
+                    7,
+                    None,
+                    ts,
+                    LogLevel::Info,
+                    &format!("line {i:04}"),
+                ))
+                .await
+                .unwrap();
+        }
+        let store = ChunkStore::new(
+            ManifestRepo::new(db.connection_arc()),
+            storage.clone(),
+            cache.clone(),
+            writer.clone(),
+        );
+        let mut q = LogQuery::for_scope(LogAccessScope::All);
+        q.start_time = ts - chrono::Duration::hours(1);
+        q.end_time = ts + chrono::Duration::hours(1);
+        q.limit = 100;
+
+        let all = drain(&store, q).await;
+        assert_eq!(all.len(), 250, "every unsealed line is returned");
+        let mut keys: Vec<LogLineKey> = all.iter().map(LogLineRecord::key).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 250, "no duplicates, unique line ids");
+        assert_strictly_descending(&all);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn writer_to_planner_end_to_end() {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,

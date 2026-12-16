@@ -59,6 +59,7 @@ const ALSO_DESTRUCTIVE = new Set([
 
 /** Safe as they are; destructive with the flag. */
 const DESTRUCTIVE_FLAGS: Record<string, string> = {
+  'analytics experiments stop': '--serve-control',
   'environments vars import': '--overwrite',
   'env:push': '--overwrite',
   'errors comment': '--delete',
@@ -76,9 +77,21 @@ const SAFE_WITH_FLAG: Record<string, string> = {
 
 /** Print text that visitors, callers or an app's users can write. */
 const OUTSIDER_TEXT = new Set([
+  'analytics ai-cost',
+  'analytics drop-off',
+  'analytics error-impact',
+  'analytics export breakdown',
+  'analytics export events',
+  'analytics export funnel',
+  'analytics incident-impact',
   'analytics get-event-entries',
   'analytics get-session-events',
   'analytics get-session-logs',
+  'analytics page-speed',
+  'analytics persons search',
+  'analytics persons show',
+  'analytics persons timeline',
+  'analytics what-changed',
   'data rows',
   'deployments container-logs',
   'deployments get-container-log-content',

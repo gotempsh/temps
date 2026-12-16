@@ -13,6 +13,7 @@ import {
   addressAccessLabel,
   applyValues,
   idList,
+  isInternalAddress,
   textList,
   toggleId,
   canResumeRun,
@@ -28,6 +29,7 @@ import {
   missingAnswers,
   planIsCurrent,
   reachabilityHeadline,
+  stepsWithAnswers,
   audienceLabel,
   privateDnsWarning,
   parsePrincipals,
@@ -144,6 +146,45 @@ test('an unknown address with no way in on record is not said to have none', () 
       way_in: 'cdn:cloudflare',
     })
   ).toBe('Anyone · Through Cloudflare')
+})
+
+describe('an address whose DNS answers only private addresses', () => {
+  const internal = address({
+    address: 'app.internal.example.com',
+    state: 'unknown',
+    way_in: null,
+    network: null,
+    private_dns: { ranges: ['10.0.0.0/8'] },
+    reason:
+      "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients that can route there, on that network or over a VPN, can open it. Temps can't check it from here.",
+    action: { kind: 'make_reachable', label: 'Make it public' },
+  })
+
+  test('is internal, and says the network that reaches it, not "Anyone"', () => {
+    expect(isInternalAddress(internal)).toBe(true)
+    expect(audienceLabel(internal)).toBe('Private: 10.0.0.0/8 only')
+    expect(addressAccessLabel(internal)).toBe('Private: 10.0.0.0/8 only')
+    expect(
+      audienceLabel({
+        ...internal,
+        private_dns: { ranges: ['192.168.0.0/16', 'fc00::/7'] },
+      })
+    ).toBe('Private: 192.168.0.0/16, fc00::/7 only')
+  })
+
+  test('only when the backend says so: unknown stays unknown otherwise', () => {
+    const elsewhere = address({ state: 'unknown', way_in: null })
+    expect(isInternalAddress(elsewhere)).toBe(false)
+    expect(addressAccessLabel(elsewhere)).toBe('Anyone')
+    expect(isInternalAddress({ ...internal, private_dns: null })).toBe(false)
+    expect(
+      isInternalAddress({ ...internal, private_dns: { ranges: [] } })
+    ).toBe(false)
+    // A verdict Temps did reach is that verdict, whatever DNS answered.
+    expect(isInternalAddress({ ...internal, state: 'not_reachable' })).toBe(
+      false
+    )
+  })
 })
 
 test('ways in read as words', () => {
@@ -836,5 +877,60 @@ describe('Visit button', () => {
     expect(
       visitUrl(environment({ state: 'checking', addresses: [] }), generated)
     ).toBe(generated)
+  })
+})
+
+describe('what Temps will do, as answered', () => {
+  const option = {
+    kind: 'direct_managed_dns' as const,
+    title: 'Straight to control-plane',
+    description: '',
+    actions: 1,
+    recommended: true,
+    way_in: 'direct:control-plane',
+    steps: [
+      { kind: 'attach_domain' as const, label: 'Attach myapp.example.com' },
+      {
+        kind: 'set_dns_record' as const,
+        label:
+          "Point myapp.example.com at 203.0.113.10 in example.com (proxied by Cloudflare, as the zone's default)",
+      },
+    ],
+    fields: [
+      {
+        key: 'dns_proxy',
+        label: 'How the record is served',
+        required: false,
+        placeholder: 'proxied',
+        kind: {
+          type: 'choice' as const,
+          choices: [
+            { value: 'proxied', label: 'Proxied through Cloudflare' },
+            { value: 'dns_only', label: 'DNS only' },
+          ],
+        },
+      },
+    ],
+    warnings: [],
+    required_permissions: [],
+  }
+
+  test('choosing DNS only changes the record step the preview shows', () => {
+    const steps = stepsWithAnswers(option, { dns_proxy: 'dns_only' })
+    expect(steps[1]?.label).toBe(
+      'Point myapp.example.com at 203.0.113.10 in example.com (DNS only)'
+    )
+    expect(steps[0]).toEqual(option.steps[0])
+  })
+
+  test("no answer, or the default, keeps the plan's own wording", () => {
+    for (const answers of [
+      undefined,
+      {},
+      { dns_proxy: '' },
+      { dns_proxy: 'proxied' },
+    ]) {
+      expect(stepsWithAnswers(option, answers)).toBe(option.steps)
+    }
   })
 })

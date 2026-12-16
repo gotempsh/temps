@@ -1,6 +1,6 @@
 # Analytics
 
-For React apps, use the **add-react-analytics** skill for step-by-step provider/hook setup (`@temps-sdk/react-analytics`, `TempsAnalyticsProvider`, `useTrackEvent`, `useAnalytics`, session recording). That's currently the only official SDK — there is no Temps analytics SDK for other languages/frameworks. This file covers the underlying ingestion API so any language can send events directly over HTTP, the same way [error tracking](error-tracking.md) and [traces](tracing.md) are protocol-level rather than SDK-locked.
+For React apps, use [react-analytics.md](react-analytics.md) for step-by-step provider/hook setup (`@temps-sdk/react-analytics`, `TempsAnalyticsProvider`, `useTrackEvent`, `useAnalytics`, session recording). That's currently the only official SDK — there is no Temps analytics SDK for other languages/frameworks. This file covers the underlying ingestion API so any language can send events directly over HTTP, the same way [error tracking](error-tracking.md) and [traces](tracing.md) are protocol-level rather than SDK-locked.
 
 ## Ingestion endpoints
 

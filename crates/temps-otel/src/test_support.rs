@@ -962,8 +962,17 @@ impl OtelStorage for MockOtelStorage {
             })
             .collect();
 
-        // Sort by start_time descending
-        summaries.sort_by_key(|s| std::cmp::Reverse(s.start_time));
+        // Sort as asked: start time (the default) or duration, descending
+        // unless ascending is asked for.
+        match query.sort_by {
+            TraceSortField::StartTime => summaries.sort_by_key(|s| s.start_time),
+            TraceSortField::Duration => {
+                summaries.sort_by(|a, b| a.duration_ms.total_cmp(&b.duration_ms))
+            }
+        }
+        if query.sort_order == SortOrder::Desc {
+            summaries.reverse();
+        }
 
         // Apply pagination
         let offset = query.offset.unwrap_or(0) as usize;

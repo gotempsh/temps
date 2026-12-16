@@ -113,23 +113,34 @@ impl PluginToolsIndex {
         self.folded_routes.extend(other.folded_routes);
     }
 
+    /// Add this snapshot's tools for `access` to `index`. An index nothing is
+    /// added to keeps sharing its operations with the one it was cloned from.
     pub(crate) fn append_to(&self, index: &mut ReadOnlyApiIndex, access: PluginToolAccess) {
-        for tool in &self.tools {
-            if tool.access != access && (tool.enabled || access == PluginToolAccess::Write) {
-                continue;
-            }
-            let mut operation = tool.operation.clone();
-            operation.plugin_enabled = Some(tool.enabled);
-            if !tool.enabled {
-                operation.summary = Some(format!(
-                    "[disabled; enable at {}] {}",
-                    tool.setup_path,
-                    operation.summary.as_deref().unwrap_or("")
-                ));
-            }
-            index.operations.push(operation);
+        let operations: Vec<ApiOperation> = self
+            .tools
+            .iter()
+            .filter(|tool| {
+                tool.access == access || !(tool.enabled || access == PluginToolAccess::Write)
+            })
+            .map(|tool| {
+                let mut operation = tool.operation.clone();
+                operation.plugin_enabled = Some(tool.enabled);
+                if !tool.enabled {
+                    operation.summary = Some(format!(
+                        "[disabled; enable at {}] {}",
+                        tool.setup_path,
+                        operation.summary.as_deref().unwrap_or("")
+                    ));
+                }
+                operation
+            })
+            .collect();
+        if !operations.is_empty() {
+            index.operations_mut().extend(operations);
         }
-        index.secret_paths.extend(self.secrets.clone());
+        if !self.secrets.is_empty() {
+            index.secret_paths_mut().extend(self.secrets.clone());
+        }
     }
 
     /// Build from complete plugin-local documents, before the host prefixes paths.

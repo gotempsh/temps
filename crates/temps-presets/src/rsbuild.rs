@@ -55,10 +55,8 @@ RUN {}
         );
 
         // Add build variables if present
-        if let Some(vars) = config.build_vars {
-            for var in vars {
-                dockerfile.push_str(&format!("ARG {}\n", var));
-            }
+        for var in config.arg_names() {
+            dockerfile.push_str(&format!("ARG {}\n", var));
         }
 
         dockerfile.push_str(&format!(

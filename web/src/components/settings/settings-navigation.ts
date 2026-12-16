@@ -27,6 +27,7 @@ import {
   Users,
   UsersRound,
   Waypoints,
+  Inbox,
 } from 'lucide-react'
 import type { ComponentType, ReactNode } from 'react'
 import { createElement, Fragment } from 'react'
@@ -284,6 +285,21 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         icon: Activity,
         description: 'State of trace, metric and log ingest.',
         keywords: ['opentelemetry', 'ingest', 'traces'],
+      },
+      {
+        title: 'Error ingest',
+        url: '/settings/error-ingest',
+        icon: Inbox,
+        description: 'State of error event ingest and its backlog.',
+        keywords: [
+          'spool',
+          'backlog',
+          'dead letter',
+          '429',
+          '503',
+          'dropped events',
+          'sentry',
+        ],
       },
       {
         title: 'Usage reporting',

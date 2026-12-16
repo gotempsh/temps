@@ -482,6 +482,9 @@ impl TempsPlugin for ProvidersPlugin {
             .with_state(app_state.clone());
         let link_database_routes = crate::handlers::link_database_handlers::configure_routes()
             .with_state(app_state.clone());
+        let project_postgres_login_routes =
+            crate::handlers::project_postgres_login_handlers::configure_routes()
+                .with_state(app_state.clone());
         let healthcheck_defaults =
             context.require_service::<crate::services::HealthcheckDefaultsService>();
         let healthcheck_routes = crate::handlers::healthcheck_handlers::configure_routes()
@@ -500,6 +503,7 @@ impl TempsPlugin for ProvidersPlugin {
             .merge(cluster_dns_routes)
             .merge(archive_target_routes)
             .merge(link_database_routes)
+            .merge(project_postgres_login_routes)
             .merge(healthcheck_routes);
         Some(PluginRoutes::new(router))
     }
@@ -523,6 +527,8 @@ impl TempsPlugin for ProvidersPlugin {
         let healthcheck = <HealthcheckApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::link_database_handlers::LinkDatabaseApiDoc;
         let link_database = <LinkDatabaseApiDoc as OpenApiTrait>::openapi();
+        use crate::handlers::project_postgres_login_handlers::ProjectPostgresLoginApiDoc;
+        let project_postgres_login = <ProjectPostgresLoginApiDoc as OpenApiTrait>::openapi();
         Some(merge_openapi_schemas(
             base,
             vec![
@@ -534,6 +540,7 @@ impl TempsPlugin for ProvidersPlugin {
                 archive_target,
                 healthcheck,
                 link_database,
+                project_postgres_login,
             ],
         ))
     }

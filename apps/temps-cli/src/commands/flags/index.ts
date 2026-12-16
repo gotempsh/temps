@@ -33,6 +33,7 @@ import {
   success,
   info,
   keyValue,
+  cancelled,
 } from '../../ui/output.js'
 
 type FlagValueType = 'bool' | 'string' | 'number' | 'json'
@@ -816,7 +817,7 @@ async function archiveFlagCmd(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1017,7 +1018,7 @@ async function reshuffleFlagCmd(key: string, options: { project?: string; yes?: 
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

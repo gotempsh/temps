@@ -6,7 +6,9 @@
 
 use super::build_dns::BuildDnsWatch;
 use super::build_failure::build_stream_error_text;
+use super::build_history::SecretHistoryCleanup;
 use super::build_limits::describe_build_memory_request;
+use super::build_output::{BuildOutput, StreamKey};
 use super::guards::{combine_extraction_and_cleanup, DockerContainerCleanupGuard};
 use super::secret_mounts::emit_buildkit_status;
 use super::static_archive::{
@@ -577,7 +579,7 @@ impl ImageBuilder for DockerRuntime {
 
         if !request.build_secrets.is_empty() {
             return self
-                .build_image_with_secret_mounts(request, None, start_time)
+                .build_image_with_secret_mounts(request, None, Default::default(), start_time)
                 .await;
         }
 
@@ -779,6 +781,7 @@ impl ImageBuilder for DockerRuntime {
 
         let request = request_with_callback.request;
         let log_callback = request_with_callback.log_callback;
+        let output_secrets = request_with_callback.output_secrets;
 
         // BuildKit is automatically detected and enabled if supported by Docker daemon
         // The standard Docker build API will use BuildKit when available (Docker 18.09+)
@@ -823,7 +826,7 @@ impl ImageBuilder for DockerRuntime {
 
         if !request.build_secrets.is_empty() {
             return self
-                .build_image_with_secret_mounts(request, log_callback, start_time)
+                .build_image_with_secret_mounts(request, log_callback, output_secrets, start_time)
                 .await;
         }
 
@@ -895,16 +898,20 @@ impl ImageBuilder for DockerRuntime {
             ..Default::default()
         };
 
-        // Open log file for streaming
-        let mut log_file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&request.log_path)
-            .await
-            .map_err(BuilderError::IoError)?;
+        // Every sink of the build's output masks its secret values.
+        let mut output = BuildOutput::open(
+            &request.log_path,
+            log_callback,
+            output_secrets.redactor.clone(),
+        )
+        .await?;
+        let legacy_stream: StreamKey = (String::new(), 0);
 
         // Execute build using Bollard
         let build_start = self.sample_build_start();
+        let history_cleanup = self
+            .use_buildkit
+            .then(|| SecretHistoryCleanup::new(&request, &output_secrets));
         let mut build_stream = docker.build_image(
             build_options,
             None,
@@ -912,38 +919,30 @@ impl ImageBuilder for DockerRuntime {
         );
 
         // Stream build output and write to log and callback
-        let mut step_timer = BuildStepTimer::new();
+        let mut step_timer = BuildStepTimer::redacting(output_secrets.redactor.clone());
         let mut dns_watch = BuildDnsWatch::default();
         let mut build_error = None;
         while let Some(build_info) = build_stream.next().await {
             match build_info {
                 Ok(info) => {
                     if let Some(stream) = info.stream {
-                        // Write to file
-                        let _ = log_file.write_all(stream.as_bytes()).await;
-                        debug!("Build: {}", stream.trim());
                         dns_watch.observe_stream(&stream);
-
-                        // Call log callback if provided
-                        if let Some(ref callback) = log_callback {
-                            callback(stream.clone()).await;
-                        }
+                        output.chunk(legacy_stream.clone(), &stream).await;
                     }
                     if let Some(bollard::models::BuildInfoAux::BuildKit(ref res)) = info.aux {
                         step_timer.observe_vertices(&res.vertexes);
                     }
                     if let Some(error_detail) = info.error_detail {
-                        let error = error_detail
-                            .message
-                            .unwrap_or_else(|| "Unknown build error".to_string());
+                        output.finish().await;
+                        let error = output
+                            .redact(
+                                &error_detail
+                                    .message
+                                    .unwrap_or_else(|| "Unknown build error".to_string()),
+                            )
+                            .into_owned();
                         error!("Build error: {}", error);
-                        let error_line = format!("ERROR: {}\n", error);
-                        let _ = log_file.write_all(error_line.as_bytes()).await;
-
-                        // Call log callback with error
-                        if let Some(ref callback) = log_callback {
-                            callback(error_line.clone()).await;
-                        }
+                        output.line(&format!("ERROR: {}\n", error)).await;
 
                         let (err, log_notes) = self.classify_build_failure(
                             error,
@@ -952,32 +951,25 @@ impl ImageBuilder for DockerRuntime {
                             &dns_watch,
                         );
                         if let Some(line) = log_notes {
-                            let _ = log_file.write_all(line.as_bytes()).await;
-                            if let Some(ref callback) = log_callback {
-                                callback(line).await;
-                            }
+                            output.line(&line).await;
                         }
                         build_error = Some(err);
                         break;
                     }
                     if let Some(bollard::models::BuildInfoAux::BuildKit(res)) = info.aux {
                         step_timer.observe_vertices(&res.vertexes);
-                        emit_buildkit_status(&res, &mut log_file, &log_callback, &mut dns_watch)
-                            .await;
+                        emit_buildkit_status(&res, &mut output, &mut dns_watch).await;
                     }
                 }
                 Err(e) => {
                     // `BuilderError::BuildFailed` adds the "Build failed:"
                     // prefix itself; passing it in too doubled it.
-                    let error_text = build_stream_error_text(&e);
+                    output.finish().await;
+                    let error_text = output.redact(&build_stream_error_text(&e)).into_owned();
                     error!("Build failed: {}", error_text);
-                    let error_line = format!("ERROR: Build failed: {}\n", error_text);
-                    let _ = log_file.write_all(error_line.as_bytes()).await;
-
-                    // Call log callback with error
-                    if let Some(ref callback) = log_callback {
-                        callback(error_line).await;
-                    }
+                    output
+                        .line(&format!("ERROR: Build failed: {}\n", error_text))
+                        .await;
 
                     let (err, log_notes) = self.classify_build_failure(
                         error_text,
@@ -986,28 +978,26 @@ impl ImageBuilder for DockerRuntime {
                         &dns_watch,
                     );
                     if let Some(line) = log_notes {
-                        let _ = log_file.write_all(line.as_bytes()).await;
-                        if let Some(ref callback) = log_callback {
-                            callback(line).await;
-                        }
+                        output.line(&line).await;
                     }
                     build_error = Some(err);
                     break;
                 }
             }
         }
+        drop(build_stream);
+        output.finish().await;
 
         if let Some(summary) = step_timer.summary(start_time.elapsed()) {
+            let summary = output.redact(&summary).into_owned();
             info!(image = %request.image_name, "Build step timings\n{}", summary.trim_end());
-            let _ = log_file.write_all(summary.as_bytes()).await;
-            if let Some(ref callback) = log_callback {
-                // One deployment log entry per line, like the build output.
-                for line in summary.lines() {
-                    callback(format!("{line}\n")).await;
-                }
-            }
+            // One deployment log entry per line, like the build output.
+            output.lines(&summary).await;
         }
-        let _ = log_file.flush().await;
+        if let Some(history_cleanup) = history_cleanup {
+            history_cleanup.report(&mut output).await;
+        }
+        output.finish().await;
 
         if let Some(error) = build_error {
             return Err(error);

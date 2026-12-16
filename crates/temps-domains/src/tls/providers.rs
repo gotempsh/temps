@@ -8,7 +8,10 @@ use instant_acme::{
     ChallengeType as AcmeChallengeType, HttpClient, Identifier, NewAccount, NewOrder, Order,
     OrderStatus,
 };
-use rcgen::{CertificateParams, DistinguishedName, KeyPair};
+use rcgen::{
+    CertificateParams, CertificateSigningRequest, DistinguishedName, KeyPair,
+    PKCS_ECDSA_P256_SHA256,
+};
 use serde_json;
 use std::sync::Arc;
 use temps_core::UtcDateTime;
@@ -41,21 +44,18 @@ pub fn build_http_client_for_test(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, 
 /// Ensure a process-level rustls `CryptoProvider` is installed before we build
 /// any `rustls::ClientConfig`.
 ///
-/// instant-acme 0.8.5 enables hyper-rustls's `aws-lc-rs` backend by default,
-/// while the rest of this workspace standardises on `ring` (via
-/// testcontainers/bollard and our own `hyper-rustls`/`rustls` feature flags).
-/// With BOTH the `ring` and `aws-lc-rs` rustls features compiled in, rustls can
-/// no longer auto-pick a process-level provider, and `ClientConfig::builder()`
+/// With BOTH the `ring` and `aws-lc-rs` rustls features compiled in (reqwest
+/// 0.12 enables the first, instant-acme and the AWS SDK the second), rustls
+/// cannot auto-pick a process-level provider, and `ClientConfig::builder()`
 /// panics with "Could not automatically determine the process-level
-/// CryptoProvider". The server binary already installs `ring` at startup
+/// CryptoProvider". The server binary already installs one at startup
 /// (`temps-cli`), so this only bites in standalone test/library contexts.
 ///
-/// We pin `ring` here to match the workspace and call this before constructing
-/// any client config. `install_default` returns `Err` if a provider is already
-/// installed; that is fine — we ignore it (idempotent), mirroring the lazy
-/// install pattern in `temps-providers-postgres` and `temps-cli`.
+/// The provider is the workspace's (`temps_core::tls_provider`, ADR-129), and
+/// installing it is idempotent, mirroring the lazy install in
+/// `temps-providers-postgres` and `temps-cli`.
 fn ensure_crypto_provider_installed() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
 }
 
 fn build_http_client_with_ca(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, ProviderError> {
@@ -95,9 +95,9 @@ fn build_http_client_with_ca(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, Provi
         })?;
     }
 
-    // Pin the rustls crypto provider (ring) so `ClientConfig::builder()` does
-    // not panic when both `ring` and `aws-lc-rs` are compiled in (the latter is
-    // pulled in transitively by instant-acme 0.8.5). See the helper docs.
+    // Install the rustls crypto provider so `ClientConfig::builder()` does
+    // not panic when both `ring` and `aws-lc-rs` are compiled in. See the
+    // helper docs.
     ensure_crypto_provider_installed();
 
     let tls_config = rustls::ClientConfig::builder()
@@ -199,18 +199,18 @@ fn build_insecure_http_client() -> Result<Box<dyn HttpClient>, ProviderError> {
     use hyper_rustls::HttpsConnectorBuilder;
     use hyper_util::{client::legacy::Client as HyperClient, rt::TokioExecutor};
 
-    // Pull the supported signature schemes from the default (ring) crypto
+    // Pull the supported signature schemes from the workspace's crypto
     // provider so the no-verify verifier still advertises a correct scheme
     // list during the handshake.
-    let supported_schemes = rustls::crypto::ring::default_provider()
+    let supported_schemes = temps_core::tls_provider::crypto_provider()
         .signature_verification_algorithms
         .supported_schemes();
 
     let verifier = std::sync::Arc::new(NoCertVerifier { supported_schemes });
 
-    // Pin the rustls crypto provider (ring) so `ClientConfig::builder()` does
-    // not panic when both `ring` and `aws-lc-rs` are compiled in (the latter is
-    // pulled in transitively by instant-acme 0.8.5). See the helper docs.
+    // Install the rustls crypto provider so `ClientConfig::builder()` does
+    // not panic when both `ring` and `aws-lc-rs` are compiled in. See the
+    // helper docs.
     ensure_crypto_provider_installed();
 
     // DANGER: `.dangerous().with_custom_certificate_verifier(..)` installs the
@@ -245,6 +245,22 @@ pub trait CertificateProvider: Send + Sync {
         challenge: ChallengeType,
         email: &str,
     ) -> Result<ProvisioningResult, ProviderError>;
+
+    /// [`Self::provision`], calling `order_going_out` right before the order
+    /// is sent to the certificate authority: after every step that can fail
+    /// without sending one (loading or creating the ACME account), so a
+    /// caller charging orders against a cap charges only real ones. The
+    /// default calls it first, for a provider with no such step.
+    async fn provision_announcing_order(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        email: &str,
+        order_going_out: &(dyn Fn() + Send + Sync),
+    ) -> Result<ProvisioningResult, ProviderError> {
+        order_going_out();
+        self.provision(domain, challenge, email).await
+    }
 
     async fn complete_challenge(
         &self,
@@ -696,18 +712,7 @@ impl LetsEncryptProvider {
         order: &mut Order,
         challenge_type: &str,
     ) -> Result<Certificate, ProviderError> {
-        // Generate CSR
-        // For wildcard domains, include both wildcard and base domain
-        let names = if let Some(base_domain) = domain.strip_prefix("*.") {
-            vec![domain.to_string(), base_domain.to_string()]
-        } else {
-            vec![domain.to_string()]
-        };
-        let mut params = CertificateParams::new(names)?;
-        params.distinguished_name = DistinguishedName::new();
-
-        let private_key = KeyPair::generate()?;
-        let csr = params.serialize_request(&private_key)?;
+        let (private_key, csr) = certificate_request(domain)?;
 
         // Finalize order. In instant-acme 0.8.5 the CSR-based finalize is
         // `finalize_csr` (`finalize` is the rcgen-convenience variant that
@@ -1049,6 +1054,17 @@ impl CertificateProvider for LetsEncryptProvider {
         challenge: ChallengeType,
         email: &str,
     ) -> Result<ProvisioningResult, ProviderError> {
+        self.provision_announcing_order(domain, challenge, email, &|| {})
+            .await
+    }
+
+    async fn provision_announcing_order(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        email: &str,
+        order_going_out: &(dyn Fn() + Send + Sync),
+    ) -> Result<ProvisioningResult, ProviderError> {
         info!(
             "Provisioning certificate for domain: {} using {:?} with email: {}",
             domain, challenge, email
@@ -1079,6 +1095,9 @@ impl CertificateProvider for LetsEncryptProvider {
 
         let (acme_account, _) = self.get_or_create_acme_account(email).await?;
 
+        // Every step that could fail without an order is done: from here the
+        // order is sent, and counts as sent even if it then fails.
+        order_going_out();
         // 0.8.5: `NewOrder` fields are private — use the constructor.
         let mut order = acme_account.new_order(&NewOrder::new(&identifiers)).await?;
 
@@ -1396,10 +1415,53 @@ impl From<super::errors::RepositoryError> for ProviderError {
     }
 }
 
+/// A fresh private key for `domain` and the signing request made with it. A
+/// wildcard's request also names its base domain.
+fn certificate_request(
+    domain: &str,
+) -> Result<(KeyPair, CertificateSigningRequest), ProviderError> {
+    let names = if let Some(base_domain) = domain.strip_prefix("*.") {
+        vec![domain.to_string(), base_domain.to_string()]
+    } else {
+        vec![domain.to_string()]
+    };
+    let mut params = CertificateParams::new(names)?;
+    params.distinguished_name = DistinguishedName::new();
+
+    let private_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let csr = params.serialize_request(&private_key)?;
+    Ok((private_key, csr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::repository::test_utils::MockCertificateRepository;
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to: a
+    /// custom ACME directory may refuse a key type it never saw before.
+    #[test]
+    fn a_public_certificate_is_requested_for_a_p256_key() {
+        use x509_parser::prelude::{FromDer, X509CertificationRequest};
+
+        for domain in ["app.example.com", "*.example.com"] {
+            let (key, csr) = certificate_request(domain).unwrap();
+            let pem = key.serialize_pem();
+            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+            assert_eq!(
+                KeyPair::from_pem(&pem).unwrap().algorithm(),
+                &PKCS_ECDSA_P256_SHA256
+            );
+
+            let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
+            let public_key = &request.certification_request_info.subject_pki;
+            assert_eq!(
+                public_key.subject_public_key.data.as_ref(),
+                key.public_key_raw(),
+                "the request is for the key that is stored"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_letsencrypt_provider_validation() {

@@ -416,7 +416,7 @@ impl OperationsQuery {
         project_id: Option<i32>,
     ) -> Self {
         Self {
-            page: page.unwrap_or(1).max(1),
+            page: temps_core::pagination::clamp_page(page),
             page_size: page_size
                 .unwrap_or(OPERATIONS_DEFAULT_PAGE_SIZE)
                 .clamp(1, OPERATIONS_MAX_PAGE_SIZE),

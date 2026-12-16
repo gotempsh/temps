@@ -366,3 +366,13 @@ export function windowEndingNow(
   const start = new Date(now.getTime() - days * 24 * 60 * 60 * 1000)
   return { start_date: start.toISOString(), end_date: now.toISOString() }
 }
+
+/** The surveys list. */
+export function surveysHref(projectSlug: string): string {
+  return `/projects/${projectSlug}/analytics/surveys`
+}
+
+/** One survey's results. */
+export function surveyHref(projectSlug: string, surveyId: number): string {
+  return `${surveysHref(projectSlug)}/${surveyId}`
+}

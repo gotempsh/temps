@@ -17,6 +17,7 @@ import type {
 import {
   createAlertMutation,
   getAlertOptions,
+  listAnalyticsGoalsOptions,
   listMetricNamesOptions,
   listSavedSearchesOptions,
   queryMetricsOptions,
@@ -100,8 +101,15 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   parseStashedSignal,
   switchSignal,
+  type SignalFamily,
   type SignalFields,
 } from '@/lib/alert-signal'
+import {
+  analyticsPrefill,
+  isAnalyticsSignal,
+  signalOfSource,
+  sourceOfForm,
+} from '@/lib/alert-analytics'
 import { useForm, useWatch } from 'react-hook-form'
 import {
   Link,
@@ -152,10 +160,14 @@ const SEASONALITY_VALUES = SEASONALITIES.map((s) => s.value) as [
 const alertSchema = z
   .object({
     name: z.string().min(1, 'Name is required').max(200, 'Name is too long'),
-    /** What the rule counts: an OTel metric, or lines matching a saved log search. */
-    signal: z.enum(['metric', 'logs']),
+    /**
+     * What the rule counts: an OTel metric, lines matching a saved log
+     * search, website visitors, or visitors converting on a goal.
+     */
+    signal: z.enum(['metric', 'logs', 'visitors', 'conversions']),
     metric_name: z.string(),
     saved_search_id: z.number().nullable(),
+    goal_id: z.number().nullable(),
     aggregation: z.enum(AGGREGATION_VALUES),
     detection_kind: z.enum(['static', 'anomaly']),
     comparator: z.enum(COMPARATOR_VALUES),
@@ -211,7 +223,34 @@ const alertSchema = z
           message: `A log alert counts at most the last ${LOG_ALERT_MAX_WINDOW_SECS} seconds`,
         })
     }
+    if (isAnalyticsSignal(data.signal)) {
+      if (data.signal === 'conversions' && data.goal_id == null)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['goal_id'],
+          message: 'Pick a goal',
+        })
+      if (
+        data.window_secs < ANALYTICS_ALERT_MIN_WINDOW_SECS ||
+        data.window_secs > ANALYTICS_ALERT_MAX_WINDOW_SECS
+      )
+        ctx.addIssue({
+          code: 'custom',
+          path: ['window_secs'],
+          message: `An analytics alert counts between ${ANALYTICS_ALERT_MIN_WINDOW_SECS} and ${ANALYTICS_ALERT_MAX_WINDOW_SECS} seconds`,
+        })
+      if (data.detection_kind === 'static' && data.threshold < 0)
+        ctx.addIssue({
+          code: 'custom',
+          path: ['threshold'],
+          message: 'Threshold cannot be negative',
+        })
+    }
   })
+
+/** The window an analytics alert may count over (the server enforces it too). */
+const ANALYTICS_ALERT_MIN_WINDOW_SECS = 300
+const ANALYTICS_ALERT_MAX_WINDOW_SECS = 86_400
 
 /** The longest window a log alert may count over (the server enforces it too). */
 const LOG_ALERT_MAX_WINDOW_SECS = 3600
@@ -235,6 +274,7 @@ function emptyDefaults(savedSearchId?: number): AlertFormData {
     signal: savedSearchId ? 'logs' : 'metric',
     metric_name: '',
     saved_search_id: savedSearchId ?? null,
+    goal_id: null,
     aggregation: savedSearchId ? 'count' : 'avg',
     detection_kind: 'static',
     comparator: 'gt',
@@ -302,6 +342,11 @@ function AlertFormBody({
     const parsed = raw && /^\d+$/.test(raw) ? Number(raw) : undefined
     return !isEditing && parsed ? parsed : undefined
   })
+  // "Create alert" from analytics and "Alert on goal" open a new rule on
+  // visitors or a goal's conversions (`?signal=conversions&goal_id=4`).
+  const [fromAnalytics] = useState(() =>
+    isEditing ? null : analyticsPrefill(new URLSearchParams(location.search))
+  )
   // The metric settings kept aside while the log signal is shown travel
   // with the draft, so they survive the trip to notification setup.
   const stashKey = `${draftKey}:metric-signal`
@@ -336,12 +381,16 @@ function AlertFormBody({
       return mergeFormDraft<AlertFormData>(
         {
           name: existing.name,
-          signal: existing.source.kind === 'logs' ? 'logs' : 'metric',
+          signal: signalOfSource(existing.source),
           metric_name:
-            existing.source.kind === 'logs' ? '' : existing.metric_name,
+            existing.source.kind === 'metric' ? existing.metric_name : '',
           saved_search_id:
             existing.source.kind === 'logs'
               ? existing.source.saved_search_id
+              : null,
+          goal_id:
+            existing.source.kind === 'analytics'
+              ? (existing.source.goal_id ?? null)
               : null,
           aggregation: coerce(AGGREGATION_VALUES, existing.aggregation, 'avg'),
           detection_kind: isAnomaly ? 'anomaly' : 'static',
@@ -382,10 +431,14 @@ function AlertFormBody({
       )
     }
     return mergeFormDraft(
-      { ...emptyDefaults(fromSavedSearch), ...(preset ?? {}) },
+      {
+        ...emptyDefaults(fromSavedSearch),
+        ...(preset ?? {}),
+        ...(fromAnalytics ?? {}),
+      },
       draft
     )
-  }, [existing, draft, fromSavedSearch, preset])
+  }, [existing, draft, fromSavedSearch, preset, fromAnalytics])
 
   // `defaultValues` (mount-once), not `values`: this body is remounted via `key`
   // when the edited rule loads, so the form never resets a Select post-mount.
@@ -402,6 +455,27 @@ function AlertFormBody({
   const watchedMetric = useWatch({ control: form.control, name: 'metric_name' })
   const signal = useWatch({ control: form.control, name: 'signal' })
   const isLogs = signal === 'logs'
+  const isAnalytics = isAnalyticsSignal(signal)
+  const family: SignalFamily = isLogs
+    ? 'logs'
+    : isAnalytics
+      ? 'analytics'
+      : 'metric'
+  const goalsQuery = useQuery({
+    ...listAnalyticsGoalsOptions({
+      path: { project_id: project.id },
+      query: { page_size: 100 },
+    }),
+    enabled: signal === 'conversions',
+  })
+  const goalOptions = useMemo(
+    () =>
+      (goalsQuery.data?.items ?? []).map((goal) => ({
+        value: String(goal.id),
+        label: goal.name,
+      })),
+    [goalsQuery.data]
+  )
   const savedSearchesQuery = useQuery({
     ...listSavedSearchesOptions({
       path: { project_id: project.id },
@@ -429,7 +503,7 @@ function AlertFormBody({
   useEffect(() => {
     const values = form.getValues()
     const { apply, stashed } = switchSignal(
-      isLogs,
+      family,
       {
         aggregation: values.aggregation,
         detection_kind: values.detection_kind,
@@ -450,7 +524,7 @@ function AlertFormBody({
     form.setValue('label_filters', apply.label_filters)
     form.setValue('dynamic_alerts', apply.dynamic_alerts)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLogs])
+  }, [family])
   const isAnomaly = detectionKind === 'anomaly'
   const groupBy = useWatch({ control: form.control, name: 'group_by' })
   const dynamicAlerts = useWatch({
@@ -555,7 +629,7 @@ function AlertFormBody({
         end_time: historyRange.end,
       },
     }),
-    enabled: isAnomaly && !isLogs && !!watchedMetric,
+    enabled: isAnomaly && family === 'metric' && !!watchedMetric,
   })
   const historyDays = useMemo(() => {
     const buckets = historyQuery.data?.data ?? []
@@ -640,12 +714,9 @@ function AlertFormBody({
     // stale toggle value slipped through. (Detector kind no longer matters — the
     // backend now supports per-series anomaly detection too.)
     const dynamic_alerts = data.dynamic_alerts && data.group_by.length > 0
-    const source =
-      data.signal === 'logs' && data.saved_search_id != null
-        ? { kind: 'logs' as const, saved_search_id: data.saved_search_id }
-        : { kind: 'metric' as const }
-    // A log rule's metric name is the server's own label for line counts.
-    const metric_name = data.signal === 'logs' ? undefined : data.metric_name
+    const source = sourceOfForm(data)
+    // A log or analytics rule's metric name is the server's own label.
+    const metric_name = data.signal === 'metric' ? data.metric_name : undefined
     if (isEditing) {
       updateMutation.mutate({
         path: { id },
@@ -720,7 +791,7 @@ function AlertFormBody({
           <p className="text-sm text-muted-foreground">
             {isEditing
               ? 'Update the signal, threshold, and notification settings.'
-              : 'Fire a notification when a metric or a log search crosses a threshold.'}{' '}
+              : 'Fire a notification when a metric, a log search, website visitors or conversions cross a threshold.'}{' '}
             Watches service{' '}
             <span className="font-medium text-foreground">{project.name}</span>{' '}
             only.
@@ -877,6 +948,12 @@ function AlertFormBody({
                         <SelectItem value="logs">
                           Log lines matching a saved search
                         </SelectItem>
+                        <SelectItem value="visitors">
+                          Website visitors
+                        </SelectItem>
+                        <SelectItem value="conversions">
+                          Goal conversions
+                        </SelectItem>
                       </SelectContent>
                     </Select>
                     <FormMessage />
@@ -925,7 +1002,47 @@ function AlertFormBody({
                     </FormItem>
                   )}
                 />
-              ) : (
+              ) : signal === 'conversions' ? (
+                <FormField
+                  control={form.control}
+                  name="goal_id"
+                  render={({ field }) => (
+                    <FormItem className="min-w-0">
+                      <FormLabel>Goal</FormLabel>
+                      <FormControl>
+                        <SearchableSelect
+                          value={field.value != null ? String(field.value) : ''}
+                          onValueChange={(value) =>
+                            field.onChange(value ? Number(value) : null)
+                          }
+                          options={goalOptions}
+                          placeholder={
+                            goalsQuery.isPending
+                              ? 'Loading goals…'
+                              : 'Select a goal…'
+                          }
+                          searchPlaceholder="Filter goals…"
+                          emptyText="No goals in this project yet."
+                          disabled={goalsQuery.isPending}
+                        />
+                      </FormControl>
+                      {!goalsQuery.isPending && goalOptions.length === 0 && (
+                        <FormDescription>
+                          Add a goal on the{' '}
+                          <Link
+                            to={`/projects/${project.slug}/analytics/overview`}
+                            className="underline underline-offset-2"
+                          >
+                            Analytics overview
+                          </Link>{' '}
+                          first, then alert on it.
+                        </FormDescription>
+                      )}
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              ) : isAnalytics ? null : (
                 <div className="grid gap-4 sm:grid-cols-2">
                   <FormField
                     control={form.control}
@@ -989,7 +1106,7 @@ function AlertFormBody({
               by default — most alerts watch the whole metric and never touch
               this — but starts open when editing a rule that already has
               something configured here (see `scopeOpen`'s initializer). */}
-          {!isLogs && (
+          {family === 'metric' && (
             <Collapsible
               open={scopeOpen}
               onOpenChange={setScopeOpen}
@@ -1223,7 +1340,8 @@ function AlertFormBody({
                 <>
                   {/* History / eligibility — anomaly rules are silently inert
                       until the metric has enough past data to baseline. */}
-                  {watchedMetric &&
+                  {family === 'metric' &&
+                    watchedMetric &&
                     !historyQuery.isPending &&
                     (enoughHistory ? (
                       <div className="flex items-start gap-2 rounded-md border border-border/60 bg-muted/30 p-3 text-xs text-muted-foreground">
@@ -1415,7 +1533,7 @@ function AlertFormBody({
                   </Collapsible>
 
                   {/* "Would this have fired?" — only meaningful with a metric. */}
-                  {watchedMetric && (
+                  {family === 'metric' && watchedMetric && (
                     <AnomalyBacktest
                       projectId={project.id}
                       metricName={watchedMetric}
@@ -1466,7 +1584,11 @@ function AlertFormBody({
                     name="threshold"
                     render={({ field }) => (
                       <FormItem>
-                        <FormLabel>Threshold</FormLabel>
+                        <FormLabel>
+                          {isAnalytics
+                            ? `Threshold (${signal === 'conversions' ? 'conversions' : 'visitors'} per window)`
+                            : 'Threshold'}
+                        </FormLabel>
                         <FormControl>
                           <NumberInput
                             step="any"
@@ -1503,8 +1625,16 @@ function AlertFormBody({
                       <FormLabel>Evaluation window (seconds)</FormLabel>
                       <FormControl>
                         <NumberInput
-                          min={1}
-                          max={isLogs ? LOG_ALERT_MAX_WINDOW_SECS : undefined}
+                          min={
+                            isAnalytics ? ANALYTICS_ALERT_MIN_WINDOW_SECS : 1
+                          }
+                          max={
+                            isLogs
+                              ? LOG_ALERT_MAX_WINDOW_SECS
+                              : isAnalytics
+                                ? ANALYTICS_ALERT_MAX_WINDOW_SECS
+                                : undefined
+                          }
                           name={field.name}
                           ref={field.ref}
                           onBlur={field.onBlur}
@@ -1517,7 +1647,9 @@ function AlertFormBody({
                       <FormDescription>
                         {isLogs
                           ? `Matching lines are counted over this trailing window each evaluation (at most ${LOG_ALERT_MAX_WINDOW_SECS}).`
-                          : 'The metric is aggregated over this trailing window each evaluation (e.g. 300 = last 5 minutes).'}
+                          : isAnalytics
+                            ? `Distinct ${signal === 'conversions' ? 'converted visitors' : 'visitors'} are counted over this trailing window each evaluation (${ANALYTICS_ALERT_MIN_WINDOW_SECS}–${ANALYTICS_ALERT_MAX_WINDOW_SECS}).`
+                            : 'The metric is aggregated over this trailing window each evaluation (e.g. 300 = last 5 minutes).'}
                       </FormDescription>
                       <FormMessage />
                     </FormItem>

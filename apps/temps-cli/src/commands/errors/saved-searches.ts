@@ -16,7 +16,7 @@ import {
 import type { SavedSearchFilters } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { header, info, json, success, warning, formatRelativeTime } from '../../ui/output.js'
+import { header, info, json, success, formatRelativeTime, failure } from '../../ui/output.js'
 
 /** The list flags a saved search can fill in. */
 export interface SavedSearchListFlags {
@@ -105,7 +105,7 @@ interface DeleteOptions extends ProjectOptions {
 function projectIdOf(options: ProjectOptions): number | null {
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return null
   }
   return projectId
@@ -188,7 +188,7 @@ async function saveAction(options: SaveOptions): Promise<void> {
   try {
     filters = filtersFromFlags(options)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
   const result = await withSpinner('Saving search...', async () => {
@@ -214,7 +214,7 @@ async function deleteAction(options: DeleteOptions): Promise<void> {
   if (projectId === null) return
   const savedSearchId = parseInt(options.id, 10)
   if (isNaN(savedSearchId)) {
-    warning('Invalid saved search ID')
+    failure('Invalid saved search ID')
     return
   }
   await withSpinner('Deleting saved search...', async () => {

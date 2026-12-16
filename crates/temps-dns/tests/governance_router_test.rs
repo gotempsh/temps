@@ -1931,3 +1931,169 @@ async fn failed_managed_record_writes_are_audited() {
     assert!(records[1].get("record_written").is_none());
     assert!(records[2].get("record_written").is_none());
 }
+
+/// The record scope of a provider ("delegated subdomain") is set through
+/// the same guarded create and update as the rest of the provider.
+#[tokio::test]
+async fn record_scope_writes_without_authentication_return_unauthorized() {
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/dns-providers",
+            r#"{"name":"cf","provider_type":"cloudflare","credentials":{"type":"cloudflare","api_token":"t"},"record_scope":["apps.example.com"]}"#,
+        ),
+        (
+            Method::PUT,
+            "/dns-providers/7",
+            r#"{"record_scope":["apps.example.com"]}"#,
+        ),
+    ] {
+        let status = router()
+            .oneshot(unauthenticated_request(method.clone(), uri, body))
+            .await
+            .expect("router response")
+            .status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn record_scope_writes_without_write_permission_return_forbidden_before_db_touch() {
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/dns-providers",
+            r#"{"name":"cf","provider_type":"cloudflare","credentials":{"type":"cloudflare","api_token":"t"},"record_scope":["apps.example.com"]}"#,
+        ),
+        (
+            Method::PUT,
+            "/dns-providers/7",
+            r#"{"record_scope":["apps.example.com"]}"#,
+        ),
+    ] {
+        let status = request(
+            method.clone(),
+            uri,
+            vec![Permission::DnsProvidersRead],
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
+/// A scope entry that is not a domain is a 400 naming it, before the
+/// credentials are tested against the provider or the row is read (the
+/// mock database has no results).
+#[tokio::test]
+async fn record_scope_that_is_not_a_domain_is_a_bad_request_naming_it() {
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/dns-providers",
+            r#"{"name":"cf","provider_type":"cloudflare","credentials":{"type":"cloudflare","api_token":"t"},"record_scope":["*.apps.example.com"]}"#,
+        ),
+        (
+            Method::PUT,
+            "/dns-providers/7",
+            r#"{"record_scope":["*.apps.example.com"]}"#,
+        ),
+    ] {
+        let response = router()
+            .oneshot(request_for(
+                method.clone(),
+                uri,
+                vec![Permission::DnsProvidersWrite],
+                body,
+            ))
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+        let detail = problem["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("*.apps.example.com"), "{problem}");
+    }
+}
+
+/// Setting and clearing the scope persists it, returns it, and the audit
+/// log records the value it was set to.
+#[tokio::test]
+async fn record_scope_update_is_returned_and_audited_with_its_value() {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+    use temps_entities::dns_providers;
+
+    let Some(test_db) = migrated_database("record scope update").await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let provider = dns_providers::ActiveModel {
+        name: Set("manual-dns".to_string()),
+        provider_type: Set("manual".to_string()),
+        credentials: Set(encryption.encrypt_string("{}").unwrap()),
+        is_active: Set(true),
+        description: Set(None),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("insert provider");
+    let audit = Arc::new(RecordingAudit::default());
+    let app = router_with_audit(db.clone(), encryption, audit.clone());
+    let uri = format!("/dns-providers/{}", provider.id);
+
+    let response = app
+        .clone()
+        .oneshot(request_for(
+            Method::PUT,
+            &uri,
+            vec![Permission::DnsProvidersWrite],
+            r#"{"record_scope":["Apps.Example.com."]}"#,
+        ))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let updated: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        updated["record_scope"],
+        serde_json::json!(["apps.example.com"])
+    );
+
+    // Clearing it: whole zones again.
+    let response = app
+        .oneshot(request_for(
+            Method::PUT,
+            &uri,
+            vec![Permission::DnsProvidersWrite],
+            r#"{"record_scope":[]}"#,
+        ))
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = dns_providers::Entity::find_by_id(provider.id)
+        .one(db.as_ref())
+        .await
+        .expect("query")
+        .expect("row");
+    assert_eq!(stored.record_scope, None);
+
+    let records = audit.records();
+    let scopes: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| r["details"]["record_scope"].clone())
+        .collect();
+    assert_eq!(
+        scopes,
+        vec![
+            serde_json::json!(["apps.example.com"]),
+            serde_json::json!([])
+        ],
+        "{records:?}"
+    );
+}

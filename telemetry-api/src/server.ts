@@ -68,6 +68,9 @@ export function startServer({ port, maxRequestBodyBytes, routes }: ServerOptions
       if (method === "GET" && path === "/v1/stats/countries") {
         return stats.getCountries(req);
       }
+      if (method === "GET" && path === "/v1/stats/usage") {
+        return stats.getUsage(req);
+      }
 
       return Response.json({ error: "not found" }, { status: 404 });
     },

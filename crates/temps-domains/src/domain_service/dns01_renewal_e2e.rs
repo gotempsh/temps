@@ -153,7 +153,7 @@ fn expiring_wildcard_certificate(domain_id: i32) -> Certificate {
             .expect("certificate parameters");
     params.not_before = issued;
     params.not_after = issued + time::Duration::days(90);
-    let key = rcgen::KeyPair::generate().expect("key pair");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key pair");
     let certificate = params.self_signed(&key).expect("self-signed certificate");
     Certificate {
         id: domain_id,
@@ -176,7 +176,7 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
     use testcontainers::core::{IntoContainerPort, WaitFor};
     use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
     let Some(docker) = docker_available().await else {
         println!("Docker not available, skipping the DNS-01 auto-renewal E2E test");
         return;
@@ -294,6 +294,7 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
                 temps_dns::providers::PebbleCredentials { management_url },
             ),
             description: None,
+            record_scope: Vec::new(),
         })
         .await
         .expect("create the DNS provider");

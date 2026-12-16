@@ -34,13 +34,15 @@
       ]
     },
     {
-      "reason": "sentry-cli compatibility layer: exists so an unmodified `sentry-cli` can create releases and upload artifact bundles; the Temps CLI uploads source maps through `temps errors source-files`.",
+      "reason": "sentry-cli compatibility layer: exists so an unmodified `sentry-cli` can create releases and upload artifact bundles and ProGuard mappings; the Temps CLI uploads source maps through `temps errors source-files`.",
       "entries": [
         "GET /0/organizations/{org_slug}/chunk-upload/",
         "GET /0/projects/{org_slug}/{project_slug}/releases/{version}/files/",
         "POST /0/organizations/{org_slug}/artifactbundle/assemble/",
         "POST /0/organizations/{org_slug}/chunk-upload/",
         "POST /0/organizations/{org_slug}/releases/",
+        "POST /0/projects/{org_slug}/{project_slug}/files/difs/assemble/",
+        "POST /0/projects/{org_slug}/{project_slug}/files/dsyms/",
         "POST /0/projects/{org_slug}/{project_slug}/releases/",
         "POST /0/projects/{org_slug}/{project_slug}/releases/{version}/files/",
         "PUT /0/projects/{org_slug}/{project_slug}/releases/{version}/"

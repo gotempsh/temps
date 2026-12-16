@@ -352,13 +352,15 @@ async fn gitlab_webhook_events(
     // Dispatch only to the projects that authenticated this delivery. Do NOT
     // use `handle_push_event(owner, repo, ..)`, which re-queries and deploys
     // every project sharing the repository path.
+    let commits = pushed_commit_messages(&payload);
     let triggered = match state
         .git_provider_manager
-        .handle_push_event_for_projects(
+        .handle_push_event_for_projects_with_commits(
             branch.clone(),
             tag.clone(),
             commit.clone(),
             authorized_projects,
+            commits,
         )
         .await
     {
@@ -458,6 +460,27 @@ async fn gitlab_oauth_callback(
     );
 
     Ok(Redirect::to(&redirect_url))
+}
+
+/// The commits of a push delivery with their messages, for "Fixes APP-12";
+/// an entry without an `id` is skipped.
+fn pushed_commit_messages(payload: &serde_json::Value) -> Vec<temps_core::PushedCommit> {
+    super::github::pushed_commits(
+        payload
+            .get("commits")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|commit| {
+                let sha = commit.get("id")?.as_str()?.to_string();
+                let message = commit
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Some((sha, message))
+            }),
+    )
 }
 
 /// The commit a push delivery names. A deleted branch or tag has a null
@@ -689,6 +712,32 @@ mod tests {
             None
         );
         assert_eq!(super::closed_merge_request(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_push_carries_its_commit_messages() {
+        let push = serde_json::json!({
+            "commits": [
+                { "id": "abc123", "message": "Fixes SHOP-4\n" },
+                { "message": "no id" },
+                { "id": "def456" }
+            ]
+        });
+        let commits = super::pushed_commit_messages(&push);
+        assert_eq!(
+            commits,
+            vec![
+                temps_core::PushedCommit {
+                    sha: "abc123".into(),
+                    message: "Fixes SHOP-4\n".into()
+                },
+                temps_core::PushedCommit {
+                    sha: "def456".into(),
+                    message: String::new()
+                },
+            ]
+        );
+        assert!(super::pushed_commit_messages(&serde_json::json!({})).is_empty());
     }
 
     #[test]

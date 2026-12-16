@@ -31,7 +31,7 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, json, colors, success, info, warning } from '../../ui/output.js'
+import { newline, header, json, success, info, warning, cancelled } from '../../ui/output.js'
 import { parsePeriod } from './period.js'
 
 const PERIOD_HELP = 'Time period: today, <n>h, <n>d, <n>m (e.g. 7d, 30d, 3m)'
@@ -247,7 +247,7 @@ async function deleteConversion(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

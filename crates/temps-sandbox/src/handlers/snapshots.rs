@@ -414,7 +414,7 @@ pub async fn list_snapshots(
 
     let user_id = auth.user_id();
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let snapshot_svc = state.snapshot_service.as_ref().ok_or_else(|| {
         Problem::from(SandboxSnapshotError::NotSupported {
@@ -733,5 +733,106 @@ mod tests {
             "unexpected title: {}",
             title
         );
+    }
+    struct AllowAll;
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AllowAll {
+        async fn authorize(
+            &self,
+            _action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            Ok(temps_core::SensitiveActionDecision::Allow)
+        }
+    }
+
+    /// #2435: the standalone snapshot list serves and echoes the clamped
+    /// page size, `0` as one and `101` as 100.
+    #[tokio::test]
+    async fn the_list_serves_and_echoes_the_clamped_page_size() {
+        use axum::response::IntoResponse;
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let now = chrono::Utc::now();
+        let user = temps_entities::users::Model {
+            id: 1,
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "num_items".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<temps_entities::sandbox_snapshots::Model>::new()])
+                    .into_connection(),
+            );
+            let sandbox_service = Arc::new(
+                crate::services::sandbox_service::tests::preview_test_service_with_db(db.clone()),
+            );
+            let image_preparation =
+                crate::services::sandbox_service::tests::image_preparation_for(&sandbox_service);
+            let provider = Arc::new(temps_sandbox_providers::local::LocalSandboxProvider::new());
+            let snapshot_service =
+                Arc::new(crate::services::snapshot_service::SnapshotService::new(
+                    db,
+                    Arc::new(
+                        crate::services::registry::StandaloneSandboxRegistry::local_only(
+                            provider.clone(),
+                        ),
+                    ),
+                    provider,
+                ));
+            let state = Arc::new(SandboxAppState {
+                sandbox_service,
+                snapshot_service: Some(snapshot_service),
+                project_access_checker: None,
+                audit_service: None,
+                sensitive_action_authorizer: Arc::new(AllowAll),
+                image_preparation,
+            });
+            let response = list_snapshots(
+                RequireAuth(temps_auth::context::AuthContext::new_session(
+                    user.clone(),
+                    temps_auth::Role::Admin,
+                )),
+                State(state),
+                Query(ListSnapshotsQuery {
+                    project_id: None,
+                    status: None,
+                    page: None,
+                    page_size: Some(requested),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), 200, "requested {requested}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["page_size"], served, "requested {requested}");
+        }
     }
 }

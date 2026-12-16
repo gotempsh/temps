@@ -4,6 +4,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
   StartError,
+  clickhouseEnv,
+  clickhousePortCandidates,
   consoleApiUrl,
   cosignVerifyArgs,
   attestationBuiltFromTag,
@@ -27,6 +29,7 @@ import {
   releaseIdentity,
   releaseTarget,
   resolveSkillsScope,
+  hasClickHouse,
   volumeOwnership,
   type WorkloadContainer,
   skillTargets,
@@ -330,6 +333,69 @@ describe('isLocalState', () => {
     for (const value of [null, [], 'x', {}, { ...valid, dbPort: '55432' }, { ...valid, pid: 'abc' }, { ...valid, pid: -1 }, { ...valid, dbPassword: '' }, { ...valid, proxyPort: 70000 }]) {
       expect(isLocalState(value)).toBe(false)
     }
+  })
+
+  test('accepts a state with ClickHouse, and one written before it had any', () => {
+    expect(isLocalState({ ...valid, clickhousePort: 58123, clickhousePassword: 'c' })).toBe(true)
+    expect(isLocalState(valid)).toBe(true)
+  })
+
+  test('rejects ClickHouse settings of the wrong shape', () => {
+    for (const value of [
+      { ...valid, clickhousePort: '58123' },
+      { ...valid, clickhousePort: 0 },
+      { ...valid, clickhousePassword: '' },
+      { ...valid, clickhousePassword: 7 },
+    ]) {
+      expect(isLocalState(value)).toBe(false)
+    }
+  })
+})
+
+describe('ClickHouse settings', () => {
+  const base = {
+    version: 'v1.2.3',
+    dbPort: 55432,
+    dbPassword: 'p',
+    proxyPort: 8080,
+    consolePort: 8700,
+    adminEmail: 'admin@localhost',
+    adminPassword: 'p',
+    setupComplete: true,
+  }
+
+  test('the server gets the four variables that switch it to ClickHouse', () => {
+    expect(clickhouseEnv({ ...base, clickhousePort: 58124, clickhousePassword: 'ch-secret' })).toEqual({
+      TEMPS_CLICKHOUSE_URL: 'http://127.0.0.1:58124',
+      TEMPS_CLICKHOUSE_DATABASE: 'temps',
+      TEMPS_CLICKHOUSE_USER: 'temps',
+      TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret',
+    })
+  })
+
+  test('a state without ClickHouse sets none of them', () => {
+    expect(clickhouseEnv(base)).toEqual({})
+    expect(clickhouseEnv({ ...base, clickhousePort: 58124 })).toEqual({})
+  })
+
+  test('a fresh install has its ClickHouse', () => {
+    expect(hasClickHouse({ ...base, clickhousePort: 58123, clickhousePassword: 'c' })).toBe(true)
+  })
+
+  test('an install made before ClickHouse keeps TimescaleDB, where its history is', () => {
+    expect(hasClickHouse(base)).toBe(false)
+    expect(clickhouseEnv(base)).toEqual({})
+  })
+
+  test("without a state, no ClickHouse container is this install's", () => {
+    expect(hasClickHouse(null)).toBe(false)
+  })
+
+  test('ports are tried from 58123, away from the database and console ranges', () => {
+    const ports = clickhousePortCandidates()
+    expect(ports[0]).toBe(58123)
+    expect(ports).toHaveLength(20)
+    expect(ports.every((port) => port >= 58123 && port < 58143)).toBe(true)
   })
 })
 

@@ -566,6 +566,16 @@ pub enum NodeError {
     },
 
     #[error(
+        "No worker node can take this deployment: {excluded}. Fix that worker, or join another \
+         one with `temps join`"
+    )]
+    WorkersBlocked {
+        /// Every node dropped from the pool, formatted as `'<name>' <reason>`;
+        /// at least one is online but cannot take workloads.
+        excluded: String,
+    },
+
+    #[error(
         "This control plane does not run application containers (serve profile \
          'control-plane'), and no eligible worker node is available for the \
          {requested_replicas} requested replica(s). Join a worker node with \
@@ -1804,6 +1814,18 @@ impl NodeService {
             owner: temps_network::mesh::MeshAddressOwner::Node(node.id),
             address: peer,
         }))
+    }
+
+    /// Whether the managed WireGuard mesh is on, so a node that registers as
+    /// `node_name` gets a private address on it.
+    pub async fn mesh_enabled(&self, node_name: &str) -> Result<bool, NodeError> {
+        temps_network::mesh::load_settings(self.db.as_ref())
+            .await
+            .map(|settings| settings.is_some())
+            .map_err(|source| NodeError::MeshSettings {
+                node_name: node_name.to_string(),
+                source,
+            })
     }
 
     /// Reserve signed IP identities independently of the node lifecycle.

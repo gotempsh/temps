@@ -54,6 +54,7 @@ pub use branch_lookup::{BranchLookupError, BranchLookupOutcome, BranchLookupStep
 pub use credentials::{CredentialsUpdated, ProviderCredentialsUpdate};
 pub use error::GitProviderManagerError;
 pub(crate) use git_push::CommitCancellation;
+pub use push_events::RepositoryPush;
 pub use types::{
     ComposeServicePreviewDomain, EnvExampleVariableDomain, ProjectPresetDomain, ProjectUsageInfo,
     ProviderDeletionCheck, RepositoryComposePreviewDomain, RepositoryComposeServicesDomain,

@@ -27,7 +27,6 @@
         "./skills/add-custom-domain",
         "./skills/add-error-tracking",
         "./skills/add-node-sdk",
-        "./skills/add-react-analytics",
         "./skills/add-session-recording",
         "./skills/estimate-temps-savings"
       ]

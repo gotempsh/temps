@@ -217,6 +217,66 @@ pub fn is_sensitive_static_path(path: &Path) -> bool {
     })
 }
 
+/// Longest extension [`static_content_type`] recognises (`webmanifest`).
+/// Longer ones cannot match, so they are not lowercased.
+const MAX_KNOWN_EXTENSION_BYTES: usize = 16;
+
+/// The `Content-Type` a static file is served with, from its extension.
+///
+/// Shared by the proxy's static deployments and the edge cache so the two
+/// answer the same type for the same file. Matching ignores ASCII case
+/// (`README.MD` is Markdown) and allocates nothing: it runs once per static
+/// request. Text types carry `charset=utf-8`; anything unknown is
+/// `application/octet-stream`.
+pub fn static_content_type(path: &str) -> &'static str {
+    const UNKNOWN: &str = "application/octet-stream";
+    let Some(extension) = Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+    else {
+        return UNKNOWN;
+    };
+    let mut lowered = [0u8; MAX_KNOWN_EXTENSION_BYTES];
+    let Some(lowered) = lowered.get_mut(..extension.len()) else {
+        return UNKNOWN;
+    };
+    lowered.copy_from_slice(extension.as_bytes());
+    lowered.make_ascii_lowercase();
+    // ASCII lowercasing keeps UTF-8 valid; a non-UTF-8 result is unknown.
+    let Ok(extension) = std::str::from_utf8(lowered) else {
+        return UNKNOWN;
+    };
+    match extension {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "wasm" => "application/wasm",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "eot" => "application/vnd.ms-fontobject",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => UNKNOWN,
+    }
+}
+
 fn validate_clean_relative_path(
     path: &Path,
     allow_empty: bool,
@@ -511,6 +571,79 @@ mod tests {
                 validate_static_artifact_path(Path::new(path)),
                 Err(StaticPathPolicyError::Sensitive),
                 "{path} must be rejected"
+            );
+        }
+    }
+
+    /// Every extension the table knows, so a type that falls back to
+    /// `application/octet-stream` again (or loses its charset) fails here.
+    #[test]
+    fn static_files_are_served_with_their_real_content_type() {
+        for (path, expected) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("legacy/page.htm", "text/html; charset=utf-8"),
+            ("styles.css", "text/css; charset=utf-8"),
+            ("assets/app.js", "application/javascript; charset=utf-8"),
+            ("worker.mjs", "application/javascript; charset=utf-8"),
+            ("server.cjs", "application/javascript; charset=utf-8"),
+            ("data.json", "application/json; charset=utf-8"),
+            ("assets/app.js.map", "application/json"),
+            ("site.webmanifest", "application/manifest+json"),
+            ("pkg/module.wasm", "application/wasm"),
+            ("SKILL.md", "text/markdown; charset=utf-8"),
+            ("docs/guide.markdown", "text/markdown; charset=utf-8"),
+            ("robots.txt", "text/plain; charset=utf-8"),
+            ("build.log", "text/plain; charset=utf-8"),
+            ("export.csv", "text/csv; charset=utf-8"),
+            ("sitemap.xml", "application/xml; charset=utf-8"),
+            ("logo.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+            ("photo.jpeg", "image/jpeg"),
+            ("spinner.gif", "image/gif"),
+            ("logo.svg", "image/svg+xml"),
+            ("hero.webp", "image/webp"),
+            ("hero.avif", "image/avif"),
+            ("favicon.ico", "image/x-icon"),
+            ("intro.mp4", "video/mp4"),
+            ("intro.webm", "video/webm"),
+            ("font.woff", "font/woff"),
+            ("font.woff2", "font/woff2"),
+            ("font.ttf", "font/ttf"),
+            ("font.eot", "application/vnd.ms-fontobject"),
+            ("manual.pdf", "application/pdf"),
+            ("bundle.zip", "application/zip"),
+        ] {
+            assert_eq!(static_content_type(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn content_type_ignores_extension_case() {
+        assert_eq!(
+            static_content_type("README.MD"),
+            "text/markdown; charset=utf-8"
+        );
+        assert_eq!(static_content_type("Module.WASM"), "application/wasm");
+        assert_eq!(
+            static_content_type("INDEX.Html"),
+            "text/html; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn unknown_missing_and_oversized_extensions_are_octet_stream() {
+        for path in [
+            "",
+            "LICENSE",
+            "archive.tar.unknownext",
+            ".md",
+            "file.thisextensionislongerthansixteen",
+            "file.m\u{e9}d",
+        ] {
+            assert_eq!(
+                static_content_type(path),
+                "application/octet-stream",
+                "{path:?}"
             );
         }
     }

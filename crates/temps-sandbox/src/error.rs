@@ -136,6 +136,23 @@ pub enum SandboxSnapshotError {
     Provider(#[from] AgentError),
 }
 
+/// The ports a sandbox has public-access rules for, for an error message.
+fn describe_public_ports(ports: &[u16]) -> String {
+    if ports.is_empty() {
+        return "It has no public-access rules at all; \
+                add one with POST /v1/sandboxes/{id}/public-access."
+            .to_string();
+    }
+    format!(
+        "It has rules for port(s) {}.",
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum SandboxError {
@@ -235,6 +252,20 @@ pub enum SandboxError {
     /// path, etc.). Mapped to HTTP 400.
     #[error("Validation error: {message}")]
     Validation { message: String },
+
+    /// A single public-access rule was addressed by its port, and the
+    /// sandbox has no rule for that port. The message lists the ports that
+    /// do have one, so the caller can see what it meant to address.
+    /// Mapped to HTTP 404.
+    #[error(
+        "Sandbox {sandbox_id} has no public-access rule for port {port}. {}",
+        describe_public_ports(configured_ports)
+    )]
+    PublicAccessRuleNotFound {
+        sandbox_id: String,
+        port: u16,
+        configured_ports: Vec<u16>,
+    },
     #[error("Sandbox {sandbox_id} requested {requested} CPU cores on a host with {host} cores (allowed range 0.01 to {max})")]
     CpuLimit {
         sandbox_id: String,
@@ -340,9 +371,10 @@ pub enum SandboxError {
     Unavailable { reason: String },
 
     /// A sandbox's worker node could not destroy it: unreachable, or it did
-    /// not answer in time. The sandbox is kept (ADR-048 §7), so its
-    /// container is not left running with nothing tracking it. Mapped to 503.
-    #[error("Sandbox {sandbox_id} was not destroyed: its node '{node}' is unreachable ({reason}). It is kept so its container is not left running untracked. Try again once the node is back. If the node is gone for good, an administrator can destroy every sandbox on it from the node's Sandboxes tab or with `bunx @temps-sdk/cli sandbox nodes evict {node}`.")]
+    /// not answer in time. The sandbox is kept (ADR-048 §7) as
+    /// `removal_pending`, so its container is not left running with nothing
+    /// tracking it, and the removal is retried. Mapped to 503.
+    #[error("Sandbox {sandbox_id} was not destroyed: its node '{node}' is unreachable ({reason}). It is kept, marked removal_pending, so its container is not left running untracked; the removal is retried automatically once the node is back. If the node is gone for good, an administrator can destroy every sandbox on it from the node's Sandboxes tab or with `bunx @temps-sdk/cli sandbox nodes evict {node}`.")]
     NodeUnreachable {
         sandbox_id: String,
         node: String,

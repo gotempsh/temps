@@ -5,7 +5,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { getFailureReportPreview, sendFailureReport } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { newline, success, info, warning, keyValue, colors } from '../../ui/output.js'
+import { newline, success, info, keyValue, colors, failure } from '../../ui/output.js'
 import { parseDeploymentTarget } from './actions.js'
 
 interface FailureReportOptions {
@@ -39,7 +39,7 @@ export async function failureReportPreviewAction(
 
   const target = parseDeploymentTarget(options)
   if (!target) {
-    warning('Invalid project or deployment ID')
+    failure('Invalid project or deployment ID')
     return
   }
   const { projectId: projId, deploymentId: deplId } = target
@@ -75,7 +75,7 @@ export async function failureReportSendAction(
 
   const target = parseDeploymentTarget(options)
   if (!target) {
-    warning('Invalid project or deployment ID')
+    failure('Invalid project or deployment ID')
     return
   }
   const { projectId: projId, deploymentId: deplId } = target

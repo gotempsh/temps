@@ -652,7 +652,7 @@ impl ModelCatalogService {
         Ok(ModelCatalogEntryPage {
             items: items.into_iter().map(Into::into).collect(),
             total,
-            page: page.max(1),
+            page: temps_core::pagination::clamp_page(Some(page)),
             page_size,
         })
     }

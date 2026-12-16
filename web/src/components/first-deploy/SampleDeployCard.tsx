@@ -7,7 +7,12 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Button as LinkButton } from '@/components/ui/button'
 import { useNodeCapability } from '@/hooks/useNodeCapability'
 import { problemDetail } from '@/lib/api-problem'
-import { SAMPLE_APP, firstDeployTrackingPath } from '@/lib/first-deploy'
+import {
+  SAMPLE_APP,
+  firstDeployTrackingPath,
+  sampleStartError,
+  type SampleDeployResult,
+} from '@/lib/first-deploy'
 import {
   WORKER_NODES_URL,
   WORKER_NODE_ASK_ADMIN_MESSAGE,
@@ -17,6 +22,7 @@ import {
 import { cn } from '@/lib/utils'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Network, Rocket } from 'lucide-react'
+import { useLayoutEffect, useRef } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { createAndDeploySample } from './sample-deploy-api'
@@ -32,28 +38,52 @@ export interface SampleDeployNavigationState {
  *
  * The fastest way for a new install to prove Docker, image pulls and routing
  * work before the operator brings their own code.
+ *
+ * With `onStarted`, the caller follows the deployment itself (the first-run
+ * welcome tracks it in place) instead of opening the tracking page.
  */
-export function SampleDeployCard({ className }: { className?: string }) {
+export function SampleDeployCard({
+  className,
+  onStarted,
+}: {
+  className?: string
+  onStarted?: (result: SampleDeployResult) => void
+}) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const capability = useNodeCapability()
   const cannotSchedule = shouldShowWorkerNodeBanner(capability.data)
+  // The request outlives the card: its result arrives even after the user
+  // went elsewhere, and following it then would pull them back here. A
+  // layout effect, so the flag drops in the commit that removes the card:
+  // a passive cleanup runs in a later task, and a result landing between
+  // the two would still be followed.
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const deploy = useMutation({
     mutationFn: createAndDeploySample,
     meta: { errorTitle: 'Could not create the sample app' },
     onSuccess: async (result) => {
       await queryClient.invalidateQueries({ queryKey: getProjectsQueryKey() })
+      // Left meanwhile: the sample is listed with the projects, not followed.
+      if (!mounted.current) return
+      if (onStarted) {
+        onStarted(result)
+        return
+      }
       const path = firstDeployTrackingPath(result.projectSlug)
       if (result.status === 'started') {
         toast.success(`Deploying the sample app to ${result.environmentName}`)
         navigate(path)
         return
       }
-      const startError =
-        result.status === 'deploy_failed'
-          ? problemDetail(result.error, 'The deployment did not start.')
-          : 'The project has no environment to deploy to.'
+      const startError = sampleStartError(result) ?? ''
       toast.error(
         `Sample project created, but it did not deploy: ${startError}`
       )

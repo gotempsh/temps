@@ -6,7 +6,7 @@ import { requireProjectSlug, setDefaultProject } from '../../config/resolve-proj
 import { getActiveDefaultProjectSync } from '../../config/contexts.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { success, warning, newline, colors, info } from '../../ui/output.js'
+import { success, warning, newline, colors, info, cancelled } from '../../ui/output.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { deleteProject, getProjectBySlug } from '../../api/sdk.gen.js'
 
@@ -42,7 +42,7 @@ export async function remove(options: DeleteOptions): Promise<void> {
     })
 
     if (!confirmed) {
-      console.log('Cancelled')
+      cancelled()
       return
     }
   }

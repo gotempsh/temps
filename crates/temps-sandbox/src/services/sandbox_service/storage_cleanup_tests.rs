@@ -15,10 +15,10 @@ use super::{
     reconcile::VM_RECONCILE_REPORTED_IDS,
     source_import::{
         authorize_seed_connection, clean_git_environment, clone_url_names_repository,
-        connection_clone_credentials, project_clone_url, sandbox_image_is_trusted_for_credentials,
-        sanitize_privileged_import_environment, tarball_extract_command,
-        validate_connection_clone_origin, ProjectCloneUrl, ProjectRepositoryGrant,
-        SeedConnectionAuthority, SourceNetworkPin,
+        connection_clone_credentials, git_source_network_options, project_clone_url,
+        sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
+        tarball_extract_command, validate_connection_clone_origin, ProjectCloneUrl,
+        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -481,6 +481,7 @@ fn row(public_id: &str, agent_run_id: Option<i32>) -> sandboxes::Model {
         preview_password_hint: None,
         preview_access: Default::default(),
         preview_allowed_cidrs: Vec::new(),
+        public_access: Default::default(),
         egress_policy: Default::default(),
         egress_recording: false,
         lifecycle: "ephemeral".to_string(),
@@ -2264,6 +2265,25 @@ fn source_network_pin_formats_curl_resolve_values() {
 }
 
 #[test]
+fn git_seed_uses_the_docker_egress_proxy_or_pins_the_direct_connection() {
+    use temps_sandbox_providers::SandboxBackend;
+
+    let pin = SourceNetworkPin {
+        host: "git.example".into(),
+        port: 443,
+        address: "203.0.113.8".parse().expect("IPv4 fixture"),
+    };
+
+    let docker = git_source_network_options(SandboxBackend::Docker, Some(&pin));
+    assert!(docker.contains("http.proxy=http://temps-sandbox-egress-proxy:3128"));
+    assert!(!docker.contains("curloptResolve"));
+
+    let direct = git_source_network_options(SandboxBackend::Local, Some(&pin));
+    assert!(direct.contains("http.curloptResolve=git.example:443:203.0.113.8"));
+    assert!(!direct.contains("http.proxy"));
+}
+
+#[test]
 fn tarball_import_disables_image_curl_configuration_before_other_flags() {
     let command = tarball_extract_command(
         "https://downloads.example/source.tar.gz",
@@ -2824,6 +2844,8 @@ async fn destroy_sandbox_removes_the_work_dir() {
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // find_by_public_id
         .append_query_results([vec![row(PUBLIC_ID, None)]])
+        // mark_removal_pending update (RETURNING)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
         // record_event insert (RETURNING)
         .append_query_results([vec![sandbox_events::Model {
             id: 1,
@@ -2861,6 +2883,8 @@ async fn destroy_sandbox_removes_the_work_dir_even_when_provider_destroy_fails()
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
 
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        // mark_removal_pending update (RETURNING)
         .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![sandbox_events::Model {
             id: 1,
@@ -2907,7 +2931,9 @@ async fn eviction_gives_up_on_a_node_that_never_answers() {
         created_at: Utc::now(),
     };
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![event(1)]])
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![event(2)]])
         .append_query_results([vec![row(PUBLIC_ID, None)]])
@@ -2945,6 +2971,93 @@ async fn eviction_gives_up_on_a_node_that_never_answers() {
         "once the node is down, later destroys skip the container call"
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// A row the destroy marks destroyed is reported once, with why it went and
+/// where it ran, and nothing that identifies it.
+#[tokio::test]
+async fn a_destroyed_sandbox_is_reported_once_with_its_reason() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // mark_removal_pending update (RETURNING)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .append_query_results([vec![destroyed_event()]])
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+    let gate = EvictionGate::new(std::time::Duration::from_secs(5));
+
+    service
+        .destroy_row(row(PUBLIC_ID, None), true, DestroyMode::Evict(&gate))
+        .await
+        .expect("the row is marked destroyed");
+
+    let events = reporter.events.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.event_type, "sandbox_destroyed");
+    assert_eq!(event.properties["reason"], "node_eviction");
+    assert_eq!(event.properties["placement"], "control_plane");
+    assert_eq!(event.properties["lifecycle"], "ephemeral");
+    assert_eq!(event.properties["age_bucket"], "<1h");
+    let serialized = serde_json::to_string(event).unwrap();
+    assert!(!serialized.contains(PUBLIC_ID));
+    assert!(!serialized.contains("sbx-7"));
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// When two destroys of one sandbox race, the one whose update finds the row
+/// already destroyed still succeeds but reports nothing, so a single removal
+/// is never counted twice.
+#[tokio::test]
+async fn a_destroy_that_loses_the_race_is_not_reported_again() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry-race");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // mark_removal_pending update (RETURNING): both racing destroys get here
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .append_query_results([vec![destroyed_event()]])
+        // The conditional update matched nothing: another call got there first.
+        .append_query_results([Vec::<sandboxes::Model>::new()])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+    let gate = EvictionGate::new(std::time::Duration::from_secs(5));
+
+    service
+        .destroy_row(row(PUBLIC_ID, None), true, DestroyMode::Evict(&gate))
+        .await
+        .expect("a repeated destroy still succeeds");
+    assert!(reporter.events.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// A destroy that keeps the row (its worker did not answer) reports nothing.
+#[tokio::test]
+async fn a_kept_sandbox_is_not_reported_as_destroyed() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry-kept");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // mark_removal_pending update (RETURNING)
+        .append_query_results([vec![worker_row(3)]])
+        .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
+        .into_connection();
+    let mut provider = FakeProvider::new();
+    provider.fail_destroy = true;
+    let (service, _) = build_service(db, provider, data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+
+    service
+        .destroy_row(worker_row(3), false, single(1_000))
+        .await
+        .expect_err("an unreachable worker keeps the row");
+    assert!(reporter.events.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
@@ -3013,9 +3126,11 @@ fn single(deadline_ms: u64) -> DestroyMode<'static> {
 async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
     let data_root = unique_data_root("destroy-unreachable");
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
-    // Only the node-name lookup may run; a mark_destroyed would find
-    // no queued result and fail the test with a database error.
+    // Only the removal_pending mark and the node-name lookup may run; a
+    // mark_destroyed would find no queued result and fail the test with a
+    // database error.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![worker_row(3)]])
         .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
         .into_connection();
     let mut provider = FakeProvider::new();
@@ -3052,9 +3167,11 @@ async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
 async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
     let data_root = unique_data_root("retention-destroy-fails");
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
-    // No query result is queued: marking the row destroyed would fail the
-    // test with a database error instead of the provider's.
-    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    // Only the removal_pending mark is queued: marking the row destroyed
+    // would fail the test with a database error instead of the provider's.
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .into_connection();
     let mut provider = FakeProvider::new();
     provider.fail_destroy = true;
     let (service, _) = build_service(db, provider, data_root.clone());
@@ -3085,6 +3202,7 @@ async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
 async fn destroying_a_sandbox_on_a_frozen_worker_gives_up_and_keeps_it() {
     let data_root = unique_data_root("destroy-frozen");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![worker_row(3)]])
         .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
         .into_connection();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -3112,6 +3230,7 @@ async fn destroying_a_sandbox_on_a_frozen_worker_gives_up_and_keeps_it() {
 async fn destroying_a_sandbox_on_a_reachable_worker_marks_it_destroyed() {
     let data_root = unique_data_root("destroy-worker-ok");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![worker_row(3)]])
         .append_query_results([vec![destroyed_event()]])
         .append_query_results([vec![worker_row(3)]])
         .into_connection();
@@ -4628,8 +4747,10 @@ async fn destroy_sandbox_nullify_failure_does_not_fail_destroy() {
     let data_root = unique_data_root("nullify-fail");
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
 
-    // SandboxService DB: three queries for destroy path
+    // SandboxService DB: four queries for destroy path
     let sandbox_db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        // mark_removal_pending update (RETURNING)
         .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![sandbox_events::Model {
             id: 1,

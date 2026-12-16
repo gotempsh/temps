@@ -606,7 +606,7 @@ async fn a_retried_event_after_a_merge_neither_counts_nor_reopens() {
             BulkGroupSelector::Ids(vec![target]),
             BulkGroupAction::Resolve,
             None,
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("resolve the survivor");

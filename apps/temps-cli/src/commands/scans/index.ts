@@ -18,7 +18,7 @@ import type { ScanResponse, VulnerabilityResponse } from '../../api/types.gen.js
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
   projectId: string
@@ -143,7 +143,7 @@ async function listScans(options: ListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -202,13 +202,13 @@ async function triggerScanAction(options: TriggerOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const environmentId = parseInt(options.environmentId, 10)
   if (isNaN(environmentId)) {
-    warning('Invalid environment ID')
+    failure('Invalid environment ID')
     return
   }
 
@@ -235,13 +235,13 @@ async function latestScan(options: LatestOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const environmentId = options.environmentId ? parseInt(options.environmentId, 10) : undefined
   if (options.environmentId && isNaN(environmentId!)) {
-    warning('Invalid environment ID')
+    failure('Invalid environment ID')
     return
   }
 
@@ -271,7 +271,7 @@ async function environmentsScans(options: EnvironmentsOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -322,7 +322,7 @@ async function showScan(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid scan ID')
+    failure('Invalid scan ID')
     return
   }
 
@@ -351,7 +351,7 @@ async function listVulnerabilities(options: VulnerabilitiesOptions): Promise<voi
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid scan ID')
+    failure('Invalid scan ID')
     return
   }
 
@@ -401,7 +401,7 @@ async function removeScan(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid scan ID')
+    failure('Invalid scan ID')
     return
   }
 
@@ -412,7 +412,7 @@ async function removeScan(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !scan) {
-    warning(`Scan ${options.id} not found`)
+    failure(`Scan ${options.id} not found`)
     return
   }
 
@@ -424,7 +424,7 @@ async function removeScan(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -448,7 +448,7 @@ async function scanByDeployment(options: ByDeploymentOptions): Promise<void> {
 
   const deploymentId = parseInt(options.deploymentId, 10)
   if (isNaN(deploymentId)) {
-    warning('Invalid deployment ID')
+    failure('Invalid deployment ID')
     return
   }
 

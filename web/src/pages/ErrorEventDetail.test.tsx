@@ -38,7 +38,7 @@ function mount(path: string) {
             <BreadcrumbProvider>
               <Routes>
                 <Route
-                  path="/projects/:projectSlug/errors/:errorGroupId/event/:eventId"
+                  path="/projects/:slug/errors/:errorGroupId/event/:eventId"
                   element={
                     <ErrorEventDetail
                       project={

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { describe, expect, test } from 'bun:test'
 import type { SentryEvent } from '@/types/sentry'
-import { sentryExceptions, sentryPairs } from './sentry-utils'
+import { sentryEventTitle, sentryExceptions, sentryPairs } from './sentry-utils'
 
 describe('Sentry source presentation', () => {
   test('dictionary and legacy headers/tags display without dropping typed values', () => {
@@ -49,6 +49,35 @@ describe('Sentry source presentation', () => {
     expect(sentryExceptions(event)[0].value).toBe('Synthetic message')
     expect(sentryExceptions(event)[0].stacktrace?.frames).toEqual(
       event.stack_trace
+    )
+  })
+})
+
+describe('sentryEventTitle', () => {
+  const event = (sentry: Record<string, unknown>) =>
+    ({ sentry }) as unknown as SentryEvent
+  test('a captured message reads as its message, not "Event"', () => {
+    expect(
+      sentryEventTitle(
+        event({ logentry: { message: 'Inventory sync timed out' } })
+      )
+    ).toBe('Inventory sync timed out')
+    expect(
+      sentryEventTitle(
+        event({
+          logentry: {
+            formatted: 'Sync took 3021 ms',
+            message: 'Sync took %s ms',
+          },
+        })
+      )
+    ).toBe('Sync took 3021 ms')
+    expect(sentryEventTitle(event({ message: 'Legacy text' }))).toBe(
+      'Legacy text'
+    )
+    expect(sentryEventTitle(event({}))).toBe('Event')
+    expect(sentryEventTitle(event({}), { value: 'Card declined' })).toBe(
+      'Card declined'
     )
   })
 })

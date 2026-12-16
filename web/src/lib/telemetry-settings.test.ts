@@ -4,10 +4,18 @@
 import { describe, expect, it } from 'bun:test'
 import { QueryClient } from '@tanstack/react-query'
 import { getTelemetrySettingsQueryKey } from '@/api/client/@tanstack/react-query.gen'
-import type { TelemetryStatusResponse } from '@/api/client/types.gen'
+import type {
+  TelemetryEventInfo,
+  TelemetryPropertyInfo,
+  TelemetryStatusResponse,
+} from '@/api/client/types.gen'
 import {
   cacheSavedTelemetryPreference,
+  describePropertyValues,
+  EVENT_PROPERTY_FILTERING,
+  eventsSectionDescription,
   groupTelemetryEvents,
+  summarizeEventProperties,
   summarizeTelemetryState,
   telemetryToggleState,
 } from './telemetry-settings'
@@ -109,22 +117,81 @@ describe('telemetryToggleState', () => {
   })
 })
 
+function event(
+  name: string,
+  category: TelemetryEventInfo['category'],
+  properties: TelemetryEventInfo['properties'] = null
+): TelemetryEventInfo {
+  return { name, label: name.replace(/_/g, ' '), category, properties }
+}
+
+describe('event properties', () => {
+  it('lists the allowed labels of enums and bands, and the kind otherwise', () => {
+    const backend: TelemetryPropertyInfo = {
+      key: 'backend',
+      kind: 'enum',
+      values: ['docker', 'firecracker'],
+      description: 'Isolation backend',
+    }
+    expect(describePropertyValues(backend)).toBe('docker, firecracker')
+    expect(
+      describePropertyValues({ ...backend, kind: 'boolean', values: [] })
+    ).toBe('true or false')
+    expect(
+      describePropertyValues({ ...backend, kind: 'count', values: [] })
+    ).toBe('a number')
+  })
+
+  it('tells an uncatalogued event apart from one with no properties', () => {
+    expect(
+      summarizeEventProperties(event('deploy_failed', 'deployments'))
+    ).toBe('Properties not listed yet')
+    expect(
+      summarizeEventProperties(event('first_project_created', 'projects', []))
+    ).toBe('No properties')
+    expect(
+      summarizeEventProperties(
+        event('dns_provider_added', 'domains', [
+          {
+            key: 'provider',
+            kind: 'enum',
+            values: ['manual'],
+            description: '',
+          },
+          {
+            key: 'record_scope',
+            kind: 'enum',
+            values: ['scoped'],
+            description: '',
+          },
+        ])
+      )
+    ).toBe('provider, record_scope')
+  })
+})
+
 describe('groupTelemetryEvents', () => {
   it('groups by category in a stable order and keeps every event', () => {
     const events = [
-      { name: 'error_summary', category: 'health' as const },
-      { name: 'deploy_succeeded', category: 'deployments' as const },
-      { name: 'instance_heartbeat', category: 'instance' as const },
-      { name: 'deploy_failed', category: 'deployments' as const },
+      event('error_summary', 'health'),
+      event('deploy_succeeded', 'deployments'),
+      event('sandbox_created', 'sandboxes'),
+      event('instance_heartbeat', 'instance'),
+      event('deploy_failed', 'deployments'),
     ]
     const groups = groupTelemetryEvents(events)
     expect(groups.map((g) => g.category)).toEqual([
       'instance',
       'deployments',
+      'sandboxes',
       'health',
     ])
-    expect(groups[1].events).toEqual(['deploy_succeeded', 'deploy_failed'])
+    expect(groups[1].events.map((e) => e.name)).toEqual([
+      'deploy_succeeded',
+      'deploy_failed',
+    ])
     expect(groups[1].label).toBe('Deployments')
+    expect(groups[2].label).toBe('Sandboxes')
     expect(groups.flatMap((g) => g.events)).toHaveLength(events.length)
   })
 
@@ -168,4 +235,22 @@ it('an older status request cannot overwrite an acknowledged saved opt-out', asy
     queryClient.getQueryData<TelemetryStatusResponse>([...queryKey])
   ).toEqual(saved)
   queryClient.clear()
+})
+
+describe('eventsSectionDescription', () => {
+  it('is one short line with the event count, leaving filtering to the body', () => {
+    const description = eventsSectionDescription(42)
+    expect(description).toBe(
+      'The 42 event types this version of Temps can send.'
+    )
+    expect(description.split('. ').length).toBe(1)
+    expect(description).not.toContain('removed')
+    expect(EVENT_PROPERTY_FILTERING).toContain(
+      'any other property is removed first'
+    )
+    // Older events lose every blocklisted key, not only identifying ones.
+    expect(EVENT_PROPERTY_FILTERING).toContain('fixed blocklist')
+    expect(EVENT_PROPERTY_FILTERING).toContain('error and message')
+    expect(EVENT_PROPERTY_FILTERING).not.toContain('only have identifying keys')
+  })
 })

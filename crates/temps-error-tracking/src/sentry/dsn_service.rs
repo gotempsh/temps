@@ -135,6 +135,12 @@ impl DSNService {
         self.resolve_cache.invalidate(public_key).await;
     }
 
+    /// Drop the cached resolution of `public_key`, after a change to its row
+    /// that ingest reads (its forward target).
+    pub async fn invalidate_public_key(&self, public_key: &str) {
+        self.invalidate_cached_key(public_key).await;
+    }
+
     /// Drop every cached resolution.
     ///
     /// Revoking or rotating a specific key is handled by the targeted

@@ -25,6 +25,7 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { queryKeyPrefix } from '@/lib/refresh'
 import {
   activityActor,
+  activityRuleHref,
   commentPreview,
   describeActivity,
 } from './activity-label'
@@ -33,11 +34,14 @@ import {
   MAX_COMMENT_CHARS,
   type CommentFormData,
 } from './forms'
+import { Link } from 'react-router'
 
 const PAGE_SIZE = 20
 
 interface GroupActivityProps {
   projectId: number
+  /** Links an alert rule's fire to the rule. */
+  projectSlug?: string
   groupId: number
   currentUserId?: number
   /** Administrators may delete anyone's comment. */
@@ -51,6 +55,7 @@ interface GroupActivityProps {
  */
 export function GroupActivity({
   projectId,
+  projectSlug,
   groupId,
   currentUserId,
   canModerate,
@@ -156,6 +161,7 @@ export function GroupActivity({
             key={entry.id}
             entry={entry}
             projectId={projectId}
+            projectSlug={projectSlug}
             groupId={groupId}
             canEdit={
               entry.kind === 'comment' &&
@@ -190,6 +196,7 @@ export function GroupActivity({
 function ActivityRow({
   entry,
   projectId,
+  projectSlug,
   groupId,
   canEdit,
   canDelete,
@@ -197,6 +204,7 @@ function ActivityRow({
 }: {
   entry: ErrorGroupActivityResponse
   projectId: number
+  projectSlug?: string
   groupId: number
   canEdit: boolean
   canDelete: boolean
@@ -233,6 +241,7 @@ function ActivityRow({
   })
 
   const actor = activityActor(entry)
+  const ruleHref = activityRuleHref(entry, projectSlug)
   const time = (
     <span className="text-xs text-muted-foreground">
       <TimeAgo date={entry.created_at} />
@@ -244,7 +253,15 @@ function ActivityRow({
     return (
       <li className="flex flex-wrap items-baseline gap-x-2 px-1 text-sm">
         {actor && <span className="font-medium">{actor}</span>}
-        <span className="text-muted-foreground">{describeActivity(entry)}</span>
+        {ruleHref ? (
+          <Link className="text-muted-foreground underline" to={ruleHref}>
+            {describeActivity(entry)}
+          </Link>
+        ) : (
+          <span className="text-muted-foreground">
+            {describeActivity(entry)}
+          </span>
+        )}
         {time}
       </li>
     )

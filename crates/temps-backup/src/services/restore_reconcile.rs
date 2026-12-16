@@ -472,6 +472,7 @@ mod tests {
                     .map(|i| format!("helper-{i}"))
                     .collect(),
                 removed: Vec::new(),
+                removed_volumes: Vec::new(),
             })
         }
     }

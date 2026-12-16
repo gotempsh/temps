@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use temps_otel::types::{SpanKind, SpanRecord};
 
-/// The same query this many times under one parent is an N+1.
-pub const N_PLUS_ONE_MIN_REPEATS: usize = 5;
+use super::n_plus_one::{self, NPlusOneThresholds};
+pub use super::n_plus_one::{N_PLUS_ONE_MIN_REPEATS, N_PLUS_ONE_MIN_TOTAL_MS};
 /// A single database span at least this slow is a slow query.
 pub const SLOW_DB_SPAN_MS: f64 = 1_000.0;
 /// This many HTTP calls one after another under one parent, none
@@ -56,6 +56,12 @@ impl DetectorKind {
     }
 }
 
+/// Per-project detector thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DetectorSettings {
+    pub n_plus_one: NPlusOneThresholds,
+}
+
 /// One finding in one trace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Finding {
@@ -65,6 +71,10 @@ pub struct Finding {
     /// The trace's root operation (`GET /checkout`), or the parent span's
     /// name when the root is missing.
     pub operation: String,
+    /// What the issue is keyed by next to the pattern: the trace's root
+    /// operation, or for an N+1 the operation of the loop's parent, so the
+    /// same loop reached from two endpoints is one issue.
+    pub scope: String,
     /// The normalized query, call target or payload location.
     pub pattern: String,
     /// One line for the issue's message.
@@ -84,7 +94,7 @@ impl Finding {
             "{}\u{1f}{}\u{1f}{}\u{1f}{}",
             self.kind.key(),
             self.service,
-            self.operation,
+            self.scope,
             self.pattern
         )
     }
@@ -95,17 +105,17 @@ impl Finding {
     }
 }
 
-fn attribute<'a>(span: &'a SpanRecord, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn attribute<'a>(span: &'a SpanRecord, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| span.attributes.get(*key).map(String::as_str))
         .filter(|value| !value.is_empty())
 }
 
-fn is_db(span: &SpanRecord) -> bool {
+pub(crate) fn is_db(span: &SpanRecord) -> bool {
     attribute(span, &["db.system", "db.system.name"]).is_some()
 }
 
-fn db_statement(span: &SpanRecord) -> String {
+pub(crate) fn db_statement(span: &SpanRecord) -> String {
     attribute(span, &["db.query.text", "db.statement"])
         .map(normalize_statement)
         .unwrap_or_else(|| truncate(&span.name))
@@ -130,7 +140,7 @@ fn http_target(span: &SpanRecord) -> String {
     truncate(&format!("{method} {host}"))
 }
 
-fn truncate(value: &str) -> String {
+pub(crate) fn truncate(value: &str) -> String {
     value.chars().take(MAX_PATTERN_CHARS).collect()
 }
 
@@ -213,9 +223,15 @@ fn collapse_in_lists(statement: &str) -> String {
     out
 }
 
-/// Run every detector over one trace. At most one finding per detector and
-/// pattern, so a loop of 500 queries is one finding with 500 occurrences.
+/// Run every detector over one trace with the default thresholds.
 pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
+    detect_with(spans, &DetectorSettings::default())
+}
+
+/// Run every detector over one trace. At most one finding per detector,
+/// scope and pattern, so a loop of 500 queries is one finding with 500
+/// occurrences.
+pub fn detect_with(spans: &[SpanRecord], settings: &DetectorSettings) -> Vec<Finding> {
     if spans.is_empty() {
         return Vec::new();
     }
@@ -234,18 +250,21 @@ pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
     let operation = truncate(&root.name);
     let trace_id = root.trace_id.clone();
 
-    let mut findings: BTreeMap<(DetectorKind, String), Finding> = BTreeMap::new();
-    let mut add = |kind: DetectorKind,
-                   service: &str,
-                   pattern: String,
-                   summary: String,
-                   members: &[&SpanRecord]| {
+    let mut findings: BTreeMap<(DetectorKind, String, String), Finding> = BTreeMap::new();
+    let mut record = |kind: DetectorKind,
+                      service: &str,
+                      scope: String,
+                      pattern: String,
+                      summary: String,
+                      members: &[&SpanRecord],
+                      occurrences: usize| {
         let entry = findings
-            .entry((kind, pattern.clone()))
+            .entry((kind, scope.clone(), pattern.clone()))
             .or_insert_with(|| Finding {
                 kind,
                 service: service.to_string(),
                 operation: operation.clone(),
+                scope,
                 pattern,
                 summary,
                 trace_id: trace_id.clone(),
@@ -257,9 +276,9 @@ pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
             if entry.span_ids.len() < 20 {
                 entry.span_ids.push(span.span_id.clone());
             }
-            entry.occurrences += 1;
             entry.duration_ms += span.duration_ms.max(0.0);
         }
+        entry.occurrences += occurrences;
     };
 
     // Children of each parent, in start order.
@@ -273,23 +292,29 @@ pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
         siblings.sort_by_key(|span| span.start_time);
     }
 
-    for siblings in children.values() {
-        // N+1: the same statement repeated under one parent.
-        let mut statements: BTreeMap<String, Vec<&SpanRecord>> = BTreeMap::new();
-        for span in siblings.iter().filter(|span| is_db(span)) {
-            statements.entry(db_statement(span)).or_default().push(span);
-        }
-        for (statement, repeated) in statements {
-            if repeated.len() >= N_PLUS_ONE_MIN_REPEATS {
-                let summary = format!("{statement} ran {} times in {operation}", repeated.len());
-                add(
-                    DetectorKind::NPlusOneQuery,
-                    &repeated[0].resource.service_name,
-                    statement,
-                    summary,
-                    &repeated,
-                );
+    for (parent_id, siblings) in &children {
+        // N+1: a query, or a short cycle with one, run in a row.
+        let parent = by_id.get(parent_id).copied();
+        for found in n_plus_one::find_loops(parent, siblings, &children, settings.n_plus_one) {
+            let Some(first) = found.queries.first() else {
+                continue;
+            };
+            let mut summary = format!(
+                "{} ran {} times in a row in {operation} ({:.0} ms)",
+                found.pattern, found.iterations, found.duration_ms
+            );
+            if let Some(source) = &found.source {
+                summary.push_str(&format!(", after {source}"));
             }
+            record(
+                DetectorKind::NPlusOneQuery,
+                &first.resource.service_name,
+                found.parent_operation.clone(),
+                found.pattern.clone(),
+                summary,
+                &found.queries,
+                found.iterations,
+            );
         }
 
         // Sequential HTTP: the longest run of non-overlapping slow calls.
@@ -318,12 +343,14 @@ pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
                 "{} HTTP calls ran one after another in {operation}: {pattern}",
                 best.len()
             );
-            add(
+            record(
                 DetectorKind::SequentialHttp,
                 &best[0].resource.service_name,
+                operation.clone(),
                 pattern,
                 summary,
                 &best,
+                best.len(),
             );
         }
     }
@@ -332,12 +359,14 @@ pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
         if is_db(span) && span.duration_ms >= SLOW_DB_SPAN_MS {
             let statement = db_statement(span);
             let summary = format!("{statement} took {:.0} ms in {operation}", span.duration_ms);
-            add(
+            record(
                 DetectorKind::SlowDbQuery,
                 &span.resource.service_name,
+                operation.clone(),
                 statement,
                 summary,
                 &[span],
+                1,
             );
         }
         for (key, direction) in [
@@ -364,12 +393,14 @@ pub fn detect(spans: &[SpanRecord]) -> Vec<Finding> {
                     "a {:.1} MB {direction} body in {operation} ({location})",
                     bytes as f64 / 1_000_000.0
                 );
-                add(
+                record(
                     DetectorKind::OversizedPayload,
                     &span.resource.service_name,
+                    operation.clone(),
                     pattern,
                     summary,
                     &[span],
+                    1,
                 );
                 break;
             }
@@ -461,7 +492,7 @@ mod tests {
                 &format!("q{n}"),
                 &format!("SELECT * FROM items WHERE cart_id = {n}"),
                 n * 10,
-                5,
+                10,
             ));
         }
         // Four of another query is under the threshold.
@@ -475,8 +506,12 @@ mod tests {
         assert_eq!(finding.operation, "GET /checkout");
         assert_eq!(finding.pattern, "SELECT * FROM items WHERE cart_id = ?");
         assert_eq!(finding.occurrences, 6);
-        assert_eq!(finding.duration_ms, 30.0);
-        assert!(finding.summary.contains("ran 6 times"));
+        assert_eq!(finding.duration_ms, 60.0);
+        assert!(
+            finding.summary.contains("ran 6 times in a row"),
+            "{}",
+            finding.summary
+        );
     }
 
     #[test]
@@ -559,8 +594,8 @@ mod tests {
                 spans.push(db(
                     &format!("q{n}"),
                     &format!("SELECT * FROM a WHERE id = {n}"),
-                    n,
-                    1,
+                    n * 20,
+                    15,
                 ));
             }
             for span in &mut spans {
@@ -571,6 +606,91 @@ mod tests {
         let (first, second) = (build("trace-a"), build("trace-b"));
         assert_eq!(first.grouping_key(), second.grouping_key());
         assert_ne!(first.dedup_key(), second.dedup_key());
+    }
+
+    #[test]
+    fn a_fast_batch_is_not_an_n_plus_one() {
+        let mut spans = vec![span("root", None, "GET /catalog", 0, 100)];
+        for n in 0..40 {
+            spans.push(db(
+                &format!("q{n}"),
+                &format!("SELECT * FROM prices WHERE sku = 'S{n}'"),
+                n,
+                1,
+            ));
+        }
+        assert!(detect(&spans).is_empty(), "40 ms in all is below the floor");
+
+        let strict = DetectorSettings {
+            n_plus_one: NPlusOneThresholds {
+                min_repeats: 5,
+                min_total_ms: 20.0,
+            },
+        };
+        assert_eq!(
+            detect_with(&spans, &strict).len(),
+            1,
+            "a project can lower the floor"
+        );
+    }
+
+    #[test]
+    fn the_same_loop_on_two_endpoints_is_one_issue() {
+        let build = |trace: &str, endpoint: &str| {
+            let mut root = span("root", None, endpoint, 0, 600);
+            root.kind = SpanKind::Server;
+            root.attributes
+                .insert("http.request.method".into(), "GET".into());
+            let mut spans = vec![root];
+            for n in 0..5 {
+                spans.push(db(
+                    &format!("q{n}"),
+                    &format!("SELECT * FROM users WHERE id = {n}"),
+                    n * 30,
+                    20,
+                ));
+            }
+            for span in &mut spans {
+                span.trace_id = trace.into();
+            }
+            detect(&spans).remove(0)
+        };
+        let (checkout, profile) = (
+            build("trace-a", "GET /checkout"),
+            build("trace-b", "GET /profile"),
+        );
+        assert_eq!(checkout.scope, "http.server");
+        assert_eq!(checkout.grouping_key(), profile.grouping_key());
+        assert_eq!(checkout.operation, "GET /checkout", "shown as it ran");
+        assert_eq!(profile.operation, "GET /profile");
+    }
+
+    #[test]
+    fn a_loop_with_one_span_per_iteration_is_found_through_it() {
+        let mut spans = vec![span("root", None, "POST /import", 0, 2000)];
+        for n in 0..6 {
+            let item = format!("item{n}");
+            spans.push(span(&item, Some("root"), "process item", n * 100, 90));
+            let mut query = db(
+                &format!("q{n}"),
+                &format!("INSERT INTO rows (id) VALUES ({n})"),
+                n * 100 + 10,
+                30,
+            );
+            query.parent_span_id = Some(item);
+            spans.push(query);
+        }
+        let findings = detect(&spans);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.kind, DetectorKind::NPlusOneQuery);
+        assert_eq!(
+            finding.pattern,
+            "process item: INSERT INTO rows (id) VALUES (?)"
+        );
+        assert_eq!(finding.occurrences, 6);
+        assert_eq!(finding.duration_ms, 180.0, "the queries, not the wrappers");
+        assert_eq!(finding.span_ids[0], "q0", "the queries are linked");
     }
 
     #[test]

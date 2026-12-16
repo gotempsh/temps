@@ -63,6 +63,23 @@ export function standalonePlacement(
   return { offerControlPlane, value, noTarget, chosenUnavailable: false }
 }
 
+/** A selected cluster stays editable when a target disappears, but cannot
+ * be submitted until the operator repairs the placement or chooses standalone.
+ */
+export function clusterPlacementAvailable(
+  memberNodeIds: readonly (number | null | undefined)[],
+  workerIds: readonly number[],
+  offerControlPlane: boolean
+): boolean {
+  return (
+    workerIds.length > 0 &&
+    memberNodeIds.length > 0 &&
+    memberNodeIds.every((id) =>
+      id == null ? offerControlPlane : workerIds.includes(id)
+    )
+  )
+}
+
 /** The `node_id` a placement value sends: `null` for the control plane. */
 export function placementNodeId(value: string | null): number | null {
   if (value === null || value === CONTROL_PLANE_PLACEMENT) return null

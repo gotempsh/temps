@@ -297,6 +297,7 @@ mod tests {
             network: None,
             nothing_set_up: state == ReachState::NotReachable,
             findings: Vec::new(),
+            private_dns: None,
         }
     }
 

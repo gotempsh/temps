@@ -532,6 +532,7 @@ pub async fn get_property_breakdown(
         operating_system: query.filter_os,
         channel: query.filter_channel,
         referrer: query.filter_referrer,
+        custom_events_only: query.custom_events_only.unwrap_or(false),
     };
 
     let spec = PropertyBreakdownSpec::new(
@@ -794,7 +795,7 @@ async fn resolve_ingest(
     headers: &HeaderMap,
     raw_query: Option<&str>,
 ) -> Result<ResolvedIngest, axum::response::Response> {
-    use tracing::{error, info};
+    use tracing::{debug, error};
 
     // ADR-040 §3. A presented ingest key resolves the scope outright; `Host` is
     // never consulted for resolution in that branch, and an unresolvable key is
@@ -819,7 +820,7 @@ async fn resolve_ingest(
         .await
         {
             Ok(scope) => {
-                info!(
+                debug!(
                     "Resolved analytics ingest key {} to project={}, env={:?}, deploy={:?}",
                     scope.key_id, scope.project_id, scope.environment_id, scope.deployment_id
                 );
@@ -862,7 +863,7 @@ async fn resolve_ingest(
                 // attribute the event to anything, so silently drop it (204) rather
                 // than falling back to project_id=1 which FK-violates on insert.
                 let Some(project) = route_info.project.as_ref() else {
-                    info!(
+                    debug!(
                         "Dropping event for host {} — route has no associated project (sandbox/orphan)",
                         host
                     );
@@ -873,7 +874,7 @@ async fn resolve_ingest(
                 let environment_id = route_info.environment.as_ref().map(|e| e.id);
                 let deployment_id = route_info.deployment.as_ref().map(|d| d.id);
 
-                info!(
+                debug!(
                     "Resolved host {} to project={}, env={:?}, deploy={:?}",
                     host, project_id, environment_id, deployment_id
                 );
@@ -1114,9 +1115,9 @@ pub async fn record_event_metrics(
     headers: HeaderMap,
     IngestJson(payload): IngestJson<EventMetricsPayload>,
 ) -> impl IntoResponse {
-    use tracing::{error, info};
+    use tracing::{debug, error};
 
-    info!(
+    debug!(
         "Recording event metrics: {} path: {}",
         payload.event_name, payload.request_path
     );
@@ -1210,7 +1211,7 @@ pub async fn record_event_metrics(
             .await
         {
             Ok(ip_info) => {
-                info!(
+                debug!(
                     "Resolved IP {} to geolocation: country={:?}, city={:?}, asn={:?}, hosting={:?}",
                     metadata.ip_address,
                     ip_info.country,
@@ -1327,7 +1328,7 @@ pub async fn record_event_metrics(
         .await
     {
         Ok(_) => {
-            info!(
+            debug!(
                 "Event recorded: {} for host: {} path: {} (project={}, env={:?}, deploy={:?})",
                 payload.event_name,
                 host,
@@ -1382,13 +1383,13 @@ pub async fn record_console_event(
     Path(project_id): Path<i32>,
     Json(payload): Json<ConsoleEventPayload>,
 ) -> Result<impl IntoResponse, Problem> {
-    use tracing::{info, warn};
+    use tracing::{debug, warn};
 
     permission_guard!(auth, AnalyticsWrite);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    info!(
+    debug!(
         "Recording console event: {} for project {} path: {}",
         payload.event_name, project_id, payload.request_path
     );
@@ -1490,7 +1491,7 @@ pub async fn record_console_event(
                 .build()
         })?;
 
-    info!(
+    debug!(
         "Console event recorded: {} for project {} env={}",
         payload.event_name, project_id, payload.environment_id
     );
@@ -2865,6 +2866,92 @@ mod tests {
         test_db.cleanup().await;
     }
 
+    /// Records the target and level of every tracing event emitted while it is
+    /// the active subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLevels(Arc<std::sync::Mutex<Vec<(String, tracing::Level)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedLevels {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0
+                .lock()
+                .expect("captured-level mutex should not be poisoned")
+                .push((
+                    event.metadata().target().to_string(),
+                    *event.metadata().level(),
+                ));
+        }
+    }
+
+    /// Ingest runs once per page view on every tracked site, so a successful
+    /// event must not write INFO lines (one of them used to carry the visitor's
+    /// IP address): at production log levels that was several log lines and
+    /// their allocations per event.
+    #[tokio::test]
+    async fn a_recorded_event_logs_nothing_at_info_or_above() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_test_project(db.as_ref()).await;
+        let (_app, state, _crypto) = setup_test_app(db.clone()).await;
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        let captured = CapturedLevels::default();
+        let subscriber = tracing_subscriber::registry().with(captured.clone());
+        let response = setup_public_app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_temps/event")
+                    .header("host", "app.not-deployed-by-temps.test")
+                    .header("content-type", "application/json")
+                    .header("x-temps-analytics-key", &key.public_key)
+                    .body(Body::from(event_payload().to_string()))
+                    .unwrap(),
+            )
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(stored_events(db.as_ref()).await.len(), 1);
+        let events = captured.0.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|(target, level)| {
+                target.starts_with("temps_analytics_events") && *level == tracing::Level::DEBUG
+            }),
+            "the capture layer must see the handler's debug lines, got {events:?}"
+        );
+        let loud: Vec<_> = events
+            .iter()
+            .filter(|(target, level)| {
+                target.starts_with("temps_analytics_events") && *level <= tracing::Level::INFO
+            })
+            .collect();
+        assert!(
+            loud.is_empty(),
+            "a successful event must log only at debug, got {loud:?}"
+        );
+
+        test_db.cleanup().await;
+    }
+
     /// The site's real domain reaches the stored event through the payload, not
     /// through `Host`, on the keyed path.
     #[tokio::test]
@@ -4194,5 +4281,67 @@ mod tests {
         assert!(expired_tracking_cookies(true)
             .iter()
             .all(|cookie| cookie.ends_with("; Secure")));
+    }
+
+    /// #2492: PostgreSQL cannot store a NUL, in `text` or in `jsonb`. An
+    /// event carrying one, in any field, is a 400 naming the field, and
+    /// nothing is stored.
+    #[tokio::test]
+    async fn an_event_with_a_nul_in_any_field_is_a_400_naming_it() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_test_project(db.as_ref()).await;
+        let (_app, state, _crypto) = setup_test_app(db.clone()).await;
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        let cases = [
+            (
+                "event_name",
+                r#"{"event_name":"a\u0000b","event_data":{},"request_path":"/","request_query":""}"#,
+            ),
+            (
+                "request_path",
+                r#"{"event_name":"x","event_data":{},"request_path":"/a\u0000b","request_query":""}"#,
+            ),
+            (
+                "event_data.k",
+                r#"{"event_name":"x","event_data":{"k":"v\u0000w"},"request_path":"/","request_query":""}"#,
+            ),
+        ];
+        for (field, body) in cases {
+            let response = setup_public_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/event")
+                        .header("host", "app.not-deployed-by-temps.test")
+                        .header("content-type", "application/json")
+                        .header("x-temps-analytics-key", &key.public_key)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let problem: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("Problem Details");
+            assert_eq!(problem["field"], field);
+        }
+        assert!(stored_events(db.as_ref()).await.is_empty());
+
+        test_db.cleanup().await;
     }
 }

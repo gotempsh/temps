@@ -48,6 +48,24 @@ export function canGrantProjectWrites(
   return role === 'admin' || role === 'user'
 }
 
+/**
+ * Roles that hold `error_tracking:write`: they change a project's error
+ * tracking (delete a ProGuard mapping, resolve, assign). `platform_admin`
+ * holds it although it only reads projects otherwise.
+ */
+const ERROR_TRACKING_WRITE_ROLES: ReadonlySet<string> = new Set([
+  'admin',
+  'platform_admin',
+  'user',
+])
+
+/** Whether a role may change a project's error tracking. */
+export function canWriteErrorTracking(
+  role: string | null | undefined
+): boolean {
+  return typeof role === 'string' && ERROR_TRACKING_WRITE_ROLES.has(role)
+}
+
 /** Whether a signed-in user's effective role administers the instance. */
 export function isInstanceAdmin(role: string | null | undefined): boolean {
   return typeof role === 'string' && INSTANCE_ADMIN_ROLES.has(role)

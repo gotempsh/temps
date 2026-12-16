@@ -923,6 +923,11 @@ impl ServiceResourceLimits {
 pub struct RestoreCapabilities {
     /// Restore a backup onto the same running service (destructive).
     pub restore_in_place: bool,
+    /// Why `restore_in_place` is false for this service when it is a
+    /// limitation of its current setup the operator can act on (an HA
+    /// cluster with members on worker nodes), for the console to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_in_place_unavailable_reason: Option<String>,
     /// Restore a backup into a freshly provisioned service.
     pub restore_to_new_service: bool,
     /// Point-in-time recovery using engine-specific continuous archives
@@ -941,6 +946,7 @@ impl Default for RestoreCapabilities {
     fn default() -> Self {
         Self {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: false,
             pitr: false,
             earliest_pitr_time: None,

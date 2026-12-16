@@ -4,6 +4,27 @@
 
 Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing a command. Runtime `--help` is authoritative.
 
+## Contents
+
+- [`domains list`](#domains-list-alias-ls)
+- [`domains add`](#domains-add)
+- [`domains verify`](#domains-verify)
+- [`domains remove`](#domains-remove-alias-rm)
+- [`domains ssl`](#domains-ssl)
+- [`domains status`](#domains-status)
+- [`domains renewal-attempts`](#domains-renewal-attempts)
+- [`domains orders`](#domains-orders-alias-order)
+- [`domains dns-challenge`](#domains-dns-challenge)
+- [`domains http-debug`](#domains-http-debug)
+- [`domains address-record`](#domains-address-record)
+- [`domains get-by-host`](#domains-get-by-host)
+- [`domains get-on-demand-cert-status`](#domains-get-on-demand-cert-status)
+- [`domains list-on-demand-certs`](#domains-list-on-demand-certs)
+- [`domains get-certificate-settings`](#domains-get-certificate-settings)
+- [`domains update-certificate-settings`](#domains-update-certificate-settings)
+- [`domains get-by-id`](#domains-get-by-id)
+- [`domains get-challenge-token`](#domains-get-challenge-token)
+
 ## `domains` (alias: `domain`)
 
 Manage custom domains
@@ -20,6 +41,7 @@ Manage custom domains
 - `orders` (`order`) - Manage ACME orders for SSL certificate provisioning
 - `dns-challenge` - Setup DNS challenge records automatically using a DNS provider
 - `http-debug` - Debug HTTP-01 challenge for a domain
+- `address-record` - Show, or create with --create, the A record an HTTP-01 challenge needs, through the DNS provider that manages the zone
 - `get-by-host` - Get domain details by hostname
 - `get-on-demand-cert-status` - Get on-demand TLS certificate status for a hostname
 - `list-on-demand-certs` - List on-demand TLS certificate attempts
@@ -199,6 +221,19 @@ Debug HTTP-01 challenge for a domain
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-d, --domain <domain>` | Domain name | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+### `domains address-record`
+
+Show, or create with --create, the A record an HTTP-01 challenge needs, through the DNS provider that manages the zone
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-d, --domain <domain>` | Domain name | - | Yes |
+| `--create` | Create the record (never overwrites a record Temps does not own) | - | No |
+| `--proxied` | Proxy the record through the provider (default: DNS only, which HTTP-01 needs) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `domains get-by-host`

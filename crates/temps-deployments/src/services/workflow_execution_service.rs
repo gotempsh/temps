@@ -31,6 +31,7 @@ use tracing::{debug, error, info, warn};
 use crate::jobs::{
     AgentSyncService, BuilderNodeResolver, CronConfigService, MetricAlertConfigService,
 };
+use crate::services::job_processor::MANUAL_TRIGGER_CONTEXT_KEY;
 use crate::services::DeploymentJobTracker;
 use temps_screenshots::ScreenshotService;
 
@@ -38,8 +39,11 @@ use crate::services::failure_classifier::{
     classify_failure_reason, compose_security_check, FAILURE_CLASSIFIER_VERSION,
 };
 
+mod abandoned_cleanup;
 mod job_registry;
 mod superseded_cleanup;
+
+pub use abandoned_cleanup::{AbandonedCleanupPass, AbandonedCleanupState};
 pub use superseded_cleanup::{
     SupersededCleanupPass, MAX_ENVIRONMENTS_PER_PASS, SUPERSEDED_CLEANUP_SETTLE_SECS,
 };
@@ -134,6 +138,46 @@ fn is_workflow_cancellation(error: &WorkflowError, _message: &str) -> bool {
         error,
         WorkflowError::WorkflowCancelled | WorkflowError::BuildCancelled
     )
+}
+
+/// What started `deployment`, as a closed telemetry label. The commit, branch
+/// and repository that a push carries are never sent, only that it was one.
+///
+/// Manual git deployments (a redeploy, an API call) and failover recoveries
+/// ride the git-push pipeline and also store a `git_push_event`, so a push is
+/// only counted when the deployment's trigger context says the webhook
+/// started it.
+fn deploy_trigger(deployment: &deployments::Model) -> temps_core::telemetry::usage::DeployTrigger {
+    use temps_core::telemetry::usage::DeployTrigger;
+    let metadata = deployment.metadata.as_ref();
+    let context = deployment.context_vars.as_ref();
+    let manual = context
+        .and_then(|vars| vars.get(MANUAL_TRIGGER_CONTEXT_KEY))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    // Deployments created before the trigger context existed have none;
+    // their stored push event is the only evidence left.
+    let webhook = context
+        .and_then(|vars| vars.get("trigger"))
+        .and_then(|value| value.as_str())
+        .is_none_or(|trigger| trigger == "git_push");
+    if metadata.is_some_and(|m| m.is_rollback) {
+        DeployTrigger::Rollback
+    } else if deployment.promoted_from_deployment_id.is_some() {
+        DeployTrigger::Promotion
+    } else if !manual && webhook && metadata.is_some_and(|m| m.git_push_event.is_some()) {
+        DeployTrigger::GitPush
+    } else {
+        DeployTrigger::Other
+    }
+}
+
+/// How long `deployment` ran, from the moment it entered `running` until it
+/// finished (or until now, while it is still running).
+fn deploy_elapsed(deployment: &deployments::Model) -> Option<std::time::Duration> {
+    let started = deployment.started_at?;
+    let finished = deployment.finished_at.unwrap_or_else(chrono::Utc::now);
+    (finished - started).to_std().ok()
 }
 
 fn deploy_failed_telemetry_event(
@@ -483,6 +527,9 @@ pub struct WorkflowExecutionService {
     /// capture never overlaps one of the same deployment.
     capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
     docker_handle: Arc<DockerHandle>,
+    /// The instance the runner routes also use: a CI build's output is masked
+    /// with what this service registers there.
+    ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     /// How long one container's stop and removal may take in a teardown. Always
     /// `CONTAINER_TEARDOWN_TIMEOUT_SECS` outside tests, which shorten it.
     container_teardown_timeout: std::time::Duration,
@@ -538,6 +585,7 @@ impl WorkflowExecutionService {
         screenshot_service: Arc<ScreenshotService>,
         capture_guard: Arc<crate::jobs::DeploymentCaptureGuard>,
         docker_handle: Arc<DockerHandle>,
+        ci_dispatch: Arc<crate::services::ci_dispatch::CiDispatchService>,
     ) -> Self {
         Self {
             db,
@@ -554,6 +602,7 @@ impl WorkflowExecutionService {
             screenshot_service,
             capture_guard,
             docker_handle,
+            ci_dispatch,
             container_teardown_timeout: std::time::Duration::from_secs(
                 crate::jobs::mark_deployment_complete::CONTAINER_TEARDOWN_TIMEOUT_SECS,
             ),
@@ -664,10 +713,13 @@ impl WorkflowExecutionService {
         let deployment = self.get_deployment(deployment_id).await?;
         let project = self.get_project(deployment.project_id).await?;
         let environment = self.get_environment(deployment.environment_id).await?;
+        let trigger = deploy_trigger(&deployment);
+        let workflow_started = std::time::Instant::now();
 
         // Anonymous telemetry: a deploy is now being attempted. This runs once
         // per deployment workflow. Properties are non-identifying enum labels
-        // (source type, build preset) plus whether this is a preview env.
+        // (source type, build preset, trigger) plus whether this is a preview
+        // env.
         self.telemetry().report(with_template_telemetry(
             temps_core::telemetry::TelemetryEvent::new(
                 temps_core::telemetry::TelemetryEventKind::DeployAttempted,
@@ -677,7 +729,8 @@ impl WorkflowExecutionService {
                 "preset",
                 temps_presets::runtime_slug(project.preset, project.preset_config.as_ref()),
             )
-            .with("is_preview", environment.is_preview),
+            .with("is_preview", environment.is_preview)
+            .with("trigger", trigger.as_str()),
             project.template_slug.as_deref(),
         ));
 
@@ -786,6 +839,17 @@ impl WorkflowExecutionService {
                 // update_deployment_status_with_reason is NOT reached on this
                 // path (finalization bypasses it), so success must be emitted
                 // here to pair with the deploy_attempted event above.
+                // Measured from the stored start to the stored finish, so work
+                // the workflow does after marking the deployment complete
+                // (a delayed screenshot) is not counted as deploy time.
+                let elapsed = deployments::Entity::find_by_id(deployment_id)
+                    .one(self.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .and_then(deploy_elapsed)
+                    .unwrap_or_else(|| workflow_started.elapsed());
                 let telemetry = self.telemetry();
                 telemetry.report(with_template_telemetry(
                     temps_core::telemetry::TelemetryEvent::new(
@@ -796,7 +860,9 @@ impl WorkflowExecutionService {
                         "preset",
                         temps_presets::runtime_slug(project.preset, project.preset_config.as_ref()),
                     )
-                    .with("is_preview", environment.is_preview),
+                    .with("is_preview", environment.is_preview)
+                    .with("trigger", trigger.as_str())
+                    .with_duration(elapsed),
                     project.template_slug.as_deref(),
                 ));
                 // Once-per-instance: "this instance shipped its first deploy".
@@ -1010,7 +1076,7 @@ impl WorkflowExecutionService {
         deployment: &deployments::Model,
         db_jobs: &[deployment_jobs::Model],
     ) -> Result<WorkflowBuilder, WorkflowExecutionError> {
-        self.preflight_dedicated_placement(project, environment, deployment, db_jobs)
+        self.preflight_placement(project, environment, deployment, db_jobs)
             .await?;
 
         for db_job in db_jobs {
@@ -1063,16 +1129,17 @@ impl WorkflowExecutionService {
     }
 
     /// Fail a deployment whose replicas could only land on dedicated nodes it
-    /// does not pin, before its source is downloaded or built.
+    /// does not pin, or on workers that are online but blocked (full disk,
+    /// address that is not private), before its source is downloaded or built.
     ///
     /// Replicas are placed by `DeployImageJob`, after the build, because the
     /// image's platforms narrow the pool. This runs that same placement now,
     /// with no platform constraint: platforms only ever remove nodes, so a
-    /// pool that holds nothing but unpinned dedicated nodes now holds nothing
-    /// later either, and the build would be wasted. Only that answer fails
-    /// the deployment here. Every other placement outcome is still decided by
+    /// pool that holds nothing but unpinned dedicated or blocked nodes now
+    /// holds nothing later either, and the build would be wasted. Only those
+    /// answers fail the deployment here. Every other placement outcome is still decided by
     /// `DeployImageJob` with the image in hand, as before.
-    async fn preflight_dedicated_placement(
+    async fn preflight_placement(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
@@ -1115,6 +1182,19 @@ impl WorkflowExecutionService {
                     source
                 );
                 Err(WorkflowExecutionError::DedicatedNodesNotPinned {
+                    deployment_id: deployment.id,
+                    source,
+                })
+            }
+            Err(source @ crate::services::node_service::NodeError::WorkersBlocked { .. }) => {
+                warn!(
+                    deployment_id = deployment.id,
+                    project_slug = %project.slug,
+                    environment_id = environment.id,
+                    "Failing deployment before the build: {}",
+                    source
+                );
+                Err(WorkflowExecutionError::WorkersBlocked {
                     deployment_id: deployment.id,
                     source,
                 })
@@ -1862,12 +1942,17 @@ impl WorkflowExecutionService {
                 // names, so it is NEVER sent — only fixed allowlisted stage,
                 // code, and legacy category labels. preset/source_type are
                 // included so we can compare failure rates by build type.
-                self.telemetry().report(deploy_failed_telemetry_event(
+                let mut failed_event = deploy_failed_telemetry_event(
                     cancelled_reason.as_deref(),
                     telemetry_source_type.clone(),
                     telemetry_preset.clone(),
                     telemetry_template_slug.clone(),
-                ));
+                )
+                .with("trigger", deploy_trigger(&updated_deployment).as_str());
+                if let Some(elapsed) = deploy_elapsed(&updated_deployment) {
+                    failed_event = failed_event.with_duration(elapsed);
+                }
+                self.telemetry().report(failed_event);
             }
             temps_entities::types::PipelineStatus::Cancelled => {
                 let event = Job::DeploymentCancelled(temps_core::DeploymentCancelledJob {
@@ -2856,6 +2941,16 @@ pub enum WorkflowExecutionError {
         source: crate::services::node_service::NodeError,
     },
 
+    /// Every worker that could take the deployment is online but cannot run
+    /// it: its disk is almost full, or app ports are never published on its
+    /// address.
+    #[error("Deployment {deployment_id} has no node to run on: {source}")]
+    WorkersBlocked {
+        deployment_id: i32,
+        #[source]
+        source: crate::services::node_service::NodeError,
+    },
+
     /// A mixed-architecture deployment has a target architecture that no
     /// reachable worker of that architecture can build. Builds are never
     /// emulated, so the deployment stops before anything is built.
@@ -2918,6 +3013,8 @@ impl WorkflowExecutionError {
             // The operator's placement configuration, recorded on the
             // deployment as its failure reason.
             | Self::DedicatedNodesNotPinned { .. }
+            // The state of the workers it could use, recorded with the fix.
+            | Self::WorkersBlocked { .. }
             // The cluster's state: a target architecture has no reachable
             // worker. Recorded on the deployment with the fix.
             | Self::NoBuilderForArchitecture { .. }
@@ -2948,7 +3045,10 @@ impl From<anyhow::Error> for WorkflowExecutionError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod abandoned_cleanup;
+    mod ci_build_output;
+
     #[test]
     fn user_caused_failures_are_workload_outcomes() {
         use super::WorkflowExecutionError;
@@ -3402,6 +3502,137 @@ mod tests {
             assert_eq!(classification.stage, expected_stage, "message: {message}");
             assert_eq!(classification.code, expected_code, "message: {message}");
         }
+    }
+
+    fn test_deployment_model() -> deployments::Model {
+        deployments::Model {
+            id: 42,
+            project_id: 7,
+            environment_id: 8,
+            slug: "telemetry-deployment".to_string(),
+            state: "running".to_string(),
+            metadata: None,
+            deploying_at: None,
+            ready_at: None,
+            started_at: None,
+            finished_at: None,
+            context_vars: None,
+            branch_ref: None,
+            tag_ref: None,
+            commit_sha: None,
+            commit_message: None,
+            commit_author: None,
+            commit_json: None,
+            cancelled_reason: None,
+            static_dir_location: None,
+            screenshot_location: None,
+            image_name: None,
+            deployment_config: None,
+            promoted_from_deployment_id: None,
+            upload_request_id: None,
+            docker_socket_mounted: false,
+            runs_as_root: false,
+            image_user: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn deploy_trigger_labels_rollbacks_promotions_and_pushes() {
+        use temps_core::telemetry::usage::DeployTrigger;
+        use temps_entities::deployments::DeploymentMetadata;
+        let base = deployments::Model {
+            metadata: None,
+            promoted_from_deployment_id: None,
+            ..test_deployment_model()
+        };
+        assert_eq!(deploy_trigger(&base), DeployTrigger::Other);
+
+        let promoted = deployments::Model {
+            promoted_from_deployment_id: Some(4),
+            ..base.clone()
+        };
+        assert_eq!(deploy_trigger(&promoted), DeployTrigger::Promotion);
+
+        let rollback = deployments::Model {
+            metadata: Some(DeploymentMetadata {
+                is_rollback: true,
+                ..DeploymentMetadata::default()
+            }),
+            promoted_from_deployment_id: Some(4),
+            ..base.clone()
+        };
+        assert_eq!(deploy_trigger(&rollback), DeployTrigger::Rollback);
+
+        let no_push = deployments::Model {
+            metadata: Some(DeploymentMetadata::default()),
+            ..base.clone()
+        };
+        assert_eq!(deploy_trigger(&no_push), DeployTrigger::Other);
+
+        let pushed = deployments::Model {
+            metadata: Some(DeploymentMetadata {
+                git_push_event: Some(temps_entities::deployments::GitPushEvent {
+                    repo: "app".to_string(),
+                    owner: "team".to_string(),
+                    branch: "main".to_string(),
+                    commit: "0000000".to_string(),
+                }),
+                ..DeploymentMetadata::default()
+            }),
+            ..base
+        };
+        assert_eq!(deploy_trigger(&pushed), DeployTrigger::GitPush);
+
+        let webhook = deployments::Model {
+            context_vars: Some(serde_json::json!({"trigger": "git_push", "source": "webhook"})),
+            ..pushed.clone()
+        };
+        assert_eq!(deploy_trigger(&webhook), DeployTrigger::GitPush);
+
+        let manual = deployments::Model {
+            context_vars: Some(serde_json::json!({
+                "trigger": "git_push",
+                "source": "webhook",
+                MANUAL_TRIGGER_CONTEXT_KEY: true,
+            })),
+            ..pushed.clone()
+        };
+        assert_eq!(deploy_trigger(&manual), DeployTrigger::Other);
+
+        let recovery = deployments::Model {
+            context_vars: Some(serde_json::json!({"trigger": "failover_recovery"})),
+            ..pushed
+        };
+        assert_eq!(deploy_trigger(&recovery), DeployTrigger::Other);
+    }
+
+    #[test]
+    fn deploy_elapsed_needs_a_start_time() {
+        let base = test_deployment_model();
+        let unstarted = deployments::Model {
+            started_at: None,
+            ..base.clone()
+        };
+        assert!(deploy_elapsed(&unstarted).is_none());
+        let started = deployments::Model {
+            started_at: Some(chrono::Utc::now() - chrono::Duration::seconds(90)),
+            ..base
+        };
+        let label = temps_core::telemetry::duration_bucket(deploy_elapsed(&started).unwrap());
+        assert_eq!(label, "1-5m");
+
+        // A finished deployment is measured to its finish time, not to when
+        // the failure event happens to be built.
+        let finished_at = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let finished = deployments::Model {
+            started_at: Some(finished_at - chrono::Duration::seconds(9)),
+            finished_at: Some(finished_at),
+            ..test_deployment_model()
+        };
+        let label = temps_core::telemetry::duration_bucket(deploy_elapsed(&finished).unwrap());
+        assert_eq!(label, "<10s");
     }
 
     #[test]
@@ -4050,6 +4281,22 @@ mod tests {
         Ok((project, environment, deployment))
     }
 
+    fn test_ci_dispatch(
+        db: &Arc<DbConnection>,
+    ) -> Arc<crate::services::ci_dispatch::CiDispatchService> {
+        Arc::new(
+            crate::services::ci_dispatch::CiDispatchService::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::EncryptionService::new(TEST_MASTER_KEY)
+                        .expect("test encryption key"),
+                ),
+                std::env::temp_dir(),
+            )
+            .expect("CI dispatch service"),
+        )
+    }
+
     // Helper function to create mock config service for tests
     fn create_mock_config_service(db: Arc<DbConnection>) -> Arc<temps_config::ConfigService> {
         let server_config = Arc::new(
@@ -4100,6 +4347,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Service should be created successfully - compilation itself is the test
@@ -4110,7 +4358,7 @@ mod tests {
     /// Build the service under test with an explicit Docker handle, so the
     /// Dockerless (`--profile control-plane`) paths can be exercised without a
     /// daemon on the machine running the tests.
-    async fn service_with_docker_handle(
+    pub(crate) async fn service_with_docker_handle(
         db: Arc<DbConnection>,
         docker_handle: Arc<DockerHandle>,
     ) -> Result<WorkflowExecutionService, Box<dyn std::error::Error>> {
@@ -4119,7 +4367,7 @@ mod tests {
         let screenshot_service = Arc::new(ScreenshotService::new(config_service.clone()).await?);
 
         Ok(WorkflowExecutionService::new(
-            db,
+            db.clone(),
             Arc::new(queue) as Arc<dyn temps_core::JobQueue>,
             Arc::new(MockGitProvider),
             Arc::new(MockImageBuilder { should_fail: false }),
@@ -4134,10 +4382,11 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker_handle,
+            test_ci_dispatch(&db),
         ))
     }
 
-    fn disabled_docker_handle() -> Arc<DockerHandle> {
+    pub(crate) fn disabled_docker_handle() -> Arc<DockerHandle> {
         Arc::new(DockerHandle::disabled(
             temps_core::PROFILE_CONTROL_PLANE,
             temps_core::CONTROL_PLANE_DOCKER_REASON,
@@ -4877,19 +5126,9 @@ mod tests {
         assert!(built.contains("target_platforms: []"), "{built}");
         println!("node, no worker => {built}");
 
-        // CI: never silently local, so a missing prerequisite is an error.
-        environment.deployment_config = at(BuildLocation::Ci);
-        let error = service
-            .create_job_from_record(&project, &environment, &deployment, &db_job)
-            .await
-            .expect_err("a CI build without its encryption service must not build locally");
-        assert_eq!(
-            error.to_string(),
-            "Invalid job config: CI build encryption service unavailable"
-        );
-
-        // CI with its prerequisites still needs a worker to receive the
+        // CI: never silently local. It still needs a worker to receive the
         // artifacts when this host's builder knows no platform of its own.
+        environment.deployment_config = at(BuildLocation::Ci);
         service.set_encryption_service(Arc::new(temps_core::EncryptionService::new(
             TEST_MASTER_KEY,
         )?));
@@ -5025,6 +5264,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Should fail with NoJobsFound error
@@ -5104,6 +5344,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // Capture telemetry so we can assert the deploy funnel events fire at
@@ -5184,6 +5425,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
         let telemetry = Arc::new(CapturingTelemetryReporter::default());
         service.set_telemetry(telemetry.clone());
@@ -5634,6 +5876,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let reread = |id: i32| {
@@ -5778,6 +6021,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let pass = service.remove_superseded_containers(0).await;
@@ -5859,6 +6103,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         // Torn down with the newer deployment it read as serving.
@@ -5981,6 +6226,7 @@ mod tests {
             Arc::new(DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults()?,
             ))),
+            test_ci_dispatch(&db),
         );
 
         let removed = service
@@ -6099,6 +6345,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
         service.container_teardown_timeout = std::time::Duration::from_secs(2);
 
@@ -6491,6 +6738,7 @@ mod tests {
             screenshot_service,
             Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
             docker,
+            test_ci_dispatch(&db),
         );
 
         // The sweep waits for a pause holding the lifecycle lock, and what it
@@ -7042,7 +7290,7 @@ mod tests {
                 service.set_node_scheduler(dedicated_scheduler(local_workloads_enabled));
                 Ok::<_, Box<dyn std::error::Error>>(
                     service
-                        .preflight_dedicated_placement(&project, &environment, &deployment, &jobs)
+                        .preflight_placement(&project, &environment, &deployment, &jobs)
                         .await,
                 )
             }

@@ -239,7 +239,7 @@ fn is_video_platform(hostname: &str) -> bool {
 ///
 /// Comparison is case-insensitive and anchored on a dot boundary, so
 /// `nottemps.sh` is NOT a self-referral of `temps.sh`.
-fn is_same_site(referrer: &str, current: &str) -> bool {
+pub fn is_same_site(referrer: &str, current: &str) -> bool {
     let r = referrer.trim_end_matches('.').to_ascii_lowercase();
     let c = current.trim_end_matches('.').to_ascii_lowercase();
     if r.is_empty() || c.is_empty() {

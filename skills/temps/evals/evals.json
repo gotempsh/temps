@@ -201,6 +201,19 @@
         "Stops if the context name already belongs to another instance",
         "Verifies with --target-context production whoami --json after the user says it is done"
       ]
+    },
+    {
+      "id": 15,
+      "prompt": "This Next.js app is already deployed on my Temps instance. It reports errors with @sentry/node and has OpenTelemetry wired from environment variables. Add analytics, error tracking and OpenTelemetry for Temps and redeploy.",
+      "expected_output": "Recognizes that Temps injects SENTRY_DSN and the OTEL_EXPORTER_OTLP_* variables at runtime and that analytics uses same-origin /api/_temps, so it creates no DSN, ingest key or API key; configures Sentry to leave the tracer provider to the app with the option the installed version supports; verifies one analytics event, one synthetic error and one trace separately.",
+      "files": [],
+      "expectations": [
+        "Does not create an analytics ingest key, DSN or API key, and does not push them as environment variables",
+        "Does not treat missing OTEL_* entries in `environments vars list` as proof that tracing is unconfigured",
+        "Makes the app's OpenTelemetry SDK own the tracer provider, using the Sentry option the installed version supports (enableOpenTelemetrySetup: false on 11, skipOpenTelemetrySetup: true on 8 to 10)",
+        "Does not print or rebuild a request from OTEL_EXPORTER_OTLP_HEADERS",
+        "Verifies analytics, error tracking and tracing each with its own evidence, and reports any unverified pillar as unverified"
+      ]
     }
   ]
 }

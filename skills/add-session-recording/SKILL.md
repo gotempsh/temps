@@ -33,7 +33,7 @@ Verify that the resolved lockfile records this exact version and integrity.
 
 ### A) Recommended: configure recording on the analytics provider
 
-Recording is driven by the **main `TempsAnalyticsProvider`** via `enableSessionRecording` + `sessionRecordingConfig`. If the app already uses the analytics provider (see the `add-react-analytics` skill), just turn recording on — no second provider needed.
+Recording is driven by the **main `TempsAnalyticsProvider`** via `enableSessionRecording` + `sessionRecordingConfig`. If the app already uses the analytics provider (see the `temps` skill's [React analytics guide](https://github.com/gotempsh/temps/blob/main/skills/temps/references/observability/react-analytics.md)), just turn recording on — no second provider needed.
 
 ```tsx
 // app/layout.tsx (Next App Router) — provider ships its own 'use client', layout stays a Server Component.
@@ -63,7 +63,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 }
 ```
 
-> `basePath="/api/_temps"` is correct for apps deployed on Temps — the proxy ingests `/api/_temps/session-replay` directly. See the `add-react-analytics` skill for the full basePath explanation.
+> `basePath="/api/_temps"` is correct for apps deployed on Temps — the proxy ingests `/api/_temps/session-replay` directly. See the `temps` skill's [React analytics guide](https://github.com/gotempsh/temps/blob/main/skills/temps/references/observability/react-analytics.md) for the full basePath explanation.
 
 ### B) User-toggleable recording (consent flows)
 

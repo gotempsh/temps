@@ -1990,7 +1990,7 @@ pub(crate) mod tests {
     /// What a TLS accept fails with when the peer sends `bytes` and closes.
     async fn accept_error_after(bytes: &[u8]) -> std::io::Error {
         use tokio::io::AsyncWriteExt;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["agent.test".to_string()]).unwrap();
         let config = rustls::ServerConfig::builder()
@@ -2760,6 +2760,7 @@ pub(crate) mod tests {
                 project_slug: None,
                 control_plane_grants_socket: false,
                 allowed_capabilities: Vec::new(),
+                cluster_dns_hosts: Vec::new(),
             })
             .await
             .expect("the sealed deploy should succeed end to end");
@@ -3119,3 +3120,6 @@ pub(crate) mod tests {
         assert_eq!(state.access_permits.available_permits(), 2);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod key_exchange_tests;

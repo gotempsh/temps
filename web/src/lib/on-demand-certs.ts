@@ -94,12 +94,16 @@ export function errorCategoryLabel(
       return `Rate limit from Let's Encrypt${retry}`
     case 'dns_failure':
       return 'DNS lookup failed for hostname — does it resolve to this server?'
+    case 'unreachable':
+      return "Let's Encrypt could not connect to port 80 — is it open and reachable from the internet?"
     case 'challenge_mismatch':
-      return 'HTTP-01 challenge not served — is port 80 open and reachable?'
+      return 'HTTP-01 challenge not served — something else answered on port 80 (a CDN, tunnel or another web server?)'
     case 'acme_order_expired':
       return 'ACME order expired before validation completed'
     case 'timeout':
       return 'Issuance timed out before completing'
+    case 'invalid_contact':
+      return "Let's Encrypt rejected the account contact email — set a deliverable address (not a reserved domain such as example.com) in the Let's Encrypt settings, or rerun setup with --email"
     case 'internal':
       return acmeResponseStatus
         ? `Internal issuance error (${acmeResponseStatus})`

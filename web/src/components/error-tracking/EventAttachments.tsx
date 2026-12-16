@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useParams } from 'react-router'
 import {
   type QueryKey,
   useMutation,
@@ -21,6 +21,7 @@ import {
   listFeedbackAttachmentsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import type { AttachmentUsage, AttachmentView } from '@/api/client/types.gen'
+import { Callout } from '@temps-sdk/ds'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -33,6 +34,8 @@ import {
   attachmentContentUrl,
   pollWhileEmpty,
   isInlineImage,
+  quotaAlmostFull,
+  quotaFull,
   STORAGE_SETUP_PATH,
 } from './attachments'
 
@@ -87,27 +90,29 @@ function LoadFailure({
   )
 }
 
-/** The onboarding state shown while blob storage is missing. */
-function StorageMissing({ usage }: { usage: AttachmentUsage }) {
+/**
+ * One line, not a box: blob storage is off. It says what is missing and
+ * links where it is set up; the attachments settings page shows the rest.
+ */
+function StorageMissing({
+  usage,
+  ownerLabel,
+}: {
+  usage: AttachmentUsage
+  ownerLabel: string
+}) {
   return (
-    <Alert>
-      <AlertDescription className="space-y-2">
-        <p>
-          {usage.reason ??
-            'No blob storage is set up, so attachments sent by SDKs are dropped.'}
-        </p>
-        <p className="text-muted-foreground">
-          With it, a file an SDK sends with an error shows up here, for example:{' '}
-          <code className="text-xs">{ATTACHMENT_EXAMPLE}</code>
-        </p>
-        <Link
-          className="font-medium underline"
-          to={usage.setup_path ?? STORAGE_SETUP_PATH}
-        >
-          Enable Blob storage
-        </Link>
-      </AlertDescription>
-    </Alert>
+    <p className="text-sm text-muted-foreground">
+      Files sent with this {ownerLabel} are not kept.{' '}
+      {usage.reason ??
+        'No blob storage is set up, so attachments sent by SDKs are dropped.'}{' '}
+      <Link
+        className="font-medium text-foreground underline"
+        to={usage.setup_path ?? STORAGE_SETUP_PATH}
+      >
+        Set up Blob storage
+      </Link>
+    </p>
   )
 }
 
@@ -173,6 +178,8 @@ export function AttachmentItems({
   usage,
   onDelete,
 }: AttachmentItemsProps) {
+  // The project routes mount under `/projects/:slug/*`.
+  const { slug: projectSlug } = useParams<{ slug: string }>()
   const list = items ?? []
   // A failed refresh keeps the files already shown, under its error.
   const failure = error ? (
@@ -189,7 +196,22 @@ export function AttachmentItems({
         <Paperclip className="h-4 w-4" aria-hidden />
         Attachments
       </h2>
-      {usage && !usage.configured && <StorageMissing usage={usage} />}
+      {usage && !usage.configured && (
+        <StorageMissing usage={usage} ownerLabel={ownerLabel} />
+      )}
+      {usage && quotaAlmostFull(usage) && (
+        <Callout tone="warning">
+          <p>The attachment quota is almost full; new files are dropped.</p>
+          {projectSlug && (
+            <Link
+              className="font-medium underline"
+              to={`/projects/${projectSlug}/errors/attachments#setting-error-attachment-quota`}
+            >
+              Change quota
+            </Link>
+          )}
+        </Callout>
+      )}
       {isPending ? (
         <div className="space-y-2">
           <Skeleton className="h-14 w-full" />
@@ -197,11 +219,18 @@ export function AttachmentItems({
       ) : failure && list.length === 0 ? (
         failure
       ) : list.length === 0 ? (
-        usage?.configured !== false && (
+        usage && quotaFull(usage) ? (
           <p className="text-sm text-muted-foreground">
-            No files were sent with this {ownerLabel}. An SDK attaches one with{' '}
-            <code className="text-xs">{ATTACHMENT_EXAMPLE}</code>.
+            No files are stored with this {ownerLabel}. The attachment quota is
+            full, so files sent with it are dropped over quota.
           </p>
+        ) : (
+          usage?.configured !== false && (
+            <p className="text-sm text-muted-foreground">
+              No files were sent with this {ownerLabel}. An SDK attaches one
+              with <code className="text-xs">{ATTACHMENT_EXAMPLE}</code>.
+            </p>
+          )
         )
       ) : (
         <>

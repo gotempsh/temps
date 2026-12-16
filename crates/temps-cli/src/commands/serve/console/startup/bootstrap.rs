@@ -33,7 +33,13 @@ pub(super) async fn bootstrap_after_init(
         service_context.get_service::<dyn temps_core::telemetry::TelemetryReporter>()
     {
         if reporter.is_enabled() {
-            report_instance_started(reporter.as_ref(), db.as_ref()).await;
+            // Built off the startup path: its count queries (one per feature
+            // in the inventory) must never hold back console readiness, for
+            // example while maintenance holds a lock on one of the tables.
+            let (reporter, db) = (reporter.clone(), db.clone());
+            tokio::spawn(async move {
+                report_instance_started(reporter.as_ref(), db.as_ref()).await;
+            });
         }
         // Telemetry can be switched on or off at runtime from Settings >
         // Telemetry, so the periodic tasks always run and every tick checks the

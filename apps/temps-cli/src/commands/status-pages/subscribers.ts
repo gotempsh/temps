@@ -18,7 +18,7 @@ import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import {
-  newline, header, icons, json, colors, success, info, warning, keyValue, formatDate,
+  newline, header, icons, json, colors, success, info, warning, keyValue, formatDate, failure, cancelled,
 } from '../../ui/output.js'
 
 interface SettingsOptions {
@@ -79,7 +79,7 @@ export function settingsBody(
 function parseId(value: string, what: string): number | null {
   const id = parseInt(value, 10)
   if (isNaN(id)) {
-    warning(`Invalid ${what}`)
+    failure(`Invalid ${what}`)
     return null
   }
   return id
@@ -161,7 +161,7 @@ export function registerSubscriberCommands(pages: Command): void {
       if (id === null) return
       const body = settingsBody(options)
       if (typeof body === 'string') {
-        warning(body)
+        failure(body)
         return
       }
       const settings = await run('Saving subscription settings...', () =>
@@ -263,7 +263,7 @@ export function registerSubscriberCommands(pages: Command): void {
           default: false,
         })
         if (!confirmed) {
-          info('Cancelled')
+          cancelled()
           return
         }
       }

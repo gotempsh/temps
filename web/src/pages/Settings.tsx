@@ -393,8 +393,9 @@ export function Settings() {
                   </SelectContent>
                 </Select>
                 <p className="text-sm text-muted-foreground">
-                  Use Always only when Temps terminates TLS. A CDN or reverse
-                  proxy terminating TLS can cause redirect loops.
+                  Use Always only when Temps terminates TLS. Always never
+                  redirects while the installation is set to external TLS (a
+                  CDN or reverse proxy terminates it), which would loop.
                 </p>
                 <Disclosure label="How automatic redirects work">
                   <p>

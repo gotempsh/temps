@@ -984,7 +984,9 @@ fn decrypt_certified_key(
     ) {
         return Err("certificate SAN does not cover snapshot domain".to_string());
     }
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&private_key)
+    let signing_key = temps_core::tls_provider::crypto_provider()
+        .key_provider
+        .load_private_key(private_key)
         .map_err(|error| error.to_string())?;
     let certified = CertifiedKey::new(certificates, signing_key);
     certified.keys_match().map_err(|error| error.to_string())?;
@@ -1715,7 +1717,6 @@ mod tests {
             "leaf and CA chain must decrypt and parse"
         );
     }
-
     #[test]
     fn certificate_bundle_rejects_missing_payload_separator() {
         const PRIVATE_KEY_B64: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
@@ -1744,3 +1745,6 @@ mod tests {
         assert_eq!(error, "certificate payload separator is missing");
     }
 }
+
+#[cfg(test)]
+mod key_algorithm_tests;

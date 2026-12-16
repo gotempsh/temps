@@ -16,16 +16,17 @@ import {
 import {
   success,
   info,
-  warning,
   newline,
   icons,
   colors,
   box,
+  failure,
 } from '../../ui/output.js'
 import { existsSync, statSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { basename, extname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
+import { environmentNotFound } from './environment-not-found.js'
 
 interface DeployStaticOptions {
   path: string
@@ -54,7 +55,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
   // Resolve and validate path exists
   const resolvedPath = resolve(options.path)
   if (!existsSync(resolvedPath)) {
-    warning(`Path does not exist: ${resolvedPath}`)
+    failure(`Path does not exist: ${resolvedPath}`)
     return
   }
 
@@ -63,7 +64,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
   const isArchive = !isDirectory && isValidArchive(resolvedPath)
 
   if (!isDirectory && !isArchive) {
-    warning('Path must be a directory or a .tar.gz/.tgz/.zip archive')
+    failure('Path must be a directory or a .tar.gz/.tgz/.zip archive')
     return
   }
 
@@ -71,7 +72,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
   const resolved = await resolveProjectSlug(options.project)
 
   if (!resolved) {
-    warning('No project specified')
+    failure('No project specified')
     info('Use: bunx @temps-sdk/cli deploy:static --project <slug>')
     info('Or link this directory: bunx @temps-sdk/cli link <slug>')
     return
@@ -211,8 +212,13 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
       }
     }
   } else if (!options.environmentId) {
-    warning('No environments found for this project')
+    failure('No environments found for this project')
     info('Create an environment first or specify --environment-id directly')
+    return
+  }
+
+  if (options.environment && !options.environmentId && environments.length > 0 && environmentId === undefined) {
+    failure(environmentNotFound(options.environment, projectName, environments))
     return
   }
 
@@ -301,7 +307,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
       const errorText = await uploadResponse.text()
       failSpinner(`Upload failed: ${uploadResponse.status}`)
       info(`URL: ${uploadUrl}`)
-      warning(`Response: ${errorText}`)
+      failure(`Response: ${errorText}`)
       return
     }
 
@@ -312,7 +318,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     } catch (parseErr) {
       failSpinner('Failed to parse upload response')
       info(`URL: ${uploadUrl}`)
-      warning(`Response: ${uploadResponseText}`)
+      failure(`Response: ${uploadResponseText}`)
       return
     }
     succeedSpinner(`Bundle uploaded: id=${bundle.id}`)
@@ -348,7 +354,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     if (!deployResponse.ok) {
       failSpinner(`Deployment failed: ${deployResponse.status}`)
       info(`URL: ${deployUrl}`)
-      warning(`Response: ${deployResponseText}`)
+      failure(`Response: ${deployResponseText}`)
       return
     }
 
@@ -358,7 +364,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     } catch (parseErr) {
       failSpinner('Failed to parse deployment response')
       info(`URL: ${deployUrl}`)
-      warning(`Response: ${deployResponseText}`)
+      failure(`Response: ${deployResponseText}`)
       return
     }
     succeedSpinner(`Deployment started: ${deployment.slug}`)

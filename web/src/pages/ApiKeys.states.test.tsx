@@ -8,11 +8,19 @@ import type { QueryKey } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { listApiKeysOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { ApiKeyListResponse } from '@/api/client'
-import ApiKeys from './ApiKeys'
+import ApiKeys, { API_KEYS_PAGE_SIZE } from './ApiKeys'
 
 const listKey = listApiKeysOptions({
-  query: { page: 1, page_size: 100 },
+  query: { page: 1, page_size: API_KEYS_PAGE_SIZE },
 }).queryKey
+
+const noSummary: ApiKeyListResponse['summary'] = {
+  active: 0,
+  expired: 0,
+  inactive: 0,
+  expiring_soon: 0,
+  expiring_soon_days: 30,
+}
 
 const serverError = {
   title: 'Internal Server Error',
@@ -52,7 +60,6 @@ function render(client: QueryClient) {
 
 function expectNoEmptyState(html: string) {
   expect(html).not.toContain('No API keys yet')
-  expect(html).not.toContain('Create your first API key')
 }
 
 for (const error of [serverError, new TypeError('Failed to fetch')]) {
@@ -83,11 +90,15 @@ test('forbidden API key read says access denied, not "no keys"', () => {
 
 test('verified empty API key list keeps the create CTA', () => {
   const client = createClient()
-  const empty: ApiKeyListResponse = { api_keys: [], total: 0 }
+  const empty: ApiKeyListResponse = {
+    api_keys: [],
+    total: 0,
+    summary: noSummary,
+  }
   client.setQueryData(listKey, empty)
   const html = render(client)
   expect(html).toContain('No API keys yet')
-  expect(html).toContain('Create your first API key')
+  expect(html).toContain('Create API key')
   expect(html).not.toContain('unavailable')
   expect(html).not.toContain('access denied')
   client.clear()
@@ -103,10 +114,13 @@ test('cached API keys stay visible when a refresh fails', () => {
         key_prefix: 'tk_abc',
         role_type: 'admin',
         is_active: true,
+        status: 'active',
+        expiring_soon: false,
         created_at: '2026-01-01T00:00:00Z',
       } as ApiKeyListResponse['api_keys'][number],
     ],
     total: 1,
+    summary: { ...noSummary, active: 1 },
   }
   client.setQueryData(listKey, cached)
   fail(client, listKey, serverError)

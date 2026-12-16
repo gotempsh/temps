@@ -20,7 +20,7 @@ import {
 import type { AttachmentUsage } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { header, info, json, keyValue, success, warning } from '../../ui/output.js'
+import { header, info, json, keyValue, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { formatBytes } from '../server/index.js'
 
@@ -250,7 +250,7 @@ async function downloadAction(options: {
   })
   const output = options.output ?? name
   if (!(await saveDownload(output, bytes, options.force ?? false))) {
-    warning(`${output} exists; pass --force to overwrite it or --output to choose another file`)
+    failure(`${output} exists; pass --force to overwrite it or --output to choose another file`)
     return
   }
   success(`Saved ${formatBytes(bytes.byteLength)} to ${output}`)
@@ -267,7 +267,7 @@ async function deleteAction(options: { projectId: string; attachmentId: string; 
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

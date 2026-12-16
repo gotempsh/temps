@@ -8,7 +8,7 @@ import { getContainerSecurity, getProject, getProjectBySlug, updateContainerSecu
 import type { ContainerCapability, ContainerSecurityResponse } from '../../api/types.gen.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { colors, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
+import { colors, info, json, keyValue, newline, success, warning, cancelled } from '../../ui/output.js'
 
 const CLI = 'bunx @temps-sdk/cli'
 
@@ -119,7 +119,7 @@ export async function projectContainerSecurityAction(options: ContainerSecurityO
       default: false,
     })
     if (!confirmed) {
-      console.log('Cancelled')
+      cancelled()
       return
     }
   }

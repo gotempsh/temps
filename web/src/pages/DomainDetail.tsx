@@ -19,6 +19,7 @@ import {
   renewDomainMutation,
   setupDnsChallengeMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { AddressRecordProvision } from '@/components/domains/AddressRecordProvision'
 import { DomainCertificateSettingsPanel } from '@/components/domains/DomainCertificateSettingsPanel'
 import type { DnsProviderResponse } from '@/api/client'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -910,6 +911,7 @@ export function DomainDetail() {
                     onCancel={handleCancelOrder}
                     verifying={finalizeOrder.isPending}
                     canManage={canManageCertificates}
+                    onAddressRecordCreated={() => void refreshAll()}
                     withHeader
                   />
                 ) : !orderKnown || orderReadFailed ? (
@@ -2158,6 +2160,7 @@ function HttpChallengePanel({
   canManage,
   hideActions,
   withHeader,
+  onAddressRecordCreated,
 }: {
   domain: Domain
   challengeData: ChallengeData
@@ -2169,6 +2172,7 @@ function HttpChallengePanel({
   canManage: boolean
   hideActions?: boolean
   withHeader?: boolean
+  onAddressRecordCreated?: () => void
 }) {
   const ip =
     publicIpData && typeof publicIpData === 'object' && 'ip' in publicIpData
@@ -2210,6 +2214,14 @@ function HttpChallengePanel({
             <DnsKvRow label="Value" value={ip} />
           </dl>
         </div>
+      )}
+
+      {!domain.is_wildcard && (
+        <AddressRecordProvision
+          domainId={domain.id}
+          canManage={canManage}
+          onCreated={onAddressRecordCreated}
+        />
       )}
 
       <div className="space-y-3 rounded-lg border border-gray-950/10 dark:border-white/10 p-4">

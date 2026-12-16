@@ -4,7 +4,7 @@
 import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { newline, header, icons, json, info, colors, formatDate, warning } from '../../ui/output.js'
+import { newline, header, icons, json, info, colors, formatDate, failure } from '../../ui/output.js'
 import { detailsTable, statusBadge } from '../../ui/table.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { getProject, getProjectBySlug } from '../../api/sdk.gen.js'
@@ -104,7 +104,7 @@ export async function show(options: ShowOptions): Promise<void> {
   }
 
   if (options.json) {
-    if (groupError) warning(`Could not load the service's project: ${groupError}`)
+    if (groupError) failure(`Could not load the service's project: ${groupError}`)
     json(groupError ? project : { ...project, project_group: group })
     return
   }

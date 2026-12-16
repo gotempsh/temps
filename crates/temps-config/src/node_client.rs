@@ -395,7 +395,7 @@ mod tests {
     /// With a provisioned CA both `https://` shapes build a client.
     #[tokio::test]
     async fn https_node_client_builds_with_a_cluster_ca() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = generated_ca();
         for server_name in [None, Some("203.0.113.10")] {
             let client = build_node_http_client(
@@ -417,7 +417,7 @@ mod tests {
     /// speaks HTTP/1.1 upgrades.
     #[tokio::test]
     async fn websocket_config_presents_an_identity_and_offers_no_alpn() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let ca = generated_ca();
         for server_name in [None, Some("203.0.113.10")] {
             let config = cp_ws_client_config(

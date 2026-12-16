@@ -13,6 +13,14 @@
 //! signed-in Temps user who may open the sandbox), `password` or `public`,
 //! always behind its optional IP allow-list.
 //!
+//! On top of that mode, a sandbox's owner may name ports and paths that
+//! need no credential at all (`sandboxes.public_access`, see
+//! [`temps_workload::SandboxPublicAccess`]): a whole port, or exact paths
+//! and `/*` prefixes on one. That is the only way a caller which holds no
+//! cookie and cannot sign in — a provider calling back, a script, another
+//! service — reaches a gated sandbox. The IP allow-list still applies, and
+//! every path no rule names is gated exactly as before.
+//!
 //! In `password` access, unauthenticated requests are redirected to a
 //! form-based login page at `/__temps/preview/login` (handled in
 //! [`crate::handler::preview_wall`] and `proxy.rs`). In `temps_login`
@@ -170,6 +178,16 @@ pub enum PreviewAuthOutcome {
     /// `temps_login` access and no valid session grant: send a browser to
     /// the console login, answer anything else 401.
     TempsLoginRequired { host: PreviewHost, sandbox_id: i32 },
+    /// A public rule admits this request, but the sandbox is not running,
+    /// so nothing can serve it: answer 503 with `Retry-After` rather than
+    /// let the gateway report a connection failure. The caller holds no
+    /// cookie and may be a machine whose only recovery is to retry, and it
+    /// must never read a success the sandbox never saw.
+    NotRunning {
+        host: PreviewHost,
+        /// The row's status, for the log line and the response body.
+        status: String,
+    },
 }
 
 /// SHA-256 of the full argon2 PHC hash, truncated to 16 hex chars. Folded
@@ -527,7 +545,11 @@ pub fn verify_argon2(plaintext: &str, hash: &str) -> bool {
 /// the lookup cache is filled: a request then does no parsing, locking or
 /// I/O to decide. The same decision as the sandbox's compiled endpoint
 /// ([`temps_routes::ingress::sandbox_endpoint`]): the IP allow-list first,
-/// then the access mode.
+/// then the access mode — plus the public-access rules, which the compiled
+/// endpoint has no policy for yet (`AccessPolicy` cannot express a
+/// path-scoped exception), so they are enforced here only. A sandbox with
+/// no rule — the default, and every sandbox before this existed — decides
+/// identically either way.
 #[derive(Debug)]
 pub struct PreviewGate {
     /// `sandboxes.id`: the owner a Temps-login grant is signed for.
@@ -541,6 +563,16 @@ pub struct PreviewGate {
     /// entry the proxy cannot parse narrows the list; it never opens it.
     restricted: bool,
     pub access: PreviewGateAccess,
+    /// `public_access`, compiled. The named ports and paths that need no
+    /// credential at all; everything else meets `access`. Empty for almost
+    /// every sandbox, and then the matcher is one `is_empty` check.
+    public: temps_workload::CompiledPublicAccess,
+    /// The row's `status`. A public rule may admit a request the access
+    /// mode would have refused, so this is the only route on which the
+    /// proxy, rather than the gateway, answers for a sandbox that cannot
+    /// serve: a sender holding no cookie needs a retryable answer naming
+    /// the state, not the gateway's connection failure.
+    status: Box<str>,
 }
 
 /// The access mode part of a [`PreviewGate`].
@@ -588,6 +620,8 @@ impl PreviewGate {
             restricted: !row.preview_allowed_cidrs.is_empty(),
             allowed,
             access,
+            public: row.public_access.0.compile(),
+            status: row.status.into_boxed_str(),
         }
     }
 
@@ -603,6 +637,25 @@ impl PreviewGate {
         };
         let ip = ip.to_canonical();
         self.allowed.iter().any(|network| network.contains(ip))
+    }
+
+    /// Whether a request to `port` for `raw_path` needs no credential,
+    /// because the sandbox's owner named that port or path public.
+    ///
+    /// Checked after the IP allow-list, never before it: a public rule says
+    /// the caller needs no credential, not that it may come from anywhere.
+    pub fn admits_public(&self, port: u16, raw_path: &str) -> bool {
+        !self.public.is_empty() && self.public.admits(port, raw_path)
+    }
+
+    /// Whether the sandbox is running and can serve a request at all.
+    pub fn is_serving(&self) -> bool {
+        &*self.status == "running"
+    }
+
+    /// The row's lifecycle status, for a log line or a response body.
+    pub fn status(&self) -> &str {
+        &self.status
     }
 
     /// The password hash a `password` gate checks cookies against.
@@ -757,10 +810,30 @@ pub fn is_page_navigation(
 /// none, which is the common case: nothing to rewrite, nothing allocated.
 /// `Some("")` means no cookie is left and the header should be removed.
 pub fn cookie_header_without(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header_without_matching(cookie_header, |key| key == name)
+}
+
+/// `cookie_header` without the preview credentials a sandbox must never
+/// see: the Temps-login session grant and every preview-password cookie
+/// (`temps_preview_sbx_*`), whichever sandbox it unlocks. On plain HTTP
+/// the password cookie is scoped to the whole preview domain, so a browser
+/// sends sandbox A's to sandbox B; B's owner could otherwise replay it
+/// against A. `None` when there is nothing to strip.
+pub fn cookie_header_without_preview_credentials(cookie_header: &str) -> Option<String> {
+    cookie_header_without_matching(cookie_header, |key| {
+        key == crate::ingress::PREVIEW_LOGIN_COOKIE_NAME
+            || key.starts_with(PREVIEW_SANDBOX_COOKIE_PREFIX)
+    })
+}
+
+fn cookie_header_without_matching(
+    cookie_header: &str,
+    strip: impl Fn(&str) -> bool,
+) -> Option<String> {
     let named = |pair: &str| {
         pair.trim()
             .split_once('=')
-            .is_some_and(|(key, _)| key == name)
+            .is_some_and(|(key, _)| strip(key))
     };
     if !cookie_header.split(';').any(named) {
         return None;
@@ -848,6 +921,8 @@ impl SandboxLookupCache {
                 allowed: Vec::new(),
                 restricted: false,
                 access: PreviewGateAccess::Public,
+                public: temps_workload::CompiledPublicAccess::default(),
+                status: "running".into(),
             })),
         )
         .await;
@@ -920,6 +995,10 @@ impl SandboxLookupCache {
 /// What [`check_preview_auth`] reads from a request.
 #[derive(Clone, Copy)]
 pub struct PreviewRequest<'a> {
+    /// The request path, exactly as it arrived (still percent-encoded).
+    /// Only a public rule reads it, and it is normalised before it is
+    /// matched — see [`temps_workload::normalize_request_path`].
+    pub path: &'a str,
     /// The client address, `None` when the proxy could not determine it:
     /// an allow-list then refuses the request.
     pub client_ip: Option<IpAddr>,
@@ -946,12 +1025,16 @@ impl PreviewRequest<'_> {
 /// 1. No such sandbox (or destroyed) → [`PreviewAuthOutcome::NotFound`].
 /// 2. A non-empty IP allow-list that does not contain the client address,
 ///    or an unknown address → [`PreviewAuthOutcome::IpDenied`].
-/// 3. `public` → Allow.
-/// 4. `password`: rate limited → RateLimited; a valid
+/// 3. A `public_access` rule naming this port, or this port and path →
+///    Allow, whatever the access mode, or
+///    [`PreviewAuthOutcome::NotRunning`] when the sandbox cannot serve it.
+///    A request no rule names goes on to the access mode unchanged.
+/// 4. `public` → Allow.
+/// 5. `password`: rate limited → RateLimited; a valid
 ///    `temps_preview_sbx_<hex>` cookie → Allow; otherwise LoginRequired
 ///    (the caller redirects to the password form). With no hash stored →
 ///    PasswordMissing.
-/// 5. `temps_login`: a valid `temps_preview_login` session grant for this
+/// 6. `temps_login`: a valid `temps_preview_login` session grant for this
 ///    sandbox and host → Allow; otherwise TempsLoginRequired.
 ///
 /// Note: this does NOT record a rate-limit failure for missing cookies —
@@ -974,6 +1057,20 @@ pub async fn check_preview_auth(
             host,
             client_ip: request.client_ip,
         };
+    }
+    // A port or path the owner named public: no cookie, no login, no
+    // password. Nothing below this point changes for any other path.
+    if gate.admits_public(host.port, request.path) {
+        if !gate.is_serving() {
+            let status = gate.status().to_string();
+            return PreviewAuthOutcome::NotRunning { host, status };
+        }
+        debug!(
+            sandbox = %host.hex,
+            port = host.port,
+            "preview-auth: a public rule admits this request"
+        );
+        return PreviewAuthOutcome::Allow { host, on_worker };
     }
     let stored_hash = match &gate.access {
         PreviewGateAccess::Public => return PreviewAuthOutcome::Allow { host, on_worker },
@@ -1484,6 +1581,7 @@ mod tests {
                 SandboxPreviewAccess::Public
             },
             preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
             egress_policy: Default::default(),
             egress_recording: false,
             lifecycle: "ephemeral".to_string(),
@@ -1750,7 +1848,20 @@ mod tests {
         revocations: &'a Revocations,
         now_secs: u64,
     ) -> PreviewRequest<'a> {
+        request_for("/", client_ip, cookie_header, revocations, now_secs)
+    }
+
+    /// [`request`] for a specific path. Only the public-access rules read
+    /// the path, so every other test uses `/`.
+    fn request_for<'a>(
+        path: &'a str,
+        client_ip: Option<IpAddr>,
+        cookie_header: Option<&'a str>,
+        revocations: &'a Revocations,
+        now_secs: u64,
+    ) -> PreviewRequest<'a> {
         PreviewRequest {
+            path,
             client_ip,
             cookie_header,
             grants: crate::ingress::GrantFacts {
@@ -2176,6 +2287,299 @@ mod tests {
         assert_eq!(
             cookie_header_without("temps_preview_login_x=1", "temps_preview_login"),
             None
+        );
+    }
+
+    #[test]
+    fn every_preview_credential_is_stripped_before_forwarding() {
+        // Nothing to strip: nothing rewritten.
+        assert_eq!(
+            cookie_header_without_preview_credentials("a=1; session=abc"),
+            None
+        );
+        // The login grant, this sandbox's password cookie and another
+        // sandbox's (sent here on plain HTTP, where it is domain-wide) all
+        // go; the application's own cookies stay, in order.
+        assert_eq!(
+            cookie_header_without_preview_credentials(
+                "a=1; temps_preview_login=x; temps_preview_sbx_aaaaaaaaaaaaaaaa=p1; \
+                 session=abc; temps_preview_sbx_bbbbbbbbbbbbbbbb=p2"
+            )
+            .as_deref(),
+            Some("a=1; session=abc")
+        );
+        assert_eq!(
+            cookie_header_without_preview_credentials("temps_preview_sbx_aaaaaaaaaaaaaaaa=p1")
+                .as_deref(),
+            Some("")
+        );
+        // A cookie that only resembles one is the application's.
+        assert_eq!(
+            cookie_header_without_preview_credentials("temps_preview_login_x=1; temps_preview=2"),
+            None
+        );
+    }
+
+    // ── Public access: the ports and paths that need no credential ───────
+
+    /// A `password` sandbox whose owner made `rules` public.
+    fn public_gate_row(rules: Vec<temps_workload::PublicPortRule>) -> sandboxes::Model {
+        public_gate_row_with_status("running", rules)
+    }
+
+    fn public_gate_row_with_status(
+        status: &str,
+        rules: Vec<temps_workload::PublicPortRule>,
+    ) -> sandboxes::Model {
+        sandboxes::Model {
+            public_access: sandboxes::StoredPublicAccess(
+                temps_workload::SandboxPublicAccess { rules }
+                    .normalized(&[])
+                    .expect("valid public access"),
+            ),
+            status: status.to_string(),
+            ..gate_row(SandboxPreviewAccess::Password, Some(HASH), &[])
+        }
+    }
+
+    /// The outcome for `path` on a `password` sandbox with `rules`, from a
+    /// client that carries no cookie at all — the whole point of the
+    /// feature.
+    async fn public_outcome(row: sandboxes::Model, path: &str) -> PreviewAuthOutcome {
+        let cache = seeded(row).await;
+        let none = Revocations::default();
+        check_preview_auth(
+            &cache,
+            &test_crypto(),
+            &PreviewAuthLimiter::new(),
+            preview_host(),
+            &request_for(path, Some(IpAddr::from([203, 0, 113, 9])), None, &none, T0),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn with_no_rule_every_path_still_meets_the_password_wall() {
+        for path in ["/", "/api/hook", "/api/events/1"] {
+            let outcome = public_outcome(public_gate_row(Vec::new()), path).await;
+            assert!(
+                matches!(outcome, PreviewAuthOutcome::LoginRequired { .. }),
+                "{path}: {outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_public_path_is_served_without_a_cookie_and_every_other_path_is_not() {
+        let rules = || {
+            vec![temps_workload::PublicPortRule::paths(
+                3000,
+                &["/api/hook", "/api/events/*"],
+            )]
+        };
+        for path in [
+            "/api/hook",
+            "/api/hook/",
+            "/api/events",
+            "/api/events/42",
+            "/api/events/deep/nested",
+            // Normalised before matching, so these land on a public path.
+            "/api//hook",
+            "/api/./hook",
+            "/other/../api/hook",
+            "/%61pi/hook",
+        ] {
+            let outcome = public_outcome(public_gate_row(rules()), path).await;
+            assert!(
+                matches!(outcome, PreviewAuthOutcome::Allow { .. }),
+                "{path} should be public: {outcome:?}"
+            );
+        }
+        for path in [
+            "/",
+            "/index.html",
+            "/api",
+            "/api/hooks",
+            "/api/hook-evil",
+            // A prefix never matches a longer sibling name.
+            "/api/events-evil",
+            "/api/events-evil/sub",
+            // Escaping a public path lands where it actually points.
+            "/api/hook/../admin",
+            "/api/events/../../admin",
+            "/api/events/..%2f..%2fadmin",
+            "/api/hook/..%2Fadmin",
+            // An undecodable path is never public.
+            "/api/hook%zz",
+            "/api/hook%",
+        ] {
+            let outcome = public_outcome(public_gate_row(rules()), path).await;
+            assert!(
+                matches!(outcome, PreviewAuthOutcome::LoginRequired { .. }),
+                "{path} must still meet the wall: {outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whole_port_rule_opens_only_that_port() {
+        // HOST is port 3000. A rule for 3000 opens every path on it.
+        let on_this_port = vec![temps_workload::PublicPortRule::whole_port(3000)];
+        for path in ["/", "/index.html", "/api/hook", "/anything/at/all"] {
+            let outcome = public_outcome(public_gate_row(on_this_port.clone()), path).await;
+            assert!(
+                matches!(outcome, PreviewAuthOutcome::Allow { .. }),
+                "{path}: {outcome:?}"
+            );
+        }
+        // A rule for another port leaves this one gated, whatever the path.
+        let other_port = vec![temps_workload::PublicPortRule::whole_port(8080)];
+        for path in ["/", "/api/hook"] {
+            let outcome = public_outcome(public_gate_row(other_port.clone()), path).await;
+            assert!(
+                matches!(outcome, PreviewAuthOutcome::LoginRequired { .. }),
+                "{path}: {outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ip_allow_list_is_checked_before_any_public_rule() {
+        // The allow-list admits 198.51.100.0/24; the request comes from
+        // 203.0.113.9. A public rule says "no credential needed", not
+        // "reachable from anywhere".
+        let row = sandboxes::Model {
+            preview_allowed_cidrs: vec!["198.51.100.0/24".to_string()],
+            ..public_gate_row(vec![temps_workload::PublicPortRule::whole_port(3000)])
+        };
+        let outcome = public_outcome(row, "/api/hook").await;
+        assert!(
+            matches!(outcome, PreviewAuthOutcome::IpDenied { .. }),
+            "{outcome:?}"
+        );
+
+        // From inside the allow-list the same request is served.
+        let row = sandboxes::Model {
+            preview_allowed_cidrs: vec!["203.0.113.0/24".to_string()],
+            ..public_gate_row(vec![temps_workload::PublicPortRule::whole_port(3000)])
+        };
+        let outcome = public_outcome(row, "/api/hook").await;
+        assert!(
+            matches!(outcome, PreviewAuthOutcome::Allow { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_public_path_of_a_sandbox_that_is_not_running_is_retryable_never_a_success() {
+        for status in ["stopped", "paused", "starting", "hibernating", "failed"] {
+            let row = public_gate_row_with_status(
+                status,
+                vec![temps_workload::PublicPortRule::paths(3000, &["/api/hook"])],
+            );
+            let outcome = public_outcome(row, "/api/hook").await;
+            match outcome {
+                PreviewAuthOutcome::NotRunning {
+                    status: reported, ..
+                } => assert_eq!(reported, status),
+                other => panic!("{status} should not be served: {other:?}"),
+            }
+        }
+        // A gated path on the same sandbox is unaffected: it meets the wall
+        // exactly as it did before public access existed.
+        let row = public_gate_row_with_status(
+            "stopped",
+            vec![temps_workload::PublicPortRule::paths(3000, &["/api/hook"])],
+        );
+        let outcome = public_outcome(row, "/").await;
+        assert!(
+            matches!(outcome, PreviewAuthOutcome::LoginRequired { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_public_rule_also_admits_a_temps_login_sandbox_without_a_grant() {
+        // The exception is about the caller holding no credential, not
+        // about which gate the sandbox uses.
+        let row = sandboxes::Model {
+            public_access: sandboxes::StoredPublicAccess(
+                temps_workload::SandboxPublicAccess {
+                    rules: vec![temps_workload::PublicPortRule::paths(3000, &["/api/hook"])],
+                }
+                .normalized(&[])
+                .expect("valid"),
+            ),
+            ..gate_row(SandboxPreviewAccess::TempsLogin, None, &[])
+        };
+        assert!(matches!(
+            public_outcome(row, "/api/hook").await,
+            PreviewAuthOutcome::Allow { .. }
+        ));
+
+        // And a sandbox in `password` access with no hash stored — which
+        // serves nobody — still serves nobody on a gated path, but its
+        // public path is served: the owner named it explicitly.
+        let row = sandboxes::Model {
+            public_access: sandboxes::StoredPublicAccess(
+                temps_workload::SandboxPublicAccess {
+                    rules: vec![temps_workload::PublicPortRule::paths(3000, &["/api/hook"])],
+                }
+                .normalized(&[])
+                .expect("valid"),
+            ),
+            ..gate_row(SandboxPreviewAccess::Password, None, &[])
+        };
+        assert!(matches!(
+            public_outcome(row.clone(), "/api/hook").await,
+            PreviewAuthOutcome::Allow { .. }
+        ));
+        assert!(matches!(
+            public_outcome(row, "/").await,
+            PreviewAuthOutcome::PasswordMissing { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_public_path_never_counts_against_the_password_rate_limiter() {
+        // A busy public endpoint must not be able to lock its own sandbox's
+        // password form, and must not be refused by a limiter it never
+        // touches.
+        let cache = seeded(public_gate_row(vec![
+            temps_workload::PublicPortRule::paths(3000, &["/api/hook"]),
+        ]))
+        .await;
+        let limiter = PreviewAuthLimiter::new();
+        let ip = IpAddr::from([203, 0, 113, 9]);
+        for _ in 0..(MAX_FAILURES + 5) {
+            limiter.record_failure(ip, HEX);
+        }
+        assert!(limiter.is_blocked(ip, HEX));
+        let none = Revocations::default();
+        let outcome = check_preview_auth(
+            &cache,
+            &test_crypto(),
+            &limiter,
+            preview_host(),
+            &request_for("/api/hook", Some(ip), None, &none, T0),
+        )
+        .await;
+        assert!(
+            matches!(outcome, PreviewAuthOutcome::Allow { .. }),
+            "a public path is not the password form: {outcome:?}"
+        );
+        // The wall itself is still rate limited.
+        let outcome = check_preview_auth(
+            &cache,
+            &test_crypto(),
+            &limiter,
+            preview_host(),
+            &request_for("/", Some(ip), None, &none, T0),
+        )
+        .await;
+        assert!(
+            matches!(outcome, PreviewAuthOutcome::RateLimited { .. }),
+            "{outcome:?}"
         );
     }
 }

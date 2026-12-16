@@ -14,6 +14,9 @@ pub struct Model {
     pub error_group_id: i32,
     pub fired_at: DBDateTime,
     pub notification_sent: bool,
+    /// Why the notification was not sent; `None` when it was, or for a fire
+    /// recorded before delivery results were kept.
+    pub notification_error: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

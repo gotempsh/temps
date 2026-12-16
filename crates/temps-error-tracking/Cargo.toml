@@ -41,11 +41,13 @@ http = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 url = { workspace = true }
+reqwest = { workspace = true }
 moka = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }
 tower-http = { workspace = true }
 regex = { workspace = true }
+crc32fast = { workspace = true }
 
 # Relay dependencies for Sentry SDK compatibility
 relay-event-schema = { workspace = true }
@@ -64,6 +66,7 @@ temps-migrations = { path = "../temps-migrations" }
 axum-test = { workspace = true }
 serial_test = { workspace = true }
 semver = { workspace = true }
+tempfile = { workspace = true }
 tower = { workspace = true }
 
 [lints]

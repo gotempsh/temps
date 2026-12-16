@@ -26,6 +26,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`projects get-compose-security`](#projects-get-compose-security)
 - [`projects update-compose-security`](#projects-update-compose-security)
 - [`projects update-automatic-deploy`](#projects-update-automatic-deploy)
+- [`projects get-postgres-login`](#projects-get-postgres-login)
+- [`projects set-postgres-login`](#projects-set-postgres-login)
 - [`projects get-resolved-environment-variables`](#projects-get-resolved-environment-variables)
 - [`projects get-resolved-environment-variable-value`](#projects-get-resolved-environment-variable-value)
 - [`projects get-environment-variable`](#projects-get-environment-variable)
@@ -69,6 +71,8 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `get-compose-security` - Get compose security
 - `update-compose-security` - Update compose security
 - `update-automatic-deploy` - Update automatic deployment setting for a project
+- `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
+- `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
 - `get-environment-variable` - Get one environment variable of a project by its ID
@@ -208,7 +212,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--repo <repository>` | Repository in owner/name format (nested groups supported: group/subgroup/name) | - | No |
 | `--branch <branch>` | Git branch | - | No |
 | `--directory <directory>` | Root directory (relative to repo) | - | No |
-| `--preset <preset>` | Build preset (e.g., nextjs, nodejs, static, docker) | - | No |
+| `--preset <preset>` | Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile) | - | No |
 | `--connection <id>` | Git connection ID | - | No |
 | `--manual` | Create a manual (non-git) service - deploy via Docker image or static files | - | No |
 | `--source-type <type>` | Manual deployment method: manual (flexible), docker_image, or static_files | - | No |
@@ -221,6 +225,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
 | `--custom-domain <value>` | Custom domain to attach to the production environment | - | No |
 | `--expected-slug <value>` | Fail unless the project gets exactly this URL slug | - | No |
+| `--git-url <value>` | Clone URL of a public repository (default: `https://github.com/<owner>/<name>.git`; needs --is-public-repo) | - | No |
 | `--is-on-demand` | Start containers on the first request and stop them when idle | - | No |
 | `--no-is-on-demand` | Set is_on_demand to false | - | No |
 | `--is-public-repo` | The repository is public (cloned without a git connection) | - | No |
@@ -351,7 +356,7 @@ Update git repository settings
 | `--repo <repo>` | Repository name | - | No |
 | `--branch <branch>` | Main branch | - | No |
 | `--directory <directory>` | App directory path | - | No |
-| `--preset <preset>` | Build preset (auto, nextjs, nodejs, static, docker, rust, go, python) | - | No |
+| `--preset <preset>` | Build preset slug, as listed by `temps presets list` (e.g., nextjs, vite, nixpacks-node, dockerfile) | - | No |
 | `--connection <id>` | Git connection ID (links the project to an actual clone-access connection; omit to leave the existing connection unchanged) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip prompts, use provided/existing values (for automation) | - | No |
@@ -552,6 +557,32 @@ Update automatic deployment setting for a project
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--automatic-deploy` | Body field automatic_deploy [required] | - | No |
 | `--no-automatic-deploy` | Set automatic_deploy to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects get-postgres-login`
+
+Show which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects set-postgres-login`
+
+Change which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--enabled` | Use a login scoped to this project [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

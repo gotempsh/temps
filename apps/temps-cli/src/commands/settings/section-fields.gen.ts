@@ -23,6 +23,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   disk_space_alert: ['check_interval_seconds', 'enabled', 'monitor_path', 'threshold_percent'],
   dns_provider: ['cloudflare_api_key', 'provider'],
   docker_registry: ['ca_certificate', 'enabled', 'password', 'registry_url', 'tls_verify', 'username'],
+  error_ingest: ['batch_events', 'batch_max_age_ms', 'concurrency', 'max_attempts', 'spool_max_bytes', 'spool_max_inflight_bytes', 'spool_min_free_disk_bytes'],
   geo: ['build_epoch', 'last_check_at', 'last_check_status', 'last_error', 'last_refreshed_at', 'maxmind_license_key_encrypted', 'refresh_interval_hours', 'source', 'stale_lookup_days'],
   image_retention: ['default_hours', 'enabled'],
   kv: ['container_name'],

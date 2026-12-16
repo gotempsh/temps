@@ -15,7 +15,9 @@
 //! ([`ExternalServiceManager::set_link_database`]).
 
 use crate::services::*;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -530,6 +532,15 @@ impl ExternalServiceManager {
         &self,
         service_ids: &[i32],
     ) -> Result<Vec<(i32, LinkedDatabase)>, ExternalServiceError> {
+        self.linked_databases_on_services_with_connection(self.db.as_ref(), service_ids)
+            .await
+    }
+
+    pub(super) async fn linked_databases_on_services_with_connection(
+        &self,
+        db: &impl ConnectionTrait,
+        service_ids: &[i32],
+    ) -> Result<Vec<(i32, LinkedDatabase)>, ExternalServiceError> {
         if service_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -538,7 +549,7 @@ impl ExternalServiceManager {
             .find_also_related(projects::Entity)
             .order_by_asc(project_services::Column::ServiceId)
             .order_by_asc(project_services::Column::ProjectId)
-            .all(self.db.as_ref())
+            .all(db)
             .await?;
         let mut project_ids: Vec<i32> = linked.iter().map(|(link, _)| link.project_id).collect();
         project_ids.sort_unstable();
@@ -550,7 +561,7 @@ impl ExternalServiceManager {
                 .filter(environments::Column::ProjectId.is_in(project_ids))
                 .filter(environments::Column::DeletedAt.is_null())
                 .order_by_asc(environments::Column::Id)
-                .all(self.db.as_ref())
+                .all(db)
                 .await?
         };
         let mut by_project: HashMap<i32, Vec<environments::Model>> = HashMap::new();
@@ -584,6 +595,12 @@ impl ExternalServiceManager {
         project_id: i32,
         provisioning: DatabaseProvisioningConfig,
     ) -> Result<ProjectServiceInfo, ExternalServiceError> {
+        let _assignment_guard = self
+            .project_database_assignment_locks
+            .for_service(service_id)
+            .await
+            .lock_owned()
+            .await;
         let service_info = self.get_service_info(service_id).await?;
         provisioning.validate(
             service_id,

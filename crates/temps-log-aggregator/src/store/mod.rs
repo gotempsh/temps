@@ -86,7 +86,12 @@ pub const LINE_INDEX_BITS: u32 = 20;
 /// `line_id` base for lines that have not been sealed into a chunk yet. Chosen
 /// above any possible `chunk_id << 20` so head lines sort after sealed lines
 /// with an identical timestamp — they are, by construction, newer.
-pub const HEAD_LINE_ID_BASE: i64 = i64::MAX >> 1;
+///
+/// Must be a single high bit (`1 << 62`), not a run of ones: a head line id is
+/// `HEAD_LINE_ID_BASE | line_index`, so every low bit has to be free for the
+/// index or all head lines collapse onto one id and keyset pagination on
+/// `(timestamp, container_id, line_id)` skips lines that share a timestamp.
+pub const HEAD_LINE_ID_BASE: i64 = 1 << 62;
 
 impl LogLineKey {
     /// `(chunk_id, line_index)` for a sealed-chunk key; `None` for a head line.
@@ -876,6 +881,22 @@ mod tests {
         assert!(
             head.line_id > id,
             "head lines sort after sealed lines at equal ts"
+        );
+    }
+
+    #[test]
+    fn head_line_ids_are_unique_and_monotonic_per_index() {
+        let ids: Vec<i64> = (0..5000usize)
+            .map(|i| HEAD_LINE_ID_BASE | i as i64)
+            .collect();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "head ids must increase"
+        );
+        assert!(
+            LogLineKey::sealed_line_id((1 << 40) - 1, (1 << LINE_INDEX_BITS) - 1)
+                < HEAD_LINE_ID_BASE,
+            "sealed ids stay below head ids"
         );
     }
 }

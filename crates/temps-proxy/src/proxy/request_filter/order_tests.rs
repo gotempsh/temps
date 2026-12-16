@@ -51,8 +51,8 @@ const PROJECT: i32 = 10;
 const ENVIRONMENT: i32 = 20;
 const OTHER_ENVIRONMENT: i32 = 21;
 
-struct Fixture {
-    lb: LoadBalancer,
+pub(super) struct Fixture {
+    pub(super) lb: LoadBalancer,
     routes: Arc<CachedPeerTable>,
 }
 
@@ -76,7 +76,11 @@ fn fixture_with(config: ProxyConfig) -> Fixture {
 }
 
 fn fixture_with_settings(config: ProxyConfig, app_settings: temps_config::AppSettings) -> Fixture {
-    let db = mock_db(app_settings);
+    fixture_with_db(config, mock_db(app_settings))
+}
+
+/// The fixture over a database the caller scripted.
+pub(super) fn fixture_with_db(config: ProxyConfig, db: Arc<DatabaseConnection>) -> Fixture {
     let server_config = temps_config::ServerConfig::new(
         "127.0.0.1:3000".to_string(),
         "postgresql://test@localhost/test".to_string(),
@@ -159,7 +163,7 @@ fn fixture() -> Fixture {
     fixture_with(ProxyConfig::default())
 }
 
-pub(super) fn project(id: i32) -> projects::Model {
+pub(in crate::proxy) fn project(id: i32) -> projects::Model {
     let now = chrono::Utc::now();
     projects::Model {
         id,
@@ -225,7 +229,7 @@ pub(super) fn project(id: i32) -> projects::Model {
     }
 }
 
-pub(super) fn environment(id: i32, project_id: i32) -> environments::Model {
+pub(in crate::proxy) fn environment(id: i32, project_id: i32) -> environments::Model {
     let now = chrono::Utc::now();
     environments::Model {
         id,
@@ -257,7 +261,11 @@ pub(super) fn environment(id: i32, project_id: i32) -> environments::Model {
     }
 }
 
-fn deployment(id: i32, project_id: i32, environment_id: i32) -> deployments::Model {
+pub(in crate::proxy) fn deployment(
+    id: i32,
+    project_id: i32,
+    environment_id: i32,
+) -> deployments::Model {
     let now = chrono::Utc::now();
     deployments::Model {
         id,
@@ -508,17 +516,17 @@ fn all_wake_slots(manager: &OnDemandManager) -> Vec<tokio::sync::OwnedSemaphoreP
     std::iter::from_fn(|| manager.try_acquire_wake_slot()).collect()
 }
 
-struct Reply {
-    answered: bool,
-    head: String,
-    body: String,
+pub(super) struct Reply {
+    pub(super) answered: bool,
+    pub(super) head: String,
+    pub(super) body: String,
     ctx: ProxyContext,
     /// The request as it would go upstream.
     request: RequestHeader,
 }
 
 impl Reply {
-    fn status(&self) -> &str {
+    pub(super) fn status(&self) -> &str {
         self.ctx.routing_status.as_str()
     }
 
@@ -553,7 +561,7 @@ impl Reply {
 /// Runs the request hooks over an in-memory session, for a client at `ip`:
 /// the stream has no peer address, so it is set where
 /// `early_request_filter` would have found it.
-async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
+pub(super) async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
     let (mut client, server) = tokio::io::duplex(1024 * 1024);
     client
         .write_all(raw_request.as_bytes())
@@ -597,7 +605,7 @@ async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
     }
 }
 
-fn get_on(host: &str, path: &str) -> String {
+pub(super) fn get_on(host: &str, path: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/html\r\n\r\n")
 }
 
@@ -1482,11 +1490,64 @@ async fn a_stored_challenge_answers_before_the_domain_redirect() {
         .assert_answered("redirected", "301");
 }
 
+/// #2505: a redirect saved without a status code redirects with 301 instead
+/// of serving the environment as if there were no redirect.
+#[tokio::test]
+async fn a_redirect_without_a_status_code_answers_301() {
+    let f = fixture();
+    f.routes.insert_route_for_test(
+        HOST,
+        RouteInfo {
+            status_code: None,
+            ..redirect_route()
+        },
+    );
+    let reply = send(&f.lb, &get("/docs?page=2"), CLEAN_IP).await;
+    reply.assert_answered("redirected", "301");
+    assert!(
+        reply
+            .head
+            .to_ascii_lowercase()
+            .contains("location: https://new.example.test/docs?page=2\r\n"),
+        "{}",
+        reply.head
+    );
+}
+
+/// `*.example.test` → `https://www.example.test`: the target's own name
+/// matches the wildcard, and is served instead of redirected to itself.
+#[tokio::test]
+async fn a_wildcard_redirect_does_not_loop_on_its_target() {
+    for status_code in [None, Some(302)] {
+        let f = fixture();
+        f.routes.insert_route_for_test(
+            "*.example.test",
+            RouteInfo {
+                redirect_to: Some("https://www.example.test".to_string()),
+                status_code,
+                ..route_for(ENVIRONMENT, |_, _| {})
+            },
+        );
+        let status = if status_code.is_some() { "302" } else { "301" };
+        send(&f.lb, &get_on("shop.example.test", "/"), CLEAN_IP)
+            .await
+            .assert_answered("redirected", status);
+        send(&f.lb, &get_on("www.example.test", "/"), CLEAN_IP)
+            .await
+            .assert_forwarded("routed");
+    }
+}
+
 struct NeverIssues;
 
 #[async_trait]
 impl OnDemandCertProvisioner for NeverIssues {
-    async fn provision(&self, _hostname: &str, _email: &str) -> Result<(), CertProvisionFailure> {
+    async fn provision(
+        &self,
+        _hostname: &str,
+        _email: &str,
+        _budget: &dyn crate::on_demand_cert::AcmeOrderBudget,
+    ) -> Result<(), CertProvisionFailure> {
         Ok(())
     }
 }
@@ -2013,6 +2074,171 @@ async fn a_host_the_admin_gate_lists_reaches_the_console() {
     send(&lb, &get_on(&admin_host, "/"), CLEAN_IP)
         .await
         .assert_answered("admin_gate_denied", "404");
+}
+
+// ── The other spelling of an IP-based domain ────────────────────────────────
+
+const IP_DOMAIN: &str = "203-0-113-7.sslip.io";
+
+/// What a quick install stores: the domain with the IP spelled with dashes.
+fn ip_domain_fixture() -> Fixture {
+    fixture_with_settings(ProxyConfig::default(), ip_domain_settings())
+}
+
+fn ip_domain_settings() -> temps_config::AppSettings {
+    temps_config::AppSettings {
+        external_url: Some(format!("http://console.{IP_DOMAIN}")),
+        preview_domain: IP_DOMAIN.to_string(),
+        ..temps_config::AppSettings::default()
+    }
+}
+
+/// #2475: `my-app.203.0.113.7.sslip.io` reaches this server as well, and the
+/// console answered there with a 200 although the app was running.
+#[tokio::test]
+async fn an_app_address_with_the_ip_spelled_the_other_way_leads_to_the_app() {
+    let f = ip_domain_fixture();
+    f.routes.insert_route_for_test(
+        &format!("my-app.{IP_DOMAIN}"),
+        route_for(ENVIRONMENT, |_, _| {}),
+    );
+    send(
+        &f.lb,
+        &get_on(&format!("my-app.{IP_DOMAIN}"), "/api/hello"),
+        CLEAN_IP,
+    )
+    .await
+    .assert_forwarded("routed");
+
+    for (host, path, location) in [
+        (
+            "my-app.203.0.113.7.sslip.io",
+            "/api/hello?a=1&b=%2F",
+            "http://my-app.203-0-113-7.sslip.io/api/hello?a=1&b=%2F",
+        ),
+        (
+            "My-App.203.0.113.7.sslip.io:8080",
+            "/",
+            "http://my-app.203-0-113-7.sslip.io:8080/",
+        ),
+        // Nothing there: the configured address is what says so.
+        (
+            "gone.203.0.113.7.sslip.io",
+            "/",
+            "http://gone.203-0-113-7.sslip.io/",
+        ),
+    ] {
+        let reply = send(&f.lb, &get_on(host, path), CLEAN_IP).await;
+        reply.assert_answered("respelled_ip_host_redirect", "307");
+        assert!(
+            reply
+                .head
+                .to_ascii_lowercase()
+                .contains(&format!("location: {}\r\n", location.to_ascii_lowercase())),
+            "{}",
+            reply.head
+        );
+        assert!(reply
+            .head
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"));
+    }
+}
+
+/// The app is found even when unrouted names may reach the console.
+#[tokio::test]
+async fn the_other_spelling_leads_to_the_app_with_the_unrouted_block_off() {
+    let mut settings = ip_domain_settings();
+    settings.unrouted_hosts.block = false;
+    let f = fixture_with_settings(ProxyConfig::default(), settings);
+    f.routes.insert_route_for_test(
+        &format!("my-app.{IP_DOMAIN}"),
+        route_for(ENVIRONMENT, |_, _| {}),
+    );
+    send(&f.lb, &get_on("my-app.203.0.113.7.sslip.io", "/"), CLEAN_IP)
+        .await
+        .assert_answered("respelled_ip_host_redirect", "307");
+    send(&f.lb, &get_on("gone.203.0.113.7.sslip.io", "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+}
+
+/// The console answers on both spellings of its own name, and what workers
+/// and analytics scripts call is never moved to another host.
+#[tokio::test]
+async fn the_console_and_machine_calls_stay_on_the_spelling_they_came_on() {
+    let f = ip_domain_fixture();
+    for (host, path) in [
+        ("console.203.0.113.7.sslip.io", "/"),
+        ("203.0.113.7.sslip.io", "/"),
+        ("my-app.203.0.113.7.sslip.io", "/api/_temps/event"),
+        (
+            "workers.203.0.113.7.sslip.io",
+            "/api/internal/nodes/7/heartbeat",
+        ),
+        // Another machine's address is any other host outside the domain.
+        ("my-app.203.0.113.8.sslip.io", "/"),
+    ] {
+        send(&f.lb, &get_on(host, path), CLEAN_IP)
+            .await
+            .assert_forwarded("no_project");
+    }
+}
+
+/// A name written out in the settings or added as a domain is itself.
+#[tokio::test]
+async fn a_configured_name_is_not_taken_for_the_other_spelling() {
+    let mut settings = ip_domain_settings();
+    settings.external_url = Some("http://console.203.0.113.7.sslip.io".to_string());
+    settings.internal_url = Some("http://internal.203.0.113.7.sslip.io".to_string());
+    let f = fixture_with_settings(ProxyConfig::default(), settings);
+    for host in [
+        "console.203.0.113.7.sslip.io",
+        "internal.203.0.113.7.sslip.io",
+    ] {
+        send(&f.lb, &get_on(host, "/"), CLEAN_IP)
+            .await
+            .assert_forwarded("no_project");
+    }
+
+    f.routes.insert_route_for_test(
+        "shop.203.0.113.7.sslip.io",
+        route_for(ENVIRONMENT, |_, _| {}),
+    );
+    send(&f.lb, &get_on("shop.203.0.113.7.sslip.io", "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+
+    let lb = f.lb.with_admin_gate(AdminGateHandle::new(
+        AdminGateConfig::from_parts(
+            &[],
+            &["admin.203.0.113.7.sslip.io".to_string()],
+            false,
+            AdminGateSource::Db,
+        )
+        .expect("admin gate config"),
+    ));
+    send(&lb, &get_on("admin.203.0.113.7.sslip.io", "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+}
+
+/// The CA validates the certificate of the other spelling on that name, so a
+/// stored challenge is answered before the redirect.
+#[tokio::test]
+async fn a_stored_challenge_is_answered_before_the_respelled_host_redirect() {
+    let mut f = ip_domain_fixture();
+    let host = "my-app.203.0.113.7.sslip.io";
+    f.lb.acme_challenges = Arc::new(AcmeChallengeCache::with_pending_for_tests(vec![
+        PendingChallenge {
+            domain: host.to_string(),
+            token: ACME_TOKEN.to_string(),
+            key_authorization: "stored-token.thumbprint".to_string(),
+        },
+    ]));
+    let reply = send(&f.lb, &get_on(host, ACME_PATH), CLEAN_IP).await;
+    reply.assert_answered("acme_challenge", "200");
+    assert_eq!(reply.body, "stored-token.thumbprint");
 }
 
 /// Public ingest under `/api/_temps` works from any host, as it does through

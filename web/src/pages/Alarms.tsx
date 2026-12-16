@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { incidentImpactHref } from '@/components/insights/reports/incident-impact-params'
 import {
   acknowledgeAlarmMutation,
   getProjectAlarmsSummaryOptions,
@@ -936,6 +937,18 @@ export function Alarms({ embedded = false }: { embedded?: boolean } = {}) {
                       <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
                         {humanizeType(alarm.alarm_type)}
                       </div>
+                      {effectiveProject ? (
+                        <Link
+                          to={incidentImpactHref(
+                            effectiveProject.slug,
+                            'alarm',
+                            alarm.id
+                          )}
+                          className="text-xs text-primary hover:text-primary/80"
+                        >
+                          Impact
+                        </Link>
+                      ) : null}
                     </TableCell>
                     <TableCell className="hidden text-xs text-muted-foreground lg:table-cell">
                       <AlarmScope

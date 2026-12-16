@@ -68,13 +68,19 @@ describe('reportIssueList', () => {
 
   test('keeps the JSON an array of links and still reports issues a refresh could not read', () => {
     const { out, seen } = capture()
-    reportIssueList({ data: [link], failed_refreshes: 2 }, 9, true, out)
+    reportIssueList({ data: [link], failed_refreshes: 2, opening: false }, 9, true, out)
     expect(seen).toEqual([`json ${JSON.stringify([link])}`, 'warning 2 issue(s) could not be read; they keep their last state'])
   })
 
   test('prints a table, and no warning when every issue was read', () => {
     const { out, seen } = capture()
-    reportIssueList({ data: [link], failed_refreshes: 0 }, 9, false, out)
+    reportIssueList({ data: [link], failed_refreshes: 0, opening: false }, 9, false, out)
     expect(seen).toEqual(['table 9 1'])
+  })
+
+  test('says when an issue is still being opened', () => {
+    const { out, seen } = capture()
+    reportIssueList({ data: [], failed_refreshes: 0, opening: true }, 9, false, out)
+    expect(seen).toEqual(['table 9 0', 'warning An issue is being opened for this group; it is listed once linked'])
   })
 })

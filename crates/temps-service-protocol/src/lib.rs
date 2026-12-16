@@ -200,6 +200,26 @@ pub struct RemoteRuntimeEnvRequest {
     pub environment_slug: String,
 }
 
+/// Scoped credentials travel only inside the sealed worker request. The
+/// nested request prevents an older worker from accepting it as a legacy
+/// deployment and provisioning with the service administrator's login.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum ProvisionRuntimeEnvRequest {
+    ScopedPostgres {
+        request: RemoteRuntimeEnvRequest,
+        postgres_login: RuntimePostgresLogin,
+    },
+    Legacy(RemoteRuntimeEnvRequest),
+}
+
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct RuntimePostgresLogin {
+    pub id: String,
+    pub password: String,
+    pub adopt_existing: bool,
+}
+
 /// Runtime environment returned after the logical resource is provisioned.
 #[derive(Debug, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 pub struct RemoteRuntimeEnvResponse {
@@ -1444,6 +1464,7 @@ pub trait NodeServiceRuntime: Send + Sync {
         environment_slug: &str,
         docker: Arc<Docker>,
         published_address: Option<IpAddr>,
+        postgres_login: Option<RuntimePostgresLogin>,
     ) -> Result<HashMap<String, String>, NodeServiceError>;
 
     /// Preview one project's runtime environment of a service this node
@@ -1666,6 +1687,39 @@ pub trait NodeServiceRuntime: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn older_workers_cannot_accept_scoped_requests_as_legacy_requests() {
+        let request = RemoteRuntimeEnvRequest {
+            service_config: ServiceConfig {
+                name: "database".into(),
+                service_type: ServiceType::Postgres,
+                version: None,
+                parameters: serde_json::json!({}),
+            },
+            project_slug: "application".into(),
+            environment_slug: "production".into(),
+        };
+        let legacy = serde_json::to_value(&request).unwrap();
+        assert!(matches!(
+            serde_json::from_value::<ProvisionRuntimeEnvRequest>(legacy).unwrap(),
+            ProvisionRuntimeEnvRequest::Legacy(_)
+        ));
+        let scoped = serde_json::to_value(ProvisionRuntimeEnvRequest::ScopedPostgres {
+            request,
+            postgres_login: RuntimePostgresLogin {
+                id: "00000000-0000-0000-0000-000000000001".into(),
+                password: "example-test-password".into(),
+                adopt_existing: false,
+            },
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<RemoteRuntimeEnvRequest>(scoped.clone()).is_err());
+        assert!(matches!(
+            serde_json::from_value::<ProvisionRuntimeEnvRequest>(scoped).unwrap(),
+            ProvisionRuntimeEnvRequest::ScopedPostgres { .. }
+        ));
+    }
+
     /// The engine entering writes and the deadline expiring race; exactly
     /// one wins, and the loser sees it.
     #[test]

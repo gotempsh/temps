@@ -322,7 +322,7 @@ mod tests {
     /// A TLS listener on loopback with a certificate for `cert_for`,
     /// answering every request with a redirect elsewhere.
     async fn tls_server(cert_for: &str) -> (u16, reqwest::Certificate, Arc<Seen>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![cert_for.to_string()]).unwrap();
         let root = reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap();

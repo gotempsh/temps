@@ -6,6 +6,12 @@ import {
   verifyMfaChallengeMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import type { MfaSetupResponse } from '@/api/client'
+import { useAuth } from '@/contexts/AuthContext'
+import {
+  consumeReturnTo,
+  goToReturnTo,
+  signInReturnPath,
+} from '@/lib/return-to'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -63,6 +69,7 @@ type MfaCodeFormData = z.infer<typeof mfaCodeSchema>
 export function RequiredPasswordChange() {
   usePageTitle('Choose a new password')
   const navigate = useNavigate()
+  const { refetch } = useAuth()
   const location = useLocation()
   const resumedSetup = (
     location.state as { mfaSetup?: MfaSetupResponse } | null
@@ -84,23 +91,27 @@ export function RequiredPasswordChange() {
   const changePassword = useMutation({
     ...changeRequiredPasswordMutation(),
     meta: { errorTitle: 'Password change failed' },
-    onSuccess: (data) => {
+    onSuccess: async (data) => {
       if (data.mfa_enrollment_required && data.mfa_setup) {
         setMfaSetup(data.mfa_setup)
         toast.success('Password changed. Set up MFA to continue.')
         return
       }
       toast.success('Password changed. Log in with your new password.')
-      navigate('/', { replace: true })
+      // The server revoked the session. Refresh auth before entering the
+      // sign-in page so cached user data cannot send us into the console.
+      await refetch()
+      navigate(signInReturnPath(), { replace: true })
     },
   })
 
   const verifyMfa = useMutation({
     ...verifyMfaChallengeMutation(),
     meta: { errorTitle: 'MFA verification failed' },
-    onSuccess: () => {
+    onSuccess: async () => {
       toast.success('MFA enabled successfully')
-      navigate('/dashboard', { replace: true })
+      await refetch()
+      goToReturnTo(navigate, consumeReturnTo('/dashboard'))
     },
   })
 

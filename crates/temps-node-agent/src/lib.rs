@@ -302,7 +302,7 @@ pub fn with_control_plane_trust(
 fn trust_nothing_tls() -> Option<rustls::ClientConfig> {
     // Named rather than taken from the process default, as
     // `temps_core::node_pki` does.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = temps_core::tls_provider::crypto_provider();
     match rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
     {
@@ -1264,9 +1264,9 @@ mod tests {
         let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut csr.key_pem.as_bytes())
             .unwrap()
             .unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let config = rustls::ServerConfig::builder_with_provider(
+            temps_core::tls_provider::crypto_provider(),
+        )
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -1457,7 +1457,7 @@ mod tests {
         let certificate = certified.cert.der().clone();
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = temps_core::tls_provider::crypto_provider();
         let server_config = std::sync::Arc::new(
             rustls::ServerConfig::builder_with_provider(provider.clone())
                 .with_safe_default_protocol_versions()

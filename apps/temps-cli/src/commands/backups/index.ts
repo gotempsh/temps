@@ -28,7 +28,7 @@ import type { BackupScheduleResponse, BackupResponse, S3SourceResponse, SourceBa
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm, promptText, promptSelect } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { CreateBackupScheduleRequest, CreateS3SourceRequest, ListSourceBackupsData, UpdateS3SourceRequest } from '../../api/types.gen.js'
@@ -423,7 +423,7 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
       s3SourceId: options.s3SourceId!,
     })
     if (!validated.ok) {
-      warning(validated.error)
+      failure(validated.error)
       return
     }
 
@@ -503,7 +503,7 @@ async function showSchedule(options: ShowScheduleOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -549,7 +549,7 @@ async function enableSchedule(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -572,7 +572,7 @@ async function disableSchedule(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -595,7 +595,7 @@ async function deleteSchedule(options: DeleteScheduleOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -607,7 +607,7 @@ async function deleteSchedule(options: DeleteScheduleOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -782,7 +782,7 @@ async function showSource(options: ShowSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -827,13 +827,13 @@ async function updateSource(options: UpdateSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
   const hasChanges = options.name || options.bucket || options.region || options.endpoint || options.accessKey || options.secretKey || options.prefix
   if (!hasChanges) {
-    warning('No update options provided. Use --name, --bucket, --region, --endpoint, --access-key, --secret-key, or --prefix')
+    failure('No update options provided. Use --name, --bucket, --region, --endpoint, --access-key, --secret-key, or --prefix')
     return
   }
 
@@ -867,7 +867,7 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -879,7 +879,7 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -908,7 +908,7 @@ async function listSourceBackupsFn(options: SourceBackupsOptions): Promise<void>
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -964,7 +964,7 @@ async function runSourceBackup(options: RunSourceBackupOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -993,13 +993,13 @@ async function runServiceBackup(options: RunServiceBackupOptions): Promise<void>
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid external service ID')
+    failure('Invalid external service ID')
     return
   }
 
   const s3SourceId = parseInt(options.s3SourceId, 10)
   if (isNaN(s3SourceId)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -1057,7 +1057,7 @@ async function listBackups(options: ListBackupsOptions): Promise<void> {
 
   const id = parseInt(options.scheduleId, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -1158,7 +1158,7 @@ async function deleteBackup(options: DeleteBackupOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1189,18 +1189,25 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return data
   })
 
+  const skipped = previewFailureWarnings(preview)
   if (options.dryRun) {
     if (options.json) {
       json(preview)
       return
     }
+    for (const line of skipped) warning(line)
     info(`Dry run: ${preview.expired} backup${preview.expired === 1 ? '' : 's'} would be deleted`)
     for (const backupId of preview.candidate_backup_ids) info(backupId)
     if (preview.candidate_backup_ids_truncated) warning('More candidates remain beyond this 100-backup batch')
     return
   }
 
+  if (!options.json) for (const line of skipped) warning(line)
   if (preview.candidate_backup_ids.length === 0) {
+    if (options.json) {
+      json(initialCleanupReport(preview))
+      return
+    }
     info('No expired backups found')
     return
   }
@@ -1213,21 +1220,12 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
 
-  const report: RetentionCleanupReport = {
-    ...preview,
-    dry_run: false,
-    expired: 0,
-    deleted: 0,
-    failed: 0,
-    failures: [],
-    candidate_backup_ids: [],
-    candidate_backup_ids_truncated: false,
-  }
+  const report = initialCleanupReport(preview)
   let batch = preview
   while (batch.candidate_backup_ids.length > 0) {
     const current = batch
@@ -1262,10 +1260,10 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return
   }
   success(`Cleanup finished: ${report.deleted} deleted, ${report.failed} failed`)
-  if (report.failed > 0) {
-    for (const failure of report.failures) {
-      warning(`${failure.backup_id}: ${failure.reason}`)
-    }
+  // The skipped schedules at the start of `failures` were printed before
+  // anything was deleted.
+  for (const failure of report.failures.slice(preview.failures.length)) {
+    warning(`${failure.backup_id}: ${failure.reason}`)
   }
 }
 
@@ -1321,6 +1319,35 @@ export function parseCleanupScheduleId(value?: string): number | undefined {
     throw new Error('--schedule-id must be a positive integer')
   }
   return scheduleId
+}
+
+/**
+ * What a cleanup preview could not evaluate. The server skips a schedule
+ * whose retention period it cannot evaluate, keeps all of its backups and
+ * reports it here with the fix, while the other schedules are still
+ * previewed; without these lines the skip would go unnoticed.
+ */
+export function previewFailureWarnings(preview: RetentionCleanupReport): string[] {
+  return preview.failures.map((failure) => `${failure.backup_id}: ${failure.reason}`)
+}
+
+/**
+ * The report a real cleanup starts from: nothing deleted yet, and the
+ * schedules the first preview skipped (kept, never deleted) already listed as
+ * failures. Later previews in the batch loop report the same schedules again
+ * and are not merged.
+ */
+export function initialCleanupReport(preview: RetentionCleanupReport): RetentionCleanupReport {
+  return {
+    ...preview,
+    dry_run: false,
+    expired: 0,
+    deleted: 0,
+    failed: preview.failed,
+    failures: [...preview.failures],
+    candidate_backup_ids: [],
+    candidate_backup_ids_truncated: false,
+  }
 }
 
 /**

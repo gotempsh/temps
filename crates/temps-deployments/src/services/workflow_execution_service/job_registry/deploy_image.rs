@@ -202,6 +202,9 @@ impl FromJobRecord for DeployImageJob {
         .cross_node_service_blockers(crate::services::workflow_planner::read_cross_node_blockers(
             config,
         ))
+        .cluster_dns_hosts(crate::services::workflow_planner::read_cluster_dns_hosts(
+            config,
+        ))
         // The environment's own opt-in, read now so it applies to this
         // deployment's replicas.
         .recorded_egress(crate::services::egress_recording::RecordedEgress::plan(

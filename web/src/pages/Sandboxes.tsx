@@ -88,6 +88,7 @@ import { CreateSandboxDocs } from '@/components/sandboxes/CreateSandboxDocs'
 import { CreateSandboxSheet } from '@/components/sandboxes/CreateSandboxSheet'
 import { SandboxImagePreparationCard } from '@/components/sandboxes/SandboxImagePreparationCard'
 import { SandboxNodeBadge } from '@/components/sandboxes/SandboxNode'
+import { sandboxRowActions } from '@/components/sandboxes/sandbox-row-actions'
 
 function statusVariant(
   status: string
@@ -102,6 +103,8 @@ function statusVariant(
     case 'starting':
       return 'secondary'
     case 'failed':
+    case 'stopping':
+    case 'removal_pending':
     case 'destroyed':
       return 'destructive'
     default:
@@ -955,10 +958,14 @@ function SandboxRow({
 
   const running = sandbox.status === 'running'
   const stopped = sandbox.status === 'stopped'
-  const destroyed = sandbox.status === 'destroyed'
+  // A sandbox being removed (reported as `stopping`) has no countdown and
+  // no extend, but keeps Delete, which retries the removal.
+  const { showCountdown, canDelete } = sandboxRowActions(sandbox.status)
   const hasPreview = Boolean(sandbox.preview_url_template) && running
 
-  const timeLeft = !destroyed ? formatCountdown(sandbox.expires_at, now) : '—'
+  const timeLeft = showCountdown
+    ? formatCountdown(sandbox.expires_at, now)
+    : '—'
   const workspace = isWorkspace(sandbox)
   const expired = isSandboxExpired(sandbox, now)
   const idleDeadlineReached =
@@ -1141,7 +1148,7 @@ function SandboxRow({
                 <RotateCw className="h-4 w-4" />
               </Button>
             )}
-            {!destroyed && (
+            {canDelete && (
               <Button
                 variant="outline"
                 size="sm"
@@ -1155,8 +1162,9 @@ function SandboxRow({
           </div>
         </div>
 
-        {/* Live countdown + inline extend — hidden for destroyed rows */}
-        {!destroyed && (
+        {/* Live countdown + inline extend — hidden for destroyed rows and
+            removals in progress */}
+        {showCountdown && (
           <div
             className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between pt-1 border-t"
             onClick={stop}

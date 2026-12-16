@@ -9,7 +9,7 @@ import type { ImportSource, ImportSourceInfo, WorkloadDescriptor, ImportCredenti
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptSelect, promptConfirm, promptText } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, error as printError } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, error as printError, cancelled } from '../../ui/output.js'
 import { resolveCredentials, describeCredentials, type CredentialFlags } from './credentials.js'
 import { displayImportPlan } from './plan-display.js'
 import { displayExecuteResult } from './execute-display.js'
@@ -425,7 +425,7 @@ async function runAction(options: RunOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled — the plan above is not saved after this process exits.')
+      cancelled('Cancelled — the plan above is not saved after this process exits.')
       return
     }
   }
@@ -496,7 +496,7 @@ async function executeSessionAction(options: {
     )
     const confirmed = await promptConfirm({ message: 'Continue?', default: false })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

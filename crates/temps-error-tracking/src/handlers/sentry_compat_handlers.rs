@@ -29,6 +29,8 @@
 //! | `POST /api/0/projects/{org}/{project}/releases/{version}/files/` | `upload_release_file` |
 //! | `GET /api/0/projects/{org}/{project}/releases/{version}/files/` | `list_release_files` |
 //! | `GET /api/0/organizations/{org}/chunk-upload/` | `chunk_upload_options` |
+//! | `POST /api/0/projects/{org}/{project}/files/difs/assemble/` | [`proguard`] |
+//! | `POST /api/0/projects/{org}/{project}/files/dsyms/` | [`proguard`] |
 
 use axum::{
     extract::{DefaultBodyLimit, Multipart, Path, State},
@@ -49,6 +51,9 @@ use crate::handlers::audit::{
     SentryCliReleaseFileUploadedAudit,
 };
 use crate::services::source_map_service::{BuildCredentialError, SourceMapService};
+
+/// ProGuard and R8 mapping uploads (ADR 111, D7).
+pub mod proguard;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -206,6 +211,7 @@ pub fn configure_sentry_compat_routes() -> Router<Arc<SentryCompatAppState>> {
         )
         .merge(artifact_routes)
         .merge(upload_routes)
+        .merge(proguard::routes())
 }
 
 // --- Auth helper ---
@@ -909,7 +915,13 @@ async fn chunk_upload_options(
         concurrency: 1,
         hash_algorithm: "sha1".into(),
         compression: vec![],
-        accept: vec!["artifact_bundles".into(), "artifact_bundles_v2".into()],
+        // `proguard`: `sentry-cli upload-proguard` assembles mappings
+        // from chunks through `files/difs/assemble/`.
+        accept: vec![
+            "artifact_bundles".into(),
+            "artifact_bundles_v2".into(),
+            "proguard".into(),
+        ],
     }))
 }
 async fn artifact_principal(
