@@ -73011,7 +73011,7 @@
             "type": "string"
           },
           "preview_domain_conflict": {
-            "description": "Set when the stored public ingress hostname sits inside the stored\npreview domain, with what to change. Callbacks still arrive, so this\ndoes not affect `configured`, but the hostname can collide with one\nTemps generates for an environment or a workspace preview. Settings\nsaves are not blocked by it; changing either field so they no longer\ncollide clears it.",
+            "description": "Set when the stored public ingress hostname sits inside the stored\npreview domain, with what to change: the hostname can collide with one\nTemps generates for an environment or a workspace preview. Settings\nsaves are not blocked by it; changing either field so they no longer\ncollide clears it. It does not change `configured`: reachability is\nchecked separately, so an ingress host that is also unreachable sets\n`reason` and `configured: false` as well.",
             "type": [
               "string",
               "null"
