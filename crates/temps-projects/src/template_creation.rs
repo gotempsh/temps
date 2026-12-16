@@ -528,6 +528,18 @@ pub enum TemplateEnvironmentError {
     AlreadyConfigured { name: String },
     #[error("Environment variable '{name}' is not declared by the target template")]
     Unknown { name: String },
+    /// A requested name project creation would refuse; checked here so the
+    /// request fails before a repository is created for it.
+    #[error("Template environment variable {source}")]
+    InvalidName {
+        #[source]
+        source: temps_core::names::NameError,
+    },
+    #[error(
+        "Environment variable '{name}' is marked as a secret but has no value; provide a value \
+         or clear the secret flag"
+    )]
+    SecretWithoutValue { name: String },
 }
 
 pub fn require_template_creation_permissions(auth: &AuthContext) -> Result<(), Problem> {
@@ -571,16 +583,15 @@ pub fn canonicalize_template_environment_variables(
 ) -> Result<Vec<CreateProjectEnvVar>, TemplateEnvironmentError> {
     let mut requested_by_name = BTreeMap::new();
     for variable in requested {
+        // The name project creation stores, so a name it would refuse, or two
+        // that are the same once trimmed, fail here, before anything exists.
+        let name = temps_core::names::env_var_key("name", &variable.name)
+            .map_err(|source| TemplateEnvironmentError::InvalidName { source })?;
         if requested_by_name
-            .insert(
-                variable.name.clone(),
-                (variable.value.clone(), variable.is_secret),
-            )
+            .insert(name.clone(), (variable.value.clone(), variable.is_secret))
             .is_some()
         {
-            return Err(TemplateEnvironmentError::Duplicate {
-                name: variable.name.clone(),
-            });
+            return Err(TemplateEnvironmentError::Duplicate { name });
         }
     }
 
@@ -638,6 +649,15 @@ pub fn canonicalize_template_environment_variables(
                 is_secret,
             }),
     );
+    // Project creation refuses an empty secret; refuse it here too.
+    if let Some(empty_secret) = resolved
+        .iter()
+        .find(|variable| variable.is_secret && variable.value.is_empty())
+    {
+        return Err(TemplateEnvironmentError::SecretWithoutValue {
+            name: empty_secret.key.clone(),
+        });
+    }
     Ok(resolved)
 }
 
@@ -1359,6 +1379,68 @@ mod tests {
         )
         .expect_err("a variable supplied twice is rejected");
         assert_eq!(duplicate.status_code, StatusCode::BAD_REQUEST);
+    }
+
+    fn problem_detail(problem: &Problem) -> String {
+        problem
+            .body
+            .get("detail")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn extra_variables_project_creation_would_refuse_fail_the_preflight() {
+        let variables = vec![variable("API_TOKEN", true)];
+        let token = input("API_TOKEN", "x");
+
+        // A name with a space is refused before any repository is created.
+        let invalid = validate_template_variables(&variables, &[token.clone(), input("A B", "1")])
+            .expect_err("a name project creation refuses is rejected");
+        assert_eq!(invalid.status_code, StatusCode::BAD_REQUEST);
+        assert!(
+            problem_detail(&invalid).contains("\"A B\""),
+            "{}",
+            problem_detail(&invalid)
+        );
+
+        // Two names that are the same once trimmed are one name given twice.
+        let duplicate = validate_template_variables(
+            &variables,
+            &[input("FOO", "1"), input(" FOO ", "2"), token.clone()],
+        )
+        .expect_err("names equal after trimming are a duplicate");
+        assert_eq!(duplicate.status_code, StatusCode::BAD_REQUEST);
+        assert!(
+            problem_detail(&duplicate).contains("'FOO'"),
+            "{}",
+            problem_detail(&duplicate)
+        );
+
+        // An empty secret is refused here, as project creation would.
+        let empty_secret = EnvVarInput {
+            is_secret: true,
+            ..input("EXTRA_SECRET", "")
+        };
+        let secret = validate_template_variables(&variables, &[token.clone(), empty_secret])
+            .expect_err("an empty secret is rejected");
+        assert!(
+            problem_detail(&secret).contains("EXTRA_SECRET"),
+            "{}",
+            problem_detail(&secret)
+        );
+
+        // A dotted name is one project creation keeps, and a padded name is
+        // stored trimmed, matching the template's own variable.
+        let resolved = canonicalize_template_environment_variables(
+            &variables,
+            &[input(" API_TOKEN ", "x"), input("app.port", "8080")],
+            None,
+        )
+        .expect("valid names are accepted");
+        let keys: Vec<&str> = resolved.iter().map(|v| v.key.as_str()).collect();
+        assert_eq!(keys, vec!["API_TOKEN", "app.port"]);
     }
 
     #[test]

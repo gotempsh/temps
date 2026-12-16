@@ -607,8 +607,11 @@ impl ImportOrchestrator {
         // Last, so it counts what the final plan copies.
         plan.announce_start(importer.copies_secret_values());
 
-        // Run validations
-        let validation = importer.validate(&snapshot, &plan);
+        // Run validations. The names check is the importer-independent one:
+        // execution may create services before the project, so a name project
+        // creation would refuse must stop the import here, not halfway.
+        let mut validation = importer.validate(&snapshot, &plan);
+        validation.add_result(env_key_check::check_env_var_keys(&plan));
 
         // Generate session ID
         let session_id = Uuid::new_v4().to_string();
@@ -1028,6 +1031,8 @@ impl ImportOrchestrator {
     }
 }
 
+mod env_key_check;
+
 #[cfg(test)]
 mod execute_tests;
 
@@ -1192,7 +1197,7 @@ mod tests {
         assert!(!message.contains("s3cret"));
     }
 
-    fn create_test_plan() -> temps_import_types::ImportPlan {
+    pub(super) fn create_test_plan() -> temps_import_types::ImportPlan {
         temps_import_types::ImportPlan {
             version: "1.0".to_string(),
             source: "docker".to_string(),

@@ -6,6 +6,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { applyEnvVariables } from '../../lib/env-var-import.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   getProjectBySlug,
@@ -267,44 +268,26 @@ async function push(
     environmentIds = selected
   }
 
-  let created = 0
-  let updated = 0
-  let skipped = 0
-  let failed = 0
-
-  for (const [key, value] of Object.entries(variables)) {
-    const existing = result.vars.find(v => v.key === key)
-
-    if (existing) {
-      if (options.overwrite) {
-        try {
-          await updateEnvironmentVariable({
-            client,
-            path: { project_id: result.projectId, var_id: existing.id },
-            body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-          })
-          updated++
-        } catch (e) {
-          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
-          failed++
-        }
-      } else {
-        skipped++
-      }
-    } else {
-      try {
-        await createEnvironmentVariable({
+  const { created, updated, skipped, failed } = await applyEnvVariables(
+    variables,
+    result.vars,
+    Boolean(options.overwrite),
+    {
+      create: (key, value) =>
+        createEnvironmentVariable({
           client,
           path: { project_id: result.projectId },
           body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        })
-        created++
-      } catch (e) {
-        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
-        failed++
-      }
-    }
-  }
+        }),
+      update: (id, key, value) =>
+        updateEnvironmentVariable({
+          client,
+          path: { project_id: result.projectId, var_id: id },
+          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
+        }),
+    },
+    failure,
+  )
 
   newline()
   const summary = `${created} created, ${updated} updated, ${skipped} skipped`
