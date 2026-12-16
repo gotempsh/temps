@@ -1391,26 +1391,18 @@ async fn update_service(
         .await
     {
         Ok(service) => {
-            let mut updated_parameter_names =
-                request.parameters.keys().cloned().collect::<Vec<_>>();
-            updated_parameter_names.sort();
-            let (env_override_names, env_overrides_cleared) =
-                ExternalServiceUpdatedAudit::env_override_changes(&request.parameters);
-
-            // Create audit log with metadata
-            let audit = ExternalServiceUpdatedAudit {
-                context: AuditContext {
+            let audit = ExternalServiceUpdatedAudit::for_update(
+                AuditContext {
                     user_id: auth.user_id(),
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
-                service_id: service.id,
-                name: service.name.clone(),
-                service_type: service.service_type.to_string(),
-                updated_parameter_names,
-                env_override_names,
-                env_overrides_cleared,
-            };
+                service.id,
+                service.name.clone(),
+                service.service_type.to_string(),
+                &request.parameters,
+                None,
+            );
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -1419,6 +1411,8 @@ async fn update_service(
             Ok((StatusCode::OK, Json(service)))
         }
         Err(e) => {
+            audit_saved_but_not_applied(&app_state, &auth, &metadata, id, &request.parameters, &e)
+                .await;
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
@@ -1434,6 +1428,58 @@ async fn update_service(
                 ))
             }
         }
+    }
+}
+
+/// Audit an update the manager saved but could not apply to the running
+/// container ([`ExternalServiceError::is_saved_but_not_applied`]): the stored
+/// configuration changed, so the write is recorded, with why it did not
+/// apply, even though the request fails. Any other failure changed nothing
+/// and is not audited. Best effort, like every audit write.
+async fn audit_saved_but_not_applied(
+    app_state: &AppState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    service_id: i32,
+    parameters: &std::collections::HashMap<String, serde_json::Value>,
+    error: &crate::services::ExternalServiceError,
+) {
+    if !error.is_saved_but_not_applied() {
+        return;
+    }
+    let service = match app_state
+        .external_service_manager
+        .get_service(service_id)
+        .await
+    {
+        Ok(service) => service,
+        Err(lookup) => {
+            error!(
+                service_id,
+                error = %lookup,
+                "Could not load service {} to audit its saved but unapplied update", service_id
+            );
+            return;
+        }
+    };
+    let audit = ExternalServiceUpdatedAudit::for_update(
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        service.id,
+        service.name,
+        service.service_type,
+        parameters,
+        Some(error.to_string()),
+    );
+    if let Err(audit_error) = app_state.audit_service.create_audit_log(&audit).await {
+        error!(
+            service_id,
+            error = %audit_error,
+            "Failed to create audit log for a saved but unapplied update"
+        );
     }
 }
 
@@ -1714,6 +1760,7 @@ async fn upgrade_service(
                 updated_parameter_names: vec!["docker_image".to_string()],
                 env_override_names: Vec::new(),
                 env_overrides_cleared: false,
+                not_applied: None,
             };
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
@@ -4180,6 +4227,7 @@ async fn update_service_resources(
                     ],
                     env_override_names: Vec::new(),
                     env_overrides_cleared: false,
+                    not_applied: None,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log for resource update: {}", e);
@@ -4993,6 +5041,122 @@ mod tests {
     }
 
     /// The service's linked project grants this member only
+    /// #2454: an edited port the container could not take is saved before
+    /// `init` refuses it, so the 409 update is still audited as an update;
+    /// a failure that saved nothing is not.
+    #[tokio::test]
+    async fn a_saved_but_unapplied_update_is_audited() {
+        let now = chrono::Utc::now();
+        let service = external_services::Model {
+            id: 17,
+            name: "orders".to_string(),
+            service_type: "postgres".to_string(),
+            version: Some("18".to_string()),
+            status: "running".to_string(),
+            created_at: now,
+            updated_at: now,
+            slug: Some("orders".to_string()),
+            config: None,
+            node_id: None,
+            topology: "standalone".to_string(),
+            error_message: None,
+            health_status: None,
+            last_health_check_at: None,
+            last_health_error: None,
+            consecutive_health_failures: 0,
+            health_metadata: None,
+            metrics_enabled: false,
+            default_backup_provisioned: false,
+            container_name: None,
+            created_by_user_id: Some(1),
+            continuous_archive_s3_source_id: None,
+            continuous_archive_pinned_at: None,
+            log_ingest_lines_per_sec: None,
+            log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
+            workload_mode: Default::default(),
+        };
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .into_connection(),
+        );
+        let docker = Arc::new(
+            bollard::Docker::connect_with_local_defaults()
+                .expect("Docker client configuration should be available"),
+        );
+        let manager = Arc::new(crate::services::ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "saved-but-unapplied-audit-test",
+            )),
+            docker,
+            Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+        ));
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = AppState {
+            external_service_manager: manager.clone(),
+            data_import_service: crate::handlers::types::test_support::data_import_service(
+                manager.clone(),
+                db.clone(),
+            ),
+            sensitive_action_authorizer:
+                crate::handlers::types::test_support::allow_sensitive_actions(),
+            audit_service: audit.clone(),
+            query_service: Arc::new(crate::QueryService::new(manager)),
+            health_monitor: None,
+            metrics_store: None,
+            worker_metrics_status: None,
+            db: db.clone(),
+            api_key_service: Arc::new(temps_auth::ApiKeyService::new(db)),
+            config_service: None,
+            telemetry: Arc::new(temps_core::NoopTelemetryReporter),
+            project_access_checker: None,
+            application_network_reconciler: None,
+            notification_service: Arc::new(crate::handlers::types::StaticNotificationService {
+                destinations: Some(0),
+            }),
+        };
+        let auth = test_auth_context_with_role(temps_auth::Role::Admin);
+        let metadata = test_request_metadata();
+        let parameters =
+            std::collections::HashMap::from([("port".to_string(), serde_json::json!("5599"))]);
+        let recorded = || {
+            audit
+                .operations
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .clone()
+        };
+
+        // Refused before anything was saved: nothing to audit, and the
+        // service is not even looked up (the mock has one row to give).
+        let refused = crate::services::ExternalServiceError::ParameterValidationFailed {
+            service_id: 17,
+            reason: "port out of range".to_string(),
+        };
+        audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &refused).await;
+        assert!(recorded().is_empty(), "{:?}", recorded());
+
+        let unapplied = crate::services::ExternalServiceError::Engine {
+            service_id: Some(17),
+            source: Box::new(crate::externalsvc::EngineError::HostPortNotApplied {
+                service: "orders".to_string(),
+                container: "postgres-orders".to_string(),
+                ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+                reason: "the replacement failed and the original was restored".to_string(),
+            }),
+        };
+        audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &unapplied).await;
+        assert_eq!(recorded(), vec!["EXTERNAL_SERVICE_UPDATED".to_string()]);
+    }
+
     /// `external_services:read`: the instance-level write permission must not
     /// let them change the service's log ingestion budget.
     #[tokio::test]

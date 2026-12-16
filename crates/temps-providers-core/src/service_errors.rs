@@ -680,6 +680,23 @@ impl ExternalServiceError {
             otherwise(source.to_string())
         }
     }
+
+    /// Whether this reports a change that was saved but could not be applied
+    /// to the running container: an edited host port or environment
+    /// overrides whose recreate the guard refused or rolled back (#2454).
+    /// The stored configuration did change, so the write is still audited
+    /// even though the request fails.
+    pub fn is_saved_but_not_applied(&self) -> bool {
+        matches!(
+            self,
+            Self::Engine { source, .. }
+                if matches!(
+                    source.as_ref(),
+                    EngineError::HostPortNotApplied { .. }
+                        | EngineError::EnvOverridesNotApplied { .. }
+                )
+        )
+    }
 }
 
 impl From<temps_service_protocol::ServiceTypeParseError> for ExternalServiceError {
@@ -793,6 +810,38 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
 #[cfg(test)]
 mod engine_error_tests {
     use super::*;
+
+    /// An edited port or override that was saved but not applied is told
+    /// apart from a failure that changed nothing, so the update is audited.
+    #[test]
+    fn a_saved_but_unapplied_change_is_recognised() {
+        let engine = |source: EngineError| ExternalServiceError::Engine {
+            service_id: Some(7),
+            source: Box::new(source),
+        };
+        assert!(engine(EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+            reason: "the replacement failed and the original was restored".to_string(),
+        })
+        .is_saved_but_not_applied());
+        assert!(engine(EngineError::EnvOverridesNotApplied {
+            service: "cache".to_string(),
+            container: "redis-cache".to_string(),
+            reason: "replacing the container was refused to keep its data".to_string(),
+        })
+        .is_saved_but_not_applied());
+        assert!(
+            !engine(EngineError::failed("cache", "container is missing"))
+                .is_saved_but_not_applied()
+        );
+        assert!(!ExternalServiceError::ParameterValidationFailed {
+            service_id: 7,
+            reason: "port out of range".to_string(),
+        }
+        .is_saved_but_not_applied());
+    }
 
     #[test]
     fn from_engine_keeps_an_error_the_caller_can_act_on_typed() {
