@@ -59,6 +59,114 @@ async fn an_image_change_of_a_worker_service_is_refused_naming_its_node() {
     assert!(rendered.contains("Nothing was changed"), "{rendered}");
 }
 
+/// A Docker daemon that holds every request until `release` turns true,
+/// then refuses it, so a creation is parked inside its initialization for as
+/// long as the test needs, then fails.
+async fn held_then_refusing_daemon(release: tokio::sync::watch::Receiver<bool>) -> bollard::Docker {
+    let app = axum::Router::new().fallback(move || {
+        let mut release = release.clone();
+        async move {
+            // A closed sender releases too: the test is over either way.
+            let _ = release.wait_for(|released| *released).await;
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"message":"refused by the test daemon"}"#,
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the test daemon");
+    let address = listener.local_addr().expect("the test daemon's address");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    bollard::Docker::connect_with_http(
+        &format!("http://{address}"),
+        30,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .expect("an HTTP Docker client for the test daemon")
+}
+
+/// The reported bug (#2503): a standalone creation ran inside the request,
+/// so a client that went away (a reloaded page, a client timeout) cancelled
+/// it halfway, after the row was inserted `pending` and before either the
+/// success or the rollback: the row stayed `pending` forever with its name
+/// taken. The creation now belongs to a task of its own, so dropping the
+/// request only stops the wait, and the creation still ends -- here in the
+/// rollback, because the daemon refuses it.
+#[tokio::test]
+async fn a_creation_whose_request_is_cancelled_still_finishes() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping a_creation_whose_request_is_cancelled_still_finishes: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let (release, released) = tokio::sync::watch::channel(false);
+    let docker = held_then_refusing_daemon(released).await;
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "cancelled-creation-test",
+        )),
+        Arc::new(docker),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+    let name = "cancelled-cache";
+    let row_named = |db: Arc<sea_orm::DatabaseConnection>| async move {
+        external_services::Entity::find()
+            .filter(external_services::Column::Name.eq(name))
+            .one(db.as_ref())
+            .await
+            .expect("query the service row")
+    };
+
+    // The request goes away once its row exists and its initialization is
+    // waiting on the daemon: the select drops the creation future.
+    let request = CreateExternalServiceRequest {
+        name: name.to_string(),
+        service_type: ServiceType::Redis,
+        version: None,
+        parameters: HashMap::new(),
+        node_id: None,
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    };
+    tokio::select! {
+        result = manager.create_service(request) => {
+            panic!("the creation cannot finish while the daemon holds it: {result:?}")
+        }
+        () = async {
+            while row_named(db.clone()).await.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // Let the initialization reach the daemon.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        } => {}
+    }
+    let pending = row_named(db.clone())
+        .await
+        .expect("the row of the cancelled creation");
+    assert_eq!(pending.status, "pending");
+
+    // The daemon now refuses: the creation, still running, rolls back.
+    release.send_replace(true);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match row_named(db.clone()).await {
+            None => break,
+            Some(row) if tokio::time::Instant::now() >= deadline => panic!(
+                "the cancelled creation was abandoned: service {} is still '{}'",
+                row.id, row.status
+            ),
+            Some(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}
+
 #[test]
 fn generated_schedule_is_disabled_only_after_its_last_target_is_deleted() {
     assert!(generated_schedule_loses_last_target(
@@ -1571,7 +1679,7 @@ async fn test_get_service_by_name() {
     let mut params = HashMap::new();
     params.insert(
         "password".to_string(),
-        JsonValue::String("test".to_string()),
+        JsonValue::String("test-password".to_string()),
     );
 
     let request = CreateExternalServiceRequest {
@@ -1612,7 +1720,7 @@ async fn test_get_service_by_slug() {
     let mut params = HashMap::new();
     params.insert(
         "password".to_string(),
-        JsonValue::String("test".to_string()),
+        JsonValue::String("test-password".to_string()),
     );
 
     let raw_name = "Service-By-Slug-Test";
@@ -2541,6 +2649,189 @@ async fn create_cluster_with_too_many_members_writes_nothing() {
             ExternalServiceError::ClusterMemberLimitExceeded { requested: 11, .. }
         ),
         "{err:?}"
+    );
+}
+
+/// The reported bug (#2455): an empty name was accepted, and a name Docker
+/// refuses failed half way through creation as a 500. Both are now refused
+/// before anything is written, as the validation failure the handler maps
+/// to a 400.
+#[test]
+fn a_creation_with_an_empty_or_docker_invalid_name_is_refused_before_anything_is_written() {
+    let request = |name: &str| CreateExternalServiceRequest {
+        name: name.to_string(),
+        service_type: ServiceType::Redis,
+        version: None,
+        parameters: HashMap::new(),
+        node_id: None,
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    };
+    for name in ["", "   ", "my cache", "cache/1"] {
+        let error = ExternalServiceManager::plan_creation(&request(name))
+            .err()
+            .unwrap_or_else(|| panic!("the name {name:?} was accepted"));
+        assert!(
+            matches!(
+                error,
+                ExternalServiceError::ParameterValidationFailed { .. }
+            ),
+            "the name {name:?} is refused as a validation failure, not {error:?}"
+        );
+    }
+    assert!(ExternalServiceManager::plan_creation(&request("my-cache_1.0")).is_ok());
+}
+
+/// A service stored under a name that predates the rule (#2455) still loads
+/// and stays editable: resending its own name is not a rename. Renaming it
+/// to another invalid name is refused and changes nothing.
+#[tokio::test]
+async fn a_stored_invalid_name_stays_editable_but_cannot_be_renamed_to_another() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping a_stored_invalid_name_stays_editable_but_cannot_be_renamed_to_another: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let legacy_name = "Legacy cache";
+    let mut stored = encrypted_service_model(0, serde_json::json!({"port": "6379"}));
+    stored.name = legacy_name.to_string();
+    stored.slug = Some("legacy-cache".to_string());
+    stored.service_type = "redis".to_string();
+    stored.status = "stopped".to_string();
+    let mut stored: external_services::ActiveModel = stored.into();
+    stored.id = sea_orm::ActiveValue::NotSet;
+    let stored = sea_orm::ActiveModelTrait::insert(stored, db.as_ref())
+        .await
+        .expect("insert a service stored under a legacy name");
+    // The key `encrypted_service_model` encrypts with; a stopped service's
+    // edit never reaches Docker, so an unreachable daemon is enough.
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(
+            bollard::Docker::connect_with_http(
+                "http://127.0.0.1:1",
+                1,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .expect("an HTTP Docker client is built without connecting"),
+        ),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+
+    let loaded = manager
+        .get_service_info(stored.id)
+        .await
+        .expect("a service with a legacy name still loads");
+    assert_eq!(loaded.name, legacy_name);
+
+    let rename = |name: &str| UpdateExternalServiceRequest {
+        name: Some(name.to_string()),
+        parameters: HashMap::new(),
+        docker_image: None,
+    };
+    let refused = manager
+        .update_service(stored.id, rename("another bad name"))
+        .await
+        .expect_err("a rename to a name Docker refuses");
+    assert!(
+        matches!(
+            refused,
+            ExternalServiceError::ParameterValidationFailed { service_id, .. } if service_id == stored.id
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        manager.get_service(stored.id).await.expect("reload").name,
+        legacy_name,
+        "a refused rename changes nothing"
+    );
+
+    // Past the name check, the edit goes on to the engine, which this test
+    // has no daemon for: whatever it returns, the name was not refused.
+    let resent = manager.update_service(stored.id, rename(legacy_name)).await;
+    assert!(
+        !matches!(
+            resent,
+            Err(ExternalServiceError::ParameterValidationFailed { .. })
+        ),
+        "resending the stored name is not a rename: {resent:?}"
+    );
+}
+
+/// A port edit the current container cannot take was stored and reported as
+/// applied (#2454 review): the engine refuses the recreation at start, but
+/// the edit had already been saved. The data-safety check now runs before the
+/// save, so when it cannot pass -- here, no Docker to inspect -- nothing is
+/// stored and the edit is refused.
+#[tokio::test]
+async fn a_port_edit_is_checked_before_it_is_saved() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping a_port_edit_is_checked_before_it_is_saved: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.connection_arc();
+    let mut stored = encrypted_service_model(0, serde_json::json!({"port": "6379"}));
+    stored.name = "port-edit-cache".to_string();
+    stored.slug = Some("port-edit-cache".to_string());
+    stored.service_type = "redis".to_string();
+    stored.status = "stopped".to_string();
+    let mut stored: external_services::ActiveModel = stored.into();
+    stored.id = sea_orm::ActiveValue::NotSet;
+    let stored = sea_orm::ActiveModelTrait::insert(stored, db.as_ref())
+        .await
+        .expect("insert a stopped service");
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(EncryptionService::new_from_password(
+            "service-parameter-reveal-test",
+        )),
+        Arc::new(
+            bollard::Docker::connect_with_http(
+                "http://127.0.0.1:1",
+                1,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .expect("an HTTP Docker client is built without connecting"),
+        ),
+        Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+    );
+
+    let result = manager
+        .update_service(
+            stored.id,
+            UpdateExternalServiceRequest {
+                name: None,
+                parameters: HashMap::from([("port".to_string(), JsonValue::from("6390"))]),
+                docker_image: None,
+            },
+        )
+        .await;
+
+    assert!(
+        result.is_err(),
+        "the port edit could not be checked: {result:?}"
+    );
+    let port = manager
+        .get_service_parameters(stored.id)
+        .await
+        .expect("read the stored parameters")
+        .get("port")
+        .cloned();
+    assert_eq!(
+        port,
+        Some(JsonValue::from("6379")),
+        "a port edit that was not checked must not be stored"
     );
 }
 

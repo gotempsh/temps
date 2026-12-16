@@ -30,6 +30,13 @@ impl From<FunnelError> for Problem {
             FunnelError::NotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Funnel Not Found")
                 .with_detail(error.to_string()),
+            FunnelError::InvalidName { ref source, .. } => {
+                let field = source.field();
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Funnel Name")
+                    .with_detail(error.to_string())
+                    .with_value("field", field)
+            }
             FunnelError::Database(ref source) => {
                 tracing::error!(error = %source, "funnels: database failure");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
