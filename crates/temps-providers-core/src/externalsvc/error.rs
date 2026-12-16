@@ -164,6 +164,24 @@ pub enum EngineError {
         reason: String,
     },
 
+    /// A service's edited host port could not be applied to its existing
+    /// container: the recreate guard refused the replacement, or rolled it
+    /// back, so the container still answers on its previous port while the
+    /// service is stored with the new one (#2454). `ports` says which port
+    /// moved, from what to what. Final, like [`Self::EnvOverridesNotApplied`]:
+    /// re-initialising would attempt the same replacement again.
+    #[error(
+        "The edited host port of service '{service}' was not applied ({ports}): {reason}. \
+         Its container '{container}' was kept on its previous port; set the port back, or \
+         resolve the cause and restart the service"
+    )]
+    HostPortNotApplied {
+        service: String,
+        container: String,
+        ports: String,
+        reason: String,
+    },
+
     #[error(transparent)]
     RestoreCancelled(#[from] RestoreCancelled),
 
@@ -303,6 +321,9 @@ impl From<&EngineError> for Problem {
             ),
             EngineError::EnvOverridesNotApplied { .. } => {
                 (StatusCode::CONFLICT, "Environment Overrides Not Applied")
+            }
+            EngineError::HostPortNotApplied { .. } => {
+                (StatusCode::CONFLICT, "Host Port Not Applied")
             }
             EngineError::StagedRestoreStillRunning(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,

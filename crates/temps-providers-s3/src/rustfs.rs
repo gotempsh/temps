@@ -299,11 +299,17 @@ async fn rustfs_container_drift(
         &rustfs_container_env(config),
         &applied_override_names,
         &config.env_overrides,
-        &[
-            (RUSTFS_API_CONTAINER_PORT, &config.port),
-            (RUSTFS_CONSOLE_CONTAINER_PORT, &config.console_port),
-        ],
+        &rustfs_desired_ports(config),
     )
+}
+
+/// Each container port RustFS publishes, with the host port `config` now
+/// gives it.
+fn rustfs_desired_ports(config: &RustfsConfig) -> [(&'static str, &str); 2] {
+    [
+        (RUSTFS_API_CONTAINER_PORT, &config.port),
+        (RUSTFS_CONSOLE_CONTAINER_PORT, &config.console_port),
+    ]
 }
 
 impl RustfsConfig {
@@ -948,9 +954,29 @@ impl RustfsService {
                     if same_image
                         && matches!(&e, EngineError::RecreateGuard(g) if g.is_refusal()) =>
                 {
-                    // Refreshing the specification is optional; the data is
-                    // not. Keep a running container (one with config drift)
-                    // as it is, and start a stopped one unchanged.
+                    // An edited host port is not optional: the service is
+                    // stored with it, so leaving the container on the old
+                    // one is an error, never success (#2454).
+                    let port_drift = super::port_util::container_host_port_drift(
+                        docker,
+                        &container_name,
+                        &rustfs_desired_ports(config),
+                    )
+                    .await;
+                    if let Some(ports) = port_drift {
+                        return super::finish_drift_recreate(
+                            docker,
+                            Err(e),
+                            &self.instance_name(),
+                            &container_name,
+                            Some(&ports),
+                        )
+                        .await;
+                    }
+                    // Refreshing the rest of the specification is optional;
+                    // the data is not. Keep a running container (one with
+                    // config drift) as it is, and start a stopped one
+                    // unchanged.
                     if is_running {
                         warn!(
                             service = %self.instance_name(),

@@ -758,9 +758,10 @@ impl ExternalServiceManager {
     pub(super) fn is_recreate_guard_verdict(error: &ExternalServiceError) -> bool {
         match error {
             ExternalServiceError::DataSafetyRefusal { .. } => true,
-            ExternalServiceError::Engine { source, .. } => {
-                matches!(source.as_ref(), EngineError::RecreateGuard(_))
-            }
+            ExternalServiceError::Engine { source, .. } => matches!(
+                source.as_ref(),
+                EngineError::RecreateGuard(_) | EngineError::HostPortNotApplied { .. }
+            ),
             _ => false,
         }
     }
@@ -772,14 +773,31 @@ impl ExternalServiceManager {
     /// name and recreates it again, which is exactly what the guard just
     /// refused or failed to complete safely.
     ///
-    /// Environment overrides that could not be applied are final too: the
-    /// original container was started unchanged, and re-initialising would
-    /// only attempt the same replacement again and report success.
+    /// Environment overrides and an edited host port that could not be
+    /// applied are final too: the original container was started unchanged,
+    /// and re-initialising would only attempt the same replacement again.
     fn guard_failure_for_start(
         service_id: i32,
         name: &str,
         error: &EngineError,
     ) -> Option<ExternalServiceError> {
+        if let EngineError::HostPortNotApplied {
+            service,
+            container,
+            ports,
+            reason,
+        } = error
+        {
+            return Some(ExternalServiceError::Engine {
+                service_id: Some(service_id),
+                source: Box::new(EngineError::HostPortNotApplied {
+                    service: service.clone(),
+                    container: container.clone(),
+                    ports: ports.clone(),
+                    reason: reason.clone(),
+                }),
+            });
+        }
         if let EngineError::EnvOverridesNotApplied {
             service,
             container,
@@ -1173,6 +1191,33 @@ mod tests {
             crate::handlers::handlers::external_service_problem(&failure, "generic".to_string());
         assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
         assert!(failure.to_string().contains("redis-cache"), "{failure}");
+    }
+
+    /// An edited host port that was not applied leaves the original on its
+    /// previous port; the start reports it (409, naming both ports) instead
+    /// of re-initialising, which would try the same replacement again.
+    #[test]
+    fn an_unapplied_host_port_is_final_on_start() {
+        let error = EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+            reason: "replacing the container was refused to keep its data".to_string(),
+        };
+        let failure = ExternalServiceManager::guard_failure_for_start(7, "orders", &error)
+            .expect("an unapplied host port is final");
+        let problem =
+            crate::handlers::handlers::external_service_problem(&failure, "generic".to_string());
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        let message = failure.to_string();
+        assert!(
+            message.contains("orders") && message.contains("5433") && message.contains("5599"),
+            "{message}"
+        );
+        assert!(
+            ExternalServiceManager::is_recreate_guard_verdict(&failure),
+            "never re-initialised over"
+        );
     }
 
     #[test]

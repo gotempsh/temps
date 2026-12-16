@@ -1188,6 +1188,72 @@ mod recreate_guard_docker {
         .await;
     }
 
+    /// #2454: an edited host port whose recreate the guard refuses (here the
+    /// cluster is on a volume a replacement would not mount). `init` used to
+    /// report success while the container kept answering on its old port and
+    /// the service was stored with the new one. It must fail, naming the
+    /// service and both ports, and leave the container as it was.
+    #[tokio::test]
+    async fn a_refused_port_change_fails_init_and_keeps_the_container_on_its_port() {
+        let Some(docker) = docker_or_skip("refused_port_change").await else {
+            return;
+        };
+        let scope = RunScope::new(&docker, "portmove");
+        let service = scope.name("svc");
+        let container = postgres_container_name(&service);
+        scope.track_volume(postgres_volume_names(&service)[0].clone());
+        let foreign = scope.name("stack_pgdata");
+        scope.track_volume(&foreign);
+        let port = find_available_port_async(&docker, 25432)
+            .await
+            .expect("free port");
+        let id = run_container(
+            &docker,
+            &container,
+            WALG_18,
+            &env(&[]),
+            None,
+            vec![volume_mount(&foreign, "/var/lib/postgresql")],
+            Some(("5432/tcp", port)),
+        )
+        .await;
+        seed(&docker, &container).await;
+        let edited = find_available_port_async(&docker, port + 1)
+            .await
+            .expect("another free port");
+
+        let provider = PostgresService::new(service.clone(), Arc::new(docker.clone()));
+        let err = provider
+            .init(ServiceConfig {
+                name: service.clone(),
+                service_type: ServiceType::Postgres,
+                version: None,
+                parameters: serde_json::to_value(config(edited, WALG_18)).expect("config"),
+            })
+            .await
+            .expect_err("a port change the guard refused is not applied");
+
+        let EngineError::HostPortNotApplied { ports, .. } = &err else {
+            panic!("expected HostPortNotApplied, got: {err:#}");
+        };
+        assert!(
+            ports.contains(&port.to_string()) && ports.contains(&edited.to_string()),
+            "{ports}"
+        );
+        let message = err.to_string();
+        assert!(message.contains(&format!("'{service}'")), "{message}");
+        assert!(message.contains("Nothing was changed"), "{message}");
+        assert_untouched(&docker, &container, &id).await;
+        let bound = crate::externalsvc::port_util::container_host_port_drift(
+            &docker,
+            &container,
+            &[(POSTGRES_CONTAINER_PORT, &port.to_string())],
+        )
+        .await;
+        assert_eq!(bound, None, "still bound to its previous port {port}");
+        scope.cleanup().await;
+    }
+
     /// `start()`'s drift reconcile on a legacy container (no
     /// shared_preload_libraries flag, so always "drifted"): it must start
     /// the container unchanged instead of replacing it.

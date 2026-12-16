@@ -489,11 +489,15 @@ impl MongodbService {
                     *config = attempt_config;
                     return Ok(());
                 }
-                // A failed guarded recreate has already put the original
-                // back under this name; never remove it as "the failed attempt".
+                // A failed guarded recreate (an edited port it did not apply
+                // included) has already put the original back under this
+                // name; never remove it as "the failed attempt".
                 Err(e)
                     if attempt < MAX_ATTEMPTS
-                        && !matches!(e, EngineError::RecreateGuard(_))
+                        && !matches!(
+                            e,
+                            EngineError::RecreateGuard(_) | EngineError::HostPortNotApplied { .. }
+                        )
                         && is_port_conflict_error(&e.to_string()) =>
                 {
                     warn!(
@@ -532,6 +536,34 @@ impl MongodbService {
                 target: "/data/db".to_string(),
             }],
         }
+    }
+
+    /// Why the managed container `container_name` no longer matches
+    /// `config`, or `None` when it does, and the edited host port part of it
+    /// on its own: changed environment overrides and an edited host port both
+    /// take a new container, so the service answers on the port it reports
+    /// (#2454).
+    async fn configuration_drift(
+        &self,
+        container_name: &str,
+        config: &MongodbRuntimeConfig,
+    ) -> (Option<String>, Option<String>) {
+        let port_drift = super::port_util::container_host_port_drift(
+            &self.docker,
+            container_name,
+            &[(MONGODB_CONTAINER_PORT, &config.port)],
+        )
+        .await;
+        let env_drift = crate::env_overrides::container_drift(
+            &self.docker,
+            container_name,
+            &config.env_overrides,
+        )
+        .await;
+        (
+            super::drift_reasons([env_drift, port_drift.clone()]),
+            port_drift,
+        )
     }
 
     /// Start an existing container; already running is fine.
@@ -2893,22 +2925,9 @@ impl ExternalService for MongodbService {
                     Err(e) => return Err(e.into()),
                 }
                 *self.config.write().await = Some(config);
-            } else if let Some(drift) = super::drift_reasons([
-                crate::env_overrides::container_drift(
-                    docker,
-                    &container_name,
-                    &config.env_overrides,
-                )
-                .await,
-                // An edited host port is applied the same way, so the service
-                // answers on the port it reports (#2454).
-                super::port_util::container_host_port_drift(
-                    docker,
-                    &container_name,
-                    &[(MONGODB_CONTAINER_PORT, &config.port)],
-                )
-                .await,
-            ]) {
+            } else if let (Some(drift), port_drift) =
+                self.configuration_drift(&container_name, &config).await
+            {
                 info!(
                     "MongoDB container {} has configuration drift ({}); recreating it (data volume preserved)",
                     container_name, drift
@@ -2933,11 +2952,20 @@ impl ExternalService for MongodbService {
                     // Run it, but report that the overrides did not apply.
                     Err(e) if e.original_in_place() => {
                         self.start_existing_container(&container_name).await?;
-                        return Err(super::env_overrides_not_applied(
-                            &self.name,
-                            &container_name,
-                            &e,
-                        ));
+                        // An edited port is named as such: the service is
+                        // stored with it while the original still answers on
+                        // the previous one (#2454).
+                        return Err(match port_drift {
+                            Some(ports) => super::host_port_not_applied(
+                                &self.name,
+                                &container_name,
+                                &ports,
+                                &e,
+                            ),
+                            None => {
+                                super::env_overrides_not_applied(&self.name, &container_name, &e)
+                            }
+                        });
                     }
                     // The rollback did not complete: never start anything
                     // that may share the data with another server.

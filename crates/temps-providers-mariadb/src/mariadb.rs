@@ -1163,27 +1163,28 @@ impl MariaDbService {
                 .or_else(|| existing.image.clone())
                 .unwrap_or_default();
             let same_image = existing_image == config.docker_image;
+            // Same image: changed environment overrides and an edited host
+            // port call for a new container. Never for an imported,
+            // operator-owned one.
+            let (env_drift, port_drift) = match (same_image, &config.container_name) {
+                (true, None) => (
+                    crate::env_overrides::container_drift(
+                        docker,
+                        &container_name,
+                        &config.env_overrides,
+                    )
+                    .await,
+                    super::port_util::container_host_port_drift(
+                        docker,
+                        &container_name,
+                        &[(MARIADB_CONTAINER_PORT, &config.port)],
+                    )
+                    .await,
+                ),
+                _ => (None, None),
+            };
             if same_image {
-                // Same image: only changed environment overrides call for a
-                // new container. Never for an imported, operator-owned one.
-                let drift = match config.container_name {
-                    Some(_) => None,
-                    None => super::drift_reasons([
-                        crate::env_overrides::container_drift(
-                            docker,
-                            &container_name,
-                            &config.env_overrides,
-                        )
-                        .await,
-                        super::port_util::container_host_port_drift(
-                            docker,
-                            &container_name,
-                            &[(MARIADB_CONTAINER_PORT, &config.port)],
-                        )
-                        .await,
-                    ]),
-                };
-                let Some(drift) = drift else {
+                let Some(drift) = super::drift_reasons([env_drift, port_drift.clone()]) else {
                     info!(
                         "Container {} already exists with same image",
                         container_name
@@ -1218,8 +1219,17 @@ impl MariaDbService {
             .await
             .map(|_| ())
             .map_err(EngineError::from);
+            // An edited port that was not applied is an error, never
+            // success (#2454); overrides alone are reported by start().
             return if same_image {
-                super::keep_original_when_untouched(result, &self.name, &container_name)
+                super::finish_drift_recreate(
+                    docker,
+                    result,
+                    &self.name,
+                    &container_name,
+                    port_drift.as_deref(),
+                )
+                .await
             } else {
                 result
             };
