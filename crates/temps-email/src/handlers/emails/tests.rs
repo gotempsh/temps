@@ -941,3 +941,81 @@ async fn resend_requires_authentication_and_the_send_permission() {
         .unwrap();
     assert_eq!(reader.status(), StatusCode::FORBIDDEN);
 }
+
+/// When the email cannot be loaded, reading or resending it answers a 500
+/// Problem, not the 404 of a missing email, and the body reveals neither the
+/// stored email nor the database error. Nothing is audited for the resend.
+#[tokio::test]
+async fn a_failed_email_lookup_answers_500_without_revealing_the_email() {
+    let Some((db, admin_state)) = setup_test_env().await else {
+        return;
+    };
+    let project_id = create_test_project(&db.db).await;
+    let email_id = capture_project_email(&admin_state, project_id, "lookup-failure").await;
+    // Break the lookup in this test's own database only: every test runs in
+    // a database (or schema) of its own, so this rename touches nothing else.
+    db.db
+        .execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "ALTER TABLE emails RENAME TO emails_unavailable".to_string(),
+        ))
+        .await
+        .unwrap();
+    let audit = Arc::new(RecordingAuditLogger::default());
+    let app = build_session_app(with_access(&admin_state, audit.clone(), None));
+
+    for (operation, request) in [
+        ("read", get(&format!("/emails/{email_id}"))),
+        ("resend", resend(email_id)),
+    ] {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{operation}"
+        );
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("problem+json")),
+            "{operation} must answer Problem Details"
+        );
+        let problem = json_body(response).await;
+        assert_eq!(
+            problem["type"], "https://temps.sh/probs/internal-server-error",
+            "{operation}: {problem}"
+        );
+        assert_eq!(
+            problem["error_code"], "INTERNAL_SERVER_ERROR",
+            "{operation}"
+        );
+        assert_eq!(problem["title"], "Internal Server Error", "{operation}");
+        assert_eq!(
+            problem["detail"],
+            format!("Could not load email {email_id}"),
+            "{operation}"
+        );
+        let body = problem.to_string();
+        for stored in [
+            "recipient@test.com",
+            "not-set-up.example.com",
+            "<p>Test</p>",
+        ] {
+            assert!(
+                !body.contains(stored),
+                "{operation} revealed {stored}: {body}"
+            );
+        }
+        assert!(
+            !body.contains("emails"),
+            "{operation} revealed the database error: {body}"
+        );
+    }
+    assert!(
+        audit.recorded().is_empty(),
+        "a resend that could not load its email must not be audited, got {:?}",
+        audit.recorded()
+    );
+}
