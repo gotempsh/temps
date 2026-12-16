@@ -327,7 +327,7 @@ async fn list_traffic_filters(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let (filters, total) = state
         .filter_service

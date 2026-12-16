@@ -129,7 +129,7 @@ struct SandboxRow {
 }
 
 fn page_bounds(page: Option<u64>, page_size: Option<u64>) -> (u64, u64, u64) {
-    let page = page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(page);
     let page_size = page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);

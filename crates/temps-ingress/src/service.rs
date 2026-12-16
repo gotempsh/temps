@@ -2529,7 +2529,7 @@ fn connector_view(
 /// `(page, page_size)`: page from 1, size 20 by default and at most 100.
 fn page_bounds(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
     (
-        page.unwrap_or(1).max(1),
+        temps_core::pagination::clamp_page(page),
         page_size
             .unwrap_or(DEFAULT_PAGE_SIZE)
             .clamp(1, MAX_PAGE_SIZE),

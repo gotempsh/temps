@@ -625,3 +625,10 @@ fn every_error_has_its_status_and_names_what_failed() {
         );
     }
 }
+
+#[test]
+fn backup_lists_clamp_a_huge_page_so_its_offset_still_binds() {
+    let (page, page_size) = normalize_pagination(Some(i64::MAX as u64), None);
+    assert_eq!(page, temps_core::config::MAX_PAGE);
+    assert!(i64::try_from((page - 1) * page_size).is_ok());
+}
