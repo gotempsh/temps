@@ -35,18 +35,29 @@ export interface EnvParseResult {
 
 const KEY_PATTERN = /^[^\s=#"'`]+$/
 
-/** Characters that force double quotes so the value round-trips. */
+/**
+ * Characters that force quotes so the value round-trips. A backslash does
+ * not: unquoted, it is literal to every reader.
+ */
 function needsQuotes(value: string): boolean {
-  return value !== value.trim() || /[\n\r\t"'`\\#]/.test(value)
+  return value !== value.trim() || /[\n\r\t"'`#]/.test(value)
 }
 
+/**
+ * Quotes a value so every reader of the text gets it back unchanged: the raw
+ * editor, Import .env, and `temps envs vars import` (Copy as .env text is
+ * pasted into all three). Single quotes are literal in each of them, so they
+ * are used unless the value holds a `'` or a line break. Only then are double
+ * quotes used, with `\\ \" \n \r` escapes; the CLI's reader keeps `\\` as two
+ * characters, the one case it does not read back.
+ */
 function quote(value: string): string {
+  if (!/[\n\r']/.test(value)) return `'${value}'`
   const escaped = value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t')
   return `"${escaped}"`
 }
 
@@ -167,10 +178,10 @@ export function parseEnvText(
 
 /**
  * Which escapes `text` was written with, when it shows it:
- * - `cli-export` when it cannot be the console's Copy as .env:
- *   `serializeEnvText` double-quotes every value holding a backslash and
- *   writes no pair but `\n \r \t \" \\`, so a backslash in an unquoted value or
- *   any other pair in quotes (`"\d+"`, `"C:\Program Files"`) rules it out.
+ * - `cli-export` when it cannot be the console's Copy as .env: inside double
+ *   quotes `serializeEnvText` writes no backslash pair but `\n \r \t \" \\`
+ *   (`\t` in earlier versions), so any other pair (`"\d+"`,
+ *   `"C:\Program Files"`) rules it out.
  * - `editor` when it cannot be `temps envs vars export`, which quotes a value
  *   only for a space, `#`, newline or `"`: a quoted value with a backslash and
  *   none of those (`"\\d+\\s"`) was not written by it. Also when both readings
@@ -288,8 +299,6 @@ function parseEnvLines(
     } else {
       const comment = raw.search(/\s#/)
       value = (comment < 0 ? raw : raw.slice(0, comment)).trim()
-      // serializeEnvText quotes every value holding a backslash.
-      if (value.includes('\\')) notConsole = true
     }
 
     const firstLine = firstLineByKey.get(key)

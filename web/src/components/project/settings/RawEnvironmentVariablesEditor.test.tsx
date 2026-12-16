@@ -119,7 +119,7 @@ test('Copy as .env copies the edited variables in a form Import .env reads back 
   const editor = (await view.findByLabelText(
     'Environment variables for production'
   )) as HTMLTextAreaElement
-  await waitFor(() => expect(editor.value).toBe('MATCH="\\\\d+ items"\n'))
+  await waitFor(() => expect(editor.value).toBe('MATCH=\\d+ items\n'))
   // A line typed by hand, written as a CLI export would write it.
   fireEvent.change(editor, {
     target: { value: `${editor.value}DIR=C:\\tools\n` },
@@ -128,6 +128,8 @@ test('Copy as .env copies the edited variables in a form Import .env reads back 
 
   await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
   const copied = writeText.mock.calls[0][0]
+  // Unquoted backslashes: literal to Import .env and to temps envs vars import.
+  expect(copied).toBe('MATCH=\\d+ items\nDIR=C:\\tools\n')
   const imported = parseImportedEnv(copied)
   expect(imported.needsSource).toBe(false)
   expect(imported.variables.map(({ key, value }) => ({ key, value }))).toEqual([

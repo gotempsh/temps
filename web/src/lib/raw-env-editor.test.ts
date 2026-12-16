@@ -50,12 +50,44 @@ describe('serializeEnvText / parseEnvText', () => {
       { key: 'TAB', value: 'a\tb' },
       { key: 'CRLF', value: 'a\r\nb' },
       { key: 'EQUALS', value: 'a=b=c' },
+      { key: 'REGEX', value: '\\d+\\s' },
+      { key: 'BACKSLASH_SPACE', value: 'C:\\Program Files\\App' },
+      { key: 'BACKSLASH_APOSTROPHE', value: "it's C:\\temp\nnext" },
+      { key: 'TRAILING_BACKSLASH', value: 'C:\\ ' },
     ]
 
     const parsed = parseEnvText(serializeEnvText(entries))
 
     expect(parsed.errors).toEqual([])
     expect(parsed.entries).toEqual(entries)
+  })
+
+  test('writes backslashes so temps envs vars import reads them back unchanged', () => {
+    // The same text is pinned in apps/temps-cli/src/lib/env-file.test.ts,
+    // which checks the CLI's reader returns these values.
+    const values = {
+      REGEX: '\\d+',
+      MATCH: '\\d+ items',
+      WINDOWS: 'C:\\Program Files\\tools',
+      TABBED_PATH: 'C:\\temp files\\release',
+      HASHED: 'C:\\tools #1',
+      QUOTED: 'say "hi" \\d',
+    }
+    const entries = Object.entries(values).map(([key, value]) => ({
+      key,
+      value,
+    }))
+    expect(serializeEnvText(entries)).toBe(
+      [
+        'REGEX=\\d+',
+        'MATCH=\\d+ items',
+        'WINDOWS=C:\\Program Files\\tools',
+        'TABBED_PATH=C:\\temp files\\release',
+        "HASHED='C:\\tools #1'",
+        'QUOTED=\'say "hi" \\d\'',
+      ].join('\n') + '\n'
+    )
+    expect(parseEnvText(serializeEnvText(entries)).entries).toEqual(entries)
   })
 
   test('leaves simple values unquoted so the text reads like a .env file', () => {
