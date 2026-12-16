@@ -404,24 +404,7 @@ pub async fn get_email(
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
 
-    let email = state.email_service.get(email_id).await.map_err(|e| {
-        error!("Failed to get email: {}", e);
-        not_found().detail("Email not found").build()
-    })?;
-    // Another project's email reads as missing, so its existence is not
-    // revealed either.
-    let hidden_project_ids = hidden_email_project_ids(&state, &auth).await?;
-    let visible = match email.project_id {
-        Some(project_id) => {
-            auth.is_scoped_to_project(project_id) && !hidden_project_ids.contains(&project_id)
-        }
-        None => auth.project_id().is_none(),
-    };
-    if !visible {
-        return Err(not_found()
-            .detail(format!("Email {email_id} not found"))
-            .build());
-    }
+    let email = visible_email(&state, &auth, email_id).await?;
 
     let response = EmailResponse {
         id: email.id.to_string(),
@@ -453,6 +436,47 @@ pub async fn get_email(
     };
 
     Ok(Json(response))
+}
+
+/// Load email `email_id` if this caller may see it, for every `/emails/{id}`
+/// endpoint.
+///
+/// An email in a project hidden from the caller, or outside the project a
+/// scoped credential is bound to, answers exactly like an email that does not
+/// exist: the same 404 and the same detail, so the endpoint does not confirm
+/// that another project's email exists. Call it before anything that acts on
+/// the email or records an audit entry for it.
+pub(super) async fn visible_email(
+    state: &AppState,
+    auth: &temps_authz::AuthContext,
+    email_id: Uuid,
+) -> Result<temps_entities::emails::Model, Problem> {
+    let email_not_found = || {
+        not_found()
+            .detail(format!("Email {email_id} not found"))
+            .build()
+    };
+    let email = match state.email_service.get(email_id).await {
+        Ok(email) => email,
+        Err(crate::errors::EmailError::EmailNotFound(_)) => return Err(email_not_found()),
+        Err(error) => {
+            error!(email_id = %email_id, error = %error, "Failed to load email");
+            return Err(internal_server_error()
+                .detail(format!("Could not load email {email_id}"))
+                .build());
+        }
+    };
+    let hidden_project_ids = hidden_email_project_ids(state, auth).await?;
+    let visible = match email.project_id {
+        Some(project_id) => {
+            auth.is_scoped_to_project(project_id) && !hidden_project_ids.contains(&project_id)
+        }
+        None => auth.project_id().is_none(),
+    };
+    if !visible {
+        return Err(email_not_found());
+    }
+    Ok(email)
 }
 
 /// Projects whose emails this caller may not read: those the project access
@@ -531,6 +555,10 @@ pub async fn resend_email(
 
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
+
+    // Before the audit entry and the resend: an email the caller cannot see
+    // is neither resent nor confirmed to exist.
+    visible_email(&state, &auth, email_id).await?;
 
     let correlation_id = Uuid::new_v4();
     let request_audit = EmailResendRequestedAudit {
@@ -1205,19 +1233,15 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn audit_failure_prevents_resend_with_a_stable_problem() {
-        let Some((_db, state)) = setup_test_env_with_audit(Arc::new(FailingAuditLogger)).await
-        else {
+        let Some((db, state)) = setup_test_env().await else {
             return;
         };
+        let project_id = create_test_project(&db.db).await;
+        let email_id = capture_project_email(&state, project_id, "audit-failure-resend").await;
+        let state = with_access(&state, Arc::new(FailingAuditLogger), None);
 
         let response = build_session_app(state)
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/emails/{}/resend", Uuid::new_v4()))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(resend(email_id))
             .await
             .unwrap();
 
@@ -1276,7 +1300,7 @@ pub(super) mod tests {
     }
 
     /// Hides one project from every user it is asked about.
-    struct HidesProject(i32);
+    pub(in crate::handlers) struct HidesProject(pub(in crate::handlers) i32);
 
     #[async_trait::async_trait]
     impl temps_core::ProjectAccessChecker for HidesProject {
@@ -1303,6 +1327,85 @@ pub(super) mod tests {
     async fn json_body(response: axum::response::Response) -> serde_json::Value {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn resend(email_id: impl std::fmt::Display) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/emails/{email_id}/resend"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// The same services as `base`, with another audit logger and project
+    /// access checker.
+    pub(in crate::handlers) fn with_access(
+        base: &AppState,
+        audit_service: Arc<dyn AuditLogger>,
+        project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    ) -> Arc<AppState> {
+        Arc::new(AppState {
+            provider_service: base.provider_service.clone(),
+            domain_service: base.domain_service.clone(),
+            email_service: base.email_service.clone(),
+            validation_service: base.validation_service.clone(),
+            tracking_service: base.tracking_service.clone(),
+            audit_service,
+            project_access_checker,
+            dns_provider_service: None,
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            tracking_setup_service: base.tracking_setup_service.clone(),
+            config_service: base.config_service.clone(),
+        })
+    }
+
+    /// Records the type of every audit entry written.
+    #[derive(Default)]
+    struct RecordingAuditLogger(std::sync::Mutex<Vec<String>>);
+
+    impl RecordingAuditLogger {
+        fn recorded(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AuditLogger for RecordingAuditLogger {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.0.lock().unwrap().push(operation.operation_type());
+            Ok(())
+        }
+    }
+
+    /// A deployment of `project_id` sends an email; with no provider
+    /// configured it is captured, ready to be resent.
+    async fn capture_project_email(state: &Arc<AppState>, project_id: i32, key: &str) -> Uuid {
+        let response = build_deployment_token_app(state.clone(), project_id)
+            .oneshot(send_request("not-set-up.example.com", Some(key)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let sent = json_body(response).await;
+        assert_eq!(sent["status"], "captured");
+        sent["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// The delivery claim of a project email, which a resend takes over.
+    async fn delivery_claim(
+        db: &Arc<sea_orm::DatabaseConnection>,
+        email_id: Uuid,
+    ) -> temps_entities::email_idempotency_keys::Model {
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+        use temps_entities::email_idempotency_keys;
+        email_idempotency_keys::Entity::find()
+            .filter(email_idempotency_keys::Column::EmailId.eq(email_id))
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     /// With no email provider configured, a deployment's send is captured,
@@ -1370,19 +1473,11 @@ pub(super) mod tests {
             );
         }
 
-        let state = Arc::new(AppState {
-            provider_service: admin_state.provider_service.clone(),
-            domain_service: admin_state.domain_service.clone(),
-            email_service: admin_state.email_service.clone(),
-            validation_service: admin_state.validation_service.clone(),
-            tracking_service: admin_state.tracking_service.clone(),
-            audit_service: admin_state.audit_service.clone(),
-            project_access_checker: Some(Arc::new(HidesProject(hidden_project))),
-            dns_provider_service: None,
-            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
-            tracking_setup_service: admin_state.tracking_setup_service.clone(),
-            config_service: admin_state.config_service.clone(),
-        });
+        let state = with_access(
+            &admin_state,
+            admin_state.audit_service.clone(),
+            Some(Arc::new(HidesProject(hidden_project))),
+        );
         let app = build_session_app_as(state, Role::User);
 
         let listed = json_body(app.clone().oneshot(get("/emails")).await.unwrap()).await;
@@ -1407,5 +1502,132 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(visible.status(), StatusCode::OK);
+    }
+
+    /// A user who cannot see an email's project gets the same 404 for
+    /// resending it as for an email that does not exist, and the email is
+    /// neither resent nor audited. An email in a project they can see is
+    /// still resent.
+    #[tokio::test]
+    async fn a_user_cannot_resend_an_email_of_a_project_hidden_from_them() {
+        use sea_orm::EntityTrait;
+        use temps_entities::emails;
+
+        let Some((db, admin_state)) = setup_test_env().await else {
+            return;
+        };
+        let hidden_project = create_test_project(&db.db).await;
+        let visible_project = create_test_project(&db.db).await;
+        let hidden = capture_project_email(&admin_state, hidden_project, "hidden-resend").await;
+        let visible = capture_project_email(&admin_state, visible_project, "visible-resend").await;
+        // Let both delivery claims lapse, so a resend that reached the
+        // service would take the claim over and deliver.
+        db.db
+            .execute(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "UPDATE email_idempotency_keys SET lease_expires_at = now() - interval '1 second'"
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let hidden_before = emails::Entity::find_by_id(hidden)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        let hidden_claim_before = delivery_claim(&db.db, hidden).await;
+
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = with_access(
+            &admin_state,
+            audit.clone(),
+            Some(Arc::new(HidesProject(hidden_project))),
+        );
+        let app = build_session_app_as(state, Role::User);
+
+        let missing_id = Uuid::new_v4();
+        let missing = app.clone().oneshot(resend(missing_id)).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let mut missing = json_body(missing).await;
+        let refused = app.clone().oneshot(resend(hidden)).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        let mut refused = json_body(refused).await;
+        // Indistinguishable from an email that does not exist (apart from
+        // when each problem was generated).
+        for body in [&mut missing, &mut refused] {
+            body.as_object_mut().unwrap().remove("timestamp");
+        }
+        assert_eq!(
+            refused.to_string(),
+            missing
+                .to_string()
+                .replace(&missing_id.to_string(), &hidden.to_string())
+        );
+        assert!(
+            !refused.to_string().contains("example.com"),
+            "the refusal must not reveal stored data: {refused}"
+        );
+        assert!(
+            audit.recorded().is_empty(),
+            "a refused resend must not be audited, got {:?}",
+            audit.recorded()
+        );
+        let hidden_after = emails::Entity::find_by_id(hidden)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hidden_after, hidden_before, "the hidden email was touched");
+        assert_eq!(
+            delivery_claim(&db.db, hidden).await,
+            hidden_claim_before,
+            "the hidden email's delivery claim was taken over"
+        );
+
+        let resent = app.oneshot(resend(visible)).await.unwrap();
+        assert_eq!(resent.status(), StatusCode::OK);
+        assert_eq!(json_body(resent).await["id"], visible.to_string());
+        assert_eq!(
+            audit.recorded().len(),
+            2,
+            "a resend is audited when requested and when completed"
+        );
+        assert!(
+            delivery_claim(&db.db, visible).await.lease_expires_at > chrono::Utc::now(),
+            "the visible email's resend took its delivery claim"
+        );
+    }
+
+    /// Resending needs a signed-in caller holding `EmailsSend`; a role
+    /// without it is refused before the email is looked up.
+    #[tokio::test]
+    async fn resend_requires_authentication_and_the_send_permission() {
+        let Some((db, state)) = setup_test_env().await else {
+            return;
+        };
+        let project_id = create_test_project(&db.db).await;
+        let email_id = capture_project_email(&state, project_id, "permission-resend").await;
+
+        let metadata_only = middleware::from_fn(
+            |mut req: Request<Body>, next: axum::middleware::Next| async move {
+                req.extensions_mut().insert(test_request_metadata());
+                next.run(req).await
+            },
+        );
+        let anonymous = routes()
+            .layer(metadata_only)
+            .with_state(state.clone())
+            .oneshot(resend(email_id))
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        assert!(!AuthContext::new_session(test_user(), Role::Reader)
+            .has_permission(&temps_authz::Permission::EmailsSend));
+        let reader = build_session_app_as(state, Role::Reader)
+            .oneshot(resend(email_id))
+            .await
+            .unwrap();
+        assert_eq!(reader.status(), StatusCode::FORBIDDEN);
     }
 }
