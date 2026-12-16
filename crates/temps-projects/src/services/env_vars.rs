@@ -166,6 +166,8 @@ impl EnvVarService {
         value: String,
         is_secret: bool,
     ) -> Result<EnvVarWithEnvironments, EnvVarError> {
+        let key = temps_core::names::env_var_key("key", &key)
+            .map_err(|source| EnvVarError::InvalidKey { project_id, source })?;
         // Empty secrets are almost always accidental and cannot authenticate
         // anything, so reject them at creation.
         if is_secret && value.is_empty() {
@@ -311,6 +313,10 @@ impl EnvVarService {
                             omit_keeps_stored: false,
                         });
                     }
+                    // Checked only when it changes, so a variable saved
+                    // before the check can still be edited.
+                    let key = temps_core::names::renamed_env_var_key("key", &key, &env_var.key)
+                        .map_err(|source| EnvVarError::InvalidKey { project_id, source })?;
 
                     let mut active_var: env_vars::ActiveModel = env_var.into();
                     active_var.key = Set(key.clone());
