@@ -137,7 +137,7 @@ async fn setup_e2e_as(
     axum::Router,
     i32, // project_id
 )> {
-    setup_e2e_as_full(role, false)
+    setup_e2e_as_full(role, false, false)
         .await
         .map(|(db, router, project_id, _store)| (db, router, project_id))
 }
@@ -160,7 +160,7 @@ async fn setup_e2e_with_metrics_store() -> Option<(
     std::sync::Arc<dyn temps_metrics::MetricsStore>,
 )> {
     let (db, router, project_id, store) =
-        setup_e2e_as_full(Some(temps_authz::Role::Admin), true).await?;
+        setup_e2e_as_full(Some(temps_authz::Role::Admin), true, false).await?;
     Some((
         db,
         router,
@@ -173,9 +173,12 @@ async fn setup_e2e_with_metrics_store() -> Option<(
 /// [`setup_e2e_with_metrics_store`]. `with_metrics_store` controls whether
 /// `OtelAppState::metrics_store` is `Some(..)` (backed by a real
 /// `TimescaleMetricsStore` on the same test database) or `None`.
+/// `project_key` makes the caller an API key with `role`, scoped to the
+/// test project, instead of a session.
 async fn setup_e2e_as_full(
     role: Option<temps_authz::Role>,
     with_metrics_store: bool,
+    project_key: bool,
 ) -> Option<(
     temps_test_utils::TestDatabase,
     axum::Router,
@@ -356,7 +359,23 @@ async fn setup_e2e_as_full(
     //
     // `role: None` injects nothing, which is how the unauthenticated case is
     // reproduced — RequireAuth then finds no AuthContext and returns 401.
-    let auth_context = role.map(|r| temps_authz::AuthContext::new_session(user.clone(), r));
+    let auth_context = role.map(|r| {
+        if project_key {
+            temps_authz::AuthContext::new_api_key(
+                user.clone(),
+                Some(r),
+                None,
+                "tkp_synthetic".into(),
+                1,
+            )
+            .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                project_id,
+                environment_id: None,
+            }))
+        } else {
+            temps_authz::AuthContext::new_session(user.clone(), r)
+        }
+    });
     let auth_middleware = middleware::from_fn(
         move |mut req: axum::extract::Request, next: middleware::Next| {
             let auth_ctx = auth_context.clone();
@@ -591,6 +610,65 @@ fn build_logs_request(
 }
 
 // ── Trace E2E tests ─────────────────────────────────────────────────
+
+/// #2489: a read-only key scoped to one project reads that project's logs,
+/// traces and metrics, and nothing of another project. `/otel/logs` names
+/// its project in the query, so the handler's guard is what refuses it.
+#[tokio::test]
+async fn project_key_reads_only_its_own_projects_telemetry() {
+    let Some((_db, router, project_id, _)) =
+        setup_e2e_as_full(Some(temps_authz::Role::Reader), false, true).await
+    else {
+        return;
+    };
+    let get = |uri: String| {
+        router.clone().oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let problem_type = |body: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(body).unwrap()["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    for uri in [
+        format!("/otel/logs?project_id={project_id}"),
+        format!("/otel/traces?project_id={project_id}"),
+        format!("/otel/metric-names/{project_id}"),
+    ] {
+        let response = get(uri.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+    let other = project_id + 1000;
+    for (uri, expected) in [
+        (
+            format!("/otel/logs?project_id={other}"),
+            "https://temps.sh/probs/cross-project-access-denied",
+        ),
+        (
+            format!("/otel/traces?project_id={other}"),
+            "https://temps.sh/probs/cross-project-access-denied",
+        ),
+        (
+            format!("/otel/metric-names/{other}"),
+            "https://temps.sh/probs/api-key-scope-denied",
+        ),
+        (
+            "/otel/global/spans".to_string(),
+            "https://temps.sh/probs/api-key-scope-denied",
+        ),
+    ] {
+        let response = get(uri.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(problem_type(&body), expected, "{uri}");
+    }
+}
 
 #[tokio::test]
 async fn test_e2e_ingest_traces_and_query_back() {

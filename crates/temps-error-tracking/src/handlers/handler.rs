@@ -1714,6 +1714,89 @@ mod tests {
         (project.id, group.id)
     }
 
+    /// #2489: a read-only key scoped to one project reads that project's
+    /// error groups, events and stats, and nothing of another project; it
+    /// cannot change a group even with the key's own project.
+    #[tokio::test]
+    async fn project_key_reads_only_its_own_projects_errors() {
+        use tower::ServiceExt;
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping project key error-tracking test: {error}");
+                return;
+            }
+            Err(error) => panic!("project key error-tracking test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let (project_id, group_id) = seed_group(db.as_ref()).await;
+        let state = Arc::new(AppState {
+            error_tracking_service: Arc::new(ErrorTrackingService::new(db.clone())),
+            alert_service: Arc::new(ErrorAlertService::new(db.clone())),
+            audit_service: Arc::new(RecordingAuditLogger::default()),
+            project_access_checker: None,
+        });
+        let key = |project_id| {
+            AuthContext::new_api_key(
+                test_user(5),
+                Some(Role::Reader),
+                None,
+                "tkp_synthetic".to_string(),
+                1,
+            )
+            .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                project_id,
+                environment_id: None,
+            }))
+        };
+        let send = |auth: AuthContext, method: &'static str, uri: String| {
+            let router = configure_routes().with_state(state.clone());
+            async move {
+                let mut request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"status":"resolved"}"#))
+                    .expect("request");
+                request.extensions_mut().insert(auth);
+                request.extensions_mut().insert(metadata());
+                let response = router.oneshot(request).await.expect("router answers");
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+        let reads = |project_id: i32| {
+            [
+                format!("/projects/{project_id}/error-groups"),
+                format!("/projects/{project_id}/error-groups/{group_id}"),
+                format!("/projects/{project_id}/error-groups/{group_id}/events"),
+                format!("/projects/{project_id}/error-stats"),
+            ]
+        };
+        for uri in reads(project_id) {
+            let (status, body) = send(key(project_id), "GET", uri.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+        for uri in reads(project_id) {
+            let (status, body) = send(key(project_id + 10_000), "GET", uri.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["type"], "https://temps.sh/probs/api-key-scope-denied");
+        }
+        let (status, body) = send(
+            key(project_id),
+            "PUT",
+            format!("/projects/{project_id}/error-groups/{group_id}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["type"], "https://temps.sh/probs/api-key-scope-denied");
+    }
+
     #[tokio::test]
     async fn update_error_group_emits_audit_event_only_on_success() {
         let test_db = match TestDatabase::with_migrations().await {

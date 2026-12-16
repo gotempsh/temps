@@ -237,6 +237,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -342,6 +343,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -384,6 +386,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -582,6 +585,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     // Custom timeframe only when BOTH bounds are given; otherwise the documented
     // default (last 24h) applies. These were previously non-optional `DateTime`
@@ -643,6 +647,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     // Custom range only when BOTH bounds are given; otherwise fall back to the
     // `days`-based default (see get_uptime_history's own doc: 60 days). These
@@ -704,6 +709,7 @@ where
         .get_monitor_project_id(monitor_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     let interval = query.interval.as_deref().unwrap_or("hourly");
     // These were previously non-optional `DateTime` fields, so the documented
@@ -832,6 +838,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     let (incidents, total) = app_state
         .status_page_service()
@@ -881,6 +888,7 @@ where
         .get_incident_project_id(incident_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -1080,6 +1088,7 @@ where
         .get_incident_project_id(incident_id)
         .await
         .map_err(map_error)?;
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     app_state
         .status_page_service()
@@ -1211,6 +1220,7 @@ where
     T: StatusPageAppState,
 {
     permission_guard!(auth, StatusPageRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, app_state.project_access_checker());
     let interval = bucket_query.interval.as_deref().unwrap_or("hourly");
     // Previously non-optional `DateTime` fields made the documented
@@ -2868,6 +2878,120 @@ mod tests {
         .map(|p| p.status_code);
 
         assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
+    }
+
+    async fn send_as(
+        fx: &Fixture,
+        auth: AuthContext,
+        method: &str,
+        uri: String,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(&uri)
+            .body(axum::body::Body::empty())
+            .expect("request");
+        request.extensions_mut().insert(auth);
+        let response = create_router::<TestAppState>()
+            .with_state(fx.app_state.clone())
+            .oneshot(request)
+            .await
+            .expect("router is infallible");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    fn reader_key_scoped_to(project_id: i32, environment_id: Option<i32>) -> AuthContext {
+        AuthContext::new_api_key(
+            test_user(),
+            Some(Role::Reader),
+            None,
+            "tkp_synthetic".to_string(),
+            1,
+        )
+        .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+            project_id,
+            environment_id,
+        }))
+    }
+
+    /// #2489: a project key reads its own project's uptime monitors and
+    /// incidents, by project and by ID, and nothing of another project.
+    #[tokio::test]
+    async fn project_key_reads_only_its_own_projects_uptime_monitors() {
+        let fx = build_fixture(|_| None).await;
+        let own = reader_key_scoped_to(fx.project_id, None);
+        for uri in [
+            format!("/projects/{}/status", fx.project_id),
+            format!("/projects/{}/monitors", fx.project_id),
+            format!("/projects/{}/incidents", fx.project_id),
+            format!("/monitors/{}", fx.monitor_id),
+            format!("/incidents/{}", fx.incident_id),
+            format!("/incidents/{}/updates", fx.incident_id),
+        ] {
+            let (status, body) = send_as(&fx, own.clone(), "GET", uri.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+
+        // The path names another project: the key scope refuses it.
+        let other = reader_key_scoped_to(fx.project_id + 1000, None);
+        let (status, body) = send_as(
+            &fx,
+            other.clone(),
+            "GET",
+            format!("/projects/{}/monitors", fx.project_id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["type"], "https://temps.sh/probs/api-key-scope-denied");
+
+        // By ID the path carries no project: the handler's guard refuses it.
+        for uri in [
+            format!("/monitors/{}", fx.monitor_id),
+            format!("/monitors/{}/current-status", fx.monitor_id),
+            format!("/incidents/{}", fx.incident_id),
+            format!("/incidents/{}/updates", fx.incident_id),
+        ] {
+            let (status, body) = send_as(&fx, other.clone(), "GET", uri.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/cross-project-access-denied",
+                "{uri}"
+            );
+        }
+
+        // Writes and environment keys stay outside the scope.
+        let environment_key = reader_key_scoped_to(fx.project_id, Some(fx.environment_id));
+        for (auth, method, uri) in [
+            (own.clone(), "PATCH", format!("/monitors/{}", fx.monitor_id)),
+            (
+                own.clone(),
+                "DELETE",
+                format!("/monitors/{}", fx.monitor_id),
+            ),
+            (
+                own,
+                "POST",
+                format!("/projects/{}/incidents", fx.project_id),
+            ),
+            (
+                environment_key,
+                "GET",
+                format!("/projects/{}/monitors", fx.project_id),
+            ),
+        ] {
+            let (status, body) = send_as(&fx, auth, method, uri.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/api-key-scope-denied",
+                "{method} {uri}"
+            );
+        }
     }
 
     #[tokio::test]
