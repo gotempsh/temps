@@ -2914,6 +2914,30 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     }
 }
 
+/// The revision a settings write is checked against: the client's, or, when
+/// it sent none and the document still holds a colliding public ingress /
+/// preview domain pair, the revision of `stored` (the snapshot the save was
+/// validated and merged against).
+///
+/// Such a pair reaches a write only through the exemption in
+/// [`validate_public_ingress_url`], which holds for `stored`, not for whatever
+/// row the write finally replaces. An unconditional save is otherwise not
+/// compared with the locked row, so a concurrent save that separated the pair,
+/// or moved the ingress URL to a hostname a project then claimed, would be
+/// reverted by this one. Pinned, the service refuses it with 409 when the row
+/// has changed since, and a retry is validated against the new row.
+fn revision_for_settings_write(
+    client_expected: Option<String>,
+    to_write: &AppSettings,
+    stored: &AppSettings,
+) -> Option<String> {
+    client_expected.or_else(|| {
+        to_write
+            .public_ingress_preview_conflict()
+            .map(|_| settings_revision(stored))
+    })
+}
+
 /// Trim and validate an optional URL setting (`external_url`/`internal_url`).
 /// A blank value (after trimming) means "unset" and is normalized to `None`
 /// rather than rejected -- `external_url` previously validated the raw
@@ -4207,6 +4231,8 @@ async fn update_settings(
         TrustedPrivateNetworksIntent::Unchanged
     };
 
+    let expected_revision =
+        revision_for_settings_write(expected_revision, &settings, &stored_settings);
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
     match app_state
         .config_service
@@ -4928,6 +4954,33 @@ mod tests {
                 preview_domain_conflict: None,
                 setup_path: None,
             }
+        );
+    }
+
+    #[test]
+    fn a_write_keeping_a_colliding_pair_is_pinned_to_the_snapshot_it_was_validated_on() {
+        let colliding = AppSettings {
+            public_ingress_url: Some("https://ingress.preview.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        let apart = AppSettings {
+            public_ingress_url: Some("https://hooks.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        // No collision in the document: an unconditional save stays one.
+        assert_eq!(revision_for_settings_write(None, &apart, &colliding), None);
+        // A colliding document without a client revision is pinned to the
+        // snapshot, not to the document being written.
+        assert_eq!(
+            revision_for_settings_write(None, &colliding, &apart),
+            Some(settings_revision(&apart))
+        );
+        // A client revision is never replaced.
+        assert_eq!(
+            revision_for_settings_write(Some("client-rev".into()), &colliding, &apart),
+            Some("client-rev".to_string())
         );
     }
 
@@ -8415,6 +8468,69 @@ mod tests {
         assert_eq!(after["preview_domain"], "preview.example.test", "{after}");
         let (_, ingress) = call("GET", "/settings/public-ingress", None).await;
         assert!(ingress["preview_domain_conflict"].is_null(), "{ingress}");
+    }
+
+    // The exemption for a stored colliding pair holds for the snapshot the
+    // save was validated on. A repair that lands between that snapshot and an
+    // unconditional save's write must not be reverted by it.
+    #[tokio::test]
+    async fn a_late_unconditional_save_does_not_restore_a_repaired_colliding_pair() {
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping colliding pair race test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let service = state.config_service.clone();
+
+        let mut snapshot = service.get_settings_uncached().await.unwrap();
+        snapshot.public_ingress_url = Some("https://ingress.preview.example.test".into());
+        snapshot.preview_domain = "preview.example.test".into();
+        service.update_settings(snapshot.clone()).await.unwrap();
+        let snapshot = service.get_settings_uncached().await.unwrap();
+
+        // The late save: an unrelated change merged onto the snapshot, which
+        // keeps the colliding pair through the exemption.
+        let mut late = snapshot.clone();
+        late.external_url = Some("https://console.example.test".into());
+
+        // A repair commits first.
+        let mut repaired = snapshot.clone();
+        repaired.public_ingress_url = Some("https://hooks.example.test".into());
+        service.update_settings(repaired).await.unwrap();
+
+        let refused = service
+            .update_settings_checked(
+                late.clone(),
+                temps_config::GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(temps_config::SettingsRevisionCheck {
+                    expected: revision_for_settings_write(None, &late, &snapshot),
+                    revision_of: settings_revision,
+                    merge_base: Some(snapshot.clone()),
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(temps_config::ConfigServiceError::StaleRevision(_))
+            ),
+            "the late save must be refused, not restore the pair"
+        );
+        let stored = service.get_settings_uncached().await.unwrap();
+        assert_eq!(
+            stored.public_ingress_url.as_deref(),
+            Some("https://hooks.example.test"),
+            "the repair is kept"
+        );
+        assert_eq!(
+            stored.external_url, snapshot.external_url,
+            "nothing of the late save landed"
+        );
     }
 
     #[tokio::test]
