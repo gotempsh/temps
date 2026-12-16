@@ -153,40 +153,22 @@ fn invalid_character(index: usize, c: char, allowed: &str) -> String {
 /// conservative shape: uppercase letters, digits, and underscores; must start
 /// with a letter or underscore; max 255 chars.
 fn validate_secret_key(key: &str) -> Result<(), SecretError> {
-    if key.is_empty() {
-        return Err(SecretError::InvalidKey {
+    // The environment variable name rule every key in Temps follows.
+    temps_core::names::check_env_var_key("key", key).map_err(|error| {
+        let reason = match error {
+            temps_core::names::NameError::Empty { .. } => "key cannot be empty".to_string(),
+            temps_core::names::NameError::TooLong { length, max, .. } => {
+                format!("key length {length} exceeds {max}")
+            }
+            temps_core::names::NameError::InvalidEnvVarKey { reason, .. } => reason,
+            other @ (temps_core::names::NameError::ControlCharacter { .. }
+            | temps_core::names::NameError::InvisibleCharacter { .. }) => other.to_string(),
+        };
+        SecretError::InvalidKey {
             key: echoed(key),
-            reason: "key cannot be empty".to_string(),
-        });
-    }
-    if key.len() > 255 {
-        return Err(SecretError::InvalidKey {
-            key: echoed(key),
-            reason: format!("key length {} exceeds 255", key.len()),
-        });
-    }
-    let mut chars = key.chars();
-    let Some(first) = chars.next() else {
-        return Err(SecretError::InvalidKey {
-            key: echoed(key),
-            reason: "key cannot be empty".to_string(),
-        });
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(SecretError::InvalidKey {
-            key: echoed(key),
-            reason: "key must start with a letter or underscore".to_string(),
-        });
-    }
-    for (index, c) in chars.enumerate() {
-        if !(c.is_ascii_alphanumeric() || c == '_') {
-            return Err(SecretError::InvalidKey {
-                key: echoed(key),
-                reason: invalid_character(index + 1, c, "A-Z, a-z, 0-9, _"),
-            });
+            reason,
         }
-    }
-    Ok(())
+    })
 }
 
 /// Validates a Docker Compose service name.

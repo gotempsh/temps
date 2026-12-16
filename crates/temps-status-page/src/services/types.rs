@@ -322,22 +322,27 @@ pub fn validate_accepted_statuses(
 /// Longest monitor name accepted, matching the `status_monitors.name` column.
 pub const MAX_MONITOR_NAME_LEN: usize = 255;
 
-/// Trim a monitor name and check it is 1 to [`MAX_MONITOR_NAME_LEN`]
-/// characters long.
+/// Longest `monitor_type`, the width of its column.
+pub const MAX_MONITOR_TYPE_LEN: usize = 50;
+
+/// Trim a monitor name and check it with the shared display-name rule: 1 to
+/// [`MAX_MONITOR_NAME_LEN`] characters, no control or invisible formatting
+/// characters.
 pub fn validate_monitor_name(name: &str) -> Result<String, StatusPageError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(StatusPageError::Validation(
-            "name must not be empty".to_string(),
-        ));
-    }
-    let length = trimmed.chars().count();
-    if length > MAX_MONITOR_NAME_LEN {
-        return Err(StatusPageError::Validation(format!(
-            "name is {length} characters long; the limit is {MAX_MONITOR_NAME_LEN}"
-        )));
-    }
-    Ok(trimmed.to_string())
+    monitor_name(name).map_err(|error| StatusPageError::Validation(error.to_string()))
+}
+
+/// [`validate_monitor_name`] with the shared rule's own error, for a caller
+/// that decides by what was wrong.
+pub fn monitor_name(name: &str) -> Result<String, temps_core::names::NameError> {
+    temps_core::names::display_name("name", name, MAX_MONITOR_NAME_LEN)
+}
+
+/// Trim a monitor type label and check it fits its column, so an oversized
+/// one is a 400 naming the field rather than a database error.
+pub fn validate_monitor_type(monitor_type: &str) -> Result<String, StatusPageError> {
+    temps_core::names::display_name("monitor_type", monitor_type, MAX_MONITOR_TYPE_LEN)
+        .map_err(|error| StatusPageError::Validation(error.to_string()))
 }
 
 /// Floor for `status_monitors.check_interval_seconds`.

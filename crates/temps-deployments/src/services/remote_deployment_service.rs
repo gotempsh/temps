@@ -22,6 +22,9 @@ use thiserror::Error;
 use tracing::{debug, info};
 use utoipa::ToSchema;
 
+/// Longest image reference `external_images.image_ref` holds.
+const MAX_IMAGE_REF_LEN: usize = 500;
+
 /// Error types for remote deployment operations
 #[derive(Error, Debug)]
 pub enum RemoteDeploymentError {
@@ -250,6 +253,11 @@ impl RemoteDeploymentService {
                 "Image reference cannot be empty".to_string(),
             ));
         }
+        // The column holds 500 characters; a longer reference was a database
+        // error. No valid reference contains a control character.
+        temps_core::names::check_length("image_ref", &request.image_ref, MAX_IMAGE_REF_LEN)
+            .and_then(|()| temps_core::names::check_printable("image_ref", &request.image_ref))
+            .map_err(|error| RemoteDeploymentError::InvalidImageRef(error.to_string()))?;
 
         debug!(
             "Registering external image for project {}: {}",
@@ -886,6 +894,36 @@ mod tests {
         assert_eq!(result.project_id, project_id);
         assert_eq!(result.image_ref, "ghcr.io/myorg/myapp:v1.0");
         assert_eq!(result.tag, Some("v1.0".to_string()));
+    }
+
+    /// An oversized image reference was a database 500 (#2466); it is now
+    /// refused before the insert, and so is one with a control character.
+    #[tokio::test]
+    async fn register_external_image_refuses_an_oversized_reference_before_the_insert() {
+        // No query results are queued: an insert would fail differently.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = RemoteDeploymentService::new(db);
+        let too_long = format!("registry.example/{}", "a".repeat(MAX_IMAGE_REF_LEN));
+        for image_ref in [too_long.as_str(), "registry.example/app:v1\n"] {
+            let error = service
+                .register_external_image(
+                    1,
+                    RegisterExternalImageRequest {
+                        image_ref: image_ref.to_string(),
+                        digest: None,
+                        tag: None,
+                        metadata: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, RemoteDeploymentError::InvalidImageRef(message) if message.starts_with("image_ref")),
+                "{error:?}"
+            );
+        }
     }
 
     #[tokio::test]
