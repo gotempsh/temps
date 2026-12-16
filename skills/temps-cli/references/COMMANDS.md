@@ -16280,6 +16280,7 @@ Receive email through AWS SES: domains, addresses and received mail
 - `domains` - Domains that receive mail
 - `addresses` - Addresses that deliver mail to a project
 - `messages` - Received mail
+- `stats` - How much mail arrived and how much failed spam, virus, SPF, DKIM or DMARC checks
 
 ### `email-inbound status`
 
@@ -16509,6 +16510,8 @@ List received mail, newest first
 | `--domain-id <id>` | Only this receiving domain | - | No |
 | `--address-id <id>` | Only this address | - | No |
 | `--from <text>` | Sender address contains this text | - | No |
+| `--after <message-id>` | Only mail stored after this message, oldest first (catch up from the last one you handled) | - | No |
+| `--verdict <verdict>` | Only mail with this SES verdict: suspicious, clean, spam, virus, dmarc_fail, spf_fail or dkim_fail | - | No |
 | `--page <n>` | Page number | `1` | No |
 | `--page-size <n>` | Results per page (max 100) | `20` | No |
 | `--json` | Output in JSON format | - | No |
@@ -16536,6 +16539,20 @@ Save an attachment of a message to a file
 | `--attachment-id <id>` | Attachment ID | - | Yes |
 | `-o, --output <path>` | File to write (default: the attachment name) | - | No |
 | `-f, --force` | Overwrite the file if it exists | - | No |
+
+### `email-inbound stats`
+
+How much mail arrived and how much failed spam, virus, SPF, DKIM or DMARC checks
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Only this project | - | No |
+| `--domain-id <id>` | Only this receiving domain | - | No |
+| `--address-id <id>` | Only this address | - | No |
+| `--days <n>` | Days to cover, ending today (max 90) | `30` | No |
+| `--json` | Output in JSON format | - | No |
 
 ## `email-providers` (alias: `eprov`)
 
