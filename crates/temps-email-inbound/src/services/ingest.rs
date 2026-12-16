@@ -6,8 +6,10 @@
 //! The public webhook verifies the SNS signature, stores the notification as
 //! a receipt row ([`IngestQueue::accept`]) and only then answers 200: a
 //! restart never loses mail SNS considers delivered. One worker reads each
-//! message from S3, parses it, stores one row per recipient address,
-//! publishes `email.received` and deletes the receipt. A receipt that is
+//! message from S3, parses it, stores one row per recipient address with
+//! its `email.received` event in the webhook outbox (one transaction, so a
+//! restart cannot keep the mail and lose the event) and deletes the
+//! receipt. A receipt that is
 //! not finished (the process stopped, the hand-off was full, processing
 //! failed) is picked up again by a sweep, until [`MAX_RECEIPT_ATTEMPTS`]
 //! passes ended with an error. A pass cut short by a restart is not one of
@@ -38,6 +40,7 @@ use temps_email::ProviderService;
 use temps_entities::{
     email_inbound_addresses, email_inbound_attachments, email_inbound_domains,
     email_inbound_messages, email_inbound_probes, email_inbound_receipts, email_inbound_unrouted,
+    webhook_outbox,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
@@ -457,7 +460,7 @@ impl IngestService {
                 .await?;
             }
             if should_announce(mail, &target.address) {
-                jobs.push(EmailReceivedJob {
+                let job = EmailReceivedJob {
                     project_id: target.address.project_id,
                     message_id: id.to_string(),
                     inbound_domain_id: domain.id,
@@ -485,7 +488,25 @@ impl IngestService {
                         .collect(),
                     message_path: format!("/api/email-inbound/messages/{id}"),
                     received_at: mail.received_at,
-                });
+                };
+                // The event is stored with the message, so a restart
+                // between the two cannot lose it; the webhook outbox
+                // delivers it to each subscribed webhook.
+                webhook_outbox::ActiveModel {
+                    event_id: Set(Uuid::new_v4().to_string()),
+                    event_type: Set(EMAIL_RECEIVED.to_string()),
+                    project_id: Set(target.address.project_id),
+                    payload: Set(serde_json::to_value(&job).map_err(|e| {
+                        InboundError::EventEncoding {
+                            message_id: id,
+                            reason: e.to_string(),
+                        }
+                    })?),
+                    ..Default::default()
+                }
+                .insert(&txn)
+                .await?;
+                jobs.push(job);
             }
         }
         txn.commit().await?;
@@ -493,8 +514,8 @@ impl IngestService {
         for job in jobs {
             let message_id = job.message_id.clone();
             if let Err(error) = self.jobs.send(Job::EmailReceived(Box::new(job))).await {
-                // Degrade: the mail is stored and visible; only the event is lost.
-                error!(%message_id, %error, "Could not publish email.received");
+                // Only a wake-up: the outbox's own poll still sends it.
+                warn!(%message_id, %error, "Could not wake the webhook outbox for email.received");
             }
         }
         Ok((inserted_count, duplicates))
@@ -674,6 +695,9 @@ fn should_announce(mail: &ReceivedMail, address: &email_inbound_addresses::Model
     }
     true
 }
+
+/// Wire name of the event the webhook outbox delivers for stored mail.
+const EMAIL_RECEIVED: &str = "email.received";
 
 /// Hand-off from the webhook to the single ingest worker. The receipt is
 /// durable before it gets here; the channel only carries its ID.

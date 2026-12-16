@@ -14479,6 +14479,24 @@ const EMAIL_INBOUND_TABLES: [&str; 8] = [
     "email_inbound_receipts",
 ];
 
+/// The webhook outbox `email.received` is stored in (a later migration,
+/// rolled back with this one in the test below).
+async fn existing_webhook_outbox_tables(db: &DatabaseConnection) -> anyhow::Result<Vec<String>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT table_name::text AS name FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_name LIKE 'webhook\\_outbox%' \
+             ORDER BY table_name"
+                .to_string(),
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get::<String>("", "name"))
+        .collect::<Result<_, _>>()?)
+}
+
 async fn existing_email_inbound_tables(db: &DatabaseConnection) -> anyhow::Result<Vec<String>> {
     let rows = db
         .query_all(sea_orm::Statement::from_string(
@@ -14536,6 +14554,11 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     let mut expected: Vec<String> = EMAIL_INBOUND_TABLES.iter().map(|t| t.to_string()).collect();
     expected.sort();
     assert_eq!(existing_email_inbound_tables(&db).await?, expected);
+    let outbox = vec![
+        "webhook_outbox".to_string(),
+        "webhook_outbox_targets".to_string(),
+    ];
+    assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
 
     // A message is stored once per (SES message, recipient), and an address
     // once per domain: ingest's idempotency depends on these.
@@ -14563,9 +14586,33 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
         );
     }
 
+    // An event is delivered under one id, and owed once per webhook.
+    let outbox_keys = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT indexdef FROM pg_indexes WHERE tablename LIKE 'webhook\\_outbox%' \
+             AND indexdef LIKE 'CREATE UNIQUE INDEX%'"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "indexdef"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for needle in [
+        "webhook_outbox USING btree (event_id)",
+        "webhook_outbox_targets USING btree (outbox_id, webhook_id)",
+    ] {
+        assert!(
+            outbox_keys.iter().any(|index| index.contains(needle)),
+            "no unique index on {needle}: {outbox_keys:?}"
+        );
+    }
+
     roll_back_through(&db, target).await?;
     assert!(existing_email_inbound_tables(&db).await?.is_empty());
+    assert!(existing_webhook_outbox_tables(&db).await?.is_empty());
     Migrator::up(&db, None).await?;
     assert_eq!(existing_email_inbound_tables(&db).await?, expected);
+    assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
     Ok(())
 }

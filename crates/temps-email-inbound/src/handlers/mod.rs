@@ -89,6 +89,12 @@ impl From<InboundError> for Problem {
             InboundError::Email { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("Email Provider Error")
                 .with_detail(error.to_string()),
+            InboundError::EventEncoding { .. } => {
+                error!(%error, "Receiving email: could not encode an event");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Event Encoding Error")
+                    .with_detail(error.to_string())
+            }
             InboundError::Database(_) => {
                 error!(%error, "Receiving email: database error");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

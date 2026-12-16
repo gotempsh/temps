@@ -299,6 +299,8 @@ pub mod otel_span_facets;
 
 // Webhook entities
 pub mod webhook_deliveries;
+pub mod webhook_outbox;
+pub mod webhook_outbox_targets;
 pub mod webhooks;
 
 // Revenue tracking entities

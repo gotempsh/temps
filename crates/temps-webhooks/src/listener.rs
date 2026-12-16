@@ -7,6 +7,7 @@ use crate::events::{
     BackupPayload, DeploymentPayload, InboundEmailAttachmentPayload, InboundEmailPayload,
     WebhookEvent, WebhookEventType, WebhookPayload,
 };
+use crate::outbox::OutboxDispatcher;
 use crate::service::WebhookService;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use std::sync::Arc;
@@ -44,6 +45,7 @@ pub struct WebhookEventListener {
     webhook_service: Arc<WebhookService>,
     db: Arc<DatabaseConnection>,
     queue: Arc<dyn JobQueue>,
+    outbox: Arc<OutboxDispatcher>,
     running: Arc<RwLock<bool>>,
     task_handle: Arc<RwLock<Option<JoinHandle<()>>>>,
 }
@@ -54,11 +56,13 @@ impl WebhookEventListener {
         webhook_service: Arc<WebhookService>,
         db: Arc<DatabaseConnection>,
         queue: Arc<dyn JobQueue>,
+        outbox: Arc<OutboxDispatcher>,
     ) -> Self {
         Self {
             webhook_service,
             db,
             queue,
+            outbox,
             running: Arc::new(RwLock::new(false)),
             task_handle: Arc::new(RwLock::new(None)),
         }
@@ -80,6 +84,7 @@ impl WebhookEventListener {
         let mut receiver = self.queue.subscribe();
         let webhook_service = self.webhook_service.clone();
         let db = self.db.clone();
+        let outbox = self.outbox.clone();
         let running = self.running.clone();
 
         // Spawn background task to process jobs
@@ -91,7 +96,9 @@ impl WebhookEventListener {
                     Ok(job) => {
                         event_count += 1;
                         debug!("📨 Received job #{} from queue: {}", event_count, job);
-                        if let Err(e) = Self::process_job(&webhook_service, &db, &job).await {
+                        if let Err(e) =
+                            Self::process_job(&webhook_service, &db, &outbox, &job).await
+                        {
                             error!("❌ Failed to process job #{}: {}", event_count, e);
                         }
                     }
@@ -274,6 +281,7 @@ impl WebhookEventListener {
     async fn process_job(
         webhook_service: &WebhookService,
         db: &DatabaseConnection,
+        outbox: &OutboxDispatcher,
         job: &Job,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match job {
@@ -459,21 +467,13 @@ impl WebhookEventListener {
                 .await?;
             }
             Job::EmailReceived(event) => {
+                // The event itself is in the outbox, stored with the
+                // message; this job only says there is something to send.
                 debug!(
-                    "Processing EmailReceived event for message {} (project {})",
+                    "Waking the webhook outbox for message {} (project {})",
                     event.message_id, event.project_id
                 );
-                let webhook_event = email_received_event(event);
-                let results = webhook_service.trigger_event(webhook_event).await?;
-                if !results.is_empty() {
-                    info!(
-                        "Triggered {} email.received webhooks for message {} (project {}), {} succeeded",
-                        results.len(),
-                        event.message_id,
-                        event.project_id,
-                        results.iter().filter(|r| r.success).count()
-                    );
-                }
+                outbox.wake();
             }
             _ => {
                 // Ignore other job types
@@ -686,7 +686,7 @@ impl Drop for WebhookEventListener {
 
 /// The `email.received` event for a stored message. The body is not
 /// included; the payload points at the API path that serves it.
-fn email_received_event(job: &temps_core::EmailReceivedJob) -> WebhookEvent {
+pub(crate) fn email_received_event(job: &temps_core::EmailReceivedJob) -> WebhookEvent {
     let payload = WebhookPayload::InboundEmail(InboundEmailPayload {
         message_id: job.message_id.clone(),
         inbound_domain_id: job.inbound_domain_id,
@@ -783,7 +783,8 @@ mod tests {
             temps_queue::BroadcastQueueService::create_broadcast_channel(100);
         let queue = Arc::new(queue_service) as Arc<dyn JobQueue>;
 
-        WebhookEventListener::new(webhook_service, db.clone(), queue)
+        let outbox = Arc::new(OutboxDispatcher::new(db.clone(), webhook_service.clone()));
+        WebhookEventListener::new(webhook_service, db.clone(), queue, outbox)
     }
 
     #[tokio::test]

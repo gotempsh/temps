@@ -16455,6 +16455,7 @@ dependencies = [
 name = "temps-webhooks"
 version = "0.1.0-beta.68"
 dependencies = [
+ "async-trait",
  "axum",
  "chrono",
  "hex",
@@ -16468,6 +16469,7 @@ dependencies = [
  "temps-core",
  "temps-entities",
  "temps-queue",
+ "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

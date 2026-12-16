@@ -14,11 +14,13 @@
 mod events;
 mod handlers;
 mod listener;
+pub mod outbox;
 mod plugin;
 mod service;
 
 pub use events::{WebhookEvent, WebhookEventType, WebhookPayload};
 pub use handlers::{configure_routes, WebhookState, WebhooksApiDoc};
 pub use listener::WebhookEventListener;
+pub use outbox::{OutboxDispatcher, OutboxError};
 pub use plugin::WebhooksPlugin;
 pub use service::{WebhookDeliveryResult, WebhookError, WebhookService};

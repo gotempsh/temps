@@ -78,6 +78,12 @@ pub enum InboundError {
         source: temps_email::EmailError,
     },
 
+    #[error("Could not encode the email.received event for message {message_id}: {reason}")]
+    EventEncoding {
+        message_id: uuid::Uuid,
+        reason: String,
+    },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
