@@ -152,16 +152,27 @@ fn is_valid_env_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Extracts the value from the right-hand side of `KEY=value`, following
+/// dotenv rules: a quoted value ends at its closing quote (anything after it,
+/// such as a trailing `# comment`, is ignored), while an unquoted value ends
+/// at the first `#` that is preceded by whitespace. A `#` glued to text, as in
+/// `COLOR=#fff` or `URL=http://host/#anchor`, is part of the value.
 fn unquote(value: &str) -> String {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        value[1..value.len() - 1].to_string()
-    } else {
-        value.to_string()
+    if let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        if let Some(end) = value[1..].find(quote) {
+            return value[1..1 + end].to_string();
+        }
+        return value.to_string();
     }
+
+    let mut previous_is_whitespace = false;
+    for (index, c) in value.char_indices() {
+        if c == '#' && previous_is_whitespace {
+            return value[..index].trim_end().to_string();
+        }
+        previous_is_whitespace = c.is_whitespace();
+    }
+    value.to_string()
 }
 
 #[cfg(test)]
@@ -280,6 +291,30 @@ mod tests {
         let vars = parse_env_example(content);
         assert_eq!(vars[0].default_value, "abc123");
         assert_eq!(vars[1].default_value, "xyz");
+    }
+
+    #[test]
+    fn drops_inline_comment_after_unquoted_value() {
+        let vars = parse_env_example("PORT=3000 # default port\nHOST=localhost\t# local\n");
+        assert_eq!(vars[0].default_value, "3000");
+        assert_eq!(vars[1].default_value, "localhost");
+    }
+
+    #[test]
+    fn drops_inline_comment_after_quoted_value() {
+        let vars = parse_env_example("NAME=\"app\" # note\nOTHER='xyz'   # note\n");
+        assert_eq!(vars[0].default_value, "app");
+        assert_eq!(vars[1].default_value, "xyz");
+    }
+
+    #[test]
+    fn keeps_hash_inside_values() {
+        let content = "COLOR=#fff\nURL=http://x/#a\nGREETING=\"a # b\"\nMIXED='x #y' # z\n";
+        let vars = parse_env_example(content);
+        assert_eq!(vars[0].default_value, "#fff");
+        assert_eq!(vars[1].default_value, "http://x/#a");
+        assert_eq!(vars[2].default_value, "a # b");
+        assert_eq!(vars[3].default_value, "x #y");
     }
 
     #[test]
