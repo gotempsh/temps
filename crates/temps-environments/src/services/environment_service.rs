@@ -873,13 +873,18 @@ impl EnvironmentService {
         let txn = self.db.begin().await?;
         let project = self.lock_project(&txn, project_id).await?;
 
-        // The active-name conflict check below compares the name as it would
-        // be stored; an unusable name is compared as submitted and refused
-        // after the restore lookup.
+        // The active-name conflict check below compares both the name as it
+        // would be stored and the name as submitted, so an environment stored
+        // before names were trimmed (`" staging "`) still conflicts. An
+        // unusable name is refused after the restore lookup.
         let name = match &checked {
             Ok(name) => name.clone(),
             Err(_) => submitted.clone(),
         };
+        let mut conflicting_names = vec![name.to_lowercase()];
+        if submitted.to_lowercase() != conflicting_names[0] {
+            conflicting_names.push(submitted.to_lowercase());
+        }
 
         // Check if an active environment with same name already exists. The
         // read-then-insert cannot race: `lock_project` above holds the project
@@ -893,7 +898,7 @@ impl EnvironmentService {
                 sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
                     sea_orm::sea_query::Expr::col(environments::Column::Name),
                 ))
-                .eq(name.to_lowercase()),
+                .is_in(conflicting_names),
             )
             .filter(environments::Column::DeletedAt.is_null())
             .one(&txn)
@@ -4448,7 +4453,34 @@ mod tests {
             .await
             .expect("read environments")
             .len();
-        assert_eq!(count, 2, "nothing new was created");
+        assert_eq!(count, 2, "nothing new was created by the restores");
+
+        // An active environment stored with surrounding spaces still
+        // conflicts with the same name submitted again, in any case.
+        environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set(" prod ".to_string()),
+            slug: Set("shop-prod-old".to_string()),
+            host: Set(String::new()),
+            subdomain: Set("shop-prod-old".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert active environment");
+        for submitted in [" prod ", " PROD "] {
+            let error = service
+                .create_new_environment(project.id, submitted.to_string(), "main".to_string(), None)
+                .await
+                .expect_err("the name is taken");
+            assert!(
+                matches!(error, EnvironmentError::NameAlreadyExists { .. }),
+                "{submitted:?}: {error:?}"
+            );
+        }
 
         // A new name with a control character is still refused.
         let error = service
