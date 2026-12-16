@@ -2192,7 +2192,7 @@ mod tests {
         );
         params.insert(
             "password".to_string(),
-            JsonValue::String("envpass".to_string()),
+            JsonValue::String("envpass-1".to_string()),
         );
         params.insert(
             "port".to_string(),

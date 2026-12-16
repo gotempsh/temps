@@ -14,6 +14,120 @@ use std::sync::Arc;
 #[cfg(feature = "docker-tests")]
 use std::time::Duration;
 
+/// The reported bug (#2454) on PostgreSQL: editing a managed service's
+/// `port` was stored but never applied, so the stored port and the
+/// container's binding disagreed and the service was reported `down`
+/// (`postgres connect to localhost:<new port> failed`). The engine now reads
+/// the drift the same way it reads an image change.
+#[test]
+fn an_edited_port_reads_as_drift_on_the_port_postgres_publishes() {
+    let bound_to_5433 = bollard::models::HostConfig {
+        port_bindings: Some(crate::utils::local_port_binding(
+            POSTGRES_CONTAINER_PORT,
+            "5433",
+        )),
+        ..Default::default()
+    };
+
+    let drift = crate::externalsvc::port_util::host_port_drift(
+        Some(&bound_to_5433),
+        &[(POSTGRES_CONTAINER_PORT, "5599")],
+    )
+    .expect("the container is bound to 5433 while the service now says 5599");
+    assert!(drift.contains("5433") && drift.contains("5599"), "{drift}");
+
+    assert_eq!(
+        crate::externalsvc::port_util::host_port_drift(
+            Some(&bound_to_5433),
+            &[(POSTGRES_CONTAINER_PORT, "5433")]
+        ),
+        None,
+        "the port that is already applied must not replace the container"
+    );
+}
+
+/// Applying an edited port recreates the container, and the recreate must
+/// keep the data: the replacement mounts the service's own volume at the
+/// same place, so the shared guard finds the data directory on it. A port
+/// change does not touch either, which is why it is safe to apply.
+#[test]
+fn recreating_for_an_edited_port_keeps_the_data_volume() {
+    use crate::externalsvc::recreate_guard::{
+        check_storage, ContainerSnapshot, ManagedEngine, ObservedMount, StorageKind,
+    };
+
+    let service = PostgresService::new(
+        "orders".to_string(),
+        Arc::new(
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("docker client value"),
+        ),
+    );
+    let volume = postgres_volume_names("orders")[0].clone();
+    let image = "gotempsh/postgres-walg:18-bookworm";
+    let data_dir = PostgresService::get_pgdata_path(image).expect("the image's PGDATA");
+    let original = ContainerSnapshot {
+        id: "oldcontainerid".to_string(),
+        name: "postgres-orders".to_string(),
+        image: image.to_string(),
+        env: vec![format!("PGDATA={data_dir}")],
+        cmd: Vec::new(),
+        mounts: vec![ObservedMount {
+            kind: StorageKind::NamedVolume,
+            source: volume.clone(),
+            destination: "/var/lib/postgresql".to_string(),
+        }],
+        running: true,
+        restart_policy: None,
+    };
+
+    // The replacement the engine would build for the same service with only
+    // its port edited.
+    let mut config = port_test_config(image, "5599");
+    let replacement = service
+        .replacement_storage(&config)
+        .expect("the replacement storage of a managed service");
+
+    let matched = check_storage(
+        ManagedEngine::Postgres,
+        "orders",
+        "applying its edited host port",
+        &original,
+        &replacement,
+    )
+    .expect("the replacement carries the data over");
+    assert_eq!(matched.volume, volume, "the same data volume is mounted");
+    assert_eq!(matched.data_dir, data_dir);
+
+    // And the port is the only thing that differs: the storage the engine
+    // plans does not depend on it.
+    config.port = "5433".to_string();
+    assert_eq!(
+        service
+            .replacement_storage(&config)
+            .expect("the replacement storage of a managed service"),
+        replacement,
+        "editing the port changes nothing about where the data lives"
+    );
+}
+
+fn port_test_config(image: &str, port: &str) -> PostgresConfig {
+    PostgresConfig {
+        host: "localhost".to_string(),
+        port: port.to_string(),
+        database: "postgres".to_string(),
+        username: "postgres".to_string(),
+        password: "a-password".to_string(),
+        max_connections: 100,
+        ssl_mode: None,
+        docker_image: image.to_string(),
+        container_name: None,
+        server_tls_mode: None,
+        server_tls_material: None,
+        env_overrides: std::collections::BTreeMap::new(),
+    }
+}
+
 #[test]
 fn a_long_accented_name_is_cut_on_a_character_boundary() {
     let name = format!("{}é-staging", "a".repeat(62));
