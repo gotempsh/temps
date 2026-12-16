@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type {
+  CreateEnvironmentVariableRequest,
+  UpdateEnvironmentVariableRequest,
+} from '../api/types.gen.js'
 import { getErrorMessage } from './api-client.js'
 
 /** What a bulk import of environment variables did, per variable. */
@@ -20,9 +24,80 @@ export interface SdkOutcome {
   error?: unknown
 }
 
+/**
+ * The writes an import makes. `create` makes a variable for the selected
+ * environments only, not inherited by preview environments (the API's
+ * default: an import never opts a value into previews). `update` replaces
+ * the value and keeps the variable's own preview setting.
+ */
 export interface EnvImportApi {
   create: (key: string, value: string) => Promise<SdkOutcome>
-  update: (id: number, key: string, value: string) => Promise<SdkOutcome>
+  update: (id: number, key: string, value: string, includeInPreview: boolean) => Promise<SdkOutcome>
+}
+
+/**
+ * The import's writes as SDK requests for `environmentIds`: a new variable
+ * is not inherited by preview environments (never opted in on the user's
+ * behalf), and an update keeps the variable's own preview setting.
+ */
+export function envImportRequests(
+  projectId: number,
+  environmentIds: ReadonlyArray<number>,
+  sdk: {
+    create: (request: {
+      path: { project_id: number }
+      body: CreateEnvironmentVariableRequest
+    }) => Promise<SdkOutcome>
+    update: (request: {
+      path: { project_id: number; var_id: number }
+      body: UpdateEnvironmentVariableRequest
+    }) => Promise<SdkOutcome>
+  },
+): EnvImportApi {
+  const environment_ids = [...environmentIds]
+  return {
+    create: (key, value) =>
+      sdk.create({
+        path: { project_id: projectId },
+        body: { key, value, environment_ids, include_in_preview: false },
+      }),
+    update: (id, key, value, includeInPreview) =>
+      sdk.update({
+        path: { project_id: projectId, var_id: id },
+        body: { key, value, environment_ids, include_in_preview: includeInPreview },
+      }),
+  }
+}
+
+/** A variable the project already has, as the list endpoint returns it. */
+export interface ExistingEnvVar {
+  id: number
+  key: string
+  environments: ReadonlyArray<{ id: number; name: string }>
+  include_in_preview: boolean
+}
+
+/**
+ * The existing variable an import of `key` into `target` would write to.
+ * Only a variable linked to exactly the selected environments is the same
+ * variable: one in other environments only is a different variable (a
+ * production value must never be overwritten or unlinked by a push to
+ * staging), and one that shares only some of them is ambiguous.
+ */
+function matchExisting(
+  key: string,
+  existing: ReadonlyArray<ExistingEnvVar>,
+  target: ReadonlySet<number>,
+): { kind: 'none' } | { kind: 'same'; variable: ExistingEnvVar } | { kind: 'partial'; variable: ExistingEnvVar } {
+  for (const variable of existing) {
+    if (variable.key !== key) continue
+    const linked = variable.environments.map(environment => environment.id)
+    const shared = linked.filter(id => target.has(id)).length
+    if (shared === 0) continue
+    if (shared === target.size && linked.length === target.size) return { kind: 'same', variable }
+    return { kind: 'partial', variable }
+  }
+  return { kind: 'none' }
 }
 
 /**
@@ -47,20 +122,24 @@ async function callError(call: () => Promise<SdkOutcome>): Promise<unknown> {
 }
 
 /**
- * Create or update each variable, counting a variable as written only when
- * the server accepted it. A variable that already exists is updated with
- * `overwrite` and skipped without it. Each refusal is reported through
- * `onFailure` with the server's reason.
+ * Create or update each variable in `environmentIds`, counting a variable as
+ * written only when the server accepted it. A variable already linked to
+ * exactly those environments is updated with `overwrite` and skipped without
+ * it; one in other environments only is left alone and a new one is created;
+ * one sharing only some of them is refused unchanged. Each refusal is
+ * reported through `onFailure` with the server's reason.
  */
 export async function applyEnvVariables(
   variables: Record<string, string>,
-  existing: ReadonlyArray<{ id: number; key: string }>,
+  existing: ReadonlyArray<ExistingEnvVar>,
   overwrite: boolean,
+  environmentIds: ReadonlyArray<number>,
   api: EnvImportApi,
   onFailure: (message: string) => void,
 ): Promise<EnvImportCounts> {
   const counts: EnvImportCounts = { created: 0, updated: 0, skipped: 0, failed: 0 }
 
+  const target = new Set(environmentIds)
   let invalidNames = 0
   for (const [key, value] of Object.entries(variables)) {
     // A line-based .env parser turns each line of a multi-line value into a
@@ -71,13 +150,23 @@ export async function applyEnvVariables(
       invalidNames++
       continue
     }
-    const current = existing.find(v => v.key === key)
+    const match = matchExisting(key, existing, target)
+    if (match.kind === 'partial') {
+      const names = match.variable.environments.map(environment => environment.name).join(', ')
+      onFailure(
+        `Not changed ${key}: it already exists in ${names}, which only partly matches the selected ` +
+          'environments. Push to exactly those environments, or change it with `temps envs vars`.',
+      )
+      counts.failed++
+      continue
+    }
+    const current = match.kind === 'same' ? match.variable : undefined
     if (current && !overwrite) {
       counts.skipped++
       continue
     }
     const error = current
-      ? await callError(() => api.update(current.id, key, value))
+      ? await callError(() => api.update(current.id, key, value, current.include_in_preview))
       : await callError(() => api.create(key, value))
     if (error !== undefined) {
       onFailure(`Failed to ${current ? 'update' : 'create'} ${key}: ${getErrorMessage(error)}`)

@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { applyEnvVariables, isValidEnvVarName, type EnvImportApi } from './env-var-import.js'
+import {
+  applyEnvVariables,
+  envImportRequests,
+  isValidEnvVarName,
+  type EnvImportApi,
+} from './env-var-import.js'
 import { parseEnvFile as parseSharedEnvFile } from './env-file.js'
 import { parseEnvFile as parseEnvSyncFile } from '../commands/env-sync/index.js'
 
@@ -15,6 +20,13 @@ const refused = {
   },
 }
 
+const PRODUCTION = { id: 1, name: 'production' }
+const STAGING = { id: 2, name: 'staging' }
+
+function variable(id: number, key: string, environments = [PRODUCTION], include_in_preview = false) {
+  return { id, key, environments, include_in_preview }
+}
+
 function api(overrides: Partial<EnvImportApi> = {}): EnvImportApi & { calls: string[] } {
   const calls: string[] = []
   return {
@@ -23,8 +35,8 @@ function api(overrides: Partial<EnvImportApi> = {}): EnvImportApi & { calls: str
       calls.push(`create ${key}`)
       return {}
     },
-    update: async (id, key) => {
-      calls.push(`update ${id} ${key}`)
+    update: async (id, key, _value, includeInPreview) => {
+      calls.push(`update ${id} ${key}${includeInPreview ? ' preview' : ''}`)
       return {}
     },
     ...overrides,
@@ -38,6 +50,7 @@ describe('applyEnvVariables', () => {
       { API_URL: 'prod', NODE_ENV: 'production' },
       [],
       false,
+      [PRODUCTION.id],
       api({ create: async key => (key === 'API_URL' ? refused : {}) }),
       message => failures.push(message),
     )
@@ -49,8 +62,9 @@ describe('applyEnvVariables', () => {
     const failures: string[] = []
     const counts = await applyEnvVariables(
       { API_URL: 'x' },
-      [{ id: 7, key: 'API_URL' }],
+      [variable(7, 'API_URL')],
       true,
+      [PRODUCTION.id],
       api({ update: async () => refused }),
       message => failures.push(message),
     )
@@ -64,6 +78,7 @@ describe('applyEnvVariables', () => {
       { API_URL: 'x' },
       [],
       false,
+      [PRODUCTION.id],
       api({
         create: async () => {
           throw new Error('connection refused')
@@ -76,9 +91,9 @@ describe('applyEnvVariables', () => {
   })
 
   test('existing variables are skipped without overwrite and updated with it', async () => {
-    const existing = [{ id: 3, key: 'KEEP' }]
+    const existing = [variable(3, 'KEEP')]
     const skipping = api()
-    expect(await applyEnvVariables({ KEEP: '1', NEW: '2' }, existing, false, skipping, () => {})).toEqual({
+    expect(await applyEnvVariables({ KEEP: '1', NEW: '2' }, existing, false, [PRODUCTION.id], skipping, () => {})).toEqual({
       created: 1,
       updated: 0,
       skipped: 1,
@@ -87,7 +102,7 @@ describe('applyEnvVariables', () => {
     expect(skipping.calls).toEqual(['create NEW'])
 
     const overwriting = api()
-    expect(await applyEnvVariables({ KEEP: '1' }, existing, true, overwriting, () => {})).toEqual({
+    expect(await applyEnvVariables({ KEEP: '1' }, existing, true, [PRODUCTION.id], overwriting, () => {})).toEqual({
       created: 0,
       updated: 1,
       skipped: 0,
@@ -105,6 +120,7 @@ describe('applyEnvVariables', () => {
       { CONFIG: "'{", [leaked]: 'require"', NODE_ENV: 'production' },
       [],
       false,
+      [PRODUCTION.id],
       client,
       message => failures.push(message),
     )
@@ -138,13 +154,93 @@ describe('applyEnvVariables', () => {
           return forbidden
         },
       })
-      const counts = await applyEnvVariables(parse(file), [], false, client, message =>
+      const counts = await applyEnvVariables(parse(file), [], false, [PRODUCTION.id], client, message =>
         failures.push(message),
       )
       expect(client.calls).toEqual(['create SIGNING', 'create NODE_ENV'])
       expect(counts.failed).toBe(2)
       expect([...client.calls, ...failures].join('\n')).not.toContain(secret)
     }
+  })
+
+  test('a push to staging never overwrites or unlinks the production variable of the same name', async () => {
+    const client = api()
+    const counts = await applyEnvVariables(
+      { DB_URL: 'staging' },
+      [variable(12, 'DB_URL', [PRODUCTION])],
+      true,
+      [STAGING.id],
+      client,
+      () => {},
+    )
+    expect(client.calls).toEqual(['create DB_URL'])
+    expect(counts).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
+  })
+
+  test('a variable sharing only some of the selected environments is left unchanged', async () => {
+    const failures: string[] = []
+    const client = api()
+    for (const [environments, target] of [
+      [[PRODUCTION, STAGING], [STAGING.id]],
+      [[STAGING], [PRODUCTION.id, STAGING.id]],
+    ] as const) {
+      const counts = await applyEnvVariables(
+        { DB_URL: 'synthetic-value' },
+        [variable(12, 'DB_URL', [...environments])],
+        true,
+        [...target],
+        client,
+        message => failures.push(message),
+      )
+      expect(counts).toEqual({ created: 0, updated: 0, skipped: 0, failed: 1 })
+    }
+    expect(client.calls).toEqual([])
+    expect(failures[0]).toContain('Not changed DB_URL: it already exists in production, staging')
+    expect(failures.join('\n')).not.toContain('synthetic-value')
+  })
+
+  test('an update keeps the variable its own preview setting', async () => {
+    const client = api()
+    await applyEnvVariables(
+      { SHARED: '1', PRIVATE: '2' },
+      [variable(3, 'SHARED', [PRODUCTION], true), variable(4, 'PRIVATE', [PRODUCTION], false)],
+      true,
+      [PRODUCTION.id],
+      client,
+      () => {},
+    )
+    expect(client.calls).toEqual(['update 3 SHARED preview', 'update 4 PRIVATE'])
+  })
+
+  test('the requests never opt a value into preview environments', async () => {
+    const sent: unknown[] = []
+    const requests = envImportRequests(7, [PRODUCTION.id], {
+      create: async request => {
+        sent.push(request)
+        return {}
+      },
+      update: async request => {
+        sent.push(request)
+        return {}
+      },
+    })
+    await requests.create('DB_PASSWORD', 'synthetic')
+    await requests.update(12, 'DB_PASSWORD', 'synthetic', false)
+    await requests.update(13, 'PUBLIC_URL', 'https://example.com', true)
+    expect(sent).toEqual([
+      {
+        path: { project_id: 7 },
+        body: { key: 'DB_PASSWORD', value: 'synthetic', environment_ids: [1], include_in_preview: false },
+      },
+      {
+        path: { project_id: 7, var_id: 12 },
+        body: { key: 'DB_PASSWORD', value: 'synthetic', environment_ids: [1], include_in_preview: false },
+      },
+      {
+        path: { project_id: 7, var_id: 13 },
+        body: { key: 'PUBLIC_URL', value: 'https://example.com', environment_ids: [1], include_in_preview: true },
+      },
+    ])
   })
 })
 

@@ -7,7 +7,7 @@ import * as path from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { parseEnvFile as parseSharedEnvFile } from '../../lib/env-file.js'
-import { applyEnvVariables } from '../../lib/env-var-import.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   getProjectBySlug,
@@ -273,20 +273,11 @@ async function push(
     variables,
     result.vars,
     Boolean(options.overwrite),
-    {
-      create: (key, value) =>
-        createEnvironmentVariable({
-          client,
-          path: { project_id: result.projectId },
-          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        }),
-      update: (id, key, value) =>
-        updateEnvironmentVariable({
-          client,
-          path: { project_id: result.projectId, var_id: id },
-          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        }),
-    },
+    environmentIds,
+    envImportRequests(result.projectId, environmentIds, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
     failure,
   )
 

@@ -8,7 +8,7 @@ import * as tty from 'node:tty'
 import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { applyEnvVariables } from '../../lib/env-var-import.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { parseEnvFile } from '../../lib/env-file.js'
 import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
@@ -1115,20 +1115,11 @@ async function importEnvVars(
     variables,
     existingVars,
     Boolean(options.overwrite),
-    {
-      create: (key, value) =>
-        createEnvironmentVariable({
-          client,
-          path: { project_id: projectId },
-          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        }),
-      update: (id, key, value) =>
-        updateEnvironmentVariable({
-          client,
-          path: { project_id: projectId, var_id: id },
-          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        }),
-    },
+    environmentIds,
+    envImportRequests(projectId, environmentIds, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
     failure,
   )
 
