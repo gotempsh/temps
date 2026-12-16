@@ -242,5 +242,43 @@ describe('applyEnvVariables', () => {
       },
     ])
   })
+
+  test('an empty environment selection writes nothing', async () => {
+    const client = api()
+    await expect(
+      applyEnvVariables({ DB_URL: 'synthetic' }, [variable(12, 'DB_URL', [STAGING])], true, [], client, () => {}),
+    ).rejects.toThrow('Select at least one environment')
+    expect(client.calls).toEqual([])
+  })
+
+  test('a project-wide variable already supplies the selected environments', async () => {
+    const projectWide = variable(12, 'DB_URL', [])
+    // Without --overwrite it is kept, as before.
+    const keeping = api()
+    expect(
+      await applyEnvVariables({ DB_URL: 'local' }, [projectWide], false, [PRODUCTION.id], keeping, () => {}),
+    ).toEqual({ created: 0, updated: 0, skipped: 1, failed: 0 })
+    expect(keeping.calls).toEqual([])
+
+    // With --overwrite only the selected environments get the new value:
+    // a scoped variable is created, the project-wide one is never changed.
+    const overriding = api()
+    expect(
+      await applyEnvVariables({ DB_URL: 'local' }, [projectWide], true, [PRODUCTION.id], overriding, () => {}),
+    ).toEqual({ created: 1, updated: 0, skipped: 0, failed: 0 })
+    expect(overriding.calls).toEqual(['create DB_URL'])
+
+    // A variable for exactly these environments is still the one updated.
+    const updating = api()
+    await applyEnvVariables(
+      { DB_URL: 'local' },
+      [projectWide, variable(13, 'DB_URL', [PRODUCTION])],
+      true,
+      [PRODUCTION.id],
+      updating,
+      () => {},
+    )
+    expect(updating.calls).toEqual(['update 13 DB_URL'])
+  })
 })
 

@@ -77,26 +77,48 @@ export interface ExistingEnvVar {
   include_in_preview: boolean
 }
 
+type ExistingMatch =
+  | { kind: 'none' }
+  | { kind: 'same'; variable: ExistingEnvVar }
+  | { kind: 'partial'; variable: ExistingEnvVar }
+  | { kind: 'project-wide'; variable: ExistingEnvVar }
+
 /**
- * The existing variable an import of `key` into `target` would write to.
- * Only a variable linked to exactly the selected environments is the same
- * variable: one in other environments only is a different variable (a
- * production value must never be overwritten or unlinked by a push to
- * staging), and one that shares only some of them is ambiguous.
+ * How an import of `key` into the selected environments `target` relates to
+ * the variables the project already has under that name:
+ *
+ * - `same`: one is linked to exactly the selected environments; it is the
+ *   variable to update (or skip without `--overwrite`).
+ * - `partial`: one shares only some of them; ambiguous, so nothing is written.
+ * - `project-wide`: one has no environment links, so it already supplies the
+ *   selected environments; skipped without `--overwrite`, and with it a
+ *   variable for just the selected environments is created next to it (the
+ *   project-wide value stays for every other environment).
+ * - `none`: only variables in other environments, or none at all; a new
+ *   variable is created. A production value is never overwritten or
+ *   unlinked by a push to staging.
  */
 function matchExisting(
   key: string,
   existing: ReadonlyArray<ExistingEnvVar>,
   target: ReadonlySet<number>,
-): { kind: 'none' } | { kind: 'same'; variable: ExistingEnvVar } | { kind: 'partial'; variable: ExistingEnvVar } {
+): ExistingMatch {
+  let partial: ExistingEnvVar | undefined
+  let projectWide: ExistingEnvVar | undefined
   for (const variable of existing) {
     if (variable.key !== key) continue
     const linked = variable.environments.map(environment => environment.id)
+    if (linked.length === 0) {
+      projectWide = variable
+      continue
+    }
     const shared = linked.filter(id => target.has(id)).length
     if (shared === 0) continue
     if (shared === target.size && linked.length === target.size) return { kind: 'same', variable }
-    return { kind: 'partial', variable }
+    partial = variable
   }
+  if (partial) return { kind: 'partial', variable: partial }
+  if (projectWide) return { kind: 'project-wide', variable: projectWide }
   return { kind: 'none' }
 }
 
@@ -122,12 +144,10 @@ async function callError(call: () => Promise<SdkOutcome>): Promise<unknown> {
 }
 
 /**
- * Create or update each variable in `environmentIds`, counting a variable as
- * written only when the server accepted it. A variable already linked to
- * exactly those environments is updated with `overwrite` and skipped without
- * it; one in other environments only is left alone and a new one is created;
- * one sharing only some of them is refused unchanged. Each refusal is
- * reported through `onFailure` with the server's reason.
+ * Create or update each variable in `environmentIds` (at least one), counting
+ * a variable as written only when the server accepted it. How an existing
+ * variable of the same name is treated is described at `matchExisting`. Each
+ * refusal is reported through `onFailure` with the server's reason.
  */
 export async function applyEnvVariables(
   variables: Record<string, string>,
@@ -139,6 +159,11 @@ export async function applyEnvVariables(
 ): Promise<EnvImportCounts> {
   const counts: EnvImportCounts = { created: 0, updated: 0, skipped: 0, failed: 0 }
 
+  if (environmentIds.length === 0) {
+    // An empty selection would create project-wide variables, which every
+    // non-preview environment inherits; never the result of an empty prompt.
+    throw new Error('Select at least one environment to import into')
+  }
   const target = new Set(environmentIds)
   let invalidNames = 0
   for (const [key, value] of Object.entries(variables)) {
@@ -158,6 +183,10 @@ export async function applyEnvVariables(
           'environments. Push to exactly those environments, or change it with `temps envs vars`.',
       )
       counts.failed++
+      continue
+    }
+    if (match.kind === 'project-wide' && !overwrite) {
+      counts.skipped++
       continue
     }
     const current = match.kind === 'same' ? match.variable : undefined

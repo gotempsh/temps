@@ -1109,6 +1109,12 @@ async function importEnvVars(
     })
     environmentIds = selected
   }
+  if (environmentIds.length === 0) {
+    // Nothing selected would make every variable project-wide, inherited
+    // by every non-preview environment.
+    errorOutput('No environment selected. Select at least one environment to import into.')
+    return
+  }
 
   const projectId = await getProjectId(project)
   const { created, updated, skipped, failed } = await applyEnvVariables(
