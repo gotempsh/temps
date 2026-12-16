@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { cleanup, fireEvent, render, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { installBrowserWindow } from '@/test/dom'
@@ -17,6 +17,17 @@ const PROVIDERS = [
   { id: 1, name: 'Ops channel', provider_type: 'slack', config: {} },
   { id: 2, name: 'On-call email', provider_type: 'email', config: {} },
 ]
+
+// The project filter reads the project list; an empty one keeps it quiet.
+const PROJECTS = {
+  'GET /projects': () => jsonResponse({ projects: [], total: 0 }),
+}
+
+/** The destination checkboxes, apart from the filter checkboxes beside them. */
+function providerCheckboxes(view: ReturnType<typeof renderPage>) {
+  const destinations = view.getByText('Destinations').closest('.order-first')
+  return within(destinations as HTMLElement).getAllByRole('checkbox')
+}
 
 function renderPage() {
   const client = new QueryClient({
@@ -40,6 +51,7 @@ function renderPage() {
 
 test('an empty submit marks the name and the destinations invalid at once', async () => {
   const api = mockApi({
+    ...PROJECTS,
     'GET /notification-providers': () => jsonResponse(PROVIDERS),
   })
   const view = renderPage()
@@ -53,7 +65,7 @@ test('an empty submit marks the name and the destinations invalid at once', asyn
   expect(name.getAttribute('aria-describedby')).toBe(nameMessage.id)
 
   const providerMessage = view.getByText('Select at least one provider')
-  for (const checkbox of view.getAllByRole('checkbox')) {
+  for (const checkbox of providerCheckboxes(view)) {
     expect(checkbox.getAttribute('aria-invalid')).toBe('true')
     expect(checkbox.getAttribute('aria-describedby')).toBe(providerMessage.id)
   }
@@ -63,6 +75,7 @@ test('an empty submit marks the name and the destinations invalid at once', asyn
 
 test('focus moves to the first invalid field as it appears on screen', async () => {
   const api = mockApi({
+    ...PROJECTS,
     'GET /notification-providers': () => jsonResponse(PROVIDERS),
   })
   const view = renderPage()
@@ -70,9 +83,9 @@ test('focus moves to the first invalid field as it appears on screen', async () 
 
   fireEvent.click(view.getByRole('button', { name: 'Create route' }))
   // Destinations render above the name, so they are first.
-  expect(document.activeElement?.getAttribute('role')).toBe('checkbox')
+  expect(document.activeElement).toBe(providerCheckboxes(view)[0])
 
-  fireEvent.click(view.getAllByRole('checkbox')[0])
+  fireEvent.click(providerCheckboxes(view)[0])
   fireEvent.click(view.getByRole('button', { name: 'Create route' }))
   expect(document.activeElement?.id).toBe('route-name')
   api.restore()
@@ -80,6 +93,7 @@ test('focus moves to the first invalid field as it appears on screen', async () 
 
 test('editing a field withdraws only its own message', async () => {
   const api = mockApi({
+    ...PROJECTS,
     'GET /notification-providers': () => jsonResponse(PROVIDERS),
   })
   const view = renderPage()
@@ -97,6 +111,7 @@ test('editing a field withdraws only its own message', async () => {
 
 test('a failed provider read is explained and focus still lands on a field', async () => {
   const api = mockApi({
+    ...PROJECTS,
     'GET /notification-providers': () =>
       jsonResponse({ title: 'Internal Server Error', detail: 'boom' }, 500),
   })
@@ -119,6 +134,7 @@ test('a failed provider read is explained and focus still lands on a field', asy
 
 test('retrying a failed provider read reloads without submitting the form', async () => {
   const api = mockApi({
+    ...PROJECTS,
     'GET /notification-providers': () =>
       jsonResponse({ title: 'Internal Server Error', detail: 'boom' }, 500),
   })
