@@ -945,34 +945,42 @@ impl RustfsService {
             } else {
                 "changing its image"
             };
-            match self
-                .recreate_container_guarded(docker, config, resource_limits, operation)
+            // An edited host port is not optional: the service is stored
+            // with it, so a recreate that leaves the container on the old
+            // one is an error, never success (#2454). Observed before the
+            // recreate, as the other engines do.
+            let port_drift = if same_image {
+                super::port_util::container_host_port_drift(
+                    docker,
+                    &container_name,
+                    &rustfs_desired_ports(config),
+                )
                 .await
-            {
+            } else {
+                None
+            };
+            let result = self
+                .recreate_container_guarded(docker, config, resource_limits, operation)
+                .await;
+            if let Some(ports) = port_drift {
+                // Refused, or rolled back with the original in place: the
+                // original is started again and the port reported; an
+                // incomplete rollback is returned as is.
+                return super::finish_drift_recreate(
+                    docker,
+                    result,
+                    &self.instance_name(),
+                    &container_name,
+                    Some(&ports),
+                )
+                .await;
+            }
+            match result {
                 Ok(()) => return Ok(()),
                 Err(e)
                     if same_image
                         && matches!(&e, EngineError::RecreateGuard(g) if g.is_refusal()) =>
                 {
-                    // An edited host port is not optional: the service is
-                    // stored with it, so leaving the container on the old
-                    // one is an error, never success (#2454).
-                    let port_drift = super::port_util::container_host_port_drift(
-                        docker,
-                        &container_name,
-                        &rustfs_desired_ports(config),
-                    )
-                    .await;
-                    if let Some(ports) = port_drift {
-                        return super::finish_drift_recreate(
-                            docker,
-                            Err(e),
-                            &self.instance_name(),
-                            &container_name,
-                            Some(&ports),
-                        )
-                        .await;
-                    }
                     // Refreshing the rest of the specification is optional;
                     // the data is not. Keep a running container (one with
                     // config drift) as it is, and start a stopped one
@@ -3976,6 +3984,108 @@ mod tests {
             "restart note waited {:?} on an unresponsive daemon",
             started.elapsed()
         );
+    }
+
+    /// #2454: an edited port on a container the guard will not replace
+    /// (its data is on a volume a replacement would not mount). An update
+    /// stops the service before `init`, so this is the stopped path. `init`
+    /// used to start the original unchanged and report success, while the
+    /// service was stored with the new port. It must fail, naming the
+    /// service and both ports, and leave the original running on its
+    /// previous port.
+    #[tokio::test]
+    async fn a_refused_port_change_fails_init_and_restarts_the_original_on_its_port() {
+        use temps_providers_core::externalsvc::recreate_guard::test_support::{
+            docker_or_skip, run_container, volume_mount, RunScope,
+        };
+        let Some(docker) = docker_or_skip("rustfs_refused_port_change").await else {
+            return;
+        };
+        let scope = RunScope::new(&docker, "rustfsport");
+        let service = scope.name("svc");
+        let container = rustfs_container_name(&service);
+        let foreign = scope.name("stack_data");
+        scope.track_volume(&foreign);
+        scope.track_volume(format!("rustfs_{service}_data"));
+        scope.track_volume(format!("rustfs_{service}_logs"));
+        let port = find_available_port_async(&docker, 29000)
+            .await
+            .expect("free port");
+        let id = run_container(
+            &docker,
+            &container,
+            DEFAULT_RUSTFS_IMAGE,
+            &[],
+            None,
+            vec![volume_mount(&foreign, "/data")],
+            Some((RUSTFS_API_CONTAINER_PORT, port)),
+        )
+        .await;
+        docker
+            .stop_container(&container, None::<StopContainerOptions>)
+            .await
+            .expect("stop the original, as an update does");
+        let edited = find_available_port_async(&docker, port + 1)
+            .await
+            .expect("another free port");
+        let console = find_available_port_async(&docker, edited + 1)
+            .await
+            .expect("a console port");
+
+        let provider = RustfsService::new(
+            service.clone(),
+            Arc::new(docker.clone()),
+            Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+        );
+        let err = provider
+            .init(ServiceConfig {
+                name: service.clone(),
+                service_type: ServiceType::Rustfs,
+                version: None,
+                parameters: serde_json::json!({
+                    "port": edited.to_string(),
+                    "console_port": console.to_string(),
+                    "access_key": "port-test-access",
+                    "secret_key": "port-test-secret-key",
+                }),
+            })
+            .await
+            .expect_err("a port change the guard refused is not applied");
+
+        let EngineError::HostPortNotApplied {
+            service: reported,
+            ports,
+            ..
+        } = &err
+        else {
+            panic!("expected HostPortNotApplied, got: {err:#}");
+        };
+        assert_eq!(reported, &service);
+        assert!(
+            ports.contains(&port.to_string()) && ports.contains(&edited.to_string()),
+            "{ports}"
+        );
+        let info = docker
+            .inspect_container(&container, None::<InspectContainerOptions>)
+            .await
+            .expect("the original is still there");
+        assert_eq!(info.id.as_deref(), Some(id.as_str()), "same container");
+        assert_eq!(
+            info.state.and_then(|state| state.running),
+            Some(true),
+            "the original was started again"
+        );
+        assert_eq!(
+            super::super::port_util::container_host_port_drift(
+                &docker,
+                &container,
+                &[(RUSTFS_API_CONTAINER_PORT, &port.to_string())],
+            )
+            .await,
+            None,
+            "still bound to its previous port {port}"
+        );
+        scope.cleanup().await;
     }
 
     #[test]

@@ -890,6 +890,10 @@ mod env_recreate_tests {
             error.is_client_error(),
             "a 409 the console shows: {message}"
         );
+        assert!(
+            message.contains("save the service's configuration again"),
+            "says how to retry; a start does not apply the port: {message}"
+        );
     }
 
     /// A rolled-back replacement leaves the original in place too: the port

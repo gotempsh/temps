@@ -172,8 +172,9 @@ pub enum EngineError {
     /// re-initialising would attempt the same replacement again.
     #[error(
         "The edited host port of service '{service}' was not applied ({ports}): {reason}. \
-         Its container '{container}' was kept on its previous port; set the port back, or \
-         resolve the cause and restart the service"
+         Its container '{container}' was kept on its previous port. Set the port back, or \
+         resolve the cause and save the service's configuration again to retry; starting the \
+         service does not apply the port"
     )]
     HostPortNotApplied {
         service: String,
