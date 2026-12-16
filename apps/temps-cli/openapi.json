@@ -56665,6 +56665,10 @@
             "$ref": "#/components/schemas/MonitorSchedule",
             "description": "A five-field crontab (`minute hour day-of-month month day-of-week`),\nor an interval of `minute`, `hour`, `day` or `week` units, at most one\nyear long."
           },
+          "severity": {
+            "$ref": "#/components/schemas/MonitorSeverity",
+            "description": "Severity of the alarm raised when the monitor fails: `info`, `warning`\nor `critical`. Defaults to `warning`."
+          },
           "timezone": {
             "description": "IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.\nDefaults to `UTC`.",
             "type": "string"
@@ -56719,6 +56723,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MonitorSchedule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MonitorSeverity"
               },
               {
                 "type": "null"
@@ -56966,6 +56980,15 @@
             "type": "object"
           }
         ]
+      },
+      "MonitorSeverity": {
+        "description": "Severity of a failing cron monitor's alarm, which notification routes\nfilter on.",
+        "enum": [
+          "info",
+          "warning",
+          "critical"
+        ],
+        "type": "string"
       },
       "MonitorStatus": {
         "properties": {

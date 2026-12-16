@@ -176,6 +176,30 @@ pub struct MonitorConfig {
     #[serde(default = "one", deserialize_with = "saturating_u32")]
     #[schema(minimum = 1, maximum = 100)]
     pub recovery_threshold: u32,
+    /// Severity of the alarm raised when the monitor fails: `info`, `warning`
+    /// or `critical`. Defaults to `warning`.
+    #[serde(default)]
+    pub severity: MonitorSeverity,
+}
+
+/// Severity of a failing cron monitor's alarm, which notification routes
+/// filter on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorSeverity {
+    Info,
+    #[default]
+    Warning,
+    Critical,
+}
+impl From<MonitorSeverity> for crate::AlarmSeverity {
+    fn from(severity: MonitorSeverity) -> Self {
+        match severity {
+            MonitorSeverity::Info => Self::Info,
+            MonitorSeverity::Warning => Self::Warning,
+            MonitorSeverity::Critical => Self::Critical,
+        }
+    }
 }
 fn utc() -> String {
     "UTC".into()
@@ -242,6 +266,7 @@ pub struct MonitorConfigPatch {
     #[serde(default, deserialize_with = "saturating_u32_opt")]
     #[schema(minimum = 1, maximum = 100)]
     pub recovery_threshold: Option<u32>,
+    pub severity: Option<MonitorSeverity>,
 }
 
 impl MonitorConfigPatch {
@@ -262,6 +287,7 @@ impl MonitorConfigPatch {
                 max_runtime: runtime(),
                 failure_issue_threshold: one(),
                 recovery_threshold: one(),
+                severity: MonitorSeverity::default(),
             },
             (None, None) => {
                 return Err(CronMonitorError::Invalid {
@@ -284,6 +310,9 @@ impl MonitorConfigPatch {
         }
         if let Some(value) = self.recovery_threshold {
             config.recovery_threshold = value;
+        }
+        if let Some(value) = self.severity {
+            config.severity = value;
         }
         Ok(config)
     }
@@ -874,7 +903,7 @@ impl CronMonitorService {
                     alarm_id=alarms.fire_alarm(crate::FireAlarmRequest {
                         project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
                         deployment_id:None,container_id:None,service_id:None,
-                        alarm_type:crate::AlarmType::CronJobFailed,severity:crate::AlarmSeverity::Warning,
+                        alarm_type:crate::AlarmType::CronJobFailed,severity:monitor.config.get("severity").and_then(|value| serde_json::from_value::<MonitorSeverity>(value.clone()).ok()).unwrap_or_default().into(),
                         title:format!("Cron monitor {} is failing", monitor.slug),
                         message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
                         metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
@@ -1030,6 +1059,117 @@ mod tests {
         .expect("a schedule is enough");
         assert_eq!(fresh.timezone, "UTC");
         assert_eq!(fresh.checkin_margin, 1);
+    }
+
+    #[test]
+    fn severity_defaults_to_warning_and_a_patch_changes_it() {
+        let stored: MonitorConfig = serde_json::from_value(serde_json::json!({
+            "schedule": {"type": "crontab", "value": "0 3 * * *"}
+        }))
+        .expect("a config without severity parses");
+        assert_eq!(stored.severity, MonitorSeverity::Warning);
+        assert_eq!(
+            crate::AlarmSeverity::from(stored.severity),
+            crate::AlarmSeverity::Warning
+        );
+        let patch: MonitorConfigPatch =
+            serde_json::from_value(serde_json::json!({"severity": "info"})).expect("patch parses");
+        let merged = patch.apply(Some(stored)).expect("merge");
+        assert_eq!(merged.severity, MonitorSeverity::Info);
+        assert_eq!(
+            serde_json::to_value(&merged).expect("serializes")["severity"],
+            "info"
+        );
+        assert!(serde_json::from_value::<MonitorConfig>(serde_json::json!({
+            "schedule": {"type": "crontab", "value": "0 3 * * *"},
+            "severity": "emergency"
+        }))
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_monitor_raises_its_alarm_at_the_configured_severity() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Cron DB integration unavailable: {e}");
+                return;
+            }
+            Err(e) => panic!("Cron DB setup failed: {e}"),
+        };
+        let project = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic severity".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap();
+        let service = CronMonitorService::new(db.connection_arc());
+        let alarms = crate::AlarmService::new(
+            db.connection_arc(),
+            Arc::new(Notifications),
+            Arc::new(Queue),
+        );
+        let now = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let failed = |slug: &str, id: char, config: serde_json::Value| MonitorCheckIn {
+            id: id.to_string().repeat(32),
+            slug: slug.into(),
+            status: "error".into(),
+            duration: None,
+            config: Some(serde_json::from_value(config).unwrap()),
+            release: None,
+            environment: None,
+            trace_id: None,
+            span_id: None,
+        };
+        let schedule = serde_json::json!({"type": "interval", "value": 5, "unit": "minute"});
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![
+                    failed(
+                        "synthetic-default",
+                        'd',
+                        serde_json::json!({"schedule": schedule}),
+                    ),
+                    failed(
+                        "synthetic-info",
+                        'e',
+                        serde_json::json!({"schedule": schedule, "severity": "info"}),
+                    ),
+                ],
+                now,
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (fired, total) = alarms
+            .list_alarms(Some(project.id), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        let severity_of = |slug: &str| {
+            fired
+                .iter()
+                .find(|alarm| alarm.metadata.as_ref().unwrap()["monitor_slug"] == slug)
+                .unwrap_or_else(|| panic!("no alarm for {slug}"))
+                .severity
+                .clone()
+        };
+        assert_eq!(severity_of("synthetic-default"), "warning");
+        assert_eq!(severity_of("synthetic-info"), "info");
     }
     pub(super) struct Notifications;
     #[async_trait::async_trait]

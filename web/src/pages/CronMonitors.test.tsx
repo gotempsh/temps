@@ -112,6 +112,7 @@ test('cron limits validate before transport; a native API error preserves inputs
       max_runtime: 30,
       failure_issue_threshold: 2,
       recovery_threshold: 1,
+      severity: 'warning',
     },
   })
   expect((view.getByLabelText('Monitor slug') as HTMLInputElement).value).toBe(

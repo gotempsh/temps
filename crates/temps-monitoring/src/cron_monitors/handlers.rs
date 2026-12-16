@@ -283,7 +283,8 @@ pub fn routes() -> Router<Arc<CronMonitorsState>> {
         CronMonitorRun,
         MonitorConfig,
         MonitorConfigPatch,
-        MonitorSchedule
+        MonitorSchedule,
+        MonitorSeverity
     ))
 )]
 pub struct CronMonitorsApiDoc;
