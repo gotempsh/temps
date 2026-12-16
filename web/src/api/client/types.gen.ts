@@ -93550,9 +93550,25 @@ export type RollbackToDeploymentData = {
 
 export type RollbackToDeploymentErrors = {
     /**
+     * The deployment cannot be rolled back to in its current state
+     */
+    400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access
+     */
+    403: unknown;
+    /**
      * Project or deployment not found
      */
     404: unknown;
+    /**
+     * The deployment's image is no longer on this server and it records no commit to rebuild it from
+     */
+    409: unknown;
     /**
      * Internal server error
      */

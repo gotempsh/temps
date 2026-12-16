@@ -177237,8 +177237,20 @@
             },
             "description": "Rollback initiated successfully"
           },
+          "400": {
+            "description": "The deployment cannot be rolled back to in its current state"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access"
+          },
           "404": {
             "description": "Project or deployment not found"
+          },
+          "409": {
+            "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from"
           },
           "500": {
             "description": "Internal server error"
