@@ -4418,6 +4418,13 @@ fn log_filter(query: &LogQuery) -> StorageResult<(String, Vec<sea_orm::Value>, u
             2u32,
         ),
     };
+    if let Some(environment_id) = query.environment_id {
+        // Qualified, so the project inside the predicate's subqueries is the
+        // log row's, not the environment's.
+        where_clauses.push(environment_filter_sql("otel_log_events.", param_idx));
+        values.push(environment_id.into());
+        param_idx += 1;
+    }
     if let Some(sev) = query.severity {
         where_clauses.push(format!("severity = ${}", param_idx));
         values.push(sev.to_string().into());

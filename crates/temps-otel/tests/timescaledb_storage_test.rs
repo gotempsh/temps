@@ -324,16 +324,17 @@ async fn test_has_traces() {
 /// `Staging` environment, returning `(project_id, production_id, staging_id)`.
 async fn insert_external_project_with_environments(
     db: &sea_orm::DatabaseConnection,
+    slug: &str,
 ) -> (i32, i32, i32) {
     use sea_orm::{ActiveModelTrait, Set};
     let project_id = temps_entities::projects::ActiveModel {
-        name: Set("monitored-app".into()),
+        name: Set(slug.into()),
         repo_name: Set(String::new()),
         repo_owner: Set(String::new()),
         directory: Set("/".into()),
         main_branch: Set("main".into()),
         preset: Set(temps_entities::preset::Preset::Dockerfile),
-        slug: Set("monitored-app".into()),
+        slug: Set(slug.into()),
         is_deleted: Set(false),
         is_public_repo: Set(false),
         attack_mode: Set(false),
@@ -376,7 +377,7 @@ async fn environment_filter_finds_spans_without_a_deployment_by_environment_name
         return;
     };
     let (project_id, production_id, staging_id) =
-        insert_external_project_with_environments(test_db.db.as_ref()).await;
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
 
     let in_environment = |trace: &str, environment: &str| {
         let mut span = sample_span(
@@ -478,6 +479,91 @@ async fn environment_filter_finds_spans_without_a_deployment_by_environment_name
             "span stats for environment {environment_id}"
         );
     }
+}
+
+/// An External project's logs have no deployment: the environment filter
+/// finds them by their `deployment.environment` resource attribute, on the
+/// list and its count, and never by another project's environment.
+#[tokio::test]
+async fn environment_filter_finds_logs_without_a_deployment_by_environment_name() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
+    let (_, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "other-app").await;
+
+    let in_environment = |body: &str, environment: &str| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.resource.deployment_environment = Some(environment.to_string());
+        log
+    };
+    storage
+        .store_logs(vec![
+            // The environment is named `Staging`; the exporter sends its slug.
+            in_environment("staging line", "staging"),
+            // Matching ignores case.
+            in_environment("production line", "PRODUCTION"),
+            in_environment("unknown line", "qa"),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: Option<i32>| LogQuery {
+        project_id,
+        environment_id,
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    for (environment_id, expected) in [
+        (staging_id, "staging line"),
+        (production_id, "production line"),
+    ] {
+        assert_eq!(
+            bodies(
+                storage
+                    .query_logs(query(Some(environment_id)))
+                    .await
+                    .unwrap()
+            ),
+            vec![expected.to_string()],
+            "logs for environment {environment_id}"
+        );
+        assert_eq!(
+            storage
+                .count_logs(query(Some(environment_id)))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // Without the filter every log of the project is listed.
+    assert_eq!(
+        bodies(storage.query_logs(query(None)).await.unwrap()),
+        vec!["production line", "staging line", "unknown line"]
+    );
+    assert_eq!(storage.count_logs(query(None)).await.unwrap(), 3);
+
+    // Another project's environment of the same name selects nothing here.
+    assert!(storage
+        .query_logs(query(Some(other_staging_id)))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage
+            .count_logs(query(Some(other_staging_id)))
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

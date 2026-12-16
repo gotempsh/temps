@@ -47,6 +47,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useUrlSearchText, useUrlState } from '@temps-sdk/ds'
 import { LogsEmptyState } from '@/components/observability/LogsEmptyState'
+import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 
 interface LogsListProps {
   project: ProjectResponse
@@ -101,6 +102,8 @@ export default function LogsList({ project }: LogsListProps) {
     | 'workload_id'
   >()
   const { state, patch } = urlState
+  // The project bar picks the environment (and owns `?env=`).
+  const [environmentId] = useEnvironmentFilter()
   const { setBreadcrumbs } = useBreadcrumbs()
   usePageTitle(`Logs - ${project.name}`)
 
@@ -175,6 +178,7 @@ export default function LogsList({ project }: LogsListProps) {
     traceId,
     attributeFilter,
     workload,
+    environmentId,
   ])
 
   const { startTime, endTime } = useMemo(() => {
@@ -186,6 +190,7 @@ export default function LogsList({ project }: LogsListProps) {
     ...queryLogsOptions({
       query: {
         project_id: project.id,
+        environment_id: environmentId,
         attribute_key: attributeFilter?.key,
         attribute_value: attributeFilter?.value,
         attribute_type: attributeFilter?.type,

@@ -1476,6 +1476,11 @@ pub struct LogQuery {
     /// never read from a request, so no request can lift the project.
     #[serde(skip)]
     pub workload_in_any_project: bool,
+    /// Only the records of this environment: through the record's
+    /// deployment, or, for a record with no deployment (an External
+    /// project's OTLP export), its `deployment_environment` matching the
+    /// environment's name or slug in the same project, ignoring case.
+    pub environment_id: Option<i32>,
     pub severity: Option<LogSeverity>,
     pub service_name: Option<String>,
     pub search: Option<String>,
