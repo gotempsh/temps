@@ -178,7 +178,7 @@ pub struct MonitorConfig {
     pub recovery_threshold: u32,
     /// Severity of the alarm raised when the monitor fails: `info`, `warning`
     /// or `critical`. Defaults to `warning`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "MonitorSeverity::is_default")]
     pub severity: MonitorSeverity,
 }
 
@@ -191,6 +191,12 @@ pub enum MonitorSeverity {
     #[default]
     Warning,
     Critical,
+}
+impl MonitorSeverity {
+    // Stored configs omit the default, so servers that predate the field can still read them.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 impl From<MonitorSeverity> for crate::AlarmSeverity {
     fn from(severity: MonitorSeverity) -> Self {
@@ -1068,6 +1074,10 @@ mod tests {
         }))
         .expect("a config without severity parses");
         assert_eq!(stored.severity, MonitorSeverity::Warning);
+        assert!(serde_json::to_value(&stored)
+            .expect("serializes")
+            .get("severity")
+            .is_none());
         assert_eq!(
             crate::AlarmSeverity::from(stored.severity),
             crate::AlarmSeverity::Warning
