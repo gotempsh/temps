@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -40,6 +40,28 @@ test('shows the latest deployment favicon of a project', async () => {
   expect(api.calls.map((call) => call.path)).toEqual([
     '/deployments/latest-media',
   ])
+})
+
+test('a site that serves no /favicon.ico shows the icon it declares, not its initial', async () => {
+  // The site declares <link rel="icon" href="/icon.png"> and answers
+  // /favicon.ico with a 404 page: each image that fails to load moves on.
+  mockApi({
+    [MEDIA]: () =>
+      jsonResponse({
+        projects: { 12: { url: 'https://app.example.test/' } },
+      }),
+  })
+  const view = icon({ id: 12, name: 'Example' })
+  const src = () => view.container.querySelector('img')?.getAttribute('src')
+  await waitFor(() =>
+    expect(src()).toBe('https://app.example.test/favicon.ico')
+  )
+  while (src() !== 'https://app.example.test/icon.png') {
+    const img = view.container.querySelector('img')
+    if (!img) throw new Error('fell back to the initial before /icon.png')
+    fireEvent.error(img)
+  }
+  expect(view.container.textContent).toBe('')
 })
 
 test('prefers the template image of a project', () => {
