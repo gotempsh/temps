@@ -73010,6 +73010,13 @@
             "example": "https://hooks.example.com",
             "type": "string"
           },
+          "preview_domain_conflict": {
+            "description": "Set when the stored public ingress hostname sits inside the stored\npreview domain, with what to change. Callbacks still arrive, so this\ndoes not affect `configured`, but the hostname can collide with one\nTemps generates for an environment or a workspace preview. Settings\nsaves are not blocked by it; changing either field so they no longer\ncollide clears it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Why callbacks will not arrive, when `configured` is false.",
             "type": [
@@ -73018,7 +73025,7 @@
             ]
           },
           "setup_path": {
-            "description": "Console path that fixes it, when `configured` is false.",
+            "description": "Console path that fixes it, when `configured` is false or\n`preview_domain_conflict` is set.",
             "example": "/settings#public-ingress",
             "type": [
               "string",
