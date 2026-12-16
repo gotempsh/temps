@@ -70,18 +70,47 @@ const DOUBLE_QUOTE_ESCAPES: Record<string, string> = {
 }
 
 /**
+ * How backslashes inside `"double quotes"` are read:
+ * - `editor`: `\n \r \t \" \\` are decoded, the inverse of
+ *   `serializeEnvText`, which escapes every backslash it writes.
+ * - `cli-export`: as `temps envs vars export` writes and the CLI's importer
+ *   reads: only `\n`, `\"` and `\'` are decoded, and `\\n` is a backslash
+ *   followed by a newline. The exporter never escapes a backslash, so any
+ *   other pair (`C:\tools`) is kept as written.
+ */
+export type DoubleQuoteEscapes = 'editor' | 'cli-export'
+
+const CLI_EXPORT_ESCAPES: Record<string, string> = {
+  n: '\n',
+  '"': '"',
+  "'": "'",
+}
+
+/**
  * Reads a double-quoted value starting just after the opening quote.
  * Returns the decoded value and the text after the closing quote, or `null`
- * when the quote is never closed in `source`.
+ * when the quote is never closed in `source`. A backslash always takes the
+ * next character with it, so `\"` never closes the value.
  */
 function readDoubleQuoted(
-  source: string
+  source: string,
+  escapes: DoubleQuoteEscapes
 ): { value: string; rest: string } | null {
   let value = ''
   for (let index = 0; index < source.length; index++) {
     const char = source[index]
     if (char === '\\' && index + 1 < source.length) {
       const next = source[index + 1]
+      if (escapes === 'cli-export') {
+        if (next === '\\' && source[index + 2] === 'n') {
+          value += '\\\n'
+          index += 2
+          continue
+        }
+        value += CLI_EXPORT_ESCAPES[next] ?? `\\${next}`
+        index++
+        continue
+      }
       const decoded = DOUBLE_QUOTE_ESCAPES[next]
       value += decoded ?? `\\${next}`
       index++
@@ -110,7 +139,10 @@ function isOnlyComment(rest: string): boolean {
  * of skipping or overwriting: the result replaces stored variables, so a
  * silently dropped line would delete one.
  */
-export function parseEnvText(text: string): EnvParseResult {
+export function parseEnvText(
+  text: string,
+  escapes: DoubleQuoteEscapes = 'editor'
+): EnvParseResult {
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const entries: EnvEntry[] = []
   const errors: EnvParseError[] = []
@@ -147,12 +179,12 @@ export function parseEnvText(text: string): EnvParseResult {
     if (raw.startsWith('"')) {
       // A double-quoted value may continue on the following lines.
       let source = raw.slice(1)
-      let parsed = readDoubleQuoted(source)
+      let parsed = readDoubleQuoted(source, escapes)
       let lastLine = index
       while (!parsed && lastLine + 1 < lines.length) {
         lastLine++
         source += `\n${lines[lastLine]}`
-        parsed = readDoubleQuoted(source)
+        parsed = readDoubleQuoted(source, escapes)
       }
       if (!parsed) {
         errors.push({

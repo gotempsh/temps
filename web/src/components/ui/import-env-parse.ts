@@ -21,12 +21,16 @@ export interface ImportedEnvFile {
  * is dropped, quoted values may span lines, and a key set twice is reported
  * instead of being listed (and created) twice. Variables whose key already
  * exists start unselected.
+ *
+ * Double-quoted escapes are read as the CLI reads them (`cli-export`): the
+ * usual source is a file from `temps envs vars export`, which does not escape
+ * backslashes, so `"C:\Program Files\tools"` keeps its `\t` as written.
  */
 export function parseImportedEnv(
   content: string,
   existingKeys?: ReadonlySet<string>
 ): ImportedEnvFile {
-  const { entries, errors } = parseEnvText(content)
+  const { entries, errors } = parseEnvText(content, 'cli-export')
   return {
     variables: entries.map(({ key, value }) => ({
       key,

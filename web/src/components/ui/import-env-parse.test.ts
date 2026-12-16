@@ -62,3 +62,31 @@ test('escapes in double quotes decode as the CLI reads them', () => {
     '//registry.example.test/:_authToken=x\nalways-auth=true'
   )
 })
+
+test('a CLI-exported path keeps its backslashes as written', () => {
+  // `temps envs vars export` quotes a value with a space and leaves its
+  // backslashes alone, so `\t` and `\r` here are part of the path.
+  const { variables, errors } = parseImportedEnv(
+    'DIR="C:\\Program Files\\tools\\release"\n'
+  )
+  expect(errors).toEqual([])
+  expect(variables[0].value).toBe('C:\\Program Files\\tools\\release')
+})
+
+test('double-quoted escapes decode only what the CLI exporter writes', () => {
+  const { variables, errors } = parseImportedEnv(
+    [
+      'QUOTED="say \\"hi\\" and it\\\'s"',
+      'BACKSLASH_NEWLINE="ends with\\\\nnext"',
+      'OTHERS="tab\\there\\\\double"',
+      "SINGLE='C:\\temp\\new'",
+    ].join('\n') + '\n'
+  )
+  expect(errors).toEqual([])
+  expect(variables.map((v) => v.value)).toEqual([
+    'say "hi" and it\'s',
+    'ends with\\\nnext',
+    'tab\\there\\\\double',
+    'C:\\temp\\new',
+  ])
+})
