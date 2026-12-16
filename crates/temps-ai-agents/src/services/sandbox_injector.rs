@@ -36,22 +36,25 @@ pub(crate) fn sanitize_secret_mount_path(requested: &str, secret_name: &str) -> 
         return format!("{}/{}", SAFE_ROOT, secret_name);
     }
 
-    if let Some(rest) = trimmed.strip_prefix("/workspace/") {
-        return format!("{}/{}", SAFE_ROOT, rest);
-    }
-    if trimmed == "/workspace" {
-        return SAFE_ROOT.to_string();
-    }
-
-    if trimmed.contains("..") {
+    // Compare segments, not raw prefixes: `//workspace/x`, `/./workspace/x` and
+    // `/workspace/../../../../workspace/x` all resolve into the repo checkout.
+    // Any `..` falls back to the default path instead of being rewritten.
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    if segments.is_empty() || segments.contains(&"..") {
         return format!("{}/{}", SAFE_ROOT, secret_name);
     }
 
-    if trimmed.starts_with('/') {
-        return trimmed.to_string();
+    if !trimmed.starts_with('/') {
+        return format!("{}/{}", SAFE_ROOT, segments.join("/"));
     }
-
-    format!("{}/{}", SAFE_ROOT, trimmed)
+    match segments.split_first() {
+        Some((&"workspace", [])) => SAFE_ROOT.to_string(),
+        Some((&"workspace", rest)) => format!("{}/{}", SAFE_ROOT, rest.join("/")),
+        _ => format!("/{}", segments.join("/")),
+    }
 }
 
 /// Convert a merged `mcpServers` map (Claude Code JSON format) into Codex CLI
@@ -698,6 +701,61 @@ impl SandboxFs for RegistrySandboxFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SAFE_ROOT: &str = "/home/temps/.temps/secrets";
+
+    #[test]
+    fn sanitize_secret_mount_path_rejects_traversal_under_workspace() {
+        for requested in [
+            "/workspace/../../../etc/cron.d/x",
+            "/workspace/../../../../workspace/.mcp/creds.json",
+            "/workspace/a/../../b",
+            "/workspace/..",
+            "../../etc/passwd",
+            "/run/secrets/../../etc/x",
+            "/",
+            "/./.",
+        ] {
+            assert_eq!(
+                sanitize_secret_mount_path(requested, "s"),
+                format!("{SAFE_ROOT}/s"),
+                "{requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_secret_mount_path_rewrites_workspace_and_keeps_safe_paths() {
+        assert_eq!(
+            sanitize_secret_mount_path("/workspace/a/b.json", "s"),
+            format!("{SAFE_ROOT}/a/b.json")
+        );
+        assert_eq!(sanitize_secret_mount_path("/workspace", "s"), SAFE_ROOT);
+        assert_eq!(
+            sanitize_secret_mount_path("/run/secrets/x", "s"),
+            "/run/secrets/x"
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("//workspace/.mcp/creds.json", "s"),
+            format!("{SAFE_ROOT}/.mcp/creds.json")
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("/./workspace/x", "s"),
+            format!("{SAFE_ROOT}/x")
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("/run/secrets/a..b", "s"),
+            "/run/secrets/a..b"
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("rel/x", "s"),
+            format!("{SAFE_ROOT}/rel/x")
+        );
+        assert_eq!(
+            sanitize_secret_mount_path("  ", "s"),
+            format!("{SAFE_ROOT}/s")
+        );
+    }
 
     #[test]
     fn mcp_to_codex_toml_stdio_server() {
