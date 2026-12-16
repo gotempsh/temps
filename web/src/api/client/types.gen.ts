@@ -10699,10 +10699,22 @@ export type CreateNotificationRouteRequest = {
     min_severity: string;
     name: string;
     /**
+     * Forward only these projects, each optionally narrowed to one of its
+     * environments. Empty or absent: every project, and notifications that
+     * belong to no project.
+     */
+    projects?: Array<NotificationRouteProject>;
+    /**
      * Providers that receive the matching notifications; at least one.
      * Duplicates are ignored and the stored list is sorted.
      */
     provider_ids: Array<number>;
+    /**
+     * Forward only these kinds of notification: uptime, http_check,
+     * cron_monitor, error_tracking, metric_alert, deployment or platform.
+     * Empty or absent: every kind.
+     */
+    sources?: Array<string>;
 };
 
 export type CreateOidcProviderRequest = {
@@ -28178,7 +28190,21 @@ export type NotificationRoute = {
     max_severity: string;
     min_severity: string;
     name: string;
+    /**
+     * Whether the route forwards only `projects`. Still true when every one
+     * of them was deleted: the route then forwards nothing.
+     */
+    project_filter: boolean;
+    /**
+     * Projects the route forwards. Empty with `project_filter` false: every
+     * project, and notifications that belong to no project.
+     */
+    projects: Array<NotificationRouteProject>;
     provider_ids: Array<number>;
+    /**
+     * Kinds of notification the route forwards; empty means every kind.
+     */
+    sources: Array<NotificationSource>;
     updated_at: string;
 };
 
@@ -28187,6 +28213,17 @@ export type NotificationRoutePage = {
     page: number;
     page_size: number;
     total: number;
+};
+
+/**
+ * A project a route forwards, optionally narrowed to one of its environments.
+ */
+export type NotificationRouteProject = {
+    /**
+     * `None` (or absent) forwards every environment of the project.
+     */
+    environment_id?: number | null;
+    project_id: number;
 };
 
 export type NotificationRouteTestResult = {
@@ -28202,6 +28239,14 @@ export type NotificationRouteTestResult = {
      */
     severity: string;
 };
+
+/**
+ * What raised a notification, for routes that forward only some kinds.
+ *
+ * A closed set: a new sender picks the closest existing kind, or adds one
+ * here and to the `notification_routes.sources` CHECK constraint.
+ */
+export type NotificationSource = 'uptime' | 'http_check' | 'cron_monitor' | 'error_tracking' | 'metric_alert' | 'deployment' | 'platform';
 
 export type NpsSummary = {
     /**
@@ -47234,10 +47279,18 @@ export type UpdateNotificationRouteRequest = {
     min_severity?: string | null;
     name?: string | null;
     /**
+     * Replacement project filter; an empty list forwards every project.
+     */
+    projects?: Array<NotificationRouteProject> | null;
+    /**
      * Replacement provider list; at least one when given. Duplicates are
      * ignored and the stored list is sorted.
      */
     provider_ids?: Array<number> | null;
+    /**
+     * Replacement source filter; an empty list forwards every kind.
+     */
+    sources?: Array<string> | null;
 };
 
 export type UpdateOidcProviderRequest = {
@@ -80128,6 +80181,21 @@ export type GetNotificationDeliveryCoverageData = {
          * critical or emergency.
          */
         severity: string;
+        /**
+         * Project the notification would be about. Absent: routes filtered by
+         * project count as covering it.
+         */
+        project_id?: number | null;
+        /**
+         * Environment of `project_id` the notification would be about.
+         */
+        environment_id?: number | null;
+        /**
+         * Kind of notification: uptime, http_check, cron_monitor,
+         * error_tracking, metric_alert, deployment or platform. Absent: routes
+         * filtered by source count as covering it.
+         */
+        source?: string | null;
     };
     url: '/notification-routes/coverage';
 };

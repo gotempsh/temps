@@ -123,6 +123,86 @@ pub struct NotificationData {
     pub timestamp: DateTime<Utc>,
     pub metadata: std::collections::HashMap<String, String>,
     pub bypass_throttling: bool,
+    /// Project the notification is about; `None` for instance-wide ones.
+    /// Routes filtered by project match on it.
+    pub project_id: Option<i32>,
+    /// Environment the notification is about, within `project_id`.
+    pub environment_id: Option<i32>,
+    /// What raised the notification. Routes filtered by source match on it;
+    /// `None` reaches only routes without a source filter.
+    pub source: Option<NotificationSource>,
+}
+
+/// What raised a notification, for routes that forward only some kinds.
+///
+/// A closed set: a new sender picks the closest existing kind, or adds one
+/// here and to the `notification_routes.sources` CHECK constraint.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationSource {
+    /// Uptime monitors: outages, degradations and recoveries.
+    Uptime,
+    /// Scheduled HTTP checks.
+    HttpCheck,
+    /// Cron jobs and cron check-in monitors.
+    CronMonitor,
+    /// Error tracking alert rules.
+    ErrorTracking,
+    /// Metric thresholds: containers, databases, app metrics, experiments.
+    MetricAlert,
+    /// Deployments and the containers they run.
+    Deployment,
+    /// The platform itself: TLS, disk, proxy, DNS, nodes, backups.
+    Platform,
+}
+
+impl NotificationSource {
+    pub const ALL: [NotificationSource; 7] = [
+        Self::Uptime,
+        Self::HttpCheck,
+        Self::CronMonitor,
+        Self::ErrorTracking,
+        Self::MetricAlert,
+        Self::Deployment,
+        Self::Platform,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Uptime => "uptime",
+            Self::HttpCheck => "http_check",
+            Self::CronMonitor => "cron_monitor",
+            Self::ErrorTracking => "error_tracking",
+            Self::MetricAlert => "metric_alert",
+            Self::Deployment => "deployment",
+            Self::Platform => "platform",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        Self::ALL
+            .into_iter()
+            .find(|source| source.as_str().eq_ignore_ascii_case(value))
+    }
+}
+
+impl std::fmt::Display for NotificationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +233,9 @@ impl Default for NotificationData {
             timestamp: chrono::Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            project_id: None,
+            environment_id: None,
+            source: None,
         }
     }
 }
@@ -319,3 +402,24 @@ pub enum NotificationError {
 }
 
 pub type DynNotificationService = Arc<dyn NotificationService>;
+
+#[cfg(test)]
+mod tests {
+    use super::NotificationSource;
+
+    #[test]
+    fn notification_sources_round_trip_through_their_names() {
+        for source in NotificationSource::ALL {
+            assert_eq!(NotificationSource::parse(source.as_str()), Some(source));
+            assert_eq!(
+                serde_json::to_value(source).expect("source should serialize"),
+                serde_json::Value::String(source.as_str().to_string())
+            );
+        }
+        assert_eq!(
+            NotificationSource::parse(" Error_Tracking "),
+            Some(NotificationSource::ErrorTracking)
+        );
+        assert_eq!(NotificationSource::parse("backup"), None);
+    }
+}

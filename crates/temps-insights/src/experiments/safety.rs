@@ -28,7 +28,8 @@ use sea_orm::{
 };
 use serde::Serialize;
 use temps_core::notifications::{
-    NotificationData, NotificationPriority, NotificationService, NotificationType,
+    NotificationData, NotificationPriority, NotificationService, NotificationSource,
+    NotificationType,
 };
 use temps_core::{AuditLogger, AuditOperation};
 use temps_entities::{experiment_safety_settings, experiments, projects};
@@ -351,6 +352,7 @@ impl SafetyChecker {
     /// Send a safety notification; whether it went out.
     async fn notify(
         &self,
+        project_id: i32,
         title: String,
         message: String,
         metadata: HashMap<String, String>,
@@ -365,6 +367,9 @@ impl SafetyChecker {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            project_id: Some(project_id),
+            environment_id: None,
+            source: Some(NotificationSource::MetricAlert),
         };
         match self
             .notifications
@@ -561,6 +566,7 @@ impl SafetyChecker {
                 String::new()
             };
             self.notify(
+                project_id,
                 format!("Experiment '{}' finished stopping", stopped.name),
                 format!(
                     "An earlier stop failed part way and was retried: {}.{served}",
@@ -705,6 +711,7 @@ impl SafetyChecker {
             }
             metadata.insert("action".into(), "stopped".into());
             self.notify(
+                project_id,
                 format!("Experiment '{}' stopped automatically", stopped.name),
                 format!(
                     "{reason}. Flag '{}' now serves '{}' in every environment; the replaced rules are kept on the experiment.",
@@ -723,6 +730,7 @@ impl SafetyChecker {
             metadata.insert("action".into(), "notified".into());
             let sent = self
                 .notify(
+                    project_id,
                     format!("Experiment '{}' failed a safety check", model.name),
                     format!(
                         "{summary}. Automatic stop is off for this project, so the experiment keeps running."

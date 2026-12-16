@@ -5,7 +5,7 @@ use crate::error::{config_parse_reason, webhook_url_display, NotificationError, 
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
 use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
 use crate::{
-    NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService,
+    NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService, RouteQuery,
     RouteTestDelivery, RouteTestDeliveryStatus,
 };
 use async_trait::async_trait;
@@ -2379,11 +2379,23 @@ impl NotificationService {
         }
     }
 
+    /// Notifications that differ in project or source can go to different
+    /// routes, so one must never be throttled as a repeat of the other.
     fn get_batch_key(notification: &Notification) -> String {
-        format!(
+        let mut key = format!(
             "{}:{}:{}",
             notification.notification_type, notification.priority, notification.title
-        )
+        );
+        if let Some(project_id) = notification.project_id {
+            key.push_str(&format!(":project={project_id}"));
+        }
+        if let Some(environment_id) = notification.environment_id {
+            key.push_str(&format!(":environment={environment_id}"));
+        }
+        if let Some(source) = notification.source {
+            key.push_str(&format!(":source={source}"));
+        }
+        key
     }
 
     async fn get_enabled_providers(
@@ -2392,7 +2404,10 @@ impl NotificationService {
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
         let db_providers = self
             .routing_service
-            .resolve_provider_models(notification.effective_severity())
+            .resolve_provider_models(
+                notification.effective_severity(),
+                &RouteQuery::for_notification(notification),
+            )
             .await?;
         let mut providers = vec![];
         for db_provider in db_providers {
@@ -3554,14 +3569,15 @@ impl NotificationService {
 
     /// Destinations a notification at `severity` would reach with the current
     /// configuration: enabled providers on enabled routes covering that
-    /// severity, plus Temps Cloud when it delivers.
+    /// severity, plus Temps Cloud when it delivers. The caller names no
+    /// project or source, so routes filtered on them count as reachable.
     pub async fn destination_count(
         &self,
         severity: NotificationSeverity,
     ) -> std::result::Result<usize, NotificationRouteError> {
         let routed = self
             .routing_service
-            .resolve_provider_models(severity)
+            .resolve_provider_models(severity, &RouteQuery::any())
             .await?
             .len();
         Ok(routed + usize::from(self.cloud_notifications_enabled()))
@@ -3685,6 +3701,7 @@ impl CoreNotificationService for NotificationService {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         match self.send_notification(notification).await {
@@ -3892,6 +3909,9 @@ fn notification_from_core(notification_data: NotificationData) -> Notification {
         timestamp: notification_data.timestamp,
         metadata: notification_data.metadata,
         bypass_throttling: notification_data.bypass_throttling,
+        project_id: notification_data.project_id,
+        environment_id: notification_data.environment_id,
+        source: notification_data.source,
     }
 }
 
@@ -4271,6 +4291,7 @@ mod tests {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         }
     }
 
@@ -4506,6 +4527,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: Default::default(),
             bypass_throttling: false,
+            ..Default::default()
         };
         let failing = service(MockManagedNotificationSender::failing());
         let working = service(MockManagedNotificationSender::new(true, true));
@@ -5002,6 +5024,30 @@ mod tests {
         let notification = create_test_notification();
         let key = NotificationService::get_batch_key(&notification);
         assert_eq!(key, "Info:Normal:Test Notification");
+    }
+
+    #[test]
+    fn batch_keys_keep_projects_and_sources_apart() {
+        let base = create_test_notification();
+        let project_a = create_test_notification()
+            .with_project(1, Some(10))
+            .with_source(crate::types::NotificationSource::Uptime);
+        let project_b = create_test_notification()
+            .with_project(2, Some(10))
+            .with_source(crate::types::NotificationSource::Uptime);
+        let other_source = create_test_notification()
+            .with_project(1, Some(10))
+            .with_source(crate::types::NotificationSource::ErrorTracking);
+        let keys: std::collections::HashSet<String> =
+            [&base, &project_a, &project_b, &other_source]
+                .into_iter()
+                .map(NotificationService::get_batch_key)
+                .collect();
+        assert_eq!(
+            keys.len(),
+            4,
+            "a notification routed elsewhere must not be throttled as a repeat: {keys:?}"
+        );
     }
 
     /// Helper: assert `actual` falls within `expected ± tolerance_secs`.
@@ -5992,6 +6038,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6032,6 +6079,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6070,6 +6118,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6124,6 +6173,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6167,6 +6217,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6212,6 +6263,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -7064,6 +7116,7 @@ mod tests {
                     min_severity: Some("debug".to_string()),
                     max_severity: Some("warning".to_string()),
                     provider_ids: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -7152,7 +7205,7 @@ mod tests {
 
         for severity in [NotificationSeverity::Debug, NotificationSeverity::Emergency] {
             let resolved = routing
-                .resolve_provider_models(severity)
+                .resolve_provider_models(severity, &RouteQuery::any())
                 .await
                 .expect("catch-all route should resolve at both severity bounds");
             assert_eq!(resolved.len(), 1);
@@ -7172,7 +7225,7 @@ mod tests {
             .expect("disabled provider should be enableable")
             .expect("disabled provider should still exist");
         let resolved = routing
-            .resolve_provider_models(NotificationSeverity::Debug)
+            .resolve_provider_models(NotificationSeverity::Debug, &RouteQuery::any())
             .await
             .expect("the existing catch-all route should activate with its provider");
         assert_eq!(
@@ -8043,6 +8096,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_notification_route_assignment()
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let visible_keys: std::collections::HashSet<&str> = notification
@@ -8118,6 +8172,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_notification_route_assignment()
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let visible_keys: std::collections::HashSet<&str> = notification

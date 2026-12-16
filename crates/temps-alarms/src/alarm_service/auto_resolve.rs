@@ -412,6 +412,10 @@ impl AlarmService {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            project_id: first.project_id,
+            environment_id: first.environment_id,
+            source: AlarmType::parse_alarm_type(&first.alarm_type)
+                .map(|alarm_type| alarm_type.notification_source()),
         };
         if let Err(e) = self
             .notification_service

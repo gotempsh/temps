@@ -8,8 +8,12 @@ import {
   listNotificationRoutesQueryKey,
   updateNotificationRouteMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { RouteFilterFields } from '@/components/monitoring/RouteFilterFields'
 import { RouteTestButton } from '@/components/monitoring/RouteTestButton'
-import type { NotificationProviderResponse } from '@/api/client/types.gen'
+import type {
+  NotificationProviderResponse,
+  NotificationRouteProject,
+} from '@/api/client/types.gen'
 import {
   configuredSlackChannel,
   severities,
@@ -65,6 +69,8 @@ type RouteDraft = {
   min_severity: string
   max_severity: string
   provider_ids: number[]
+  projects: NotificationRouteProject[]
+  sources: string[]
 }
 
 type RouteFieldErrors = {
@@ -86,6 +92,8 @@ const emptyDraft = (): RouteDraft => ({
   min_severity: 'debug',
   max_severity: 'emergency',
   provider_ids: [],
+  projects: [],
+  sources: [],
 })
 
 export function NotificationRouteForm() {
@@ -136,6 +144,8 @@ export function NotificationRouteForm() {
             min_severity: route.min_severity,
             max_severity: route.max_severity,
             provider_ids: route.provider_ids,
+            projects: route.projects,
+            sources: route.sources,
           }
         : emptyDraft(),
     [route]
@@ -235,9 +245,16 @@ export function NotificationRouteForm() {
     }
 
     if (isEditing) {
+      // Filters go only when edited: an unchanged empty project list must
+      // not lift the filter of a route whose projects were all deleted.
+      const { projects, sources, ...rest } = draft
       updateMutation.mutate({
         path: { id: routeId },
-        body: draft,
+        body: {
+          ...rest,
+          ...('projects' in draftChanges ? { projects } : {}),
+          ...('sources' in draftChanges ? { sources } : {}),
+        },
       })
     } else {
       createMutation.mutate({ body: draft })
@@ -296,7 +313,7 @@ export function NotificationRouteForm() {
                 ? 'Edit notification route'
                 : 'Create notification route'
             }
-            description="Match a severity range to one or more notification destinations. Routes apply to all projects."
+            description="Match a severity range, and optionally projects and notification types, to one or more destinations."
             actions={
               isEditing && route ? (
                 <RouteTestButton routeId={route.id} routeName={route.name} />
@@ -422,6 +439,21 @@ export function NotificationRouteForm() {
                     {severityRangeLabel(draft.min_severity, draft.max_severity)}
                   </Badge>
                 </div>
+
+                <RouteFilterFields
+                  projects={draft.projects}
+                  sources={draft.sources}
+                  projectsDeleted={Boolean(
+                    route?.project_filter && route.projects.length === 0
+                  )}
+                  disabled={isLoading}
+                  onProjectsChange={(projects) =>
+                    setDraft((current) => ({ ...current, projects }))
+                  }
+                  onSourcesChange={(sources) =>
+                    setDraft((current) => ({ ...current, sources }))
+                  }
+                />
 
                 <div className="order-first space-y-3">
                   <div>

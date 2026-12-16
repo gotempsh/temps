@@ -1037,6 +1037,7 @@ impl DigestService {
             timestamp: Utc::now(),
             metadata: [("text_body".to_string(), text_body)].into_iter().collect(),
             bypass_throttling: true, // Weekly digest should always send
+            ..Default::default()
         };
 
         self.notification_service

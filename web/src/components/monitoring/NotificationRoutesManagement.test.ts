@@ -5,7 +5,12 @@ import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
   configuredSlackChannel,
+  routeProjectsLabel,
+  routeSourcesLabel,
   severityRangeLabel,
+  toggleRouteEnvironment,
+  toggleRouteProject,
+  toggleSource,
 } from './notificationRouteUtils'
 
 const provider = (
@@ -41,5 +46,64 @@ describe('notification route presentation', () => {
     expect(configuredSlackChannel(provider('slack', { channel: null }))).toBe(
       undefined
     )
+  })
+
+  it('describes a route project filter, including one whose projects are gone', () => {
+    const name = (id: number) => `project-${id}`
+    expect(routeProjectsLabel(false, [], name)).toBe('All projects')
+    expect(routeProjectsLabel(true, [], name)).toBe('No projects left')
+    expect(
+      routeProjectsLabel(
+        true,
+        [{ project_id: 1 }, { project_id: 2, environment_id: 5 }],
+        name
+      )
+    ).toBe('project-1, project-2')
+    expect(
+      routeProjectsLabel(
+        true,
+        [
+          { project_id: 1 },
+          { project_id: 2 },
+          { project_id: 3 },
+          { project_id: 4 },
+        ],
+        name
+      )
+    ).toBe('project-1, project-2 +2')
+  })
+
+  it('describes a route source filter', () => {
+    expect(routeSourcesLabel([])).toBe('All notification types')
+    expect(routeSourcesLabel(['uptime', 'cron_monitor'])).toBe(
+      'Uptime, Cron monitors'
+    )
+  })
+
+  it('toggles sources without duplicates', () => {
+    expect(toggleSource(['uptime'], 'uptime', true)).toEqual(['uptime'])
+    expect(toggleSource(['uptime'], 'platform', true)).toEqual([
+      'uptime',
+      'platform',
+    ])
+    expect(toggleSource(['uptime', 'platform'], 'uptime', false)).toEqual([
+      'platform',
+    ])
+  })
+
+  it('selects a whole project and narrows it to environments', () => {
+    const selected = toggleRouteProject([], 1, true)
+    expect(selected).toEqual([{ project_id: 1 }])
+    const narrowed = toggleRouteEnvironment(selected, 1, 10, true)
+    expect(narrowed).toEqual([{ project_id: 1, environment_id: 10 }])
+    const two = toggleRouteEnvironment(narrowed, 1, 11, true)
+    expect(two).toEqual([
+      { project_id: 1, environment_id: 10 },
+      { project_id: 1, environment_id: 11 },
+    ])
+    expect(toggleRouteEnvironment(narrowed, 1, 10, false)).toEqual([
+      { project_id: 1 },
+    ])
+    expect(toggleRouteProject(two, 1, false)).toEqual([])
   })
 })

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::{
     notifications::{
-        NotificationData, NotificationPriority, NotificationService, NotificationType,
+        NotificationData, NotificationPriority, NotificationService, NotificationSource,
+        NotificationType,
     },
     EncryptionService,
 };
@@ -965,6 +966,8 @@ impl HttpChecksService {
                     ("http_check_id".into(), row.id.to_string()),
                 ]
                 .into(),
+                project_id: Some(row.project_id),
+                source: Some(NotificationSource::HttpCheck),
                 ..Default::default()
             };
             match tokio::time::timeout(
