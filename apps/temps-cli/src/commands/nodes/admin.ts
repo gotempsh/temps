@@ -19,6 +19,7 @@ import {
   adminGetNodeBuildLimits,
   adminGetNodePublicIngressSettings,
   adminListNodeContainers,
+  adminListNodes,
   adminRemoveNode,
   adminSetEnvironmentWorkloadMode,
   adminSetNodeBuildLimits,
@@ -30,11 +31,13 @@ import {
 import type {
   BuildLimits,
   EnvironmentWorkloadMode,
+  NodeInfoResponse,
   SetNodeBuildLimitsRequest,
   UpdatePublicIngressSettingsRequest,
 } from '../../api/types.gen.js'
 import { call, confirmRisk, connect, output, parseIntegerFlag, type JsonOption } from '../../lib/command-kit.js'
-import { warning } from '../../ui/output.js'
+import { colors, formatRelativeTime, header, icons, newline, warning } from '../../ui/output.js'
+import { printTable, type TableColumn } from '../../ui/table.js'
 import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { ValidationError } from '../../utils/errors.js'
 
@@ -145,7 +148,57 @@ export function labelChangeLines(current: unknown, requested: unknown): string[]
   })
 }
 
+/**
+ * How long a node has been silent, for the `Heartbeat` column. A node that
+ * has never reported one (it registered but its agent never called home)
+ * says so rather than showing an empty cell.
+ */
+export function describeHeartbeat(node: Pick<NodeInfoResponse, 'last_heartbeat'>): string {
+  return node.last_heartbeat ? formatRelativeTime(node.last_heartbeat) : 'never'
+}
+
+/**
+ * The address an operator can reach the node on. A node that joined outbound
+ * has no public address, only its mesh/private one, so the private address is
+ * shown when `address` is empty rather than leaving the column blank.
+ */
+export function describeAddress(node: Pick<NodeInfoResponse, 'address' | 'private_address'>): string {
+  return node.address || node.private_address || 'joined outbound'
+}
+
 export function registerNodesAdminCommands(nodes: Command): void {
+  nodes
+    .command('list')
+    .alias('ls')
+    .description('List the nodes of the cluster with the ids the other node commands take')
+    .option('--json', 'Output in JSON format')
+    .action(async (options: JsonOption) => {
+      await connect()
+      const result = await call('Could not list the nodes', () => adminListNodes({ client }))
+      if (options.json) {
+        output(result, options)
+        return
+      }
+      const rows = result.nodes ?? []
+      newline()
+      header(`${icons.globe} Nodes (${rows.length})`)
+      if (rows.length === 0) {
+        console.log(`  ${colors.muted('No nodes registered. Add one with:')} temps nodes pair create --address <node-public-ip>`)
+        newline()
+        return
+      }
+      const columns: TableColumn<NodeInfoResponse>[] = [
+        { header: 'ID', key: 'id' },
+        { header: 'Name', key: 'name', color: (value) => colors.bold(value) },
+        { header: 'Role', key: 'role' },
+        { header: 'Status', key: 'status' },
+        { header: 'Address', accessor: describeAddress },
+        { header: 'Heartbeat', accessor: describeHeartbeat, color: (value) => colors.muted(value) },
+      ]
+      printTable(rows, columns, { style: 'minimal' })
+      newline()
+    })
+
   nodes
     .command('show <node-id>')
     .description('Show one node: status, addresses, labels and capacity')

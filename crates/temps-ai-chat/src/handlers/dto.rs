@@ -986,7 +986,7 @@ pub struct LifecycleStatusQuery {
 
 pub(super) fn normalize_list_pagination(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
     (
-        page.unwrap_or(1).max(1),
+        temps_core::pagination::clamp_page(page),
         page_size.unwrap_or(20).clamp(1, 100),
     )
 }

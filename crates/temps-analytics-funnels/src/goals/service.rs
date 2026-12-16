@@ -287,7 +287,7 @@ impl AnalyticsGoalService {
         page: Option<u64>,
         page_size: Option<u64>,
     ) -> Result<AnalyticsGoalListResponse, AnalyticsGoalError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let paginator = analytics_goals::Entity::find()
             .filter(analytics_goals::Column::ProjectId.eq(project_id))
@@ -925,7 +925,7 @@ mod tests {
             false,
         )
         .await;
-        // Three purchases by one visitor: one with an unparseable amount and
+        // Three purchases by one visitor: one with an unparsable amount and
         // one whose amount would overflow the sum, both counted as purchases
         // without revenue rather than failing the report.
         let purchase = |amount: &str| Some(serde_json::json!({ "amount": amount }));

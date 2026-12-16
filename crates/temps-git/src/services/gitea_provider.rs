@@ -487,7 +487,7 @@ impl GitProviderService for GiteaProvider {
         let headers = self.get_headers(access_token)?;
 
         const LIMIT: u32 = 50;
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page_u32(page);
 
         // Gitea 1.12+ has `/repos/search`; fall back to `/user/repos` on 404.
         // We always try search first because it handles both user and org repos.

@@ -760,7 +760,10 @@ impl SessionReplayService {
     /// row yet. Mirrors `ProxyLogBatchWriter::upsert_visitor` and
     /// `EventsService::upsert_visitor_on_miss` (same columns, same
     /// `ON CONFLICT (visitor_id, project_id)` key) so whichever writer lands
-    /// first creates the canonical row and the others just bump `last_seen`.
+    /// first creates the canonical row. The writers stamp different clocks, so
+    /// on conflict `first_seen` only moves earlier and `last_seen` only later
+    /// (#2459); this writer knows no location or attribution, and the others
+    /// fill those in when they touch the row.
     ///
     /// Only the fields available at `init` time (visitor id, project,
     /// environment, user agent) are populated; the rest default to their
@@ -792,7 +795,8 @@ impl SessionReplayService {
                 NULL, NULL, NULL, NULL, NULL, NULL
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
-                last_seen = EXCLUDED.last_seen
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen)
             RETURNING id"#,
             [
                 visitor_id.to_string().into(),
@@ -3117,6 +3121,72 @@ mod tests {
                 .await
                 .unwrap(),
             42
+        );
+    }
+
+    /// #2459: init's upsert lands on a row another writer stamped with a
+    /// later clock. It must not move `last_seen` back, and it keeps the
+    /// earlier of the two `first_seen` values.
+    #[tokio::test]
+    async fn the_on_miss_upsert_never_moves_last_seen_back() {
+        use chrono::SubsecRound;
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
+        use temps_entities::projects;
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("replay-visitor-clock".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("replay-visitor-clock".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ahead = (Utc::now() + chrono::Duration::seconds(30)).trunc_subsecs(6);
+        let row = visitor::ActiveModel {
+            visitor_id: Set("replay-visitor-uuid".to_string()),
+            project_id: Set(project.id),
+            first_seen: Set(ahead),
+            last_seen: Set(ahead),
+            is_crawler: Set(false),
+            has_activity: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("visitor");
+
+        let service = SessionReplayService::new(db.clone());
+        let txn = db.begin().await.expect("begin");
+        let id = service
+            .upsert_visitor_on_miss(&txn, "replay-visitor-uuid", project.id, None, "test-agent")
+            .await
+            .expect("upsert");
+        txn.commit().await.expect("commit");
+        assert_eq!(id, row.id);
+
+        let stored = visitor::Entity::find_by_id(row.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("visitor row");
+        assert_eq!(stored.last_seen, ahead, "last_seen must not move backwards");
+        assert!(
+            stored.first_seen < ahead,
+            "first_seen takes the earlier value"
         );
     }
 }

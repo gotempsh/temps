@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import type { ProjectResponse } from '@/api/client'
 import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
 import {
   hasAnalyticsEventsOptions,
   hasErrorGroupsOptions,
@@ -15,9 +16,11 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ProjectEnvironmentSelect } from '@/components/project-frame/ProjectEnvironmentBar'
 import { useProjectEnvironment } from '@/components/project-frame/project-environment-context'
+import { AddMonitoredEnvironmentDialog } from '@/components/project/AddMonitoredEnvironmentDialog'
 import {
   ArrowRight,
   BarChart3,
+  Plus,
   ShieldAlert,
   GitFork,
   ScrollText,
@@ -175,7 +178,9 @@ export function MonitoringProjectHeader({
   project: ProjectResponse
 }) {
   const { pathname } = useLocation()
-  const { environments, isPending, isError, retry } = useProjectEnvironment()
+  const { environments, isPending, isError, retry, select } =
+    useProjectEnvironment()
+  const [addingEnvironment, setAddingEnvironment] = useState(false)
   return (
     <header className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
       {/* Same landmark as the project bar of hosted services: the pages
@@ -199,12 +204,31 @@ export function MonitoringProjectHeader({
         ) : (
           <ProjectEnvironmentSelect />
         )}
+        {/* Every DSN belongs to one environment, so monitoring staging
+            starts with adding it here, next to where it is picked. */}
+        {!isPending && !isError && (
+          <Button
+            variant="ghost"
+            size="sm"
+            title="Add an environment and create its DSN"
+            onClick={() => setAddingEnvironment(true)}
+          >
+            <Plus className="size-4" aria-hidden="true" />
+            <span className="max-sm:sr-only">Add environment</span>
+          </Button>
+        )}
       </nav>
       {!pathname.endsWith('/hosting') && (
         <Button asChild variant="outline">
           <Link to={`/projects/${project.slug}/hosting`}>Add hosting</Link>
         </Button>
       )}
+      <AddMonitoredEnvironmentDialog
+        project={project}
+        open={addingEnvironment}
+        onOpenChange={setAddingEnvironment}
+        onCreated={(environment) => select(environment.slug)}
+      />
     </header>
   )
 }

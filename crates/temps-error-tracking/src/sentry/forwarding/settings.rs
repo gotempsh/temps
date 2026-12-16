@@ -175,7 +175,7 @@ impl DsnForwardingService {
         page: u64,
         page_size: u64,
     ) -> Result<ForwardingDsnPage, DsnForwardingError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1).saturating_mul(page_size);
         let database = |source| DsnForwardingError::ListDatabase { page, source };

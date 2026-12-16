@@ -35,7 +35,7 @@ pub const DEFAULT_RESULTS_DAYS: i64 = 30;
 pub const MAX_RESULTS_DAYS: i64 = 366;
 
 pub fn normalize_pagination(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
-    let page = page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(page);
     let page_size = page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
@@ -1201,5 +1201,19 @@ mod tests {
             values[0]
         );
         assert!(values[1].contains("\"nps,why\""), "answered: {}", values[1]);
+    }
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::normalize_pagination;
+    use temps_core::config::MAX_PAGE;
+
+    #[test]
+    fn a_huge_page_is_clamped_so_its_offset_still_binds() {
+        let (page, page_size) = normalize_pagination(Some(i64::MAX as u64), None);
+        assert_eq!(page, MAX_PAGE);
+        assert!(i64::try_from((page - 1) * page_size).is_ok());
+        assert_eq!(normalize_pagination(Some(0), Some(0)), (1, 1));
     }
 }

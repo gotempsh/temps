@@ -23,6 +23,7 @@ pub mod health_monitor;
 pub mod managed_names;
 pub mod managed_tls;
 mod node_alert_rule_service;
+pub mod node_lookup;
 pub mod node_runtime;
 pub mod parameter_strategies;
 pub mod pg_stat_statements;

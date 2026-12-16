@@ -45,7 +45,7 @@ pub const MAX_WORKFLOW_NAME: usize = 128;
 /// `(page, page_size)` with defaults and bounds applied.
 pub fn page_bounds(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
     (
-        page.unwrap_or(1).max(1),
+        temps_core::pagination::clamp_page(page),
         page_size
             .unwrap_or(DEFAULT_PAGE_SIZE)
             .clamp(1, MAX_PAGE_SIZE),

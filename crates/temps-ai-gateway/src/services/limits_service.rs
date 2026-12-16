@@ -592,7 +592,7 @@ impl AiLimitsService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<(i32, LimitSettings)>, u64), AiGatewayError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         // A reset clears both columns but keeps the row; a row that sets
         // nothing is not an override, so it must not be listed (or counted).

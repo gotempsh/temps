@@ -506,6 +506,13 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment State Conflict")
                     .with_detail(err.to_string())
             }
+            // The request is well-formed, but the artifact it would reuse
+            // is gone: the deployment's state does not allow it, not a fault.
+            DeploymentError::RollbackImageMissing { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Rollback Image Missing")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::MicroVmReplicaCannotBePaused { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Deployment Cannot Be Paused")
@@ -792,7 +799,11 @@ pub async fn get_deployment(
     tag = "Projects",
     responses(
         (status = 200, description = "Rollback initiated successfully", body = DeploymentResponse),
+        (status = 400, description = "The deployment cannot be rolled back to in its current state"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access"),
         (status = 404, description = "Project or deployment not found"),
+        (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from"),
         (status = 500, description = "Internal server error")
     ),
     params(
