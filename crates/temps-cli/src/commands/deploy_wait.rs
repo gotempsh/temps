@@ -112,6 +112,22 @@ fn is_transient_send_error(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect()
 }
 
+/// Whether reading a response body failed in a way a retry can fix: the
+/// request timeout fired, or the connection dropped mid-body. reqwest reports
+/// those as decode errors too (the cause is a body error), so the check looks
+/// for a JSON parse error in the cause chain instead: a body that arrived
+/// whole but is not valid JSON is a real error and is not retried.
+fn is_transient_body_error(error: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if current.is::<serde_json::Error>() {
+            return false;
+        }
+        cause = current.source();
+    }
+    error.is_timeout() || error.is_body() || error.is_decode()
+}
+
 /// The body of a refused request, for the error message. Bounded by the
 /// request timeout set on the request, so it cannot stall the wait.
 async fn error_body(response: reqwest::Response) -> String {
@@ -162,11 +178,14 @@ async fn read_deployment(
         ));
     }
 
-    response
-        .json()
-        .await
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("Failed to parse deployment status response: {}", e))
+    match response.json().await {
+        Ok(deployment) => Ok(Some(deployment)),
+        Err(error) if is_transient_body_error(&error) => Ok(None),
+        Err(error) => Err(anyhow::anyhow!(
+            "Failed to parse deployment status response: {}",
+            error
+        )),
+    }
 }
 
 /// Poll one deployment until it reaches a terminal state, printing each state
@@ -298,11 +317,14 @@ async fn read_deployment_page(
             error_body(response).await
         ));
     }
-    response
-        .json()
-        .await
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("Failed to parse deployments response: {}", e))
+    match response.json().await {
+        Ok(deployments) => Ok(Some(deployments)),
+        Err(error) if is_transient_body_error(&error) => Ok(None),
+        Err(error) => Err(anyhow::anyhow!(
+            "Failed to parse deployments response: {}",
+            error
+        )),
+    }
 }
 
 /// Wait for the deployment a pipeline trigger created, then wait for it to
@@ -630,5 +652,187 @@ mod tests {
         let result = wait_for_triggered_deployment(&client, &api, "tk_test", 2, 3, 6, 20).await;
         assert!(result.is_ok(), "expected success, got {result:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// A local API that cuts the first response body short (headers promise
+    /// 100 bytes, one arrives, the socket drops) and answers every later
+    /// request in full. Returns the base URL and the connection count.
+    async fn serve_flaky_body(
+        path: &'static str,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let nth = counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    if !request.starts_with(&format!("GET {path}")) {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let response = if nth == 0 {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{".to_string()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), accepted)
+    }
+
+    /// A deployment status body that drops mid-read is retried by the wait
+    /// instead of failing it with a parse error.
+    #[tokio::test]
+    async fn a_dropped_deployment_body_is_retried_by_the_wait() {
+        use std::sync::atomic::Ordering;
+
+        let (api, accepted) = serve_flaky_body(
+            "/api/projects/2/deployments/7",
+            r#"{"id":7,"project_id":2,"environment_id":3,"status":"completed","created_at":"2026-12-03T06:07:15Z"}"#,
+        )
+        .await;
+
+        let result = wait_for_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 7, 20).await;
+
+        assert!(result.is_ok(), "expected success, got {result:?}");
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 2,
+            "the read was not retried"
+        );
+    }
+
+    /// The same for the deployment list the baseline is read from.
+    #[tokio::test]
+    async fn a_dropped_list_body_is_retried_for_the_baseline() {
+        use std::sync::atomic::Ordering;
+
+        let (api, accepted) = serve_flaky_body(
+            "/api/projects/2/deployments?environment_id=3",
+            r#"{"deployments":[{"id":7,"status":"completed"}],"total":1,"page":1,"per_page":20}"#,
+        )
+        .await;
+
+        let baseline = latest_deployment_id(&reqwest::Client::new(), &api, "tk_test", 2, 3).await;
+
+        assert_eq!(baseline, Some(7));
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 2,
+            "the read was not retried"
+        );
+    }
+
+    /// Serve one HTTP response on a local port: `head` is written as-is, then
+    /// `after` runs with the socket (to stall or drop it).
+    async fn serve_once<F, Fut>(head: &'static str, after: F) -> String
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let url = format!(
+            "http://{}/deployment",
+            listener.local_addr().expect("local address")
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept a connection");
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(head.as_bytes())
+                .await
+                .expect("write the response head");
+            socket.flush().await.expect("flush the response head");
+            after(socket).await;
+        });
+        url
+    }
+
+    /// A 200 whose body stalls past the request timeout is retried, not fatal.
+    #[tokio::test]
+    async fn a_body_that_stalls_after_the_headers_is_retried() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+            |socket| async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                drop(socket);
+            },
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let response = client
+            .get(&url)
+            .timeout(std::time::Duration::from_millis(200))
+            .send()
+            .await
+            .expect("the headers arrive");
+        let error = response
+            .json::<serde_json::Value>()
+            .await
+            .expect_err("the body never completes");
+        assert!(is_transient_body_error(&error), "{error:?}");
+    }
+
+    /// A body cut short by a dropped connection is retried.
+    #[tokio::test]
+    async fn a_body_cut_short_by_a_dropped_connection_is_retried() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+            |socket| async move { drop(socket) },
+        )
+        .await;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect("the headers arrive");
+        let error = response
+            .json::<serde_json::Value>()
+            .await
+            .expect_err("the body is truncated");
+        assert!(is_transient_body_error(&error), "{error:?}");
+    }
+
+    /// A complete body that is not valid JSON stays a hard error.
+    #[tokio::test]
+    async fn a_body_that_is_not_json_is_not_retried() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot json",
+            |socket| async move { drop(socket) },
+        )
+        .await;
+        let response = reqwest::Client::new()
+            .get(&url)
+            .send()
+            .await
+            .expect("the headers arrive");
+        let error = response
+            .json::<serde_json::Value>()
+            .await
+            .expect_err("the body is not JSON");
+        assert!(!is_transient_body_error(&error), "{error:?}");
     }
 }
