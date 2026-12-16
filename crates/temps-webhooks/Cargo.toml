@@ -26,6 +26,7 @@ uuid = { workspace = true }
 axum = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+async-trait = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -33,6 +34,7 @@ url = { workspace = true }  # For URL validation and SSRF prevention
 
 [dev-dependencies]
 temps-queue = { path = "../temps-queue" }
+temps-test-utils = { path = "../temps-test-utils" }
 
 [lints]
 workspace = true

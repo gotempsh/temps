@@ -262,6 +262,14 @@ async fn ses_webhook_handler(State(state): State<Arc<TrackingState>>, body: Stri
     // Verify signature
     if let Err(e) = state.sns_verifier.verify_signature(&sns_message).await {
         warn!("SNS signature verification failed: {}", e);
+        // A certificate AWS could not serve right now is not a forgery:
+        // answer with a status SNS retries instead of a permanent 403.
+        if matches!(
+            e,
+            crate::errors::EmailTrackingError::SnsCertUnavailable { .. }
+        ) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return StatusCode::FORBIDDEN.into_response();
     }
 

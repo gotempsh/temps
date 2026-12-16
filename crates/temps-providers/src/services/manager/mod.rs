@@ -23,6 +23,7 @@ mod healthcheck;
 pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 mod import;
+mod interrupted_creations;
 mod lifecycle;
 pub mod link_env_aliases;
 mod lost_members;

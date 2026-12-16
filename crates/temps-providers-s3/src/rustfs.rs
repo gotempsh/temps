@@ -196,6 +196,11 @@ fn rustfs_container_env(config: &RustfsConfig) -> Vec<String> {
     env_vars
 }
 
+/// The ports RustFS listens on inside its container; the host ports the
+/// service is configured with are published to them.
+const RUSTFS_API_CONTAINER_PORT: &str = "9000/tcp";
+const RUSTFS_CONSOLE_CONTAINER_PORT: &str = "9001/tcp";
+
 /// Why an existing RustFS container no longer matches what
 /// `create_container` would build, or `None` when it does. Both checks are
 /// fixed at container creation, so a restart can never apply them:
@@ -214,10 +219,16 @@ fn rustfs_drift_reason(
     desired_env: &[String],
     applied_override_names: &[String],
     desired_overrides: &BTreeMap<String, String>,
+    desired_ports: &[(&str, &str)],
 ) -> Option<String> {
     let mut reasons = Vec::new();
     if host_config.is_some_and(crate::utils::host_config_missing_init) {
         reasons.push("no init process".to_string());
+    }
+    // An edited host port is applied like any other drift, so the service
+    // answers on the port it reports (#2454).
+    if let Some(ports) = super::port_util::host_port_drift(host_config, desired_ports) {
+        reasons.push(ports);
     }
     let removed: Vec<&str> = applied_override_names
         .iter()
@@ -288,6 +299,10 @@ async fn rustfs_container_drift(
         &rustfs_container_env(config),
         &applied_override_names,
         &config.env_overrides,
+        &[
+            (RUSTFS_API_CONTAINER_PORT, &config.port),
+            (RUSTFS_CONSOLE_CONTAINER_PORT, &config.console_port),
+        ],
     )
 }
 
@@ -1151,9 +1166,10 @@ impl RustfsService {
             )])),
         });
 
-        let mut port_bindings = crate::utils::local_port_binding("9000/tcp", &config.port);
+        let mut port_bindings =
+            crate::utils::local_port_binding(RUSTFS_API_CONTAINER_PORT, &config.port);
         port_bindings.extend(crate::utils::local_port_binding(
-            "9001/tcp",
+            RUSTFS_CONSOLE_CONTAINER_PORT,
             &config.console_port,
         ));
 
@@ -4263,7 +4279,8 @@ mod tests {
                 &actual,
                 &desired,
                 &[],
-                &BTreeMap::new()
+                &BTreeMap::new(),
+                &[],
             ),
             None
         );
@@ -4278,6 +4295,7 @@ mod tests {
             &env,
             &[],
             &BTreeMap::new(),
+            &[],
         )
         .expect("a container without init must be recreated");
         assert!(reason.contains("no init process"), "{reason}");
@@ -4297,6 +4315,7 @@ mod tests {
             &desired,
             &[],
             &BTreeMap::new(),
+            &[],
         )
         .expect("missing env must be reported");
         assert!(reason.contains("RUSTFS_OBS_USE_STDOUT"), "{reason}");
@@ -4316,6 +4335,7 @@ mod tests {
             &desired,
             &[],
             &BTreeMap::new(),
+            &[],
         )
         .expect("changed env must be reported");
         assert!(reason.contains("RUSTFS_SECRET_KEY"), "{reason}");
@@ -4329,7 +4349,7 @@ mod tests {
     fn drift_reason_none_without_host_config() {
         // Uninspectable host config is not evidence of drift.
         assert_eq!(
-            rustfs_drift_reason(None, &[], &[], &[], &BTreeMap::new()),
+            rustfs_drift_reason(None, &[], &[], &[], &BTreeMap::new(), &[]),
             None
         );
     }
@@ -4962,6 +4982,7 @@ mod tests {
             &rustfs_container_env(&desired),
             &[],
             &desired.env_overrides,
+            &[],
         )
         .expect("a new override must recreate the container");
         assert!(reason.contains("RUSTFS_OBS_USE_STDOUT"), "{reason}");
@@ -4979,6 +5000,7 @@ mod tests {
             &rustfs_container_env(&now),
             &["RUSTFS_OBS_USE_STDOUT".to_string()],
             &now.env_overrides,
+            &[],
         )
         .expect("a removed override must recreate the container");
         assert!(
@@ -5000,6 +5022,7 @@ mod tests {
                 &env,
                 &crate::env_overrides::parse_applied_names_label(None),
                 &config.env_overrides,
+                &[],
             ),
             None
         );

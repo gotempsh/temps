@@ -787,6 +787,46 @@ impl WebhookService {
         Ok(latest.map(|row| row.attempt_number).unwrap_or(0))
     }
 
+    /// Send `event` to `webhook` for the outbox: the first attempt of a new
+    /// delivery when `delivery_id` is `None`, otherwise the attempt after the
+    /// latest one recorded for that delivery (console retries included).
+    pub(crate) async fn send_event_attempt(
+        &self,
+        webhook: &temps_entities::webhooks::Model,
+        event: &WebhookEvent,
+        delivery_id: Option<i32>,
+    ) -> Result<WebhookDeliveryResult, WebhookError> {
+        let payload = serde_json::to_string(event)?;
+        let slot = match delivery_id {
+            None => AttemptSlot::first(),
+            Some(id) => AttemptSlot::next(id, self.latest_attempt_number(webhook.id, id).await?),
+        };
+        Ok(self
+            .send_attempt(webhook, event.event_type.as_str(), &event.id, payload, slot)
+            .await)
+    }
+
+    /// Whether any attempt of a delivery got a 2xx.
+    pub(crate) async fn any_attempt_succeeded(
+        &self,
+        webhook_id: i32,
+        stable_delivery_id: i32,
+    ) -> Result<bool, WebhookError> {
+        use temps_entities::webhook_deliveries::Column;
+
+        Ok(temps_entities::webhook_deliveries::Entity::find()
+            .filter(Column::WebhookId.eq(webhook_id))
+            .filter(
+                Condition::any()
+                    .add(Column::DeliveryId.eq(stable_delivery_id))
+                    .add(Column::Id.eq(stable_delivery_id)),
+            )
+            .filter(Column::Success.eq(true))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
+    }
+
     /// Retry a delivery after verifying its full project/webhook scope.
     ///
     /// The retry is recorded as the next attempt of the *same* delivery: it

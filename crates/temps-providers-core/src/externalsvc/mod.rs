@@ -35,6 +35,21 @@ pub fn exact_named_container<'a>(
     })
 }
 
+/// Join the drift reasons an engine checked before reusing an existing
+/// container into one reason, or `None` when nothing drifted.
+///
+/// A container is replaced for any of them -- changed environment overrides,
+/// an edited host port (#2454) -- and the operator sees every reason it is
+/// being replaced for, not just the first.
+pub fn drift_reasons<const N: usize>(reasons: [Option<String>; N]) -> Option<String> {
+    let found: Vec<String> = reasons.into_iter().flatten().collect();
+    if found.is_empty() {
+        None
+    } else {
+        Some(found.join("; "))
+    }
+}
+
 /// Outcome of a recreate that applies changed environment overrides during
 /// `init`. When the data-safety guard refused before touching anything (the
 /// replacement would not see the data), keep the existing container and log
