@@ -149,7 +149,7 @@ type ScheduleAutomationInput = {
 }
 
 type ScheduleAutomationResult =
-  | { ok: true; backupType: string; retentionDays: number; s3SourceId: number }
+  | { ok: true; backupType: 'full'; retentionDays: number; s3SourceId: number }
   | { ok: false; error: string }
 
 /**
@@ -423,7 +423,7 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
   await setupClient()
 
   let name: string
-  let backupType: string
+  let backupType: 'full'
   let scheduleExpression: string
   let retentionDays: number
   let description: string | null = null
