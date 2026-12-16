@@ -295,8 +295,28 @@ fn is_valid_strict_email_address(address: &str) -> bool {
         && crate::services::validation::is_valid_email_syntax(address)
 }
 
+/// A recipient as the providers take it: a bare address, or a mailbox with a
+/// display name (`Some One <someone@example.net>`), parsed the way the SMTP
+/// provider parses it. The address inside must pass the same strict check as
+/// a bare one, and the whole value must have no surrounding whitespace.
+fn is_valid_recipient(value: &str) -> bool {
+    if value.is_empty() || value != value.trim() {
+        return false;
+    }
+    if !value.contains('<') {
+        return is_valid_strict_email_address(value);
+    }
+    value
+        .parse::<lettre::message::Mailbox>()
+        .is_ok_and(|mailbox| is_valid_strict_email_address(mailbox.email.as_ref()))
+}
+
 /// Validate every recipient (`to`, `cc`, `bcc`) and optional `reply_to` address
 /// before writing audit records, storing the email, or attempting delivery.
+///
+/// The error names the field and the 1-based position, never the address:
+/// a resend validates addresses stored earlier, and its error must not hand
+/// them back to whoever asked for the resend.
 pub(crate) fn validate_email_recipients(
     to: &[String],
     cc: Option<&[String]>,
@@ -311,10 +331,13 @@ pub(crate) fn validate_email_recipients(
 
     for (field, addresses) in [("to", Some(to)), ("cc", cc), ("bcc", bcc)] {
         if let Some(addresses) = addresses {
-            for address in addresses {
-                if !is_valid_strict_email_address(address) {
+            for (index, address) in addresses.iter().enumerate() {
+                if !is_valid_recipient(address) {
                     return Err(EmailError::Validation(format!(
-                        "Invalid {field} recipient address '{address}'"
+                        "Invalid {field} recipient address at position {}: use an address \
+                         like name@example.com or Name <name@example.com>, without \
+                         surrounding spaces",
+                        index + 1
                     )));
                 }
             }
@@ -322,14 +345,83 @@ pub(crate) fn validate_email_recipients(
     }
 
     if let Some(reply_to) = reply_to {
-        if !is_valid_strict_email_address(reply_to) {
-            return Err(EmailError::Validation(format!(
-                "Invalid reply_to address '{reply_to}'"
-            )));
+        if !is_valid_recipient(reply_to) {
+            return Err(EmailError::Validation(
+                "Invalid reply_to address: use an address like name@example.com or \
+                 Name <name@example.com>, without surrounding spaces"
+                    .to_string(),
+            ));
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod recipient_validation_tests {
+    use super::*;
+
+    fn message(result: Result<(), EmailError>) -> String {
+        match result {
+            Err(EmailError::Validation(message)) => message,
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn display_name_mailboxes_are_accepted_in_every_field() {
+        let named = vec!["Some One <someone@example.net>".to_string()];
+        assert!(validate_email_recipients(
+            &named,
+            Some(&["\"Ops, Team\" <ops@example.net>".to_string()]),
+            Some(&["<hidden@example.net>".to_string()]),
+            Some("Support <support@example.net>"),
+        )
+        .is_ok());
+        assert!(
+            validate_email_recipients(&["plain@example.net".to_string()], None, None, None).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_display_name_does_not_excuse_a_malformed_address() {
+        for bad in [
+            "Some One <not-an-email>",
+            "Some One <a@b@example.net>",
+            "Some One <someone@example.net",
+            " Some One <someone@example.net>",
+        ] {
+            assert!(
+                validate_email_recipients(&[bad.to_string()], None, None, None).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_error_names_the_field_and_position_but_never_the_address() {
+        let hidden = "private@example.net ";
+        let text = message(validate_email_recipients(
+            &["ok@example.net".to_string()],
+            None,
+            Some(&["fine@example.net".to_string(), hidden.to_string()]),
+            None,
+        ));
+        assert!(
+            text.contains("bcc recipient address at position 2"),
+            "{text}"
+        );
+        assert!(!text.contains("private"), "{text}");
+
+        let text = message(validate_email_recipients(
+            &["ok@example.net".to_string()],
+            None,
+            None,
+            Some("secret-reply"),
+        ));
+        assert!(text.contains("reply_to"), "{text}");
+        assert!(!text.contains("secret-reply"), "{text}");
+    }
 }
 
 impl EmailService {

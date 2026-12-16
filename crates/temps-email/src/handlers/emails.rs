@@ -1435,7 +1435,7 @@ pub(super) mod tests {
                     "subject": "s",
                     "text": "t"
                 }),
-                "nope",
+                "to recipient address at position 1",
             ),
             (
                 serde_json::json!({
@@ -1444,7 +1444,7 @@ pub(super) mod tests {
                     "subject": "s",
                     "text": "t"
                 }),
-                "@@",
+                "to recipient address at position 2",
             ),
             (
                 serde_json::json!({
@@ -1463,7 +1463,7 @@ pub(super) mod tests {
                     "subject": "s",
                     "text": "t"
                 }),
-                "bad-cc",
+                "cc recipient address at position 1",
             ),
             (
                 serde_json::json!({
@@ -1473,7 +1473,7 @@ pub(super) mod tests {
                     "subject": "s",
                     "text": "t"
                 }),
-                "bad-bcc@",
+                "bcc recipient address at position 1",
             ),
             (
                 serde_json::json!({
@@ -1483,7 +1483,7 @@ pub(super) mod tests {
                     "subject": "s",
                     "text": "t"
                 }),
-                "not-an-email",
+                "reply_to",
             ),
             (
                 serde_json::json!({
@@ -1515,6 +1515,13 @@ pub(super) mod tests {
                 detail.contains(expected_needle),
                 "expected problem detail to mention '{expected_needle}', got: {body}"
             );
+            // The refused address itself is never repeated back.
+            for refused in ["nope", "@@", "bad-cc", "bad-bcc@", "not-an-email"] {
+                assert!(
+                    !detail.contains(refused),
+                    "detail repeats '{refused}': {body}"
+                );
+            }
         }
     }
 }
