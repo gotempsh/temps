@@ -13,6 +13,7 @@ import {
   type ProjectEnvironmentContextValue,
 } from '@/components/project-frame/project-environment-context'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
+import { AiAssistantProvider } from '@/components/ai/AiAssistantContext'
 import { installBrowserWindow } from '@/test/dom'
 import LogsList from './LogsList'
 
@@ -51,19 +52,21 @@ function renderWithBar(
       }
     >
       <MemoryRouter initialEntries={['/logs?env=staging']}>
-        <BreadcrumbProvider>
-          <ProjectEnvironmentContext.Provider value={bar}>
-            <LogsList
-              project={
-                {
-                  id: 17,
-                  slug: 'synthetic',
-                  name: 'synthetic',
-                } as ProjectResponse
-              }
-            />
-          </ProjectEnvironmentContext.Provider>
-        </BreadcrumbProvider>
+        <AiAssistantProvider>
+          <BreadcrumbProvider>
+            <ProjectEnvironmentContext.Provider value={bar}>
+              <LogsList
+                project={
+                  {
+                    id: 17,
+                    slug: 'synthetic',
+                    name: 'synthetic',
+                  } as ProjectResponse
+                }
+              />
+            </ProjectEnvironmentContext.Provider>
+          </BreadcrumbProvider>
+        </AiAssistantProvider>
       </MemoryRouter>
     </QueryClientProvider>
   )
