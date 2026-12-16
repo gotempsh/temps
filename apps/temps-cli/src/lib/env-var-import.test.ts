@@ -3,6 +3,8 @@
 
 import { test, expect, describe } from 'bun:test'
 import { applyEnvVariables, isValidEnvVarName, type EnvImportApi } from './env-var-import.js'
+import { parseEnvFile as parseSharedEnvFile } from './env-file.js'
+import { parseEnvFile as parseEnvSyncFile } from '../commands/env-sync/index.js'
 
 const refused = {
   error: {
@@ -121,4 +123,28 @@ describe('applyEnvVariables', () => {
       expect(isValidEnvVarName(key)).toBe(false)
     }
   })
+
+  test('no line of a multi-line secret reaches the server or the output', async () => {
+    // A Base64 key line ending in `=` padding looks like `NAME=` once a
+    // file is read line by line, and its "name" passes the name check.
+    const secret = 'c2VjcmV0LXNpZ25pbmcta2V5LXRoYXQtbXVzdC1ub3QtbGVhaw'
+    const file = ['SIGNING="signing_key: |-', `  ${secret}==`, '"', 'NODE_ENV=production'].join('\n')
+    const forbidden = { error: { title: 'Forbidden', status: 403, detail: 'Permission denied' } }
+    for (const parse of [parseSharedEnvFile, parseEnvSyncFile]) {
+      const failures: string[] = []
+      const client = api({
+        create: async key => {
+          client.calls.push(`create ${key}`)
+          return forbidden
+        },
+      })
+      const counts = await applyEnvVariables(parse(file), [], false, client, message =>
+        failures.push(message),
+      )
+      expect(client.calls).toEqual(['create SIGNING', 'create NODE_ENV'])
+      expect(counts.failed).toBe(2)
+      expect([...client.calls, ...failures].join('\n')).not.toContain(secret)
+    }
+  })
 })
+

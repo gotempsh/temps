@@ -61,6 +61,60 @@ function scanQuoted(rhs: string): string | null {
   return null
 }
 
+/** Whether `text` holds a quote that closes a value opened with `quote`. */
+function closesQuote(text: string, quote: '"' | "'"): boolean {
+  if (quote === "'") return text.includes("'")
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\\') {
+      i++
+      continue
+    }
+    if (text[i] === '"') return true
+  }
+  return false
+}
+
+/**
+ * The file's lines, with a quoted value that spans several physical lines
+ * joined back into one logical line (its newlines kept), so no line inside a
+ * multi-line value is ever read as a `KEY=value` line of its own. Without
+ * this, a line of a multi-line secret (`"db": "postgres://user:pw@db/db?x=y"`,
+ * or a Base64 line ending in `=` padding) becomes a variable name, and names
+ * are sent to the server and printed in messages.
+ *
+ * A quote that no later line closes leaves the lines as they were, so a
+ * single-line value with a stray quote (`Y='unterminated`) keeps its meaning.
+ */
+export function logicalEnvLines(content: string): string[] {
+  const lines = content.split('\n')
+  const logical: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] as string
+    const opened = line
+      .trim()
+      .replace(/^export\s+/, '')
+      .match(/^[^=#][^=]*=\s*(["'])(.*)$/)
+    if (opened) {
+      const quote = opened[1] as '"' | "'"
+      if (!closesQuote(opened[2] as string, quote)) {
+        const end = lines.findIndex((next, j) => j > i && closesQuote(next, quote))
+        if (end !== -1) {
+          logical.push(
+            lines
+              .slice(i, end + 1)
+              .map(part => part.replace(/\r$/, ''))
+              .join('\n')
+          )
+          i = end
+          continue
+        }
+      }
+    }
+    logical.push(line)
+  }
+  return logical
+}
+
 /**
  * Parse a .env file content string into a key-value record.
  * Supports: comments (#), inline comments, `export ` prefix, empty lines, KEY=VALUE, single/double quoted values,
@@ -69,15 +123,15 @@ function scanQuoted(rhs: string): string | null {
 export function parseEnvFile(content: string): Record<string, string> {
   const variables: Record<string, string> = {}
 
-  for (const line of content.split('\n')) {
+  for (const line of logicalEnvLines(content)) {
     const trimmed = line.trim()
 
     // Skip empty lines and comments
     if (!trimmed || trimmed.startsWith('#')) continue
 
-    // Parse KEY=VALUE
+    // Parse KEY=VALUE (a multi-line value arrives as one logical line)
     // An optional shell-style `export ` prefix is not part of the name.
-    const match = trimmed.replace(/^export\s+/, '').match(/^([^=]+)=(.*)$/)
+    const match = trimmed.replace(/^export\s+/, '').match(/^([^=]+)=(.*)$/s)
     if (!match) continue
 
     const [, key, rawValue] = match

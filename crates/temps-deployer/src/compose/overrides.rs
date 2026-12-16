@@ -274,6 +274,10 @@ impl ComposeExecutor {
                 Value::Sequence(vec![Value::String(env_file.to_string())]),
             );
 
+            // Every value written here is escaped (`$` as `$$`): Compose
+            // interpolates every `-f` file, generated overrides included, so
+            // an unescaped `abc$SUFFIX` would reach the service as `abc` and
+            // put `SUFFIX` in a warning in the deployment log.
             let mut environment = Mapping::new();
             if let Some(service_inline_keys) = inline_keys.get(service) {
                 let mut keys: Vec<&String> = service_inline_keys
@@ -283,15 +287,16 @@ impl ComposeExecutor {
                 keys.sort();
                 for key in keys {
                     if let Some(value) = project_env_vars.get(key) {
-                        environment
-                            .insert(Value::String(key.clone()), Value::String(value.clone()));
+                        environment.insert(
+                            Value::String(key.clone()),
+                            Value::String(value.replace('$', "$$")),
+                        );
                     }
                 }
             }
             // A name the env file cannot hold (`discovery.type`) reaches
             // every service here instead, as the env file would have taken
-            // it. `$$` keeps the value literal: Compose interpolates every
-            // `-f` file, generated overrides included.
+            // it.
             let mut override_only: Vec<&String> = project_env_vars
                 .keys()
                 .filter(|key| super::files::is_override_only_key(key))

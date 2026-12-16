@@ -6,6 +6,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { logicalEnvLines } from '../../lib/env-file.js'
 import { applyEnvVariables } from '../../lib/env-var-import.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
@@ -301,11 +302,13 @@ async function push(
 export function parseEnvFile(content: string): Record<string, string> {
   const variables: Record<string, string> = {}
 
-  for (const line of content.split('\n')) {
+  // A multi-line quoted value arrives as one logical line, so none of its
+  // lines can become a variable name.
+  for (const line of logicalEnvLines(content)) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
 
-    const match = trimmed.match(/^([^=]+)=(.*)$/)
+    const match = trimmed.match(/^([^=]+)=(.*)$/s)
     if (!match) continue
 
     const [, key, rawValue] = match

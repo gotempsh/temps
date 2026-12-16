@@ -52,6 +52,19 @@ describe('parseEnvFile', () => {
   test('allows an empty value', () => {
     expect(parseEnvFile('FOO=')).toEqual({ FOO: '' })
   })
+
+  test('a quoted value spanning several lines is one value, never a name', () => {
+    const json = ["CONFIG='{", '  "db": "postgres://user:example-password@db/db?sslmode=require"', "}'", 'NODE_ENV=production'].join('\n')
+    expect(parseEnvFile(json)).toEqual({
+      CONFIG: '{\n  "db": "postgres://user:example-password@db/db?sslmode=require"\n}',
+      NODE_ENV: 'production',
+    })
+    const base64 = ['SIGNING="signing_key: |-', '  c2VjcmV0LXNpZ25pbmcta2V5LXRoYXQtbXVzdC1ub3QtbGVhaw==', '"', 'NODE_ENV=production'].join('\n')
+    expect(parseEnvFile(base64)).toEqual({
+      SIGNING: 'signing_key: |-\n  c2VjcmV0LXNpZ25pbmcta2V5LXRoYXQtbXVzdC1ub3QtbGVhaw==\n',
+      NODE_ENV: 'production',
+    })
+  })
 })
 
 describe('formatEnvLine', () => {

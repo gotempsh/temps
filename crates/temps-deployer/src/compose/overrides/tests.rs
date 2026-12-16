@@ -1234,3 +1234,45 @@ services:
         assert!(environment.get("NODE_ENV").is_none(), "{override_yaml}");
     }
 }
+
+#[test]
+fn an_overriding_value_keeps_its_dollars_literal() {
+    let docker = Docker::connect_with_defaults();
+    if docker.is_err() {
+        return;
+    }
+    let executor = ComposeExecutor::new(Arc::new(docker.unwrap()), PathBuf::from("/tmp/test"));
+
+    // PASSWORD is declared inline, so the project value overrides it here;
+    // APP-MODE can only travel through this file. Both must stay literal.
+    let compose = r#"
+services:
+  web:
+    image: nginx:alpine
+    environment:
+      PASSWORD: placeholder
+"#;
+    let project_vars = HashMap::from([
+        (
+            "PASSWORD".to_string(),
+            "abc$VAR_SUFFIX and ${X}".to_string(),
+        ),
+        ("APP-MODE".to_string(), "costs $5".to_string()),
+    ]);
+
+    let override_yaml = executor.generate_env_override(compose, ".env.temps", &project_vars);
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&override_yaml).unwrap();
+    let environment = parsed
+        .get("services")
+        .and_then(|s| s.get("web"))
+        .and_then(|w| w.get("environment"))
+        .expect("web gets an environment override");
+    assert_eq!(
+        environment.get("PASSWORD").and_then(|v| v.as_str()),
+        Some("abc$$VAR_SUFFIX and $${X}")
+    );
+    assert_eq!(
+        environment.get("APP-MODE").and_then(|v| v.as_str()),
+        Some("costs $$5")
+    );
+}
