@@ -122,3 +122,24 @@ test('a preview of an imported value never shows any of it', () => {
   expect(describeEnvValue('')).toBe('(empty)')
 })
 
+test('Copy as .env text from the console is read back unchanged', () => {
+  // What the console's Copy as .env writes for values with backslashes
+  // (`serializeEnvText` in web/src/lib/raw-env-editor.ts, pinned by a test
+  // there): unquoted, or in single quotes, which every reader takes literally.
+  const copied = [
+    'REGEX=\\d+',
+    'MATCH=\\d+ items',
+    'WINDOWS=C:\\Program Files\\tools',
+    'TABBED_PATH=C:\\temp files\\release',
+    "HASHED='C:\\tools #1'",
+    'QUOTED=\'say "hi" \\d\'',
+  ].join('\n') + '\n'
+  expect(parseEnvFile(copied)).toEqual({
+    REGEX: '\\d+',
+    MATCH: '\\d+ items',
+    WINDOWS: 'C:\\Program Files\\tools',
+    TABBED_PATH: 'C:\\temp files\\release',
+    HASHED: 'C:\\tools #1',
+    QUOTED: 'say "hi" \\d',
+  })
+})

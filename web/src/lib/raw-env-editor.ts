@@ -35,18 +35,29 @@ export interface EnvParseResult {
 
 const KEY_PATTERN = /^[^\s=#"'`]+$/
 
-/** Characters that force double quotes so the value round-trips. */
+/**
+ * Characters that force quotes so the value round-trips. A backslash does
+ * not: unquoted, it is literal to every reader.
+ */
 function needsQuotes(value: string): boolean {
-  return value !== value.trim() || /[\n\r\t"'`\\#]/.test(value)
+  return value !== value.trim() || /[\n\r\t"'`#]/.test(value)
 }
 
+/**
+ * Quotes a value so every reader of the text gets it back unchanged: the raw
+ * editor, Import .env, and `temps envs vars import` (Copy as .env text is
+ * pasted into all three). Single quotes are literal in each of them, so they
+ * are used unless the value holds a `'` or a line break. Only then are double
+ * quotes used, with `\\ \" \n \r` escapes; the CLI's reader keeps `\\` as two
+ * characters, the one case it does not read back.
+ */
 function quote(value: string): string {
+  if (!/[\n\r']/.test(value)) return `'${value}'`
   const escaped = value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t')
   return `"${escaped}"`
 }
 
@@ -70,27 +81,73 @@ const DOUBLE_QUOTE_ESCAPES: Record<string, string> = {
 }
 
 /**
+ * How backslashes inside `"double quotes"` are read:
+ * - `editor`: `\n \r \t \" \\` are decoded, the inverse of
+ *   `serializeEnvText`, which escapes every backslash it writes.
+ * - `cli-export`: as `temps envs vars export` writes and the CLI's importer
+ *   reads: only `\n`, `\"` and `\'` are decoded, and `\\n` is a backslash
+ *   followed by a newline. The exporter never escapes a backslash, so any
+ *   other pair (`C:\tools`) is kept as written.
+ *
+ * The same text can be valid in both with different meanings
+ * (`"C:\temp files"`); `detectEnvTextEscapes` tells which one applies when the
+ * text shows it.
+ */
+export type DoubleQuoteEscapes = 'editor' | 'cli-export'
+
+const CLI_EXPORT_ESCAPES: Record<string, string> = {
+  n: '\n',
+  '"': '"',
+  "'": "'",
+}
+
+/**
  * Reads a double-quoted value starting just after the opening quote.
- * Returns the decoded value and the text after the closing quote, or `null`
- * when the quote is never closed in `source`.
+ * Returns the decoded value, the text after the closing quote and whether a
+ * backslash pair `serializeEnvText` never writes was seen, or `null` when the
+ * quote is never closed in `source`. A backslash always takes the next
+ * character with it, so `\"` never closes the value.
  */
 function readDoubleQuoted(
-  source: string
-): { value: string; rest: string } | null {
+  source: string,
+  escapes: 'editor' | 'cli-export'
+): { value: string; rest: string; foreignEscape: boolean } | null {
   let value = ''
+  let foreignEscape = false
   for (let index = 0; index < source.length; index++) {
     const char = source[index]
     if (char === '\\' && index + 1 < source.length) {
       const next = source[index + 1]
+      if (!(next in DOUBLE_QUOTE_ESCAPES)) foreignEscape = true
+      if (escapes === 'cli-export') {
+        if (next === '\\' && source[index + 2] === 'n') {
+          value += '\\\n'
+          index += 2
+          continue
+        }
+        value += CLI_EXPORT_ESCAPES[next] ?? `\\${next}`
+        index++
+        continue
+      }
       const decoded = DOUBLE_QUOTE_ESCAPES[next]
       value += decoded ?? `\\${next}`
       index++
       continue
     }
-    if (char === '"') return { value, rest: source.slice(index + 1) }
+    if (char === '"') {
+      return { value, rest: source.slice(index + 1), foreignEscape }
+    }
     value += char
   }
   return null
+}
+
+/** What makes `temps envs vars export` quote a value. */
+const CLI_QUOTED = /[ #\n"]/
+
+/** A double-quoted value (from after its opening quote) read as the CLI does. */
+function cliReading(source: string): string {
+  return readDoubleQuoted(source, 'cli-export')?.value ?? ''
 }
 
 function isOnlyComment(rest: string): boolean {
@@ -108,9 +165,57 @@ function isOnlyComment(rest: string): boolean {
  *
  * Unlike a loader, it reports every malformed line and duplicate key instead
  * of skipping or overwriting: the result replaces stored variables, so a
- * silently dropped line would delete one.
+ * silently dropped line would delete one. A line with an error is never an
+ * entry, not even the part of it before the error.
  */
-export function parseEnvText(text: string): EnvParseResult {
+export function parseEnvText(
+  text: string,
+  escapes: DoubleQuoteEscapes = 'editor'
+): EnvParseResult {
+  const { entries, errors } = parseEnvLines(text, escapes)
+  return { entries, errors }
+}
+
+/**
+ * Which escapes `text` was written with, when it shows it:
+ * - `cli-export` when it cannot be the console's Copy as .env: inside double
+ *   quotes `serializeEnvText` writes no backslash pair but `\n \r \t \" \\`
+ *   (`\t` in earlier versions), so any other pair (`"\d+"`,
+ *   `"C:\Program Files"`) rules it out.
+ * - `editor` when it cannot be `temps envs vars export`, which quotes a value
+ *   only for a space, `#`, newline or `"`: a quoted value with a backslash and
+ *   none of those (`"\\d+\\s"`) was not written by it. Also when both readings
+ *   give the same variables, so the choice changes nothing.
+ * - `ambiguous` otherwise: the text is valid in both with different meanings
+ *   (`"C:\temp files"`), and whoever is importing it has to say which.
+ */
+export function detectEnvTextEscapes(
+  text: string
+): DoubleQuoteEscapes | 'ambiguous' {
+  const asEditor = parseEnvLines(text, 'editor')
+  if (asEditor.notConsole && !asEditor.notCli) return 'cli-export'
+  if (asEditor.notCli && !asEditor.notConsole) return 'editor'
+  const asCli = parseEnvLines(text, 'cli-export')
+  const same =
+    asEditor.entries.length === asCli.entries.length &&
+    asEditor.entries.every(
+      (entry, index) =>
+        entry.key === asCli.entries[index].key &&
+        entry.value === asCli.entries[index].value
+    )
+  return same ? 'editor' : 'ambiguous'
+}
+
+/**
+ * `parseEnvText` with one escape rule, plus what the text shows about its
+ * writer (see `detectEnvTextEscapes`).
+ */
+function parseEnvLines(
+  text: string,
+  escapes: DoubleQuoteEscapes
+): EnvParseResult & { notConsole: boolean; notCli: boolean } {
+  let notConsole = false
+  let notCli = false
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const entries: EnvEntry[] = []
   const errors: EnvParseError[] = []
@@ -147,12 +252,12 @@ export function parseEnvText(text: string): EnvParseResult {
     if (raw.startsWith('"')) {
       // A double-quoted value may continue on the following lines.
       let source = raw.slice(1)
-      let parsed = readDoubleQuoted(source)
+      let parsed = readDoubleQuoted(source, escapes)
       let lastLine = index
       while (!parsed && lastLine + 1 < lines.length) {
         lastLine++
         source += `\n${lines[lastLine]}`
-        parsed = readDoubleQuoted(source)
+        parsed = readDoubleQuoted(source, escapes)
       }
       if (!parsed) {
         errors.push({
@@ -161,13 +266,18 @@ export function parseEnvText(text: string): EnvParseResult {
         })
         break
       }
+      index = lastLine
+      if (parsed.foreignEscape) notConsole = true
+      if (source.includes('\\') && !CLI_QUOTED.test(cliReading(source))) {
+        notCli = true
+      }
       if (!isOnlyComment(parsed.rest)) {
         errors.push({
           line: lastLine + 1,
           message: `Unexpected text after the closing " of ${key}`,
         })
+        continue
       }
-      index = lastLine
       value = parsed.value
     } else if (raw.startsWith("'")) {
       const closing = raw.indexOf("'", 1)
@@ -183,6 +293,7 @@ export function parseEnvText(text: string): EnvParseResult {
           line: lineNumber,
           message: `Unexpected text after the closing ' of ${key}`,
         })
+        continue
       }
       value = raw.slice(1, closing)
     } else {
@@ -202,7 +313,7 @@ export function parseEnvText(text: string): EnvParseResult {
     entries.push({ key, value })
   }
 
-  return { entries, errors }
+  return { entries, errors, notConsole, notCli }
 }
 
 type Variable = Pick<

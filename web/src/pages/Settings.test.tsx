@@ -99,6 +99,33 @@ test('without the hash the settings page does not scroll', async () => {
   expect(layout.intoView).toEqual([])
 })
 
+test('a stored public ingress URL inside the preview domain is reported under the field', async () => {
+  const conflict =
+    "Public ingress URL host 'ingress.preview.example.test' is inside the preview domain 'preview.example.test'."
+  const view = renderSettings('/settings', {
+    'GET /settings/public-ingress': () =>
+      jsonResponse({
+        effective_url: 'https://ingress.preview.example.test',
+        source: 'explicit',
+        configured: true,
+        reason: null,
+        preview_domain_conflict: conflict,
+        setup_path: '/settings#public-ingress',
+      }),
+  })
+  await waitFor(() => {
+    const field = view.container.querySelector('#public-ingress')
+    expect(field?.textContent).toContain(
+      'Public ingress URL is inside the preview domain'
+    )
+    expect(field?.textContent).toContain(conflict)
+  })
+  // Callbacks still arrive, so the reachability warning stays away.
+  expect(
+    view.container.querySelector('#public-ingress')?.textContent
+  ).not.toContain('Third parties cannot reach this URL')
+})
+
 test('the external URL field says what deployed apps use it for and can be linked to', async () => {
   const view = renderSettings('/settings#external-url')
   await waitFor(() =>
