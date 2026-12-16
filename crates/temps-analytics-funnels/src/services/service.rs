@@ -364,6 +364,9 @@ pub struct FunnelSessionsSql {
 /// Default cache TTL in minutes (5 minutes)
 const METRICS_CACHE_TTL_MINUTES: i64 = 5;
 
+/// Longest funnel name, in characters.
+const MAX_FUNNEL_NAME_LEN: usize = 200;
+
 pub struct FunnelService {
     pub(super) db: Arc<DatabaseConnection>,
     metrics_cache: MetricsCache<FunnelMetricsCacheKey, FunnelMetrics>,
@@ -431,9 +434,19 @@ impl FunnelService {
                 funnel_id,
             })?;
 
+        // A name saved before the shared name check is kept as it is when the
+        // edit does not change it.
+        let name = temps_core::names::renamed_display_name(
+            "name",
+            &request.name,
+            &funnel.name,
+            MAX_FUNNEL_NAME_LEN,
+        )
+        .map_err(|source| FunnelError::InvalidName { project_id, source })?;
+
         // Update funnel
         let mut funnel: funnels::ActiveModel = funnel.into();
-        funnel.name = Set(request.name);
+        funnel.name = Set(name);
         funnel.description = Set(request.description);
         funnel.updated_at = Set(Utc::now());
         funnel.update(db).await?;
@@ -498,13 +511,15 @@ impl FunnelService {
         project_id: i32,
         request: CreateFunnelRequest,
     ) -> Result<i32, FunnelError> {
+        let name = temps_core::names::display_name("name", &request.name, MAX_FUNNEL_NAME_LEN)
+            .map_err(|source| FunnelError::InvalidName { project_id, source })?;
         // The funnel row and its steps are created together or not at all.
         let txn = self.db.begin().await?;
         let db = &txn;
 
         let funnel = funnels::ActiveModel {
             project_id: Set(project_id),
-            name: Set(request.name),
+            name: Set(name),
             description: Set(request.description),
             is_active: Set(true),
             created_at: Set(Utc::now()),
@@ -543,7 +558,7 @@ impl FunnelService {
     ) -> Result<(Vec<(String, i64)>, u64), DbErr> {
         let db = self.db.as_ref();
 
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(50).clamp(1, 100); // Default 50, 1..=100
         let offset = temps_core::config::page_offset(page, page_size);
 
@@ -1238,6 +1253,90 @@ mod tests {
         let deployment_id = deployment_result.last_insert_id;
 
         (project_id, environment_id, deployment_id)
+    }
+
+    fn one_step_request(name: &str) -> CreateFunnelRequest {
+        CreateFunnelRequest {
+            name: name.to_string(),
+            description: None,
+            steps: vec![CreateFunnelStep {
+                event_name: "page_view".to_string(),
+                event_filter: vec![],
+            }],
+        }
+    }
+
+    /// A blank, oversized or control-character name (#2466) is refused on
+    /// create and on a rename; a funnel saved before the check keeps its
+    /// name through an edit that does not change it.
+    #[tokio::test]
+    async fn funnel_names_are_checked_on_create_and_rename() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.clone();
+        let (project_id, _, _) = create_test_project(db.clone()).await;
+        let service = FunnelService::new(db.clone());
+
+        let too_long = "f".repeat(MAX_FUNNEL_NAME_LEN + 1);
+        for name in ["", "   ", too_long.as_str(), "signup\nfunnel"] {
+            let err = service
+                .create_funnel(project_id, one_step_request(name))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, FunnelError::InvalidName { project_id: p, .. } if p == project_id),
+                "{name:?}: {err:?}"
+            );
+        }
+        let stored = funnels::Entity::find()
+            .filter(funnels::Column::ProjectId.eq(project_id))
+            .count(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "a refused name must write nothing");
+
+        let funnel_id = service
+            .create_funnel(project_id, one_step_request("  Signup  "))
+            .await
+            .unwrap();
+        let err = service
+            .update_funnel(project_id, funnel_id, one_step_request(" "))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FunnelError::InvalidName { .. }), "{err:?}");
+
+        // A name stored before the check still saves unchanged.
+        let legacy = "Legacy\tname";
+        let mut row: funnels::ActiveModel = funnels::Entity::find_by_id(funnel_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        row.name = Set(legacy.to_string());
+        row.update(db.as_ref()).await.unwrap();
+        service
+            .update_funnel(project_id, funnel_id, one_step_request(legacy))
+            .await
+            .expect("an unchanged legacy name must still save");
+        service
+            .update_funnel(project_id, funnel_id, one_step_request("Checkout"))
+            .await
+            .expect("renaming to a clean name works");
+        let after = funnels::Entity::find_by_id(funnel_id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.name, "Checkout");
     }
 
     /// A deleted funnel is soft-deleted (inactive). Updating or deleting it

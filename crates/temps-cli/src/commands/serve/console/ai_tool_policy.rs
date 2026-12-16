@@ -131,6 +131,15 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_domain",
             "delete_email_domain",
             "delete_email_provider",
+            // Receiving email: setup creates a bucket, topic and receipt rule
+            // in the user's AWS account and can activate a rule set; removing
+            // a domain or an address deletes or stops routing received mail,
+            // and a shorter retention deletes mail past it.
+            "apply_inbound_setup",
+            "recheck_inbound_domain",
+            "delete_inbound_domain",
+            "delete_inbound_address",
+            "update_inbound_domain",
             "delete_environment",
             "delete_environment_ip_access",
             // Starts a Compose stack on another node with empty volumes; the
@@ -903,7 +912,12 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "record_flag_exposure",
             "revenue_import_invoices_csv",
             "revenue_import_subscriptions_csv",
+            "ses_inbound_webhook",
         ],
+    ),
+    (
+        "received mail bodies and attachments are written by whoever sent the message; reading them would hand any sender a prompt-injection path into an operator's session, and attachments are files to download, not typed answers",
+        &["get_inbound_message", "download_inbound_attachment"],
     ),
     (
         "can send data to an arbitrary external destination",

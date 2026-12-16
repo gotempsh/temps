@@ -201,7 +201,7 @@ pub async fn list_error_saved_searches(
     permission_guard!(auth, ErrorTrackingRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let page = query.page.max(1);
+    let page = temps_core::pagination::clamp_page(Some(query.page));
     let page_size = query.page_size.clamp(1, 100);
     let viewer = auth.user_id_opt();
     let result = state

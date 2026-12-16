@@ -4282,4 +4282,66 @@ mod tests {
             .iter()
             .all(|cookie| cookie.ends_with("; Secure")));
     }
+
+    /// #2492: PostgreSQL cannot store a NUL, in `text` or in `jsonb`. An
+    /// event carrying one, in any field, is a 400 naming the field, and
+    /// nothing is stored.
+    #[tokio::test]
+    async fn an_event_with_a_nul_in_any_field_is_a_400_naming_it() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_test_project(db.as_ref()).await;
+        let (_app, state, _crypto) = setup_test_app(db.clone()).await;
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        let cases = [
+            (
+                "event_name",
+                r#"{"event_name":"a\u0000b","event_data":{},"request_path":"/","request_query":""}"#,
+            ),
+            (
+                "request_path",
+                r#"{"event_name":"x","event_data":{},"request_path":"/a\u0000b","request_query":""}"#,
+            ),
+            (
+                "event_data.k",
+                r#"{"event_name":"x","event_data":{"k":"v\u0000w"},"request_path":"/","request_query":""}"#,
+            ),
+        ];
+        for (field, body) in cases {
+            let response = setup_public_app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/_temps/event")
+                        .header("host", "app.not-deployed-by-temps.test")
+                        .header("content-type", "application/json")
+                        .header("x-temps-analytics-key", &key.public_key)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let problem: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("Problem Details");
+            assert_eq!(problem["field"], field);
+        }
+        assert!(stored_events(db.as_ref()).await.is_empty());
+
+        test_db.cleanup().await;
+    }
 }

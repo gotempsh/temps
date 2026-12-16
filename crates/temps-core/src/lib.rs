@@ -52,6 +52,7 @@ pub mod managed_backup_schedule;
 /// Cloud-minted, job-scoped credentials for worker nodes (ADR-102).
 pub mod managed_backup_scoped_credentials;
 pub mod managed_service_pki;
+pub mod names;
 pub mod node_address;
 pub mod node_pki;
 pub mod node_placement;
@@ -102,6 +103,7 @@ pub mod same_origin;
 pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
+pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
 pub mod self_update;

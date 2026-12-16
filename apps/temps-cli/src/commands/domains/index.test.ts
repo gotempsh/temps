@@ -7,6 +7,7 @@ import {
   domainTimestamp,
   wildcardBaseDomain,
   isProvisionedStatus,
+  pendingProvisionHint,
 } from './index.js'
 import type { AddressRecordPlan } from '../../api/types.gen.js'
 
@@ -78,5 +79,20 @@ describe('addressRecordPlanLine', () => {
     expect(addressRecordPlanLine({ ...ready, availability: 'no_provider', provider: null, zone: null })).toContain(
       'no_provider',
     )
+  })
+})
+
+describe('pendingProvisionHint', () => {
+  test('an HTTP-01 challenge points at finalizing its order, not at DNS', () => {
+    const hint = pendingProvisionHint('app.example.com', 0)
+    expect(hint).toContain('app.example.com')
+    expect(hint).toContain('temps domains orders finalize --domain-id')
+    expect(hint).not.toContain('DNS')
+  })
+
+  test('a challenge with TXT records points at DNS', () => {
+    const hint = pendingProvisionHint('app.example.com', 2)
+    expect(hint).toContain('DNS records')
+    expect(hint).not.toContain('finalize')
   })
 })

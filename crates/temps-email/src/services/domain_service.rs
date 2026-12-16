@@ -1040,6 +1040,7 @@ fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
     use crate::providers::{DnsRecordStatus, EmailProviderType, MockEmailProvider, SesCredentials};
     use crate::services::provider_service::{CreateProviderRequest, ProviderCredentials};
     use sea_orm::{DatabaseBackend, MockDatabase};
@@ -1181,7 +1182,7 @@ mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()

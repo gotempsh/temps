@@ -39,7 +39,7 @@ impl HttpChecksService {
                 secret_id,
             });
         }
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let query = secret_history::Entity::find()
             .filter(secret_history::Column::ProjectId.eq(project_id))

@@ -77,6 +77,104 @@ impl LoadBalancer {
         Ok(Flow::Continue)
     }
 
+    /// An application's address with the server's IP written the other way
+    /// (`app.203.0.113.7.sslip.io` on an install whose domain is
+    /// `203-0-113-7.sslip.io`): send the visitor to the address the
+    /// application is served on. Both names reach this server, but routes,
+    /// access rules and cookies belong to the configured one, so the other
+    /// used to fall through to the console (#2475).
+    ///
+    /// Only a name no project, preview or private route answered gets here,
+    /// so a routed request does nothing but that check. The console's own name
+    /// is not redirected: it answers on any host outside the domain, and API
+    /// clients drop their credentials when a redirect changes the host. Public
+    /// ingest and worker calls stay put for the same reason.
+    pub(super) async fn respelled_ip_host_stage(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+    ) -> Result<Flow> {
+        if ctx.project.is_some()
+            || ctx.private_route.is_some()
+            || ctx.preview_route.is_some()
+            || ctx.path.starts_with(ROUTE_PREFIX_TEMPS)
+            || crate::services::is_worker_api_path(&ctx.path)
+        {
+            return Ok(Flow::Continue);
+        }
+        let settings = match self.config_service.settings().await {
+            Ok(settings) => settings,
+            Err(error) => {
+                // Degrade to what the host answered before this check.
+                warn!(
+                    host = %ctx.host,
+                    error = %error,
+                    "Failed to read app settings; not checking for another spelling of the host"
+                );
+                return Ok(Flow::Continue);
+            }
+        };
+        let Some(served_host) =
+            temps_config::respelled_in_zone(&settings.preview_domain, &ctx.host)
+        else {
+            return Ok(Flow::Continue);
+        };
+        // A name that is spelled out somewhere is that name, not a variant.
+        if settings.is_reserved_hostname(&ctx.host)
+            || settings.internal_hostname().as_deref() == Some(ctx.host.as_str())
+            || self
+                .admin_gate
+                .as_ref()
+                .is_some_and(|gate| gate.current().names_host(&ctx.host))
+            || self.upstream_resolver.has_route_for_host(&ctx.host).await
+        {
+            return Ok(Flow::Continue);
+        }
+        // A sleeping environment has no route; like a name nothing uses, it is
+        // the configured address that decides what it answers.
+        if !settings.blocks_unrouted_host(&served_host)
+            && !self
+                .upstream_resolver
+                .has_route_for_host(&served_host)
+                .await
+        {
+            return Ok(Flow::Continue);
+        }
+
+        let scheme = if self.is_https_request(session) {
+            "https"
+        } else {
+            "http"
+        };
+        let port = self
+            .request_authority(session)?
+            .port
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
+        let location = domain_redirect_location(
+            &format!("{scheme}://{served_host}{port}"),
+            &ctx.path,
+            ctx.query_string.as_deref(),
+        );
+        debug!(
+            request_id = %ctx.request_id,
+            host = %ctx.host,
+            served_host = %served_host,
+            "Redirecting to the configured spelling of this host"
+        );
+        // Temporary: which spelling is configured can change. 307 keeps the
+        // method and body.
+        let mut resp =
+            domain_redirect_response(307, &location, self.expose_probe_markers(session))?;
+        resp.insert_header("Content-Length", "0")?;
+        resp.insert_header("Cache-Control", "no-store")?;
+        resp.insert_header("X-Request-ID", &ctx.request_id)?;
+        ctx.routing_status = "respelled_ip_host_redirect".to_string();
+        self.protect_probe_response(session, &mut resp)?;
+        session.write_response_header(Box::new(resp), true).await?;
+        Ok(Flow::Answered)
+    }
+
     /// On-demand TLS's answer on plain HTTP (ADR-018 §5).
     pub(super) async fn on_demand_tls_stage(
         &self,

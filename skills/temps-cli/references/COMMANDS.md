@@ -103,6 +103,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`proxy-logs`](#proxy-logs-alias-plogs) - View proxy request logs and statistics
 - [`logs`](#logs-alias-glogs) - Search collected logs across every project and database you can access
 - [`email-domains`](#email-domains-alias-edom) - Manage email domains for transactional email
+- [`email-inbound`](#email-inbound-alias-inbound) - Receive email through AWS SES: domains, addresses and received mail
 - [`email-providers`](#email-providers-alias-eprov) - Manage email providers (SES, Scaleway) for transactional email
 - [`incidents`](#incidents-alias-incident) - Manage incidents for status pages and monitoring
 - [`status-pages`](#status-pages-alias-status-page) - Publish public status pages showing monitors from any of your projects
@@ -2208,6 +2209,7 @@ Manage environments and environment variables
 - `resources` - View or set CPU/memory resources for an environment
 - `timeouts` - View or set upstream request/idle timeouts for an environment
 - `force-https` - View or set the HTTP to HTTPS redirect override for an environment
+- `container-exec` - View, allow or refuse running commands and terminals in an environment's containers
 - `scale` - View or set the number of replicas for an environment
 - `placement` - Where the scheduler would run an environment's replicas, and why
 - `isolation` - How an environment's replicas are isolated: a container (process) or a Firecracker microVM (micro_vm). Honoured only for environments whose deployments run on the workload plane
@@ -2414,6 +2416,21 @@ View or set the HTTP to HTTPS redirect override for an environment
 | `--enable` | Always redirect plain HTTP to HTTPS, even without a local certificate | - | No |
 | `--disable` | Never redirect: keep serving this environment over plain HTTP | - | No |
 | `--inherit` | Clear the override and follow the proxy default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments container-exec`
+
+View, allow or refuse running commands and terminals in an environment's containers
+
+**Usage:** `environments container-exec <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--enable` | Allow the container exec and terminal API (needs environments:write and containers:exec) | - | No |
+| `--disable` | Refuse exec and terminal sessions in this environment, the default (needs environments:write and containers:exec) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments scale`
@@ -3153,6 +3170,8 @@ Change any setting of one environment (by its numeric ID); flags left out keep t
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
 | `--session-recording-enabled` | Record visitor sessions | - | No |
 | `--no-session-recording-enabled` | Set session_recording_enabled to false | - | No |
+| `--container-exec-enabled` | Allow commands and terminals in the containers (needs containers:exec) | - | No |
+| `--no-container-exec-enabled` | Set container_exec_enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4016,7 +4035,7 @@ Create a backup schedule
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-n, --name <name>` | Schedule name | - | No |
-| `-t, --type <type>` | Backup type (full, incremental) | - | No |
+| `-t, --type <type>` | Backup type: only "full", the default | - | No |
 | `-s, --schedule <cron>` | Schedule expression: six-field cron with seconds first, e.g. "0 0 2 * * *" | - | No |
 | `-r, --retention <days>` | Retention period in days | - | No |
 | `-d, --description <desc>` | Description | - | No |
@@ -9373,6 +9392,7 @@ Worker nodes and workload placement
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+- `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
 - `containers` - List the containers running on a node
@@ -9629,6 +9649,16 @@ Change a node's resource policy or reservation. Giving only one of --reserve-cpu
 ### `nodes state-status`
 
 Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes list` (alias: `ls`)
+
+List the nodes of the cluster with the ids the other node commands take
 
 **Options:**
 
@@ -14079,10 +14109,10 @@ Create a custom domain for a project
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
 | `-d, --domain <domain>` | Domain name | - | No |
-| `--environment-id <id>` | Environment ID | `0` | No |
+| `--environment-id <id>` | Environment ID (default: the project's production environment) | - | No |
 | `--branch <branch>` | Branch name | - | No |
 | `--redirect-to <url>` | Redirect target URL | - | No |
-| `--status-code <code>` | HTTP status code for redirects | - | No |
+| `--status-code <code>` | HTTP status code for redirects (the server uses 301 when left out) | - | No |
 | `--service <name>` | Docker Compose service the domain routes to (compose projects only) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
@@ -16266,6 +16296,292 @@ Revoke a project's permission to send through an email domain
 | `--project-id <id>` | Project ID | - | Yes |
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `email-inbound` (alias: `inbound`)
+
+Receive email through AWS SES: domains, addresses and received mail
+
+**Subcommands:**
+
+- `status` - Whether receiving is set up, and what is missing if not
+- `plan` - Show what setting up receiving on an email domain would change in AWS, without changing it
+- `setup` - Set up receiving on an email domain: shows the plan, then applies it once confirmed
+- `domains` - Domains that receive mail
+- `addresses` - Addresses that deliver mail to a project
+- `messages` - Received mail
+- `stats` - How much mail arrived and how much failed spam, virus, SPF, DKIM or DMARC checks
+
+### `email-inbound status`
+
+Whether receiving is set up, and what is missing if not
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `email-inbound plan`
+
+Show what setting up receiving on an email domain would change in AWS, without changing it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--email-domain-id <id>` | Verified SES email domain ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+### `email-inbound setup`
+
+Set up receiving on an email domain: shows the plan, then applies it once confirmed
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--email-domain-id <id>` | Verified SES email domain ID | - | Yes |
+| `--retention-days <days>` | Days raw mail is kept in your S3 bucket (default 30) | - | No |
+| `-y, --yes` | Apply without asking | - | No |
+
+### `email-inbound domains`
+
+Domains that receive mail
+
+**Subcommands:**
+
+- `list` (`ls`) - List receiving domains
+- `show` - Show a receiving domain, with the rule to add if its rule set is yours
+- `recheck` - Check the AWS side again (after adding a rule yourself) and repair what Temps owns
+- `retention` - Change how many days raw mail is kept in the S3 bucket
+- `remove` (`rm`) - Stop receiving on a domain and delete its addresses and received mail from Temps; reports what stays in AWS
+- `health` - Check MX, the receipt rule, the SNS subscription and the bucket
+- `test` - Send a test message to the domain through SES and wait for it to arrive
+- `unrouted` - Mail for addresses that do not exist (kept 7 days, metadata only)
+
+#### `email-inbound domains list` (alias: `ls`)
+
+List receiving domains
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `email-inbound domains show`
+
+Show a receiving domain, with the rule to add if its rule set is yours
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+#### `email-inbound domains recheck`
+
+Check the AWS side again (after adding a rule yourself) and repair what Temps owns
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+
+#### `email-inbound domains retention`
+
+Change how many days raw mail is kept in the S3 bucket
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+| `--days <days>` | Days to keep raw mail (1-365) | - | Yes |
+
+#### `email-inbound domains remove` (alias: `rm`)
+
+Stop receiving on a domain and delete its addresses and received mail from Temps; reports what stays in AWS
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+| `-y, --yes` | Skip confirmation | - | No |
+
+#### `email-inbound domains health`
+
+Check MX, the receipt rule, the SNS subscription and the bucket
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+| `--refresh` | Run the checks now instead of using the last result | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `email-inbound domains test`
+
+Send a test message to the domain through SES and wait for it to arrive
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+| `--probe-id <id>` | Show an earlier test instead of sending a new one | - | No |
+| `--no-wait` | Print the test ID and return without waiting | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `email-inbound domains unrouted`
+
+Mail for addresses that do not exist (kept 7 days, metadata only)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Receiving domain ID | - | Yes |
+| `--page <n>` | Page number | `1` | No |
+| `--page-size <n>` | Results per page (max 100) | `20` | No |
+| `--json` | Output in JSON format | - | No |
+
+### `email-inbound addresses`
+
+Addresses that deliver mail to a project
+
+**Subcommands:**
+
+- `list` (`ls`) - List receiving addresses
+- `add` - Route an address (local part @ receiving domain) to a project
+- `update` - Rename an address or change whether it accepts suspicious mail
+- `remove` (`rm`) - Stop receiving on an address; received mail is kept
+
+#### `email-inbound addresses list` (alias: `ls`)
+
+List receiving addresses
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--domain-id <id>` | Only this receiving domain | - | No |
+| `--project-id <id>` | Only this project | - | No |
+| `--page <n>` | Page number | `1` | No |
+| `--page-size <n>` | Results per page (max 100) | `20` | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `email-inbound addresses add`
+
+Route an address (local part @ receiving domain) to a project
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--domain-id <id>` | Receiving domain ID | - | Yes |
+| `--local-part <name>` | The part before @, e.g. support | - | Yes |
+| `--project-id <id>` | Project that receives the mail | - | Yes |
+| `--name <name>` | A label for the address | - | No |
+| `--deliver-suspicious` | Also deliver mail SES flags as spam or virus | - | No |
+
+#### `email-inbound addresses update`
+
+Rename an address or change whether it accepts suspicious mail
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Address ID | - | Yes |
+| `--name <name>` | A label for the address | - | No |
+| `--deliver-suspicious` | Deliver mail SES flags as spam or virus | - | No |
+| `--no-deliver-suspicious` | Drop mail SES flags as spam or virus | - | No |
+
+#### `email-inbound addresses remove` (alias: `rm`)
+
+Stop receiving on an address; received mail is kept
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Address ID | - | Yes |
+| `-y, --yes` | Skip confirmation | - | No |
+
+### `email-inbound messages`
+
+Received mail
+
+**Subcommands:**
+
+- `list` (`ls`) - List received mail, newest first
+- `show` - Show a message, its verdicts, text body and attachments
+- `attachment` - Save an attachment of a message to a file
+
+#### `email-inbound messages list` (alias: `ls`)
+
+List received mail, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Only this project | - | No |
+| `--domain-id <id>` | Only this receiving domain | - | No |
+| `--address-id <id>` | Only this address | - | No |
+| `--from <text>` | Sender address contains this text | - | No |
+| `--after <message-id>` | Only mail stored after this message, oldest first (catch up from the last one you handled) | - | No |
+| `--verdict <verdict>` | Only mail with this SES verdict: suspicious, clean, spam, virus, dmarc_fail, spf_fail or dkim_fail | - | No |
+| `--page <n>` | Page number | `1` | No |
+| `--page-size <n>` | Results per page (max 100) | `20` | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `email-inbound messages show`
+
+Show a message, its verdicts, text body and attachments
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Message ID | - | Yes |
+| `--json` | Output in JSON format (includes the HTML body) | - | No |
+
+#### `email-inbound messages attachment`
+
+Save an attachment of a message to a file
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Message ID | - | Yes |
+| `--attachment-id <id>` | Attachment ID | - | Yes |
+| `-o, --output <path>` | File to write (default: the attachment name) | - | No |
+| `-f, --force` | Overwrite the file if it exists | - | No |
+
+### `email-inbound stats`
+
+How much mail arrived and how much failed spam, virus, SPF, DKIM or DMARC checks
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Only this project | - | No |
+| `--domain-id <id>` | Only this receiving domain | - | No |
+| `--address-id <id>` | Only this address | - | No |
+| `--days <n>` | Days to cover, ending today (max 90) | `30` | No |
+| `--json` | Output in JSON format | - | No |
 
 ## `email-providers` (alias: `eprov`)
 

@@ -89,19 +89,19 @@ Schedules use a six-field cron expression with **seconds first**: `sec min hour 
 ```bash
 # Daily at 02:00, keep 30 days, store on S3 source 1
 temps backups schedules create \
-  --name nightly --type full \
+  --name nightly \
   --schedule "0 0 2 * * *" \
   --retention 30 --s3-source-id 1 --yes
 
 # Weekly on Sundays at 03:00, keep 90 days
 temps backups schedules create \
-  --name weekly --type full \
+  --name weekly \
   --schedule "0 0 3 * * SUN" \
   --retention 90 --s3-source-id 1 --yes
 
 # Every 6 hours, keep 7 days
 temps backups schedules create \
-  --name every-6h --type full \
+  --name every-6h \
   --schedule "0 0 */6 * * *" \
   --retention 7 --s3-source-id 1 --yes
 
@@ -111,7 +111,9 @@ temps backups schedules disable --id 3
 temps backups schedules enable --id 3
 ```
 
-Without `--yes` and all of the flags above, `schedules create` asks for the missing values interactively.
+Every scheduled run takes a full backup, so `--type` is optional: it defaults to `full`, the only type a schedule accepts. `--description` is optional too.
+
+To create a schedule without prompts, pass `--yes` with `--name`, `--schedule`, `--retention` and `--s3-source-id`. Without `--yes`, or with one of those four missing, `schedules create` asks interactively for every value not passed, including the description.
 
 ### Schedule Options
 

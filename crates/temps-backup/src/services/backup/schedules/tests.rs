@@ -2397,6 +2397,74 @@ async fn create_schedule_rejects_a_blank_name() {
     }
 }
 
+/// Every scheduled run takes a full backup, so a schedule created with any
+/// other `backup_type` would be labelled with a type it never runs. It is
+/// refused before anything is read or written.
+#[tokio::test]
+async fn create_schedule_accepts_only_the_full_backup_type() {
+    for backup_type in ["incremental", "scheduled", "manual", "", "Full", "full\n"] {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let svc = make_scope_test_service(db.clone());
+        let request = CreateBackupScheduleRequest {
+            backup_type: backup_type.to_string(),
+            ..admin_create_request("nightly", 7)
+        };
+        let result = svc
+            .create_backup_schedule(request, BackupScheduleAuthority::InstanceAdmin)
+            .await;
+        match result {
+            Err(BackupError::Validation(message)) => assert_eq!(
+                message,
+                format!(
+                    "backup_type {backup_type:?} cannot be scheduled: every scheduled run takes \
+                     a full backup, so backup_type must be \"full\""
+                ),
+            ),
+            other => panic!("backup_type {backup_type:?} must be refused, got {other:?}"),
+        }
+        drop(svc);
+        assert!(
+            logged_statements_with_values(db).is_empty(),
+            "a refused create must not touch the database ({backup_type:?})"
+        );
+    }
+}
+
+/// A schedule stored with another `backup_type` before only `full` was
+/// accepted still loads and saves: an update never checks or rewrites it.
+#[tokio::test]
+async fn update_schedule_keeps_a_legacy_backup_type() {
+    let schedule = temps_entities::backup_schedules::Model {
+        backup_type: "manual".to_string(),
+        ..make_test_schedule(1, 1)
+    };
+    let updated_row = temps_entities::backup_schedules::Model {
+        name: "renamed".to_string(),
+        ..schedule.clone()
+    };
+    let db = Arc::new(
+        update_mock(&schedule)
+            .append_query_results(vec![vec![updated_row]])
+            .into_connection(),
+    );
+    let svc = make_scope_test_service(db.clone());
+    let saved = svc
+        .update_backup_schedule(
+            1,
+            update_request(Some("renamed"), None),
+            BackupScheduleAuthority::InstanceAdmin,
+        )
+        .await
+        .expect("a schedule with a legacy backup_type can still be edited");
+    assert_eq!(saved.backup_type, "manual");
+    drop(svc);
+    let update = logged_statements_with_values(db)
+        .into_iter()
+        .find(|statement| statement.contains("sql: \"UPDATE "))
+        .expect("the update writes the schedule");
+    assert!(!update.contains("\"full\""), "{update}");
+}
+
 /// A retention period above the cap is refused on create, before anything is
 /// read or written; the cap itself is accepted by validation.
 #[tokio::test]

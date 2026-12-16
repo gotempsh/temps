@@ -424,7 +424,7 @@ async fn list_data_imports(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesRead);
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
     let (runs, total) = app_state
         .data_import_service

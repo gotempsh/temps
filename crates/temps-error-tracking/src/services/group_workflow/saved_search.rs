@@ -196,7 +196,7 @@ impl GroupWorkflowService {
         page: u64,
         page_size: u64,
     ) -> Result<SavedSearchPage, ErrorTrackingError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let visible = "s.project_id = $1 AND (s.shared OR s.owner_user_id = $2)";
         let total: i64 = self

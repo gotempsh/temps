@@ -677,7 +677,7 @@ impl MetricAlertService {
         page: Option<u64>,
         page_size: Option<u64>,
     ) -> Result<(Vec<Model>, u64), OtelError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = temps_core::pagination::clamp_page_size(page_size);
         let paginator = Entity::find()
             .filter(Column::ProjectId.eq(project_id))

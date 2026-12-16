@@ -72,6 +72,26 @@ fn validated_schedule_name(name: &str) -> Result<String, BackupError> {
     Ok(name.to_string())
 }
 
+/// The only `backup_type` a new schedule may carry. Every scheduled run takes
+/// a full backup of each target (no engine takes incremental ones), and the
+/// type is copied onto each backup the schedule creates as its label.
+pub const SCHEDULE_BACKUP_TYPE: &str = "full";
+
+/// Refuse a `backup_type` a schedule cannot run. Only create checks it: an
+/// update never changes the type, so a schedule stored with another label
+/// before this check still loads, saves and runs.
+fn validated_schedule_backup_type(backup_type: &str) -> Result<(), BackupError> {
+    if backup_type == SCHEDULE_BACKUP_TYPE {
+        return Ok(());
+    }
+    // Debug-escaped and shortened, so the value is never echoed raw.
+    let shown: String = backup_type.chars().take(64).collect();
+    Err(BackupError::Validation(format!(
+        "backup_type {shown:?} cannot be scheduled: every scheduled run takes a full backup, \
+         so backup_type must be \"{SCHEDULE_BACKUP_TYPE}\""
+    )))
+}
+
 /// Keep the proposed mutation and its authorization inputs together. A PATCH
 /// can implicitly detach every explicit service by selecting all services.
 pub(crate) struct ScheduleUpdate {
@@ -235,6 +255,7 @@ impl BackupService {
         )?;
 
         let name = validated_schedule_name(&request.name)?;
+        validated_schedule_backup_type(&request.backup_type)?;
         validate_retention_period(request.retention_period)?;
         if target_all && !request.service_ids.is_empty() {
             return Err(BackupError::Validation(

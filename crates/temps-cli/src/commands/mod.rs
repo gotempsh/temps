@@ -23,6 +23,7 @@ pub mod cloud_telemetry_backfill;
 pub mod control_plane_tls;
 pub mod data_dir_discovery;
 pub mod deploy;
+mod deploy_wait;
 pub mod docker_pools;
 pub mod doctor;
 pub mod domain;

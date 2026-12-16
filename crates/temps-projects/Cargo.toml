@@ -30,6 +30,7 @@ temps-shield = { path = "../temps-shield", features = ["utoipa"] }
 temps-git = { path = "../temps-git" }
 temps-providers = { path = "../temps-providers" }
 temps-presets = { path = "../temps-presets", features = ["openapi"] }
+async-trait = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
