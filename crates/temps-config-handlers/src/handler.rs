@@ -2914,6 +2914,30 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     }
 }
 
+/// The revision a settings write is checked against: the client's, or, when
+/// it sent none and the document still holds a colliding public ingress /
+/// preview domain pair, the revision of `stored` (the snapshot the save was
+/// validated and merged against).
+///
+/// Such a pair reaches a write only through the exemption in
+/// [`validate_public_ingress_url`], which holds for `stored`, not for whatever
+/// row the write finally replaces. An unconditional save is otherwise not
+/// compared with the locked row, so a concurrent save that separated the pair,
+/// or moved the ingress URL to a hostname a project then claimed, would be
+/// reverted by this one. Pinned, the service refuses it with 409 when the row
+/// has changed since, and a retry is validated against the new row.
+fn revision_for_settings_write(
+    client_expected: Option<String>,
+    to_write: &AppSettings,
+    stored: &AppSettings,
+) -> Option<String> {
+    client_expected.or_else(|| {
+        to_write
+            .public_ingress_preview_conflict()
+            .map(|_| settings_revision(stored))
+    })
+}
+
 /// Trim and validate an optional URL setting (`external_url`/`internal_url`).
 /// A blank value (after trimming) means "unset" and is normalized to `None`
 /// rather than rejected -- `external_url` previously validated the raw
@@ -2926,8 +2950,13 @@ fn preserve_cloud_settings_not_sent_by_every_client(
 ///
 /// Blank clears the setting. A value identical to the stored one is passed
 /// through, so an unrelated save never fails over a field the client did not
-/// change (the rules may have tightened since it was stored); it is only
-/// checked against the preview domain, which the same save may be changing.
+/// change (the rules may have tightened since it was stored). It is checked
+/// against the preview domain only when this save changes the preview domain
+/// (`stored_preview_domain` differs once both are normalized): a pair that
+/// already collides was stored before the rule existed, or by a path that
+/// does not check it, and refusing every later save over it would block
+/// settings that have nothing to do with either field. That pair is reported
+/// by `GET /settings/public-ingress` instead.
 /// A new value must be a bare, internet-reachable origin outside the preview
 /// domain's generated namespace, whose hostname no application uses: the
 /// route table reserves it for the platform, and reserving a hostname that is
@@ -2950,6 +2979,7 @@ async fn validate_public_ingress_url(
     submitted: Option<String>,
     stored: Option<&str>,
     preview_domain: &str,
+    stored_preview_domain: &str,
 ) -> Result<Option<String>, Problem> {
     let Some(raw) = submitted
         .map(|url| url.trim().to_string())
@@ -2958,18 +2988,26 @@ async fn validate_public_ingress_url(
         return Ok(None);
     };
     if stored.map(str::trim) == Some(raw.as_str()) {
-        // Unchanged, so not re-validated — with one exception. The preview
-        // domain may be what changed in this save, and moving it onto the
-        // stored ingress hostname creates the same collision as moving the
-        // ingress hostname into it: generated names and workspace previews
-        // would share a namespace with the callback host.
+        // Unchanged, so not re-validated — with one exception. When this save
+        // moves the preview domain onto the stored ingress hostname, it
+        // creates the same collision as moving the ingress hostname into it:
+        // generated names and workspace previews would share a namespace with
+        // the callback host. A preview domain this save did not change is not
+        // that case: the pair was stored as it is, and is reported by the
+        // public ingress status rather than blocking unrelated settings.
         let stored_host = url::Url::parse(&raw)
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
             .unwrap_or_default();
-        if let Some(conflict) =
+        let Some(conflict) =
             temps_config::public_ingress::preview_namespace_conflict(&stored_host, preview_domain)
-        {
+        else {
+            return Ok(Some(raw));
+        };
+        let preview_domain_changed =
+            temps_config::public_ingress::normalize_preview_domain(preview_domain)
+                != temps_config::public_ingress::normalize_preview_domain(stored_preview_domain);
+        if preview_domain_changed {
             return Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
                 .title("Preview Domain Conflicts With Public Ingress URL")
                 .detail(format!(
@@ -2979,6 +3017,13 @@ async fn validate_public_ingress_url(
                 .value("field", "preview_domain")
                 .build());
         }
+        warn!(
+            public_ingress_url = %raw,
+            preview_domain = %preview_domain,
+            %conflict,
+            "Keeping a stored public ingress URL that collides with the unchanged preview \
+             domain; GET /settings/public-ingress reports it until one of them is changed"
+        );
         return Ok(Some(raw));
     }
 
@@ -4113,6 +4158,7 @@ async fn update_settings(
         settings.public_ingress_url.take(),
         previous_public_ingress_url.as_deref(),
         &settings.preview_domain,
+        &stored_settings.preview_domain,
     )
     .await?;
     let next_public_ingress_url = settings.public_ingress_url.clone();
@@ -4185,6 +4231,8 @@ async fn update_settings(
         TrustedPrivateNetworksIntent::Unchanged
     };
 
+    let expected_revision =
+        revision_for_settings_write(expected_revision, &settings, &stored_settings);
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
     match app_state
         .config_service
@@ -4793,7 +4841,16 @@ pub struct PublicIngressStatusResponse {
     pub configured: bool,
     /// Why callbacks will not arrive, when `configured` is false.
     pub reason: Option<String>,
-    /// Console path that fixes it, when `configured` is false.
+    /// Set when the stored public ingress hostname sits inside the stored
+    /// preview domain, with what to change: the hostname can collide with one
+    /// Temps generates for an environment or a workspace preview. Settings
+    /// saves are not blocked by it; changing either field so they no longer
+    /// collide clears it. It does not change `configured`: reachability is
+    /// checked separately, so an ingress host that is also unreachable sets
+    /// `reason` and `configured: false` as well.
+    pub preview_domain_conflict: Option<String>,
+    /// Console path that fixes it, when `configured` is false or
+    /// `preview_domain_conflict` is set.
     #[schema(example = "/settings#public-ingress")]
     pub setup_path: Option<String>,
 }
@@ -4809,14 +4866,21 @@ impl From<&AppSettings> for PublicIngressStatusResponse {
                 resolved.effective_url, why
             )
         });
+        let preview_domain_conflict = settings.public_ingress_preview_conflict().map(|conflict| {
+            format!(
+                "{conflict}, or change the preview domain so it no longer contains it. This \
+                 pair was stored before Temps refused it and is kept as it is; other settings \
+                 still save."
+            )
+        });
         Self {
             effective_url: resolved.effective_url,
             source: resolved.source,
             configured: reason.is_none(),
-            setup_path: reason
-                .is_some()
+            setup_path: (reason.is_some() || preview_domain_conflict.is_some())
                 .then(|| temps_config::public_ingress::PUBLIC_INGRESS_SETUP_PATH.to_string()),
             reason,
+            preview_domain_conflict,
         }
     }
 }
@@ -4887,8 +4951,65 @@ mod tests {
                 source: temps_config::public_ingress::PublicIngressSource::Explicit,
                 configured: true,
                 reason: None,
+                preview_domain_conflict: None,
                 setup_path: None,
             }
+        );
+    }
+
+    #[test]
+    fn a_write_keeping_a_colliding_pair_is_pinned_to_the_snapshot_it_was_validated_on() {
+        let colliding = AppSettings {
+            public_ingress_url: Some("https://ingress.preview.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        let apart = AppSettings {
+            public_ingress_url: Some("https://hooks.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        // No collision in the document: an unconditional save stays one.
+        assert_eq!(revision_for_settings_write(None, &apart, &colliding), None);
+        // A colliding document without a client revision is pinned to the
+        // snapshot, not to the document being written.
+        assert_eq!(
+            revision_for_settings_write(None, &colliding, &apart),
+            Some(settings_revision(&apart))
+        );
+        // A client revision is never replaced.
+        assert_eq!(
+            revision_for_settings_write(Some("client-rev".into()), &colliding, &apart),
+            Some("client-rev".to_string())
+        );
+    }
+
+    #[test]
+    fn public_ingress_status_reports_a_stored_preview_domain_conflict() {
+        let settings = AppSettings {
+            public_ingress_url: Some("https://ingress.preview.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        let status = PublicIngressStatusResponse::from(&settings);
+        // Callbacks still arrive: reachability is a separate question.
+        assert!(status.configured);
+        assert_eq!(status.reason, None);
+        assert_eq!(
+            status.setup_path.as_deref(),
+            Some("/settings#public-ingress")
+        );
+        let conflict = status
+            .preview_domain_conflict
+            .expect("the stored collision is reported");
+        assert!(
+            conflict.contains("'ingress.preview.example.test'"),
+            "{conflict}"
+        );
+        assert!(conflict.contains("'preview.example.test'"), "{conflict}");
+        assert!(
+            conflict.contains("change the preview domain"),
+            "says what else can be changed: {conflict}"
         );
     }
 
@@ -5013,6 +5134,7 @@ mod tests {
             Some("  https://Hooks.Example.com/ ".into()),
             None,
             "apps.example.com",
+            "apps.example.com",
         )
         .await
         .expect("a free, public hostname is accepted");
@@ -5032,6 +5154,7 @@ mod tests {
                 submitted,
                 Some("https://hooks.example.com"),
                 "apps.example.com",
+                "apps.example.com",
             )
             .await
             .expect("blank clears the setting");
@@ -5050,6 +5173,7 @@ mod tests {
             Some(&free_route_table()),
             Some("http://10.0.0.5".into()),
             Some("http://10.0.0.5"),
+            "apps.example.com",
             "apps.example.com",
         )
         .await
@@ -5074,6 +5198,7 @@ mod tests {
                 Some(&free_route_table()),
                 Some(url.into()),
                 None,
+                "apps.example.com",
                 "apps.example.com",
             )
             .await
@@ -5118,6 +5243,7 @@ mod tests {
             Some("https://shop.example.com".into()),
             None,
             "apps.example.com",
+            "apps.example.com",
         )
         .await
         .expect_err("a hostname an environment routes must be refused");
@@ -5137,6 +5263,7 @@ mod tests {
             Some(&free_route_table()),
             Some("https://hooks.example.com".into()),
             None,
+            "apps.example.com",
             "apps.example.com",
         )
         .await
@@ -5164,6 +5291,7 @@ mod tests {
                 Some(&route_table),
                 Some("https://App.Example.com".into()),
                 None,
+                "apps.example.com",
                 "apps.example.com",
             )
             .await
@@ -5195,6 +5323,7 @@ mod tests {
             Some("https://hooks.example.com".into()),
             None,
             "apps.example.com",
+            "apps.example.com",
         )
         .await
         .expect_err("an unverifiable hostname must not be saved");
@@ -5206,6 +5335,7 @@ mod tests {
             None,
             Some("https://hooks.example.com".into()),
             None,
+            "apps.example.com",
             "apps.example.com",
         )
         .await
@@ -5237,6 +5367,7 @@ mod tests {
                 Some(url.into()),
                 None,
                 "*.apps.example.com",
+                "*.apps.example.com",
             )
             .await
             .expect_err("a name inside the generated namespace must be refused");
@@ -5262,6 +5393,7 @@ mod tests {
             Some(stored.into()),
             Some(stored),
             "example.com",
+            "apps.example.com",
         )
         .await
         .expect_err("the unchanged ingress host is now inside the preview namespace");
@@ -5278,10 +5410,99 @@ mod tests {
             Some(stored.into()),
             Some(stored),
             "apps.example.com",
+            "apps.example.com",
         )
         .await
         .expect("an unchanged pair is not re-validated");
         assert_eq!(saved.as_deref(), Some(stored));
+    }
+
+    // A pair that already collides (stored before the rule, or by a path that
+    // does not check it) must not block a save that changes neither field:
+    // turning on an unrelated setting used to fail with this 400.
+    #[tokio::test]
+    async fn a_stored_colliding_pair_does_not_block_a_save_that_changes_neither() {
+        // Nothing queued and a route table that records being asked: keeping
+        // the stored value needs no lookup.
+        let svc = ingress_config_service(sea_orm::MockDatabase::new(
+            sea_orm::DatabaseBackend::Postgres,
+        ));
+        let route_table = free_route_table();
+        let stored = "https://ingress.preview.example.test";
+        // Re-spelling the stored preview domain is not a change to it.
+        for submitted_preview in ["preview.example.test", "*.Preview.Example.Test."] {
+            let saved = validate_public_ingress_url(
+                &svc,
+                Some(&route_table),
+                Some(stored.into()),
+                Some(stored),
+                submitted_preview,
+                "preview.example.test",
+            )
+            .await
+            .expect("an unchanged colliding pair is kept, not refused");
+            assert_eq!(saved.as_deref(), Some(stored), "{submitted_preview}");
+        }
+        assert!(route_table.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_preview_domain_changed_to_contain_the_stored_ingress_host_is_refused() {
+        let svc = ingress_config_service(sea_orm::MockDatabase::new(
+            sea_orm::DatabaseBackend::Postgres,
+        ));
+        let stored = "https://ingress.preview.example.test";
+        let problem = validate_public_ingress_url(
+            &svc,
+            Some(&free_route_table()),
+            Some(stored.into()),
+            Some(stored),
+            "preview.example.test",
+            "apps.example.test",
+        )
+        .await
+        .expect_err("this save is what moves the preview domain onto the ingress host");
+        assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            problem.body.get("title").and_then(|v| v.as_str()),
+            Some("Preview Domain Conflicts With Public Ingress URL")
+        );
+        assert_eq!(
+            problem.body.get("field").and_then(|v| v.as_str()),
+            Some("preview_domain")
+        );
+        let detail = problem.body.get("detail").and_then(|v| v.as_str()).unwrap();
+        assert!(detail.contains("ingress.preview.example.test"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn an_ingress_url_changed_into_the_unchanged_preview_domain_is_refused() {
+        // The exemption covers only the stored value: a new ingress URL inside
+        // the preview domain is refused even when the stored one collides too.
+        let svc = ingress_config_service(sea_orm::MockDatabase::new(
+            sea_orm::DatabaseBackend::Postgres,
+        ));
+        for stored in [
+            "https://hooks.example.test",
+            "https://ingress.preview.example.test",
+        ] {
+            let problem = validate_public_ingress_url(
+                &svc,
+                Some(&free_route_table()),
+                Some("https://callbacks.preview.example.test".into()),
+                Some(stored),
+                "preview.example.test",
+                "preview.example.test",
+            )
+            .await
+            .expect_err("a new ingress host inside the preview domain must be refused");
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST, "{stored}");
+            assert_eq!(
+                problem.body.get("field").and_then(|v| v.as_str()),
+                Some("public_ingress_url"),
+                "{stored}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5302,6 +5523,7 @@ mod tests {
                 Some(&route_table),
                 submitted,
                 stored,
+                "apps.example.com",
                 "apps.example.com",
             )
             .await
@@ -8118,6 +8340,196 @@ mod tests {
             "settings outside the revision: {missing:?}; add each to \
              REVISION_WRITABLE_OUTSIDE_THE_VIEW, or, if a settings save keeps its stored \
              value, to NOT_WRITTEN_BY_A_SETTINGS_SAVE"
+        );
+    }
+
+    // Reported case: with a public ingress URL inside the preview domain
+    // already stored, turning on "allow updates from the console" failed with
+    // "Preview Domain Conflicts With Public Ingress URL" although neither
+    // field was part of the save.
+    #[tokio::test]
+    async fn an_unrelated_save_keeps_a_stored_colliding_ingress_pair_and_reports_it() {
+        use tower::ServiceExt;
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping stored ingress collision save test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let call = |method: &str, uri: &str, body: Option<serde_json::Value>| {
+            let state = state.clone();
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(temps_auth::Role::Admin))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(match body {
+                    Some(body) => axum::body::Body::from(body.to_string()),
+                    None => axum::body::Body::empty(),
+                })
+                .unwrap();
+            async move {
+                let response = configure_routes()
+                    .with_state(state)
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, body)
+            }
+        };
+        let store_pair = |ingress: &'static str, preview: &'static str| {
+            let config_service = state.config_service.clone();
+            async move {
+                let mut stored = config_service.get_settings_uncached().await.unwrap();
+                stored.public_ingress_url = Some(ingress.to_string());
+                stored.preview_domain = preview.to_string();
+                config_service.update_settings(stored).await.unwrap();
+            }
+        };
+
+        // Stored directly, as an install that predates the rule has it.
+        store_pair(
+            "https://ingress.preview.example.test",
+            "preview.example.test",
+        )
+        .await;
+
+        let (status, body) = call(
+            "PUT",
+            "/settings",
+            Some(serde_json::json!({ "self_update": { "enabled": true } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, after) = call("GET", "/settings", None).await;
+        assert_eq!(
+            after["public_ingress_url"], "https://ingress.preview.example.test",
+            "{after}"
+        );
+        assert_eq!(after["preview_domain"], "preview.example.test", "{after}");
+        assert_eq!(after["self_update"]["enabled"], true, "{after}");
+
+        let (status, ingress) = call("GET", "/settings/public-ingress", None).await;
+        assert_eq!(status, StatusCode::OK, "{ingress}");
+        let conflict = ingress["preview_domain_conflict"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the stored collision is reported: {ingress}"));
+        assert!(
+            conflict.contains("ingress.preview.example.test"),
+            "{conflict}"
+        );
+        assert_eq!(ingress["setup_path"], "/settings#public-ingress");
+
+        // Changing the ingress URL into the preview domain is still refused.
+        let (status, refused) = call(
+            "PUT",
+            "/settings",
+            Some(serde_json::json!({
+                "public_ingress_url": "https://callbacks.preview.example.test",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["field"], "public_ingress_url", "{refused}");
+
+        // Moving the preview domain onto a stored ingress host that did not
+        // collide is still refused, and changes nothing.
+        store_pair("https://hooks.example.test", "preview.example.test").await;
+        let (status, refused) = call(
+            "PUT",
+            "/settings",
+            Some(serde_json::json!({ "preview_domain": "example.test" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(
+            refused["title"], "Preview Domain Conflicts With Public Ingress URL",
+            "{refused}"
+        );
+        let (_, after) = call("GET", "/settings", None).await;
+        assert_eq!(after["preview_domain"], "preview.example.test", "{after}");
+        let (_, ingress) = call("GET", "/settings/public-ingress", None).await;
+        assert!(ingress["preview_domain_conflict"].is_null(), "{ingress}");
+    }
+
+    // The exemption for a stored colliding pair holds for the snapshot the
+    // save was validated on. A repair that lands between that snapshot and an
+    // unconditional save's write must not be reverted by it.
+    #[tokio::test]
+    async fn a_late_unconditional_save_does_not_restore_a_repaired_colliding_pair() {
+        if !temps_test_utils::docker_available().await {
+            eprintln!("Skipping colliding pair race test: Docker unavailable");
+            return;
+        }
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .expect("test database");
+        let state = settings_test_state(test_db.connection_arc(), Arc::new(NoopAuditLogger));
+        let service = state.config_service.clone();
+
+        let mut snapshot = service.get_settings_uncached().await.unwrap();
+        snapshot.public_ingress_url = Some("https://ingress.preview.example.test".into());
+        snapshot.preview_domain = "preview.example.test".into();
+        service.update_settings(snapshot.clone()).await.unwrap();
+        let snapshot = service.get_settings_uncached().await.unwrap();
+
+        // The late save: an unrelated change merged onto the snapshot, which
+        // keeps the colliding pair through the exemption.
+        let mut late = snapshot.clone();
+        late.external_url = Some("https://console.example.test".into());
+
+        // A repair commits first.
+        let mut repaired = snapshot.clone();
+        repaired.public_ingress_url = Some("https://hooks.example.test".into());
+        service.update_settings(repaired).await.unwrap();
+
+        let refused = service
+            .update_settings_checked(
+                late.clone(),
+                temps_config::GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+                Some(temps_config::SettingsRevisionCheck {
+                    expected: revision_for_settings_write(None, &late, &snapshot),
+                    revision_of: settings_revision,
+                    merge_base: Some(snapshot.clone()),
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(temps_config::ConfigServiceError::StaleRevision(_))
+            ),
+            "the late save must be refused, not restore the pair"
+        );
+        let stored = service.get_settings_uncached().await.unwrap();
+        assert_eq!(
+            stored.public_ingress_url.as_deref(),
+            Some("https://hooks.example.test"),
+            "the repair is kept"
+        );
+        assert_eq!(
+            stored.external_url, snapshot.external_url,
+            "nothing of the late save landed"
         );
     }
 
