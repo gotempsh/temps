@@ -27,13 +27,6 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -60,7 +53,6 @@ import { toast } from 'sonner'
 interface NewScheduleForm {
   name: string
   description?: string
-  backup_type: string
   retention_period: number
   enabled: boolean
   /**
@@ -110,7 +102,6 @@ export function CreateBackupSchedule() {
   })
 
   const [form, setForm] = useState<Partial<NewScheduleForm>>({
-    backup_type: 'scheduled',
     retention_period: 7,
     enabled: true,
     max_runtime_hours: '',
@@ -183,12 +174,7 @@ export function CreateBackupSchedule() {
     const schedule_expression =
       selectedPreset === 'custom' ? customCron : selectedPreset
 
-    // The custom expression input only renders for scheduled backups.
-    if (
-      form.backup_type === 'scheduled' &&
-      selectedPreset === 'custom' &&
-      !schedule_expression.trim()
-    ) {
+    if (selectedPreset === 'custom' && !schedule_expression.trim()) {
       errors.cron = 'Enter a custom cron expression'
     }
 
@@ -224,7 +210,9 @@ export function CreateBackupSchedule() {
       body: {
         name: form.name ?? '',
         description: form.description,
-        backup_type: form.backup_type ?? 'scheduled',
+        // Every scheduled run takes a full backup; the server accepts no
+        // other type for a schedule.
+        backup_type: 'full',
         schedule_expression,
         retention_period: form.retention_period ?? 7,
         s3_source_id: sourceId!,
@@ -308,88 +296,68 @@ export function CreateBackupSchedule() {
             </p>
           </div>
           <div className="grid gap-2">
-            <Label htmlFor="backup-type">Backup type</Label>
-            <Select
-              value={form.backup_type ?? 'scheduled'}
-              onValueChange={(value) =>
-                setForm({ ...form, backup_type: value })
-              }
+            <Label>Schedule</Label>
+            <RadioGroup
+              value={selectedPreset}
+              onValueChange={setSelectedPreset}
+              className="gap-4"
             >
-              <SelectTrigger id="backup-type">
-                <SelectValue placeholder="Select type" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="manual">Manual</SelectItem>
-                <SelectItem value="scheduled">Scheduled</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          {form.backup_type === 'scheduled' && (
-            <div className="grid gap-2">
-              <Label>Schedule</Label>
-              <RadioGroup
-                value={selectedPreset}
-                onValueChange={setSelectedPreset}
-                className="gap-4"
-              >
-                {scheduleOptions.map((option) => (
-                  <div
-                    key={option.value}
-                    className="flex items-start space-x-3 space-y-0"
-                  >
-                    <RadioGroupItem value={option.value} id={option.value} />
-                    <div className="grid gap-1.5 leading-none">
-                      <Label
-                        htmlFor={option.value}
-                        className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
-                      >
-                        {option.label}
-                      </Label>
-                      <p className="text-sm text-muted-foreground">
-                        {option.description}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </RadioGroup>
-              {selectedPreset === 'custom' && (
-                <div className="mt-4">
-                  <Label htmlFor="custom-cron">Custom cron expression</Label>
-                  <Input
-                    id="custom-cron"
-                    placeholder="0 0 2 * * *"
-                    value={customCron}
-                    aria-invalid={fieldErrors.cron ? true : undefined}
-                    aria-describedby={
-                      fieldErrors.cron
-                        ? 'custom-cron-error custom-cron-format'
-                        : 'custom-cron-format'
-                    }
-                    onChange={(e) => {
-                      clearFieldError('cron')
-                      setCustomCron(e.target.value)
-                    }}
-                    className="mt-1"
-                  />
-                  <p
-                    id="custom-cron-format"
-                    className="mt-1 text-xs text-muted-foreground"
-                  >
-                    {CRON_FORMAT_HINT}
-                  </p>
-                  {fieldErrors.cron && (
-                    <p
-                      id="custom-cron-error"
-                      className="mt-1 text-sm font-medium text-destructive"
+              {scheduleOptions.map((option) => (
+                <div
+                  key={option.value}
+                  className="flex items-start space-x-3 space-y-0"
+                >
+                  <RadioGroupItem value={option.value} id={option.value} />
+                  <div className="grid gap-1.5 leading-none">
+                    <Label
+                      htmlFor={option.value}
+                      className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70"
                     >
-                      {fieldErrors.cron}
+                      {option.label}
+                    </Label>
+                    <p className="text-sm text-muted-foreground">
+                      {option.description}
                     </p>
-                  )}
+                  </div>
                 </div>
-              )}
-            </div>
-          )}
+              ))}
+            </RadioGroup>
+            {selectedPreset === 'custom' && (
+              <div className="mt-4">
+                <Label htmlFor="custom-cron">Custom cron expression</Label>
+                <Input
+                  id="custom-cron"
+                  placeholder="0 0 2 * * *"
+                  value={customCron}
+                  aria-invalid={fieldErrors.cron ? true : undefined}
+                  aria-describedby={
+                    fieldErrors.cron
+                      ? 'custom-cron-error custom-cron-format'
+                      : 'custom-cron-format'
+                  }
+                  onChange={(e) => {
+                    clearFieldError('cron')
+                    setCustomCron(e.target.value)
+                  }}
+                  className="mt-1"
+                />
+                <p
+                  id="custom-cron-format"
+                  className="mt-1 text-xs text-muted-foreground"
+                >
+                  {CRON_FORMAT_HINT}
+                </p>
+                {fieldErrors.cron && (
+                  <p
+                    id="custom-cron-error"
+                    className="mt-1 text-sm font-medium text-destructive"
+                  >
+                    {fieldErrors.cron}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
 
           <div className="grid gap-2">
             <Label htmlFor="retention">Retention period (days)</Label>

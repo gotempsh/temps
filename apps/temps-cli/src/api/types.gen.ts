@@ -9535,7 +9535,10 @@ export type CreateAssistantConversationRequest = {
 };
 
 export type CreateBackupScheduleRequest = {
-    backup_type: string;
+    /**
+     * Always `full`: every scheduled run takes a full backup of each target.
+     */
+    backup_type: 'full';
     description?: string | null;
     enabled: boolean;
     /**
@@ -60980,6 +60983,10 @@ export type CreateBackupScheduleData = {
 };
 
 export type CreateBackupScheduleErrors = {
+    /**
+     * Invalid schedule: a backup_type other than full, a blank name, an invalid cron expression, a retention period out of range, or no targets
+     */
+    400: ProblemDetails;
     /**
      * Unauthorized
      */

@@ -19751,6 +19751,10 @@
       "CreateBackupScheduleRequest": {
         "properties": {
           "backup_type": {
+            "description": "Always `full`: every scheduled run takes a full backup of each target.",
+            "enum": [
+              "full"
+            ],
             "type": "string"
           },
           "description": {
@@ -125822,6 +125826,16 @@
               }
             },
             "description": "Backup schedule created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid schedule: a backup_type other than full, a blank name, an invalid cron expression, a retention period out of range, or no targets"
           },
           "401": {
             "content": {

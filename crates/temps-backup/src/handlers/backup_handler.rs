@@ -551,6 +551,8 @@ pub struct UpdateS3SourceRequest {
 #[derive(Deserialize, ToSchema)]
 pub struct CreateBackupScheduleRequest {
     pub name: String,
+    /// Always `full`: every scheduled run takes a full backup.
+    #[schema(schema_with = schedule_backup_type_schema)]
     pub backup_type: String,
     pub retention_period: i32,
     /// Optional S3 source. If omitted, the current default S3 source is used.
@@ -2277,6 +2279,25 @@ async fn list_backup_schedules(
     Ok(Json(responses))
 }
 
+/// The `backup_type` a new schedule accepts: only `full`. The field stays a
+/// string in Rust, so another value reaches the service and is refused with a
+/// 400 that says why rather than a generic deserialization error. Responses
+/// keep an open string: a schedule stored with another label before this
+/// rule still loads.
+fn schedule_backup_type_schema() -> utoipa::openapi::schema::Schema {
+    use utoipa::openapi::schema::{ObjectBuilder, Schema, Type};
+
+    Schema::Object(
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .enum_values(Some([crate::services::SCHEDULE_BACKUP_TYPE]))
+            .description(Some(
+                "Always `full`: every scheduled run takes a full backup of each target.",
+            ))
+            .build(),
+    )
+}
+
 /// Create a new backup schedule
 #[utoipa::path(
     tag = "Backups",
@@ -2285,6 +2306,7 @@ async fn list_backup_schedules(
     request_body = CreateBackupScheduleRequest,
     responses(
         (status = 201, description = "Backup schedule created", body = BackupScheduleResponse),
+        (status = 400, description = "Invalid schedule: a backup_type other than full, a blank name, an invalid cron expression, a retention period out of range, or no targets", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
@@ -4173,6 +4195,138 @@ mod tests {
         assert!(serde_json::to_string(&problem.body)
             .unwrap()
             .contains("External service 404"));
+    }
+
+    /// `POST /backups/schedules` through the router: a `backup_type` other than
+    /// `full` is a 400 problem that says why, before anything is read or
+    /// written, and the OpenAPI document advertises `full` as the only value
+    /// and the 400.
+    mod create_schedule_route {
+        use super::*;
+        use crate::handlers::test_support::{test_state, RecordingAuditLogger};
+        use axum::body::Body;
+        use axum::http::{HeaderMap, Request};
+        use tower::ServiceExt;
+        use utoipa::OpenApi;
+
+        fn admin() -> temps_auth::AuthContext {
+            let now = chrono::Utc::now();
+            temps_auth::AuthContext::new_persisted_session(
+                temps_entities::users::Model {
+                    id: 1,
+                    name: "Backup admin".to_string(),
+                    email: "backup-admin@example.com".to_string(),
+                    password_hash: None,
+                    email_verified: true,
+                    email_verification_token: None,
+                    email_verification_expires: None,
+                    password_reset_token: None,
+                    password_reset_expires: None,
+                    must_change_password: false,
+                    deleted_at: None,
+                    mfa_secret: None,
+                    mfa_enabled: false,
+                    mfa_recovery_codes: None,
+                    oidc_subject: None,
+                    oidc_provider_id: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                temps_auth::Role::Admin,
+                99,
+            )
+        }
+
+        fn create(backup_type: &str) -> Request<Body> {
+            let body = serde_json::json!({
+                "name": "Nightly",
+                "backup_type": backup_type,
+                "retention_period": 7,
+                "schedule_expression": "0 0 3 * * *",
+                "enabled": true,
+                "tags": [],
+            });
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/backups/schedules")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request builds");
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "backup-schedule-create-route-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            });
+            request.extensions_mut().insert(admin());
+            request
+        }
+
+        #[tokio::test]
+        async fn a_backup_type_other_than_full_is_a_400_problem() {
+            for backup_type in ["incremental", "scheduled", "manual"] {
+                // No query results: the request must be refused before any.
+                let db = Arc::new(
+                    sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                        .into_connection(),
+                );
+                let app = configure_routes().with_state(test_state(
+                    db,
+                    Arc::new(RecordingAuditLogger::default()),
+                    None,
+                ));
+                let response = app
+                    .oneshot(create(backup_type))
+                    .await
+                    .expect("router answers");
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{backup_type}");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(axum::http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("application/problem+json")
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("body");
+                let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON body");
+                let detail = body["detail"].as_str().unwrap_or_default();
+                assert!(
+                    detail.contains(&format!("{backup_type:?}"))
+                        && detail.contains("backup_type must be \"full\""),
+                    "{body}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_api_document_allows_only_full_and_lists_the_400() {
+            let document = serde_json::to_value(BackupApiDoc::openapi()).expect("serializes");
+            let request = &document["components"]["schemas"]["CreateBackupScheduleRequest"];
+            assert_eq!(
+                request["properties"]["backup_type"]["enum"],
+                serde_json::json!(["full"]),
+                "{request}"
+            );
+            // A schedule stored with another label still loads.
+            let response = &document["components"]["schemas"]["BackupScheduleResponse"];
+            assert!(
+                response["properties"]["backup_type"].get("enum").is_none(),
+                "{response}"
+            );
+            assert!(
+                document["paths"]["/backups/schedules"]["post"]["responses"]
+                    .get("400")
+                    .is_some(),
+                "the create endpoint documents its 400"
+            );
+        }
     }
 
     /// `DELETE /backups/{id}` through the router: the integer `id` the list

@@ -54,11 +54,20 @@ describe('validateCreateScheduleAutomation', () => {
     expect(result).toEqual({ ok: true, backupType: 'full', retentionDays: 30, s3SourceId: 1 })
   })
 
-  test('rejects a backup type outside full/incremental', () => {
-    // Sending an unsupported type to the API would just 400 with a less
-    // helpful message; catching it here keeps the fix a re-read away.
-    const result = validateCreateScheduleAutomation({ ...base, type: 'snapshot' })
-    expect(result).toEqual({ ok: false, error: 'Invalid backup type: snapshot. Supported: full, incremental' })
+  test('defaults the backup type to full when --type is left out', () => {
+    const result = validateCreateScheduleAutomation({ retention: '30', s3SourceId: '1' })
+    expect(result).toEqual({ ok: true, backupType: 'full', retentionDays: 30, s3SourceId: 1 })
+  })
+
+  test('rejects every backup type but full, incremental included', () => {
+    // Every scheduled run is a full backup and the server refuses any other
+    // type; catching it here names the flag to change.
+    for (const type of ['incremental', 'snapshot', 'scheduled', 'Full']) {
+      expect(validateCreateScheduleAutomation({ ...base, type })).toEqual({
+        ok: false,
+        error: `Invalid backup type: ${type}. Schedules take full backups only: omit --type or pass --type full`,
+      })
+    }
   })
 
   test('rejects a non-positive retention period', () => {
