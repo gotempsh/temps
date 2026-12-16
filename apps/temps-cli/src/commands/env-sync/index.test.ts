@@ -65,6 +65,28 @@ describe('parseEnvFile', () => {
       NODE_ENV: 'production',
     })
   })
+
+  test('a JSON escape inside a single-quoted multi-line value stays an escape', () => {
+    const file = ["CONFIG='{", '  "private_key": "line1\\nline2"', "}'"].join('\n')
+    const parsed = parseEnvFile(file)
+    expect(JSON.parse(parsed.CONFIG as string)).toEqual({ private_key: 'line1\nline2' })
+  })
+
+  test('what env:pull writes, env:push reads back unchanged', () => {
+    const values = [
+      'plain',
+      'two words',
+      'has # hash',
+      'line1\nline2',
+      'say "hi"',
+      'costs $5',
+      'postgres://user:pass@host/db?sslmode=require',
+      '',
+    ]
+    for (const value of values) {
+      expect(parseEnvFile(formatEnvLine('KEY', value))).toEqual({ KEY: value })
+    }
+  })
 })
 
 describe('formatEnvLine', () => {

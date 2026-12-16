@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { parseEnvFile } from './env-file.js'
+import { describeEnvValue, parseEnvFile } from './env-file.js'
 
 // A multi-line value (here: a JSON blob and a YAML block holding a Base64
 // key that ends in `=` padding) is one value: none of its lines may become a
@@ -110,3 +110,15 @@ test('a quote no later line closes keeps the following lines as they were', () =
     NODE_ENV: 'production',
   })
 })
+
+test('a preview of an imported value never shows any of it', () => {
+  const parsed = parseEnvFile(MULTILINE_BASE64 + '\nAPI_KEY=sk-live-example-key-value\nEMPTY=')
+  const preview = Object.values(parsed).map(describeEnvValue).join('\n')
+  expect(preview).not.toContain('c2VjcmV0')
+  expect(preview).not.toContain('signing_key')
+  expect(preview).not.toContain('sk-live')
+  expect(describeEnvValue(parsed.SIGNING as string)).toBe('(set, 71 characters on 3 lines)')
+  expect(describeEnvValue('production')).toBe('(set, 10 characters)')
+  expect(describeEnvValue('')).toBe('(empty)')
+})
+

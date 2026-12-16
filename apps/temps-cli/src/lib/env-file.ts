@@ -171,6 +171,19 @@ export function parseEnvFile(content: string): Record<string, string> {
 }
 
 /**
+ * What a preview of an imported variable may show about its value: never the
+ * value itself, not even its start. A preview is printed before anyone has
+ * said whether the value is a secret, and a value's first characters are
+ * often the secret (a key prefix, the first line of a private key).
+ */
+export function describeEnvValue(value: string): string {
+  if (value === '') return '(empty)'
+  const lines = value.split('\n').length
+  const size = `${value.length} character${value.length === 1 ? '' : 's'}`
+  return lines > 1 ? `(set, ${size} on ${lines} lines)` : `(set, ${size})`
+}
+
+/**
  * Read and parse a .env file from disk.
  * Returns null if the file doesn't exist.
  */

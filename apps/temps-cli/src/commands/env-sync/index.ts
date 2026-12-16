@@ -6,7 +6,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { logicalEnvLines } from '../../lib/env-file.js'
+import { parseEnvFile as parseSharedEnvFile } from '../../lib/env-file.js'
 import { applyEnvVariables } from '../../lib/env-var-import.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
@@ -299,34 +299,14 @@ async function push(
   }
 }
 
+/**
+ * Read a .env file for `env:push`, with the same parser `envs vars import`
+ * and project creation use: a quoted value spanning several lines is one
+ * value, single-quoted text is literal (`'{"k": "a\\nb"}'` keeps its JSON
+ * escape), and `export ` and inline comments are handled the same way.
+ */
 export function parseEnvFile(content: string): Record<string, string> {
-  const variables: Record<string, string> = {}
-
-  // A multi-line quoted value arrives as one logical line, so none of its
-  // lines can become a variable name.
-  for (const line of logicalEnvLines(content)) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-
-    const match = trimmed.match(/^([^=]+)=(.*)$/s)
-    if (!match) continue
-
-    const [, key, rawValue] = match
-    if (!key || rawValue === undefined) continue
-
-    let value = rawValue.trim()
-    if ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1)
-        .replace(/\\n/g, '\n')
-        .replace(/\\"/g, '"')
-        .replace(/\\'/g, "'")
-    }
-
-    variables[key.trim()] = value
-  }
-
-  return variables
+  return parseSharedEnvFile(content)
 }
 
 export function registerEnvSyncCommands(program: Command): void {
