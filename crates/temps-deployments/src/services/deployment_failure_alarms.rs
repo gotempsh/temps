@@ -123,9 +123,11 @@ pub enum DeploymentFailureAlarmOutcome {
     FailoverRecovery,
     /// The deployment no longer exists.
     DeploymentGone,
-    /// A newer deployment of the environment already succeeded: it runs
+    /// A newer deployment of the environment already completed: it runs
     /// again, so the alarm would only stay open with nothing to fix. Its
-    /// success may have been handled before this failure was published.
+    /// success may have been handled before this failure was published. A
+    /// newer deployment that is only promoted (still waiting for its routes
+    /// to be confirmed) does not count: it can still fail and roll back.
     Superseded,
 }
 
@@ -238,6 +240,11 @@ pub(crate) fn failed_deployment_alarm(
         metadata: Some(metadata),
     }
 }
+
+/// The states of a deployment that finished successfully: `deployed` is a
+/// resumed one. A promoted deployment is still `running` until the proxy
+/// confirms its routes.
+const SUCCEEDED_STATES: [&str; 2] = ["completed", "deployed"];
 
 /// Whether `alarm` is one [`failed_deployment_alarm`] raised: it names the
 /// kind of failure, which a failover recovery's alarm does not.
@@ -406,12 +413,25 @@ impl DeploymentFailureAlarms {
 
         // The success of a newer deployment can be published, and handled,
         // before this failure is: the environment then already runs again.
+        // Promotion makes a deployment current before the proxy confirms its
+        // routes, and it can still fail and roll back then, so only a newer
+        // current deployment that completed supersedes this failure.
         let current_deployment_id = environments::Entity::find_by_id(deployment.environment_id)
             .one(self.db.as_ref())
             .await
             .map_err(database("the environment"))?
             .and_then(|environment| environment.current_deployment_id);
-        if current_deployment_id.is_some_and(|current| current > deployment.id) {
+        let completed_newer = match current_deployment_id.filter(|current| *current > deployment.id)
+        {
+            Some(current) => deployments::Entity::find_by_id(current)
+                .filter(deployments::Column::State.is_in(SUCCEEDED_STATES))
+                .one(self.db.as_ref())
+                .await
+                .map_err(database("the environment's current deployment"))?
+                .is_some(),
+            None => false,
+        };
+        if completed_newer {
             info!(
                 deployment_id,
                 environment_id = deployment.environment_id,
@@ -447,10 +467,12 @@ impl DeploymentFailureAlarms {
     }
 
     /// A successful deployment of the environment closes the open alarms
-    /// this listener raised for it: it runs again. A failover recovery's
-    /// alarm is left to [`super::FailoverRecoveryAlarms`], which handles the
-    /// events in its own order: this success may precede a recovery that
-    /// failed after it. Returns how many it closed.
+    /// this listener raised for it and for older deployments: it runs again.
+    /// A newer deployment's failure, handled before this success, stays
+    /// open. A failover recovery's alarm is left to
+    /// [`super::FailoverRecoveryAlarms`], which handles the events in its own
+    /// order: this success may precede a recovery that failed after it.
+    /// Returns how many it closed.
     pub async fn on_deployment_succeeded(
         &self,
         event: &DeploymentSucceededJob,
@@ -466,6 +488,7 @@ impl DeploymentFailureAlarms {
             .filter(alarms::Column::EnvironmentId.eq(event.environment_id))
             .filter(alarms::Column::AlarmType.eq(AlarmType::DeploymentFailed.as_str()))
             .filter(alarms::Column::Status.is_in(["firing", "acknowledged"]))
+            .filter(alarms::Column::DeploymentId.lte(event.deployment_id))
             .all(self.db.as_ref())
             .await
             .map_err(|source| resolve_error(AlarmError::from(source)))?
@@ -1296,6 +1319,163 @@ mod tests {
             .expect("alarm query");
         assert!(raised.is_empty(), "{raised:?}");
         assert!(notifications.0.lock().expect("lock").is_empty());
+    }
+
+    /// Inserts a deployment of `environment` in `state` and makes it the
+    /// environment's current one.
+    async fn current_deployment(
+        db: &Arc<DatabaseConnection>,
+        environment: &temps_entities::environments::Model,
+        slug: &str,
+        state: &str,
+    ) -> deployments::Model {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+
+        let now = chrono::Utc::now();
+        let newer = deployments::ActiveModel {
+            project_id: Set(environment.project_id),
+            environment_id: Set(environment.id),
+            slug: Set(slug.to_string()),
+            state: Set(state.to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("newer deployment");
+        temps_entities::environments::Entity::update_many()
+            .col_expr(
+                temps_entities::environments::Column::CurrentDeploymentId,
+                sea_orm::sea_query::Expr::value(newer.id),
+            )
+            .filter(temps_entities::environments::Column::Id.eq(environment.id))
+            .exec(db.as_ref())
+            .await
+            .expect("current deployment");
+        newer
+    }
+
+    /// Promotion makes a newer deployment current while it still waits for
+    /// the proxy to confirm its routes, and it can still fail and roll back
+    /// then: an older failure handled in that window raises its alarm.
+    #[tokio::test]
+    async fn a_failure_while_a_newer_deployment_is_only_promoted_raises_its_alarm() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, failed) = failed_deployment_in(&db).await;
+        current_deployment(&db, &environment, "shop-promoted", "running").await;
+
+        let notifications = Arc::new(RecordingNotifications::default());
+        let outcome = listener(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(RecordingQueue::default()),
+        )
+        .on_deployment_failed(&DeploymentFailedJob {
+            deployment_id: failed.id,
+            project_id: project.id,
+            environment_id: environment.id,
+            environment_name: environment.name.clone(),
+            error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+        })
+        .await
+        .expect("handled");
+
+        assert_eq!(outcome, DeploymentFailureAlarmOutcome::Raised);
+        let raised = alarms::Entity::find()
+            .filter(alarms::Column::DeploymentId.eq(failed.id))
+            .all(db.as_ref())
+            .await
+            .expect("alarm query");
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(notifications.0.lock().expect("lock").len(), 1);
+    }
+
+    /// A success closes the alarms of its own and older deployments' failures,
+    /// not that of a newer deployment that failed after it: the environment
+    /// still runs the succeeded deployment, and the newer one needs fixing.
+    #[tokio::test]
+    async fn a_success_leaves_a_newer_deployments_failure_open() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, older) = failed_deployment_in(&db).await;
+        let now = chrono::Utc::now();
+        let insert = |slug: &'static str, state: &'static str| {
+            deployments::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(environment.id),
+                slug: Set(slug.to_string()),
+                state: Set(state.to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata::default())),
+                cancelled_reason: Set(Some(IMAGE_PULL_FAILURE.to_string())),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let succeeded = insert("shop-succeeded", "completed")
+            .await
+            .expect("succeeded deployment");
+        let newer = insert("shop-newer-failed", "failed")
+            .await
+            .expect("newer failed deployment");
+        assert!(older.id < succeeded.id && succeeded.id < newer.id);
+        let listener = listener(
+            db.clone(),
+            Arc::new(RecordingNotifications::default()),
+            Arc::new(RecordingQueue::default()),
+        );
+        for failed in [&older, &newer] {
+            listener
+                .on_job(&Job::DeploymentFailed(DeploymentFailedJob {
+                    deployment_id: failed.id,
+                    project_id: project.id,
+                    environment_id: environment.id,
+                    environment_name: environment.name.clone(),
+                    error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+                }))
+                .await;
+        }
+
+        listener
+            .on_job(&Job::DeploymentSucceeded(DeploymentSucceededJob {
+                deployment_id: succeeded.id,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            }))
+            .await;
+
+        let statuses: Vec<(Option<i32>, String)> = alarms::Entity::find()
+            .filter(alarms::Column::EnvironmentId.eq(environment.id))
+            .all(db.as_ref())
+            .await
+            .expect("alarm query")
+            .into_iter()
+            .map(|alarm| (alarm.deployment_id, alarm.status))
+            .collect();
+        assert!(
+            statuses.contains(&(Some(older.id), "resolved".to_string())),
+            "{statuses:?}"
+        );
+        assert!(
+            statuses.contains(&(Some(newer.id), "firing".to_string())),
+            "the newer deployment's failure stays open: {statuses:?}"
+        );
     }
 
     /// A success closes the alarms this listener raised, not a failover
