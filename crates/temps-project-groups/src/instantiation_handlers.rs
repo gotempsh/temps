@@ -910,7 +910,7 @@ pub async fn list_instantiations(
             .map(|model| state.engine.describe(model))
             .collect(),
         total,
-        page: page.max(1),
+        page: temps_core::pagination::clamp_page(Some(page)),
         per_page,
     }))
 }

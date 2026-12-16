@@ -97105,6 +97105,14 @@
               }
             ]
           },
+          "container_exec_enabled": {
+            "description": "Allow or refuse running commands and opening a terminal in this\nenvironment's containers (`.../containers/{container_id}/exec` and\n`.../terminal`). Off by default. Changing it requires the\n`containers:exec` permission as well as `environments:write`, and is\naudit-logged. Absent leaves it unchanged.",
+            "example": true,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "cpu_limit": {
             "description": "Maximum (limit) CPU in microcores. Send JSON `null` to clear → \"no limit\".\nAbsent leaves the current value unchanged.",
             "format": "int32",
@@ -177229,8 +177237,20 @@
             },
             "description": "Rollback initiated successfully"
           },
+          "400": {
+            "description": "The deployment cannot be rolled back to in its current state"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing permission or project access"
+          },
           "404": {
             "description": "Project or deployment not found"
+          },
+          "409": {
+            "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from"
           },
           "500": {
             "description": "Internal server error"
@@ -180507,6 +180527,12 @@
               }
             },
             "description": "Environment settings updated successfully"
+          },
+          "401": {
+            "description": "Missing or invalid authentication"
+          },
+          "403": {
+            "description": "Missing environments:write, or containers:exec when container_exec_enabled is sent"
           },
           "404": {
             "description": "Project or environment not found"
@@ -217405,10 +217431,13 @@
             "description": "User updated successfully"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an email that is not a valid address"
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "409": {
+            "description": "Another account already uses that email address"
           },
           "500": {
             "description": "Internal server error"
@@ -217730,7 +217759,7 @@
             "description": "User updated successfully"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an email that is not a valid address"
           },
           "401": {
             "description": "Unauthorized"
@@ -217740,6 +217769,9 @@
           },
           "404": {
             "description": "User not found"
+          },
+          "409": {
+            "description": "Another account already uses that email address"
           },
           "500": {
             "description": "Internal server error"

@@ -46588,6 +46588,14 @@ export type UpdateEnvironmentSettingsRequest = {
     branch?: string | null;
     build_location?: BuildLocation | null;
     /**
+     * Allow or refuse running commands and opening a terminal in this
+     * environment's containers (`.../containers/{container_id}/exec` and
+     * `.../terminal`). Off by default. Changing it requires the
+     * `containers:exec` permission as well as `environments:write`, and is
+     * audit-logged. Absent leaves it unchanged.
+     */
+    container_exec_enabled?: boolean | null;
+    /**
      * Maximum (limit) CPU in microcores. Send JSON `null` to clear → "no limit".
      * Absent leaves the current value unchanged.
      */
@@ -93542,9 +93550,25 @@ export type RollbackToDeploymentData = {
 
 export type RollbackToDeploymentErrors = {
     /**
+     * The deployment cannot be rolled back to in its current state
+     */
+    400: unknown;
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing permission or project access
+     */
+    403: unknown;
+    /**
      * Project or deployment not found
      */
     404: unknown;
+    /**
+     * The deployment's image is no longer on this server and it records no commit to rebuild it from
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -95522,6 +95546,14 @@ export type UpdateEnvironmentSettingsData = {
 };
 
 export type UpdateEnvironmentSettingsErrors = {
+    /**
+     * Missing or invalid authentication
+     */
+    401: unknown;
+    /**
+     * Missing environments:write, or containers:exec when container_exec_enabled is sent
+     */
+    403: unknown;
     /**
      * Project or environment not found
      */
@@ -118752,13 +118784,17 @@ export type UpdateSelfData = {
 
 export type UpdateSelfErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an email that is not a valid address
      */
     400: unknown;
     /**
      * Unauthorized
      */
     401: unknown;
+    /**
+     * Another account already uses that email address
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -119024,7 +119060,7 @@ export type UpdateUserData = {
 
 export type UpdateUserErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an email that is not a valid address
      */
     400: unknown;
     /**
@@ -119039,6 +119075,10 @@ export type UpdateUserErrors = {
      * User not found
      */
     404: unknown;
+    /**
+     * Another account already uses that email address
+     */
+    409: unknown;
     /**
      * Internal server error
      */

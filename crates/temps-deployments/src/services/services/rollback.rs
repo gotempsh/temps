@@ -6,6 +6,10 @@
 use super::reuse::{clean_up_failed_completion, deployment_asset_origin};
 use super::*;
 
+/// How long a rollback waits for this control plane's image store to say
+/// whether the target's image is still there before reusing it as recorded.
+const CONTROL_PLANE_IMAGE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl DeploymentService {
     fn resource_usage_from_snapshot(
         snapshot: &temps_entities::deployment_config::DeploymentConfigSnapshot,
@@ -44,6 +48,182 @@ impl DeploymentService {
         Ok((port, replicas))
     }
 
+    /// Whether this control plane's image store answers that `image` is no
+    /// longer there. A failed or slow check answers `false`: the rollback
+    /// then reuses the image as recorded, as it did before the check.
+    async fn control_plane_image_is_gone(
+        &self,
+        image: &str,
+        project_id: i32,
+        deployment_id: i32,
+    ) -> bool {
+        match tokio::time::timeout(
+            CONTROL_PLANE_IMAGE_CHECK_TIMEOUT,
+            self.deployer.image_exists(image),
+        )
+        .await
+        {
+            Ok(Ok(present)) => !present,
+            Ok(Err(error)) => {
+                warn!(
+                    project_id,
+                    deployment_id,
+                    image,
+                    %error,
+                    "Rollback: could not check whether the target's image is still on this server; reusing it as recorded"
+                );
+                false
+            }
+            Err(_) => {
+                warn!(
+                    project_id,
+                    deployment_id,
+                    image,
+                    timeout_seconds = CONTROL_PLANE_IMAGE_CHECK_TIMEOUT.as_secs(),
+                    "Rollback: checking whether the target's image is still on this server timed out; reusing it as recorded"
+                );
+                false
+            }
+        }
+    }
+
+    /// Roll back to `target` by building its recorded Git ref again, and
+    /// return the deployment the pipeline creates (or `target` as a stand-in
+    /// while the queued job has not created it yet).
+    async fn rollback_by_rebuilding(
+        &self,
+        target: deployments::Model,
+        caller: temps_core::docker_socket_grant::DeployCaller,
+    ) -> Result<Deployment, DeploymentError> {
+        let (project_id, environment_id, deployment_id) =
+            (target.project_id, target.environment_id, target.id);
+
+        // Snapshot the latest deployment id BEFORE triggering, so we can
+        // identify the one the pipeline creates and return it.
+        let prev_max_id = deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .order_by_desc(deployments::Column::Id)
+            .one(self.db.as_ref())
+            .await?
+            .map(|d| d.id)
+            .unwrap_or(0);
+
+        self.trigger_pipeline_inner(
+            project_id,
+            environment_id,
+            PipelineTriggerOptions {
+                caller,
+                branch: target.branch_ref.clone(),
+                tag: target.tag_ref.clone(),
+                commit: target.commit_sha.clone(),
+                rollback_from_deployment_id: Some(deployment_id),
+                recovery_of_deployment_id: None,
+            },
+        )
+        .await?;
+
+        // Anonymous telemetry: a rollback was initiated. No identifying props.
+        self.telemetry()
+            .report(temps_core::telemetry::TelemetryEvent::new(
+                temps_core::telemetry::TelemetryEventKind::RollbackTriggered,
+            ));
+
+        // The pipeline created a new deployment row; return it so the API
+        // response carries the rollback deployment's id/status. It's the
+        // newest row for this environment above the prior max.
+        let created = deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .filter(deployments::Column::Id.gt(prev_max_id))
+            .order_by_desc(deployments::Column::Id)
+            .one(self.db.as_ref())
+            .await?;
+
+        let model = match created {
+            Some(dep) => dep,
+            // The job is queued; the row may not be visible yet. Surface the
+            // target as a stand-in rather than failing — the rollback is
+            // already in flight.
+            None => target,
+        };
+        Ok(self
+            .map_db_deployment_to_deployment(model, false, None)
+            .await)
+    }
+
+    /// The metadata of a rollback to deployment `target_id`, whose metadata
+    /// is `target`.
+    ///
+    /// The rollback runs the target's artifact, so it records the same
+    /// lineage: the image reference and its identity, or the static or
+    /// source bundle, and the source type. Redeploying it, moving it off a
+    /// drained node and rolling back to it again all read that lineage from
+    /// the deployment's own metadata, and refuse a deployment that records
+    /// none. Facts about the target's own run (its build and deploy timings,
+    /// the push that triggered it) are not carried over.
+    fn rollback_metadata(
+        target: Option<&temps_entities::deployments::DeploymentMetadata>,
+        target_id: i32,
+    ) -> temps_entities::deployments::DeploymentMetadata {
+        use temps_entities::deployments::DeploymentMetadata;
+
+        // Destructured in full, so a new metadata field cannot be added
+        // without deciding whether a rollback keeps it.
+        let DeploymentMetadata {
+            git_push_event: _,
+            build_duration_ms: _,
+            deployment_duration_ms: _,
+            is_rollback: _,
+            rolled_back_from_id: _,
+            labels: _,
+            image_size_bytes,
+            file_count,
+            builder,
+            dockerfile_path,
+            external_image_ref,
+            external_image_id,
+            static_bundle_id,
+            static_bundle_path,
+            static_bundle_content_type,
+            source_bundle_id,
+            source_bundle_path,
+            source_bundle_content_type,
+            deployment_source_type,
+            image_uploaded_locally,
+            uploaded_image_id,
+            pulled_image_id,
+            health_check_path,
+            runtime_overrides,
+            command,
+        } = target.cloned().unwrap_or_default();
+
+        DeploymentMetadata {
+            is_rollback: true,
+            rolled_back_from_id: Some(target_id),
+            image_size_bytes,
+            file_count,
+            builder,
+            dockerfile_path,
+            external_image_ref,
+            external_image_id,
+            static_bundle_id,
+            static_bundle_path,
+            static_bundle_content_type,
+            source_bundle_id,
+            source_bundle_path,
+            source_bundle_content_type,
+            deployment_source_type,
+            image_uploaded_locally,
+            uploaded_image_id,
+            pulled_image_id,
+            health_check_path,
+            runtime_overrides,
+            command,
+            ..Default::default()
+        }
+    }
+
     pub async fn rollback_to_deployment(
         &self,
         project_id: i32,
@@ -65,8 +245,6 @@ impl DeploymentService {
         deployment_id: i32,
         caller: temps_core::docker_socket_grant::DeployCaller,
     ) -> Result<Deployment, DeploymentError> {
-        use temps_entities::deployments::DeploymentMetadata;
-
         self.guard_granted_project_deploy(project_id, caller)
             .await?;
 
@@ -127,16 +305,21 @@ impl DeploymentService {
         // --- Git projects: rebuild from source when the image isn't reusable ---
         //
         // The artifact-reuse path below redeploys the target's immutable image
-        // reference or static asset lineage as-is. The selected worker owns
-        // image verification/pull, so a daemon-less control plane never probes
-        // its own cache.
+        // reference or static asset lineage as-is. A registry image, or one a
+        // worker built, is verified or pulled by the selected worker, so the
+        // control plane, which may have no Docker daemon at all, does not
+        // probe its own cache for it. Only an image this control plane built
+        // or received as an upload is checked here, since nothing else can
+        // provide it.
         //
-        // Git projects fall back to rebuilding the recorded commit only when
-        // the durable artifact reference itself is absent. Static deployments
-        // reuse their stored asset origin without requiring a server image.
+        // Git projects rebuild the recorded commit when the durable artifact
+        // reference itself is absent, or when that local image has since been
+        // removed (image retention, a manual prune). Static deployments reuse
+        // their stored asset origin without requiring a server image.
         //
         // Non-git projects (docker_image / static_files / manual without a git
-        // ref) have no source to rebuild, so they always use image reuse.
+        // ref) have no source to rebuild: they reuse the image, or are refused
+        // before any deployment is created when it is gone.
         let has_git_ref = target_deployment
             .commit_sha
             .as_ref()
@@ -145,6 +328,7 @@ impl DeploymentService {
                 .branch_ref
                 .as_ref()
                 .is_some_and(|b| !b.is_empty());
+        let is_git_project = project.source_type == temps_entities::source_type::SourceType::Git;
 
         // Artifact availability is represented by durable deployment metadata.
         // The selected worker verifies or pulls a container image; the control
@@ -160,10 +344,7 @@ impl DeploymentService {
             })
         };
 
-        if project.source_type == temps_entities::source_type::SourceType::Git
-            && has_git_ref
-            && !artifact_available
-        {
+        if is_git_project && has_git_ref && !artifact_available {
             info!(
                 "Rollback: project {} is git-sourced and the target image is unavailable ({}) — rebuilding from source at commit {:?} (rolling back to #{})",
                 project_id,
@@ -171,60 +352,50 @@ impl DeploymentService {
                 target_deployment.commit_sha,
                 deployment_id
             );
-
-            // Snapshot the latest deployment id BEFORE triggering, so we can
-            // identify the one the pipeline creates and return it.
-            let prev_max_id = deployments::Entity::find()
-                .filter(deployments::Column::ProjectId.eq(project_id))
-                .filter(deployments::Column::EnvironmentId.eq(environment_id))
-                .order_by_desc(deployments::Column::Id)
-                .one(self.db.as_ref())
-                .await?
-                .map(|d| d.id)
-                .unwrap_or(0);
-
-            self.trigger_pipeline_inner(
-                project_id,
-                environment_id,
-                PipelineTriggerOptions {
-                    caller,
-                    branch: target_deployment.branch_ref.clone(),
-                    tag: target_deployment.tag_ref.clone(),
-                    commit: target_deployment.commit_sha.clone(),
-                    rollback_from_deployment_id: Some(deployment_id),
-                    recovery_of_deployment_id: None,
-                },
-            )
-            .await?;
-
-            // Anonymous telemetry: a rollback was initiated. No identifying props.
-            self.telemetry()
-                .report(temps_core::telemetry::TelemetryEvent::new(
-                    temps_core::telemetry::TelemetryEventKind::RollbackTriggered,
-                ));
-
-            // The pipeline created a new deployment row; return it so the API
-            // response carries the rollback deployment's id/status. It's the
-            // newest row for this environment above the prior max.
-            let created = deployments::Entity::find()
-                .filter(deployments::Column::ProjectId.eq(project_id))
-                .filter(deployments::Column::EnvironmentId.eq(environment_id))
-                .filter(deployments::Column::Id.gt(prev_max_id))
-                .order_by_desc(deployments::Column::Id)
-                .one(self.db.as_ref())
-                .await?;
-
-            let model = match created {
-                Some(dep) => dep,
-                // The job is queued; the row may not be visible yet. Surface the
-                // target as a stand-in rather than failing — the rollback is
-                // already in flight.
-                None => target_deployment,
-            };
-            return Ok(self
-                .map_db_deployment_to_deployment(model, false, None)
-                .await);
+            return self.rollback_by_rebuilding(target_deployment, caller).await;
         }
+
+        let rollback_asset_origin =
+            deployment_asset_origin(self.db.as_ref(), &target_deployment).await?;
+        let reused_image_provenance = match target_deployment.image_name.as_deref() {
+            Some(image) if !is_static => {
+                let provenance = self
+                    .reuse_image_provenance(
+                        &project,
+                        &target_deployment,
+                        rollback_asset_origin.deployment_id,
+                        image,
+                    )
+                    .await?;
+                if provenance.served_only_by_control_plane()
+                    && self
+                        .control_plane_image_is_gone(image, project_id, deployment_id)
+                        .await
+                {
+                    let has_commit = target_deployment
+                        .commit_sha
+                        .as_ref()
+                        .is_some_and(|commit| !commit.is_empty());
+                    if is_git_project && has_commit {
+                        info!(
+                            project_id,
+                            deployment_id,
+                            image,
+                            commit = ?target_deployment.commit_sha,
+                            "Rollback: the target's image is no longer on this server; rebuilding its recorded commit"
+                        );
+                        return self.rollback_by_rebuilding(target_deployment, caller).await;
+                    }
+                    return Err(DeploymentError::RollbackImageMissing {
+                        project_id,
+                        deployment_id,
+                        image: image.to_string(),
+                    });
+                }
+                Some(provenance)
+            }
+            _ => None,
+        };
 
         let image_name = target_deployment.image_name.clone();
 
@@ -250,27 +421,12 @@ impl DeploymentService {
             .allocate_deployment_slug(project_id, &project.slug)
             .await?;
 
-        let rollback_asset_origin =
-            deployment_asset_origin(self.db.as_ref(), &target_deployment).await?;
         let rollback_health_check_path = target_deployment
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.health_check_path.clone());
-        let rollback_command = target_deployment
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.command.clone());
-        let rollback_metadata = DeploymentMetadata {
-            is_rollback: true,
-            rolled_back_from_id: Some(deployment_id),
-            health_check_path: rollback_health_check_path.clone(),
-            command: rollback_command.clone(),
-            runtime_overrides: target_deployment
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.runtime_overrides.clone()),
-            ..Default::default()
-        };
+        let rollback_metadata =
+            Self::rollback_metadata(target_deployment.metadata.as_ref(), deployment_id);
 
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
@@ -593,14 +749,18 @@ impl DeploymentService {
                 )
                 .await;
 
-            let provenance = self
-                .reuse_image_provenance(
-                    &project,
-                    &target_deployment,
-                    rollback_asset_origin.deployment_id,
-                    &image_name,
-                )
-                .await?;
+            let provenance = match reused_image_provenance {
+                Some(provenance) => provenance,
+                None => {
+                    self.reuse_image_provenance(
+                        &project,
+                        &target_deployment,
+                        rollback_asset_origin.deployment_id,
+                        &image_name,
+                    )
+                    .await?
+                }
+            };
             info!(
                 "Rollback: image {} is {}-sourced (origin deployment #{}, expected identity: {})",
                 image_name,

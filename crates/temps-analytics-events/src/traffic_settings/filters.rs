@@ -633,7 +633,7 @@ impl TrafficFilterService {
         page_size: Option<u64>,
     ) -> Result<(Vec<TrafficFilter>, u64), TrafficFilterError> {
         Self::ensure_project_exists(self.db.as_ref(), project_id).await?;
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
 
         let mut query = analytics_traffic_filters::Entity::find()

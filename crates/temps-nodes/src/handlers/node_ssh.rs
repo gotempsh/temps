@@ -831,7 +831,7 @@ pub async fn list_node_ssh_enrollments(
     Query(query): Query<NodeSshEnrollmentListQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsRead);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let per_page = query
         .per_page
         .unwrap_or(DEFAULT_PER_PAGE)

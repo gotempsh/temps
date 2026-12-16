@@ -558,7 +558,7 @@ impl FunnelService {
     ) -> Result<(Vec<(String, i64)>, u64), DbErr> {
         let db = self.db.as_ref();
 
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(50).clamp(1, 100); // Default 50, 1..=100
         let offset = temps_core::config::page_offset(page, page_size);
 

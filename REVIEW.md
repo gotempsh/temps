@@ -92,6 +92,21 @@ answers to these questions in the PR:
 6. **A transient error must not mark healthy state as failed.** Docker outages
    stopped healthy sandboxes, and rejected calls consumed budgets.
 
+### A disconnect is not a cancel
+
+Axum drops a handler's future when the client disconnects or a proxy or CLI times
+out. Whatever was still awaited never runs: containers stopped but still recorded
+as running, no audit entry. Pick the shape by how long the work takes:
+
+| Operation | Shape | Cancel |
+|---|---|---|
+| Short multi-step write (seconds to a few minutes): stop, restart, create-and-link, anything that writes then audits | Spawn the work and await it: `run_to_completion` in `crates/temps-deployments/src/handlers/lifecycle_task.rs`. A client that stays gets the real result; one that leaves does not cut it short. Log errors inside the task, since nobody else sees them. | None. It must not stop halfway. |
+| Long operation (restore, import, build, deploy, drain) | Tracked operation: `202` with an id, a status row, and a startup sweep for rows a restart left `pending` or `running`. Prefer `temps-queue` / `temps-workflows` over new machinery. | Explicit, through a cancellation token; cleanup removes only what this operation created. |
+| Best-effort side effect, such as metrics | A bare `tokio::spawn`. | Not needed. |
+
+Never use a bare `tokio::spawn` that nothing tracks for anything else: a restart
+loses it, and nobody can see its status or stop it.
+
 ## Resource limits
 
 - Bound every read of a file, an agent event, guest output or an image. Check the size
@@ -142,7 +157,8 @@ answers to these questions in the PR:
 - [ ] You searched for sibling code paths with the same pattern and fixed or listed them
       (sync and async twins, handler and MCP tool, create and update).
 - [ ] Authorization is checked for every new read and write, scoped to the caller's project.
-- [ ] Cancel, timeout, restart and failure paths are handled and cleaned up.
+- [ ] Cancel, timeout, restart and failure paths are handled and cleaned up, and a
+      client disconnect cannot stop a multi-step write halfway.
 - [ ] No stored or reusable secret can reach a log line, error message or API response.
       The one exception is a credential minted by the request itself, returned once
       in plaintext with `Cache-Control: no-store` (see AGENTS.md).

@@ -190,19 +190,21 @@ impl ProjectService {
     }
 
     /// Delete a previously registered GitHub repository webhook. Best-effort.
+    /// `Ok(false)` when nothing was sent because the connection is no longer a
+    /// non-App GitHub connection, so the hook may still be on the repository.
     pub(in crate::services::project) async fn delete_github_webhook_for_connection(
         &self,
         connection_id: i32,
         owner: &str,
         repo: &str,
         hook_id: i64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Some((provider_id, access_token)) = self
             .resolve_github_repo_webhook_connection(connection_id)
             .await?
         else {
             // No longer a non-App GitHub connection — nothing we can delete with.
-            return Ok(());
+            return Ok(false);
         };
 
         let provider_service = self
@@ -216,6 +218,7 @@ impl ProjectService {
         provider_service
             .delete_webhook(&access_token, owner, repo, &hook_id.to_string())
             .await
+            .map(|()| true)
             .map_err(|e| format!("GitHub delete webhook {hook_id} error for {owner}/{repo}: {e}"))
     }
 

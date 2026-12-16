@@ -103,6 +103,7 @@ pub mod same_origin;
 pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
+pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
 pub mod self_update;

@@ -234,7 +234,7 @@ pub async fn admin_list_environment_volumes(
     Query(query): Query<VolumeListQuery>,
 ) -> Result<Json<EnvironmentVolumeListResponse>, Problem> {
     permission_guard!(auth, SettingsRead);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(query.page);
     let page_size = query
         .page_size
         .unwrap_or(temps_workload_plane::volumes::DEFAULT_PAGE_SIZE)

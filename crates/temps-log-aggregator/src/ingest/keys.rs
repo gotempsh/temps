@@ -150,7 +150,7 @@ impl LogIngestKeyService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<Model>, u64), LogAggregatorError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = page_size.clamp(1, 100);
         let paginator = Entity::find()
             .filter(Column::ProjectId.eq(project_id))

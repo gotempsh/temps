@@ -188,7 +188,7 @@ impl LogSavedSearchService {
         page: Option<u64>,
         page_size: Option<u64>,
     ) -> Result<(Vec<Model>, u64), LogAggregatorError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let paginator = Entity::find()
             .filter(Column::ProjectId.eq(project_id))
