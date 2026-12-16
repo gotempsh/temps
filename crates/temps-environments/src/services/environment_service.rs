@@ -852,15 +852,19 @@ impl EnvironmentService {
         branch: String,
         replicas: Option<i32>,
     ) -> Result<environments::Model, EnvironmentError> {
-        let name = temps_core::names::display_name("name", &name, MAX_ENVIRONMENT_NAME_LEN)
+        let submitted = name;
+        // The rules for a new environment name. They are applied only once no
+        // deleted environment stored under exactly the submitted name is found
+        // below, so one saved before names were checked can still be restored.
+        let checked = temps_core::names::display_name("name", &submitted, MAX_ENVIRONMENT_NAME_LEN)
             .map_err(|error| EnvironmentError::InvalidName {
                 project_id,
                 reason: error.to_string(),
-            })?;
+            });
         if let Some(replicas) = replicas {
             temps_config::deployment_config::validate_replicas(replicas).map_err(|e| {
                 EnvironmentError::InvalidInput(format!(
-                    "Invalid replicas for new environment '{name}' in project {project_id}: {e}"
+                    "Invalid replicas for a new environment in project {project_id}: {e}"
                 ))
             })?;
         }
@@ -868,6 +872,14 @@ impl EnvironmentService {
         // Verify project exists
         let txn = self.db.begin().await?;
         let project = self.lock_project(&txn, project_id).await?;
+
+        // The active-name conflict check below compares the name as it would
+        // be stored; an unusable name is compared as submitted and refused
+        // after the restore lookup.
+        let name = match &checked {
+            Ok(name) => name.clone(),
+            Err(_) => submitted.clone(),
+        };
 
         // Check if an active environment with same name already exists. The
         // read-then-insert cannot race: `lock_project` above holds the project
@@ -895,17 +907,35 @@ impl EnvironmentService {
         // Multiple environments can track the same branch (Vercel-like model:
         // e.g. "main" can deploy to both production and staging environments).
 
-        // Check if a soft-deleted environment with this name exists — restore it
-        if let Some(deleted_env) = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::Name.eq(&name))
-            .filter(environments::Column::DeletedAt.is_not_null())
-            .one(&txn)
+        // A soft-deleted environment with this name is restored rather than
+        // recreated. The exact submitted name is tried first, so one stored
+        // before names were trimmed and checked is still found.
+        let deleted_named = |name: String| {
+            environments::Entity::find()
+                .filter(environments::Column::ProjectId.eq(project_id))
+                .filter(environments::Column::Name.eq(name))
+                .filter(environments::Column::DeletedAt.is_not_null())
+                .one(&txn)
+        };
+        let exact = deleted_named(submitted.clone())
             .await
-            .map_err(|e| EnvironmentError::Other(e.to_string()))?
-        {
+            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+        let (name, deleted) = match (checked, exact) {
+            (_, Some(deleted_env)) => (submitted, Some(deleted_env)),
+            (Ok(name), None) if name != submitted => {
+                let deleted = deleted_named(name.clone())
+                    .await
+                    .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+                (name, deleted)
+            }
+            (Ok(name), None) => (name, None),
+            (Err(error), None) => return Err(error),
+        };
+
+        // Restore the soft-deleted environment found above, if any.
+        if let Some(deleted_env) = deleted {
             info!(
-                "Restoring soft-deleted environment {} ('{}') in project {}",
+                "Restoring soft-deleted environment {} ({:?}) in project {}",
                 deleted_env.id, name, project_id
             );
             let deleted_env_id = deleted_env.id;
@@ -4333,6 +4363,107 @@ mod tests {
         assert_eq!(created.name, longest);
         assert_eq!(created.subdomain, format!("shop-{longest}"));
         assert_eq!(created.subdomain.len(), MAX_LABEL_LEN);
+    }
+
+    /// A deleted environment stored before names were trimmed and checked is
+    /// restored when it is created again under exactly its stored name, not
+    /// replaced by a new environment or refused.
+    #[tokio::test]
+    async fn a_deleted_environment_with_an_old_name_is_restored_by_that_name() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment restore test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment restore test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let mut deleted = Vec::new();
+        for (name, subdomain) in [
+            (" staging ", "shop-staging-old"),
+            ("qa\u{1b}[1m", "shop-qa-old"),
+        ] {
+            let environment = environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set(name.to_string()),
+                slug: Set(subdomain.to_string()),
+                host: Set(String::new()),
+                subdomain: Set(subdomain.to_string()),
+                upstreams: Set(UpstreamList::default()),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+                deleted_at: Set(Some(chrono::Utc::now())),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("insert soft-deleted environment");
+            deleted.push(environment);
+        }
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        for old in &deleted {
+            let restored = service
+                .create_new_environment(project.id, old.name.clone(), "main".to_string(), None)
+                .await
+                .expect("the deleted environment is restored by its stored name");
+            assert_eq!(restored.id, old.id, "{:?}", old.name);
+            assert_eq!(restored.name, old.name);
+            assert_eq!(restored.subdomain, old.subdomain);
+            assert!(restored.deleted_at.is_none());
+        }
+        let count = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("read environments")
+            .len();
+        assert_eq!(count, 2, "nothing new was created");
+
+        // A new name with a control character is still refused.
+        let error = service
+            .create_new_environment(
+                project.id,
+                "qa\u{1b}[2m".to_string(),
+                "main".to_string(),
+                None,
+            )
+            .await
+            .expect_err("a new name with ESC");
+        assert!(
+            matches!(error, EnvironmentError::InvalidName { .. }),
+            "{error:?}"
+        );
     }
 
     /// A settings save racing a node removal: the removal holds the node
