@@ -623,6 +623,7 @@ async fn offload_image_builder(
                 // image is streamed back once the build is done.
                 builder = builder
                     .remote_builder_node_id(selected.node_id)
+                    .remote_builder_node_name(selected.node_name.clone())
                     .target_platforms(vec![selected.platform.clone()])
                     .copy_image_to_control_plane(
                         service.image_builder.clone(),
@@ -708,6 +709,7 @@ async fn worker_image_builder(
             })?;
             builder = builder
                 .remote_builder_node_id(selected.node_id)
+                .remote_builder_node_name(selected.node_name.clone())
                 .target_platforms(vec![selected.platform.clone()]);
             selected.remote
         }
