@@ -59,15 +59,18 @@ const CLUSTER_TOPOLOGY: &str = "cluster";
 ///
 /// A cluster leaves `pending` (for `creating`) right after its row is
 /// inserted. A standalone creation stays `pending` until its initialization
-/// ends, and its longest step is pulling the image: up to three attempts of
-/// at most 15 minutes each (`PULL_ATTEMPT_TIMEOUT` in
-/// `temps_providers_core::utils`), about 45 minutes with the backoff between
-/// them. Creating the container (three attempts when a host port is taken)
-/// and waiting for it to become healthy (two minutes at most for any engine)
-/// add a few minutes. Two hours is more than twice that worst case, and a
-/// creation that really was cut off is still marked within two hours and one
-/// [`INTERRUPTED_CREATION_SWEEP_INTERVAL`], with no restart needed.
-pub const INTERRUPTED_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+/// ends. Creating the container takes up to three attempts (a host port
+/// taken between the check and the bind), and each attempt pulls the image
+/// again: up to three pulls of at most 15 minutes each
+/// (`PULL_ATTEMPT_TIMEOUT` in `temps_providers_core::utils`), about 45
+/// minutes with the backoff between them. Three such attempts are about 2
+/// hours 17 minutes; starting the container and waiting for it to become
+/// healthy (two minutes at most for any engine) add a few minutes each, so
+/// the worst case stays under two and a half hours. Six hours is more than
+/// twice that, and a creation that really was cut off is still marked
+/// within six hours and one [`INTERRUPTED_CREATION_SWEEP_INTERVAL`], with no
+/// restart needed; until then it stays `pending` and can still be deleted.
+pub const INTERRUPTED_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How often the sweep runs after the one at startup. A creation cut off by
 /// a restart is younger than [`INTERRUPTED_AFTER`] when the next process
@@ -87,7 +90,7 @@ pub async fn fail_interrupted_creations(
     db: &DatabaseConnection,
     now: DateTime<Utc>,
 ) -> Result<u64, sea_orm::DbErr> {
-    // Saturates instead of failing: a constant of two hours always fits.
+    // Saturates instead of failing: a constant of six hours always fits.
     let min_age = chrono::Duration::from_std(INTERRUPTED_AFTER).unwrap_or(chrono::Duration::MAX);
     let cutoff = now
         .checked_sub_signed(min_age)
@@ -376,16 +379,18 @@ mod tests {
         }
     }
 
-    /// The minimum age outlasts the longest normal creation, an image pull
-    /// that uses all three of its 15-minute attempts.
+    /// The minimum age is at least twice the longest normal creation: three
+    /// container attempts, each pulling the image with all three of its
+    /// 15-minute attempts.
     #[test]
     fn the_minimum_age_outlasts_the_longest_image_pull() {
-        assert!(INTERRUPTED_AFTER >= 2 * 3 * std::time::Duration::from_secs(15 * 60));
+        let longest_pulls = 3 * 3 * std::time::Duration::from_secs(15 * 60);
+        assert!(INTERRUPTED_AFTER >= 2 * longest_pulls);
         assert!(INTERRUPTED_CREATION_SWEEP_INTERVAL < INTERRUPTED_AFTER);
     }
 
     fn min_age() -> Duration {
-        Duration::from_std(INTERRUPTED_AFTER).expect("two hours fit a chrono duration")
+        Duration::from_std(INTERRUPTED_AFTER).expect("six hours fit a chrono duration")
     }
 
     /// A creation time old enough for the sweep to count the row.
