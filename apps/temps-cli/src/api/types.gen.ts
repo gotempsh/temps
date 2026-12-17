@@ -65468,6 +65468,10 @@ export type DeleteEmailDomainErrors = {
      */
     404: unknown;
     /**
+     * The domain still receives mail; remove receiving for it first
+     */
+    409: unknown;
+    /**
      * Internal server error (includes provider-side cleanup failure; the local record is still deleted)
      */
     500: unknown;
@@ -65955,7 +65959,7 @@ export type ApplyInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
      */
     403: unknown;
     /**
@@ -66647,6 +66651,10 @@ export type DeleteEmailProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * A domain of this provider still receives mail; remove receiving for it first
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -111299,6 +111307,10 @@ export type UpdateWebhookErrors = {
      * Webhook not found
      */
     404: unknown;
+    /**
+     * The webhook's subscription changed while this update was checked; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

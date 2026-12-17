@@ -115,6 +115,21 @@ impl IngestService {
         envelope_topic: &str,
         body: &str,
     ) -> Result<IngestOutcome, InboundError> {
+        self.ingest_accepted(envelope_topic, body, None).await
+    }
+
+    /// [`Self::ingest`] for a notification Temps accepted at `accepted_at`.
+    /// Only addresses that existed by then receive it: when processing is
+    /// delayed (S3 unavailable, a restart), an address removed and created
+    /// again in the meantime, possibly for another project, is not who the
+    /// mail was sent to, so its recipient is logged as unrouted instead.
+    /// Both times come from this host's clock, so no skew allowance is needed.
+    async fn ingest_accepted(
+        &self,
+        envelope_topic: &str,
+        body: &str,
+        accepted_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<IngestOutcome, InboundError> {
         let mail = match parse_notification(body)? {
             ParsedNotification::Ignored { reason } => {
                 debug!(topic = envelope_topic, %reason, "Ignoring SES notification");
@@ -215,7 +230,10 @@ impl IngestService {
             if earlier_unrouted.contains(&recipient) {
                 continue;
             }
-            match addresses.get(&base) {
+            let existed_on_arrival = |address: &email_inbound_addresses::Model| {
+                accepted_at.is_none_or(|accepted| address.created_at <= accepted)
+            };
+            match addresses.get(&base).filter(|a| existed_on_arrival(a)) {
                 Some(address) => routed.push(Routed {
                     recipient,
                     plus_tag: tag,
@@ -361,13 +379,8 @@ impl IngestService {
         mail: &ReceivedMail,
         routed: Vec<Routed>,
     ) -> Result<(usize, usize), InboundError> {
-        let provider = self
-            .provider_service
-            .get(domain.provider_id)
-            .await
-            .map_err(|_| InboundError::ProviderNotFound {
-                provider_id: domain.provider_id,
-            })?;
+        let provider =
+            crate::services::load_provider(&self.provider_service, domain.provider_id).await?;
         let aws = self.aws.for_provider(&provider, &domain.region).await?;
         let raw = aws
             .get_object(&mail.bucket, &mail.key, MAX_MESSAGE_BYTES)
@@ -554,6 +567,11 @@ impl IngestService {
         sns_message_id: &str,
         body: &str,
     ) -> Result<Option<i64>, InboundError> {
+        // Stamped here, not left to the column default: `Entity::insert`
+        // skips `before_save`, and routing compares `created_at` with
+        // addresses' `created_at`, which this host's clock sets. The database
+        // clock may differ from it.
+        let now = chrono::Utc::now();
         let inserted =
             email_inbound_receipts::Entity::insert(email_inbound_receipts::ActiveModel {
                 topic_arn: Set(topic_arn.to_string()),
@@ -561,6 +579,8 @@ impl IngestService {
                 body: Set(body.to_string()),
                 attempts: Set(0),
                 failures: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
                 ..Default::default()
             })
             .on_conflict(
@@ -602,7 +622,13 @@ impl IngestService {
             .with_max_delay(Duration::from_secs(20));
         let result = retry
             .retry_if(
-                || self.ingest(&receipt.topic_arn, &receipt.body),
+                || {
+                    self.ingest_accepted(
+                        &receipt.topic_arn,
+                        &receipt.body,
+                        Some(receipt.created_at),
+                    )
+                },
                 is_transient,
             )
             .await;
