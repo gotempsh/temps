@@ -3,6 +3,7 @@
 
 use crate::types::{Notification, NotificationSeverity, NotificationSource};
 use chrono::Utc;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, Set, TransactionTrait,
@@ -582,8 +583,18 @@ impl NotificationRoutingService {
         if route_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        // Rows of a soft-deleted project or environment match nothing and could not be saved back.
         let rows = notification_route_projects::Entity::find()
             .filter(notification_route_projects::Column::RouteId.is_in(route_ids.iter().copied()))
+            .filter(Expr::cust(
+                "notification_route_projects.project_id IN \
+                 (SELECT id FROM projects WHERE is_deleted = false)",
+            ))
+            .filter(Expr::cust(
+                "(notification_route_projects.environment_id IS NULL \
+                 OR notification_route_projects.environment_id IN \
+                 (SELECT id FROM environments WHERE deleted_at IS NULL))",
+            ))
             .all(db)
             .await
             .map_err(|source| NotificationRouteError::Database {
@@ -2311,6 +2322,123 @@ pub(crate) mod tests {
             .cleanup_all_tables()
             .await
             .expect("deleted project test data should clean up");
+    }
+
+    #[tokio::test]
+    async fn soft_deleted_environments_and_projects_leave_the_route_editable() {
+        let test_db = routing_test_database_or_skip!();
+        let db = test_db.db.as_ref();
+        let now = Utc::now();
+        let provider = notification_providers::ActiveModel {
+            name: Set("project channel".to_string()),
+            provider_type: Set("slack".to_string()),
+            config: Set("test-config".to_string()),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("provider should insert");
+        let (shop, shop_production) = insert_project(db, "shop").await;
+        let (blog, blog_production) = insert_project(db, "blog").await;
+        let (gone, _) = insert_project(db, "gone").await;
+        let staging = environments::ActiveModel {
+            project_id: Set(shop),
+            name: Set("staging".to_string()),
+            slug: Set("shop-staging".to_string()),
+            host: Set("shop-staging.example.com".to_string()),
+            subdomain: Set("shop-staging.example.com".to_string()),
+            upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("environment should insert");
+        let service = NotificationRoutingService::new(test_db.connection_arc());
+        let route = service
+            .create(CreateNotificationRoute {
+                name: "Shop and blog".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![provider.id],
+                projects: vec![
+                    row(shop, Some(shop_production)),
+                    row(shop, Some(staging.id)),
+                    row(blog, Some(blog_production)),
+                    row(gone, None),
+                ],
+                ..Default::default()
+            })
+            .await
+            .expect("route should create");
+
+        let mut retired: environments::ActiveModel = staging.into();
+        retired.deleted_at = Set(Some(now));
+        retired
+            .update(db)
+            .await
+            .expect("environment should soft-delete");
+        let mut deleted: projects::ActiveModel = projects::Entity::find_by_id(gone)
+            .one(db)
+            .await
+            .expect("project should load")
+            .expect("project should exist")
+            .into();
+        deleted.is_deleted = Set(true);
+        deleted
+            .update(db)
+            .await
+            .expect("project should soft-delete");
+
+        let reloaded = service.get(route.id).await.expect("route should load");
+        assert_eq!(
+            reloaded.projects,
+            vec![
+                row(shop, Some(shop_production)),
+                row(blog, Some(blog_production))
+            ],
+            "rows of a soft-deleted environment or project are not shown"
+        );
+        let listed = service
+            .list(1, 20)
+            .await
+            .expect("routes should list")
+            .items
+            .into_iter()
+            .find(|listed| listed.id == route.id)
+            .expect("the route should be listed");
+        assert_eq!(listed.projects, reloaded.projects);
+
+        // Saving back what the form shows succeeds instead of refusing the retired rows.
+        let renamed = service
+            .update(
+                route.id,
+                UpdateNotificationRoute {
+                    name: Some("Shop and blog, renamed".to_string()),
+                    projects: Some(reloaded.projects.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the route should save with the rows it shows");
+        assert_eq!(renamed.projects, reloaded.projects);
+        assert!(provider_ids_for(
+            &service,
+            NotificationSeverity::Critical,
+            notification_in(Some(shop), Some(shop_production), None)
+        )
+        .await
+        .contains(&provider.id));
+
+        test_db
+            .cleanup_all_tables()
+            .await
+            .expect("soft delete test data should clean up");
     }
 
     #[tokio::test]
