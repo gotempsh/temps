@@ -53,13 +53,12 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
     )
 }
 
-/// [`environment_filter_sql`] for logs, plus platform records (recorded connections) about one of the environment's deployments.
+/// [`environment_filter_sql`] for logs, plus platform records (recorded connections) of the environment, whose `deployment` workload id is the environment's id.
 fn log_environment_filter_sql(param_idx: u32) -> String {
     format!(
         "({} OR (otel_log_events.deployment_id IS NULL \
          AND otel_log_events.workload_kind = 'deployment' \
-         AND otel_log_events.workload_id IN \
-         (SELECT id FROM deployments WHERE environment_id = ${param_idx})))",
+         AND otel_log_events.workload_id = ${param_idx}))",
         environment_filter_sql("otel_log_events.", param_idx)
     )
 }
@@ -4943,9 +4942,9 @@ mod tests {
         assert_eq!(values.len(), 2);
     }
 
-    /// A log environment filter also selects platform records about the environment's deployments, binding the id once.
+    /// A log environment filter also selects the environment's platform records by its own id as the workload id, binding the id once.
     #[test]
-    fn a_log_environment_filter_includes_platform_records_of_its_deployments() {
+    fn a_log_environment_filter_includes_platform_records_of_the_environment() {
         let (sql, values, next) = log_filter(&LogQuery {
             project_id: 7,
             environment_id: Some(3),
@@ -4960,10 +4959,8 @@ mod tests {
             sql.contains("otel_log_events.workload_kind = 'deployment'"),
             "{sql}"
         );
-        assert!(
-            sql.contains("otel_log_events.workload_id IN (SELECT id FROM deployments WHERE environment_id = $2)"),
-            "{sql}"
-        );
+        assert!(sql.contains("otel_log_events.workload_id = $2"), "{sql}");
+        assert!(!sql.contains("workload_id IN"), "{sql}");
         assert!(!sql.contains("$3"), "{sql}");
         assert_eq!(values.len(), 2);
         assert_eq!(next, 3);

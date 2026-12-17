@@ -566,33 +566,15 @@ async fn environment_filter_finds_logs_without_a_deployment_by_environment_name(
     );
 }
 
-/// Platform records about a deployment belong to its environment; about a sandbox (service, function, job) to none, like a span without one.
+/// The platform records an environment's connections as workload `deployment/<environment id>`; a sandbox's (service, function, job) belong to no environment, like a span without one.
 #[tokio::test]
-async fn environment_filter_finds_platform_records_of_a_deployment() {
-    use sea_orm::{ActiveModelTrait, Set};
+async fn environment_filter_finds_platform_records_of_the_environment() {
     use temps_workload::{WorkloadKind, WorkloadRef};
     let Some((test_db, storage)) = setup_storage().await else {
         return;
     };
-    let db = test_db.db.as_ref();
     let (project_id, production_id, staging_id) =
-        insert_external_project_with_environments(db, "recorded-app").await;
-    let deployment_id = temps_entities::deployments::ActiveModel {
-        project_id: Set(project_id),
-        environment_id: Set(staging_id),
-        slug: Set("staging-1".into()),
-        state: Set("completed".into()),
-        metadata: Set(Some(
-            temps_entities::deployments::DeploymentMetadata::default(),
-        )),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-        ..Default::default()
-    }
-    .insert(db)
-    .await
-    .expect("insert deployment")
-    .id;
+        insert_external_project_with_environments(test_db.db.as_ref(), "recorded-app").await;
 
     let recorded = |body: &str, workload: WorkloadRef| {
         let mut log = sample_log(project_id, LogSeverity::Info, body, None);
@@ -600,13 +582,18 @@ async fn environment_filter_finds_platform_records_of_a_deployment() {
         log.resource.deployment_environment = None;
         log
     };
-    let deployment = WorkloadRef::new(WorkloadKind::Deployment, i64::from(deployment_id));
+    let staging = WorkloadRef::new(WorkloadKind::Deployment, i64::from(staging_id));
     storage
         .store_logs(vec![
-            recorded("deployment connection", deployment),
+            recorded("staging connection", staging),
+            recorded(
+                "production connection",
+                WorkloadRef::new(WorkloadKind::Deployment, i64::from(production_id)),
+            ),
+            // Same number, another kind: never the environment's.
             recorded(
                 "sandbox connection",
-                WorkloadRef::new(WorkloadKind::Sandbox, i64::from(deployment_id)),
+                WorkloadRef::new(WorkloadKind::Sandbox, i64::from(staging_id)),
             ),
         ])
         .await
@@ -624,8 +611,8 @@ async fn environment_filter_finds_platform_records_of_a_deployment() {
         bodies
     };
 
-    // The deployment's environment lists its recorded connections, with or without the workload filter.
-    for workload in [None, Some(deployment)] {
+    // Each environment lists its own recorded connections, with or without the workload filter.
+    for workload in [None, Some(staging)] {
         assert_eq!(
             bodies(
                 storage
@@ -633,7 +620,7 @@ async fn environment_filter_finds_platform_records_of_a_deployment() {
                     .await
                     .unwrap()
             ),
-            vec!["deployment connection".to_string()],
+            vec!["staging connection".to_string()],
             "workload filter {workload:?}"
         );
         assert_eq!(
@@ -644,23 +631,30 @@ async fn environment_filter_finds_platform_records_of_a_deployment() {
             1
         );
     }
-    // Another environment lists neither record.
-    assert!(storage
-        .query_logs(query(Some(production_id), None))
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        bodies(
+            storage
+                .query_logs(query(Some(production_id), None))
+                .await
+                .unwrap()
+        ),
+        vec!["production connection".to_string()]
+    );
     assert_eq!(
         storage
             .count_logs(query(Some(production_id), None))
             .await
             .unwrap(),
-        0
+        1
     );
     // Without an environment every record of the project is listed.
     assert_eq!(
         bodies(storage.query_logs(query(None, None)).await.unwrap()),
-        vec!["deployment connection", "sandbox connection"]
+        vec![
+            "production connection",
+            "sandbox connection",
+            "staging connection"
+        ]
     );
 }
 
