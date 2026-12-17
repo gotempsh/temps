@@ -349,3 +349,30 @@ test('the assistant is told when the logs show every environment', async () => {
     )
   )
 })
+
+test('a filtered empty environment checks the rest of the project with the same filters', async () => {
+  // Network reports from a DSN with no environment carry none: the
+  // environment view of `service=sentry.nel` is empty, the project is not.
+  const requests = renderWithBar(
+    stagingSelection,
+    '/logs?env=staging&service=sentry.nel',
+    emptyEnvironment(1)
+  )
+
+  expect(await screen.findByText('No logs in Staging')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'All environments' })).toBeTruthy()
+  expect(screen.queryByText('No logs found')).toBeNull()
+  const probe = requests.find((url) => !url.searchParams.has('environment_id'))
+  expect(probe?.searchParams.get('service_name')).toBe('sentry.nel')
+})
+
+test('filters that match nothing anywhere in the project still blame the filters', async () => {
+  renderWithBar(
+    stagingSelection,
+    '/logs?env=staging&service=sentry.nel',
+    emptyEnvironment(0)
+  )
+
+  expect(await screen.findByText('No logs found')).toBeTruthy()
+  expect(screen.queryByText('No logs in Staging')).toBeNull()
+})

@@ -239,20 +239,27 @@ export default function LogsList({ project }: LogsListProps) {
     if (emptyLaterPage) setPage((p) => Math.max(1, p - 1))
   }, [emptyLaterPage])
 
-  // An empty environment shows setup only when the whole project has no logs in the range either.
+  // An empty environment asks whether the same filters find logs in the
+  // rest of the project (other environments, or logs with none) before
+  // blaming the filters or showing setup.
   const probeOtherEnvironments =
     environmentReady &&
     logsEnvironmentId !== undefined &&
     page === 1 &&
     !isLoading &&
     !isError &&
-    logs.length === 0 &&
-    !hasFilters &&
-    !traceId
+    logs.length === 0
   const projectProbe = useQuery({
     ...queryLogsOptions({
       query: {
         project_id: project.id,
+        attribute_key: attributeFilter?.key,
+        attribute_value: attributeFilter?.value,
+        attribute_type: attributeFilter?.type,
+        attribute_op: attributeFilter?.operator,
+        severity: severity !== ALL ? severity : undefined,
+        service_name: debouncedService || undefined,
+        search: debouncedSearch || undefined,
         start_time: startTime,
         end_time: endTime,
         limit: 1,
@@ -465,13 +472,7 @@ export default function LogsList({ project }: LogsListProps) {
           ))}
         </div>
       ) : logs.length === 0 ? (
-        hasFilters || traceId ? (
-          <EmptyState
-            icon={ScrollText}
-            title="No logs found"
-            description="Try adjusting your filters or time range."
-          />
-        ) : page > 1 || (probeOtherEnvironments && projectProbe.isLoading) ? (
+        page > 1 || (probeOtherEnvironments && projectProbe.isLoading) ? (
           <div className="space-y-2">
             {Array.from({ length: 10 }).map((_, i) => (
               <Skeleton key={i} className="h-10 w-full" />
@@ -494,7 +495,11 @@ export default function LogsList({ project }: LogsListProps) {
             size="compact"
             icon={ScrollText}
             title={`No logs in ${environmentName ?? 'this environment'}`}
-            description="Other environments of this project have logs in this time range."
+            description={
+              hasFilters
+                ? 'Logs matching these filters are in other environments or have none.'
+                : 'Logs in this time range are in other environments or have none.'
+            }
             action={
               <Button
                 size="sm"
@@ -504,6 +509,12 @@ export default function LogsList({ project }: LogsListProps) {
                 All environments
               </Button>
             }
+          />
+        ) : hasFilters || traceId ? (
+          <EmptyState
+            icon={ScrollText}
+            title="No logs found"
+            description="Try adjusting your filters or time range."
           />
         ) : (
           <LogsEmptyState project={project} />
