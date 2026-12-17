@@ -2275,7 +2275,7 @@ async fn trigger_weekly_digest(
         .generate_and_send_weekly_digest(preferences.digest_sections)
         .await
     {
-        Ok(_) => {
+        Ok(outcome) => {
             let audit = NotificationPreferencesAudit {
                 context: make_audit_context(&auth, &metadata),
                 action: "WEEKLY_DIGEST_TRIGGERED".to_string(),
@@ -2284,11 +2284,8 @@ async fn trigger_weekly_digest(
                 error!("Failed to create audit log: {}", e);
             }
 
-            info!("Weekly digest generated and sent successfully");
-            Ok(Json(TriggerDigestResponse {
-                success: true,
-                message: "Weekly digest generated and sent successfully".to_string(),
-            }))
+            info!(?outcome, "Weekly digest triggered");
+            Ok(Json(TriggerDigestResponse::from(outcome)))
         }
         Err(e) => {
             error!("Failed to generate weekly digest: {}", e);
@@ -2304,6 +2301,33 @@ async fn trigger_weekly_digest(
 pub struct TriggerDigestResponse {
     pub success: bool,
     pub message: String,
+}
+
+impl From<crate::digest::DigestOutcome> for TriggerDigestResponse {
+    fn from(outcome: crate::digest::DigestOutcome) -> Self {
+        use crate::digest::DigestOutcome;
+        match outcome {
+            DigestOutcome::Sent { destinations } => Self {
+                success: true,
+                message: format!(
+                    "Weekly digest generated and sent to {destinations} destination{}",
+                    if destinations == 1 { "" } else { "s" }
+                ),
+            },
+            DigestOutcome::NoData => Self {
+                success: false,
+                message: "No activity in the last week, so no weekly digest was sent".to_string(),
+            },
+            DigestOutcome::Undelivered => Self {
+                success: false,
+                message: "The weekly digest was generated but no destination received it. It \
+                          belongs to no project and has no source, so a route filtered by \
+                          project or source skips it: add a route without filters, or check \
+                          the providers' delivery errors."
+                    .to_string(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2854,6 +2878,20 @@ mod tests {
     use temps_test_containers::TestContainerExt;
     use temps_test_utils::TestDatabase;
     use testcontainers::{core::ContainerPort, runners::AsyncRunner, ContainerAsync, GenericImage};
+
+    #[test]
+    fn a_digest_that_reached_nobody_is_not_reported_as_sent() {
+        let undelivered = TriggerDigestResponse::from(crate::digest::DigestOutcome::Undelivered);
+        assert!(!undelivered.success);
+        assert!(!undelivered.message.contains("sent successfully"));
+        assert!(undelivered.message.contains("no destination received it"));
+        let no_data = TriggerDigestResponse::from(crate::digest::DigestOutcome::NoData);
+        assert!(!no_data.success);
+        let sent =
+            TriggerDigestResponse::from(crate::digest::DigestOutcome::Sent { destinations: 2 });
+        assert!(sent.success);
+        assert!(sent.message.contains("2 destinations"));
+    }
 
     #[test]
     fn invalid_preferences_answer_400_naming_the_field() {

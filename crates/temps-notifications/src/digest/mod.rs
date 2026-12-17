@@ -9,5 +9,5 @@ pub mod scheduler;
 pub mod templates;
 
 pub use digest_data::*;
-pub use digest_service::DigestService;
+pub use digest_service::{DigestOutcome, DigestService};
 pub use scheduler::DigestScheduler;
