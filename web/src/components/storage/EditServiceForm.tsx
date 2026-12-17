@@ -312,27 +312,30 @@ export function EditServiceForm({
       toast.success('Service updated successfully')
       onSuccess()
     },
-    onError: (error) => {
-      if (!isSavedButNotApplied(error)) return
-      // The edit was stored: what this form sent is now the baseline, for
-      // the parameters and the env overrides alike, and the page refetches.
-      const submitted = form.getValues()
-      setSavedNotApplied({
-        against: loadedParameters,
-        values: {
-          ...baselineParameters,
-          ...Object.fromEntries(
-            Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
-              name,
-              value ?? '',
-            ])
-          ),
-        },
-      })
-      form.reset(submitted)
-      onSavedNotApplied?.()
-    },
   })
+
+  // The edit was stored but not applied (a 409 "Host Port Not Applied"):
+  // what this save sent (`submitted`, never the live form, which the user may
+  // have edited since) becomes the baseline, for the parameters and the env
+  // overrides alike, and the page refetches. A field edited after the save
+  // stays an unsaved edit. The failure itself is announced by the default
+  // mutation error handler (`meta.errorTitle` and the server's detail).
+  const rebaselineOnSavedNotApplied = (submitted: FormValues) => {
+    setSavedNotApplied({
+      against: loadedParameters,
+      values: {
+        ...baselineParameters,
+        ...Object.fromEntries(
+          Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
+            name,
+            value ?? '',
+          ])
+        ),
+      },
+    })
+    form.reset(submitted, { keepValues: true })
+    onSavedNotApplied?.()
+  }
 
   const onSubmit = async (values: FormValues) => {
     // Diff the env editor against the text it was loaded with (the field's
@@ -359,9 +362,9 @@ export function EditServiceForm({
           parameters: processedParameters,
         },
       })
-    } catch {
-      // Already reported: the error toast (`meta.errorTitle`) and `onError`,
-      // which re-baselines the form when the edit was stored anyway.
+    } catch (error) {
+      // Already announced by the default mutation error handler.
+      if (isSavedButNotApplied(error)) rebaselineOnSavedNotApplied(values)
     }
   }
 
