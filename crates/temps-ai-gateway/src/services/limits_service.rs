@@ -504,6 +504,12 @@ impl AiLimitsService {
             .await
     }
 
+    /// A project's `(recorded, reserved, settled)` spend in the ledger.
+    #[cfg(test)]
+    pub(crate) fn ledger_spend(&self, project_id: i32) -> (i64, i64, i64) {
+        self.ledger.spend_of(project_id)
+    }
+
     /// Limits that apply to `project_id` after inheritance.
     pub async fn effective_limits(
         &self,

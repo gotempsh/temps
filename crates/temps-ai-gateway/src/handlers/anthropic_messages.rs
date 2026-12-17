@@ -473,6 +473,19 @@ mod tests {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         let state =
             crate::handlers::types::test_app_state(db, Arc::new(temps_core::NoopAuditLogger));
+        let (status, headers, bytes) = call(state, auth, path, headers, body).await;
+        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, headers, body)
+    }
+
+    /// Send one request through the routes, returning the body as sent.
+    async fn call(
+        state: Arc<AiGatewayAppState>,
+        auth: Option<AuthContext>,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Body>,
+    ) -> (StatusCode, HeaderMap, Bytes) {
         let router = configure_anthropic_routes().with_state(state);
         let router = match auth {
             Some(auth) => router.layer(Extension(auth)),
@@ -491,8 +504,7 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
-        let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-        (status, headers, body)
+        (status, headers, bytes)
     }
 
     fn assert_anthropic_error(body: &serde_json::Value, error_type: &str, contains: &str) {
@@ -657,6 +669,405 @@ mod tests {
                 document["components"]["schemas"][schema].is_object(),
                 "missing {schema}"
             );
+        }
+    }
+
+    /// The routes end to end: a real database holds the shared Anthropic key,
+    /// the project's budget and the usage rows, and a mock stands in for
+    /// Anthropic. Skipped when no container runtime is available.
+    mod live {
+        use super::*;
+        use std::time::Duration;
+
+        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+        use temps_entities::{ai_gateway_config, ai_usage_logs};
+        use temps_test_utils::TestDatabase;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::services::{NewProviderKey, TrustRequest};
+
+        /// The project [`token`] belongs to.
+        const PROJECT: i32 = 7;
+        const MODEL: &str = "claude-opus-5-5";
+        /// What the upstream takes to answer, so requests overlap.
+        const SLOW: Duration = Duration::from_millis(500);
+
+        const REPLY: &str = r#"{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":9}}"#;
+
+        const EVENTS: &str = concat!(
+            "event: message_start\n",
+            r#"data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":120,"cache_read_input_tokens":30,"cache_creation_input_tokens":10,"output_tokens":1}}}"#,
+            "\n\n",
+            "event: content_block_start\n",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            "\n\n",
+            "event: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+            "\n\n",
+            "event: content_block_stop\n",
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            "\n\n",
+            "event: message_delta\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":7}}"#,
+            "\n\n",
+            "event: message_stop\n",
+            r#"data: {"type":"message_stop"}"#,
+            "\n\n",
+        );
+
+        struct Live {
+            _db: TestDatabase,
+            state: Arc<AiGatewayAppState>,
+            anthropic: MockServer,
+        }
+
+        /// A gateway whose shared Anthropic key points at a mock.
+        async fn live() -> Option<Live> {
+            let db = match TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&format!(
+                        "{error:#}"
+                    )) =>
+                {
+                    println!(
+                        "Skipping: no container runtime for the PostgreSQL test database: {error:#}"
+                    );
+                    return None;
+                }
+                Err(error) => panic!("test database setup failed: {error:#}"),
+            };
+            let state = crate::handlers::types::test_app_state(
+                db.connection_arc(),
+                Arc::new(temps_core::NoopAuditLogger),
+            );
+            let anthropic = MockServer::start().await;
+            let base_url = anthropic.uri();
+            state
+                .provider_key_service
+                .create(NewProviderKey {
+                    provider: "anthropic",
+                    display_name: "Shared Anthropic key",
+                    api_key: "operator-key",
+                    base_url: Some(&base_url),
+                    default_model: None,
+                    // The mock listens on loopback; trust it for this key only.
+                    trust: Some(TrustRequest { set_by: None }),
+                    capabilities: None,
+                })
+                .await
+                .unwrap();
+            Some(Live {
+                _db: db,
+                state,
+                anthropic,
+            })
+        }
+
+        impl Live {
+            /// Anthropic answers every Messages request with `reply`.
+            async fn answer(&self, reply: ResponseTemplate) {
+                Mock::given(method("POST"))
+                    .and(path("/v1/messages"))
+                    .and(header("x-api-key", "operator-key"))
+                    .and(header("anthropic-version", "2023-06-01"))
+                    .respond_with(reply)
+                    .mount(&self.anthropic)
+                    .await;
+            }
+
+            async fn requests_sent(&self) -> usize {
+                self.anthropic
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .len()
+            }
+
+            async fn message(
+                &self,
+                auth: AuthContext,
+                body: &str,
+            ) -> (StatusCode, HeaderMap, Bytes) {
+                call(
+                    self.state.clone(),
+                    Some(auth),
+                    "/ai/v1/messages",
+                    &[("content-type", "application/json")],
+                    body.to_string(),
+                )
+                .await
+            }
+
+            /// The project's monthly budget, in microcents.
+            async fn budget(&self, microcents: i64) {
+                let now = chrono::Utc::now();
+                ai_gateway_config::ActiveModel {
+                    scope: Set(format!("project:{PROJECT}")),
+                    allowed_models: Set(None),
+                    max_requests_per_minute: Set(Some(0)),
+                    max_cost_per_month_microcents: Set(Some(microcents)),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    provider_type: Set("gateway".to_string()),
+                    agent_cli_provider_id: Set(None),
+                    interactive_bridge_enabled: Set(false),
+                    summary_provider_id: Set(None),
+                    summary_model: Set(None),
+                    summary_thinking_level: Set(None),
+                    ..Default::default()
+                }
+                .insert(self.state.db.as_ref())
+                .await
+                .unwrap();
+            }
+
+            /// What the gateway holds for one [`CLAUDE`] request.
+            async fn estimate(&self) -> i64 {
+                let expected = ExpectedTokens::of_json(CLAUDE.as_bytes(), true).unwrap();
+                self.state
+                    .usage_service
+                    .expected_cost_microcents("anthropic", MODEL, expected.input, expected.output)
+                    .await
+            }
+
+            /// The project's `(reserved, settled)` spend in the ledger.
+            fn held(&self) -> (i64, i64) {
+                let (_, reserved, settled) = self.state.limits_service.ledger_spend(PROJECT);
+                (reserved, settled)
+            }
+
+            /// Usage rows, once `count` of them are written.
+            async fn usage(&self, count: usize) -> Vec<ai_usage_logs::Model> {
+                for _ in 0..100 {
+                    let rows = ai_usage_logs::Entity::find()
+                        .filter(ai_usage_logs::Column::Model.eq(MODEL))
+                        .all(self.state.db.as_ref())
+                        .await
+                        .unwrap();
+                    if rows.len() >= count {
+                        return rows;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("{count} usage rows were never written");
+            }
+
+            /// Wait until no request holds any of the budget.
+            async fn released(&self) -> (i64, i64) {
+                for _ in 0..100 {
+                    let held = self.held();
+                    if held.0 == 0 {
+                        return held;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("the budget was never released: {:?}", self.held());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_message_is_relayed_as_anthropic_sent_it_and_its_usage_recorded() {
+            let Some(live) = live().await else { return };
+            live.answer(
+                ResponseTemplate::new(200)
+                    .insert_header("request-id", "req_test_1")
+                    .set_body_raw(REPLY, "application/json"),
+            )
+            .await;
+
+            let (status, headers, body) = live.message(admin(), CLAUDE).await;
+
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(body, REPLY.as_bytes());
+            assert_eq!(headers["request-id"], "req_test_1");
+            assert_eq!(headers["x-temps-provider"], "anthropic");
+            assert_eq!(headers["x-temps-credential-type"], "system");
+            let sent = &live.anthropic.received_requests().await.unwrap()[0];
+            assert_eq!(sent.body, CLAUDE.as_bytes());
+
+            let row = live.usage(1).await.remove(0);
+            assert_eq!(row.provider, "anthropic");
+            assert_eq!(row.user_id, Some(7));
+            // Input counts every prompt token; the cache split is kept.
+            assert_eq!(
+                (
+                    row.input_tokens,
+                    row.cache_read_tokens,
+                    row.cache_write_tokens
+                ),
+                (125, 20, 5)
+            );
+            assert_eq!(row.output_tokens, 9);
+            assert_eq!(
+                (row.status, row.is_streaming, row.is_byok),
+                (200, false, false)
+            );
+            assert!(row.estimated_cost_microcents > 0, "{row:?}");
+        }
+
+        #[tokio::test]
+        async fn a_streamed_message_is_relayed_event_for_event_and_its_usage_recorded() {
+            let Some(live) = live().await else { return };
+            live.answer(
+                ResponseTemplate::new(200)
+                    .insert_header("request-id", "req_test_2")
+                    .set_body_raw(EVENTS, "text/event-stream"),
+            )
+            .await;
+            let streamed = CLAUDE.replace(r#""max_tokens":16"#, r#""max_tokens":16,"stream":true"#);
+
+            let (status, headers, body) = live.message(admin(), &streamed).await;
+
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(body, EVENTS.as_bytes());
+            assert_eq!(headers["content-type"], "text/event-stream");
+            assert_eq!(headers["request-id"], "req_test_2");
+            assert_eq!(headers["x-temps-provider"], "anthropic");
+            assert_eq!(headers["x-temps-credential-type"], "system");
+
+            let row = live.usage(1).await.remove(0);
+            assert_eq!(
+                (
+                    row.input_tokens,
+                    row.cache_read_tokens,
+                    row.cache_write_tokens
+                ),
+                (160, 30, 10)
+            );
+            assert_eq!(row.output_tokens, 7);
+            assert_eq!(
+                (row.status, row.is_streaming, row.is_byok),
+                (200, true, false)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_request_that_fits_the_budget_is_held_then_settled_at_its_cost() {
+            let Some(live) = live().await else { return };
+            live.budget(1_000_000_000).await;
+            live.answer(
+                ResponseTemplate::new(200)
+                    .set_body_raw(REPLY, "application/json")
+                    .set_delay(SLOW),
+            )
+            .await;
+            let estimate = live.estimate().await;
+            assert!(estimate > 0);
+
+            let state = live.state.clone();
+            let request = tokio::spawn(async move {
+                call(
+                    state,
+                    Some(token(vec![DeploymentTokenPermission::AiGatewayExecute])),
+                    "/ai/v1/messages",
+                    &[],
+                    CLAUDE,
+                )
+                .await
+            });
+            // While Anthropic is answering, the estimate is held.
+            let mut held = live.held();
+            for _ in 0..40 {
+                if held.0 != 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                held = live.held();
+            }
+            assert_eq!(held, (estimate, 0));
+
+            let (status, _, body) = request.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            let row = live.usage(1).await.remove(0);
+            assert_eq!((row.project_id, row.token_id), (Some(PROJECT), Some(11)));
+            // The hold is replaced by what the reply cost.
+            assert_eq!(live.released().await, (0, row.estimated_cost_microcents));
+            assert_ne!(row.estimated_cost_microcents, estimate);
+        }
+
+        #[tokio::test]
+        async fn a_spent_budget_refuses_the_request_before_anthropic_is_called() {
+            let Some(live) = live().await else { return };
+            live.budget(1_000).await;
+            live.answer(ResponseTemplate::new(200).set_body_raw(REPLY, "application/json"))
+                .await;
+            ai_usage_logs::ActiveModel {
+                timestamp: Set(chrono::Utc::now()),
+                provider: Set("anthropic".to_string()),
+                model: Set("claude-sonnet-5-5".to_string()),
+                input_tokens: Set(10),
+                output_tokens: Set(10),
+                cache_read_tokens: Set(0),
+                cache_write_tokens: Set(0),
+                latency_ms: Set(10),
+                estimated_cost_microcents: Set(1_000),
+                status: Set(200),
+                is_streaming: Set(false),
+                is_byok: Set(false),
+                tags: Set(Vec::new()),
+                project_id: Set(Some(PROJECT)),
+                price_known: Set(Some(true)),
+                ..Default::default()
+            }
+            .insert(live.state.db.as_ref())
+            .await
+            .unwrap();
+
+            let (status, _, body) = live
+                .message(
+                    token(vec![DeploymentTokenPermission::AiGatewayExecute]),
+                    CLAUDE,
+                )
+                .await;
+
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_anthropic_error(&body, "rate_limit_error", "budget");
+            assert_eq!(live.requests_sent().await, 0);
+            assert_eq!(live.held(), (0, 0));
+        }
+
+        #[tokio::test]
+        async fn concurrent_requests_cannot_spend_past_the_budget_together() {
+            let Some(live) = live().await else { return };
+            live.answer(
+                ResponseTemplate::new(200)
+                    .set_body_raw(REPLY, "application/json")
+                    .set_delay(SLOW),
+            )
+            .await;
+            // Room for two estimates and half of a third: admitting goes on
+            // while anything is left, so three start and the rest are refused.
+            let estimate = live.estimate().await;
+            live.budget(estimate * 5 / 2).await;
+
+            let requests = (0..6).map(|_| {
+                call(
+                    live.state.clone(),
+                    Some(token(vec![DeploymentTokenPermission::AiGatewayExecute])),
+                    "/ai/v1/messages",
+                    &[],
+                    CLAUDE,
+                )
+            });
+            let statuses: Vec<StatusCode> = futures_util::future::join_all(requests)
+                .await
+                .into_iter()
+                .map(|(status, _, _)| status)
+                .collect();
+
+            let admitted = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+            let refused = statuses
+                .iter()
+                .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+                .count();
+            assert_eq!((admitted, refused), (3, 3), "{statuses:?}");
+            assert_eq!(live.requests_sent().await, 3);
+            let rows = live.usage(3).await;
+            let cost: i64 = rows.iter().map(|row| row.estimated_cost_microcents).sum();
+            assert_eq!(live.released().await, (0, cost));
         }
     }
 }

@@ -508,6 +508,16 @@ impl SpendLedger {
     }
 }
 
+#[cfg(test)]
+impl SpendLedger {
+    /// A project's `(recorded, reserved, settled)` spend, in microcents.
+    pub(crate) fn spend_of(&self, project_id: i32) -> (i64, i64, i64) {
+        self.lock().get(&project_id).map_or((0, 0, 0), |spend| {
+            (spend.recorded, spend.reserved, spend.settled)
+        })
+    }
+}
+
 /// Part of a project's budget held for a running request. Dropping it releases
 /// the hold; [`Self::settle`] first records what the request cost.
 #[derive(Debug)]
