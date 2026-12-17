@@ -145,3 +145,25 @@ describe('alarmQuickAction', () => {
     )
   })
 })
+
+test('a vault alarm links to the access log it was counted from', () => {
+  expect(
+    alarmScopeLinks(
+      alarm({
+        alarm_type: 'vault_credential_rejected',
+        metadata: {
+          access_service_id: 'svc_1',
+          vault_id: 'vault_1',
+          count: 10,
+        },
+      }),
+      'app'
+    )
+  ).toEqual([
+    { label: 'access log', href: '/vault/vaults/vault_1?tab=access-log' },
+  ])
+  // Other alarms do not grow a link from a stray metadata key.
+  expect(
+    alarmScopeLinks(alarm({ metadata: { vault_id: 'vault_1' } }), 'app')
+  ).toEqual([{ label: 'project-wide' }])
+})

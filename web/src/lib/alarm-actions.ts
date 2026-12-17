@@ -34,6 +34,12 @@ const CONTAINER_RUNTIME_ALARMS = new Set([
   'container_oom_killed',
 ])
 
+/** Alarm types counted from the vault access log (ADR-130). */
+const VAULT_ALARMS = new Set([
+  'vault_access_denied',
+  'vault_credential_rejected',
+])
+
 /** Alarm types raised by a deployment that failed to go live. */
 const DEPLOYMENT_ALARMS = new Set(['deployment_failed', 'health_check_failed'])
 
@@ -99,6 +105,14 @@ export function alarmScopeLinks(
     links.push({
       label: metadataString(alarm, 'short_id') ?? `error group #${groupId}`,
       href: projectBase ? `${projectBase}/errors/${groupId}` : undefined,
+    })
+  }
+  // Vault alarms are counted from the access log; it shows the requests.
+  const vaultId = metadataString(alarm, 'vault_id')
+  if (VAULT_ALARMS.has(alarm.alarm_type) && vaultId) {
+    links.push({
+      label: 'access log',
+      href: `/vault/vaults/${encodeURIComponent(vaultId)}?tab=access-log`,
     })
   }
   return links.length > 0 ? links : [{ label: 'project-wide' }]

@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterEach, expect, test } from 'bun:test'
+import { cleanup, render, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { VaultAccessLog } from './VaultAccessLog'
+
+installBrowserWindow()
+afterEach(cleanup)
+
+function view(
+  props: Parameters<typeof VaultAccessLog>[0],
+  entry = '/vault/vaults/vault_1?tab=access-log'
+) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[entry]}>
+        <VaultAccessLog {...props} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+const refused = {
+  event_id: 'evt-2',
+  at: new Date().toISOString(),
+  action: 'proxy.deny',
+  outcome: 'denied',
+  consumer_id: 'consumer_sandbox_42',
+  sandbox_id: 'sbx_fixture',
+  sandbox_name: 'Agent box',
+  method: 'DELETE',
+  host: 'api.example.com:443',
+  path: '/v1/admin',
+  detail: { reason: 'no rule allows DELETE /v1/admin' },
+}
+
+test('a vault lists its requests with the sandbox, outcome and reason', async () => {
+  const queries: URLSearchParams[] = []
+  const api = mockApi({
+    'GET /vault-access-events': (request) => {
+      queries.push(new URL(request.url).searchParams)
+      return jsonResponse({
+        items: [refused],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      })
+    },
+  })
+  const page = view(
+    { vaultId: 'vault_1' },
+    '/vault/vaults/vault_1?tab=access-log&log_outcome=denied'
+  )
+  await waitFor(() =>
+    expect(page.getByText('DELETE api.example.com/v1/admin')).toBeTruthy()
+  )
+  expect(page.getByText('no rule allows DELETE /v1/admin')).toBeTruthy()
+  expect(within(page.getByRole('table')).getByText('Refused')).toBeTruthy()
+  expect(
+    page.getByText('Sandboxes on worker nodes are not logged yet.')
+  ).toBeTruthy()
+  const link = page.getByRole('link', { name: 'Agent box' })
+  expect(link.getAttribute('href')).toBe(
+    '/sandboxes/sbx_fixture?tab=access-log'
+  )
+  expect(queries[0].get('vault_id')).toBe('vault_1')
+  expect(queries[0].get('outcome')).toBe('denied')
+  expect(queries[0].get('page_size')).toBe('20')
+  expect(queries[0].get('since')).toBeTruthy()
+  api.restore()
+})
+
+test('an empty log says what will appear', async () => {
+  const api = mockApi({
+    'GET /vault-access-events': () =>
+      jsonResponse({ items: [], total: 0, page: 1, page_size: 20 }),
+  })
+  const page = view({ sandboxId: 'sbx_fixture' })
+  await waitFor(() => expect(page.getByText('No requests yet')).toBeTruthy())
+  api.restore()
+})
+
+test('a sandbox on a worker node says plainly that it is not logged, and asks nothing', async () => {
+  const api = mockApi({})
+  const page = view({ sandboxId: 'sbx_fixture', workerNode: 'worker-1' })
+  expect(page.getByText('Not logged yet on worker nodes')).toBeTruthy()
+  expect(page.getByText(/runs on worker-1/)).toBeTruthy()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  expect(api.calls).toHaveLength(0)
+  api.restore()
+})
