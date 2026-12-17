@@ -659,20 +659,26 @@ pub fn classify_ses_notification(message_body: &str) -> SesNotificationAction {
             ("bounced", Some(metadata), recipients, suppression)
         }),
         "Complaint" => event.complaint.as_ref().map(|complaint| {
-            let metadata = serde_json::json!({
-                "complaint_feedback_type": complaint.complaint_feedback_type,
-            });
-            let recipients = complaint
+            let recipients: Vec<String> = complaint
                 .complained_recipients
                 .iter()
                 .map(|recipient| recipient.email_address.clone())
                 .collect();
-            (
-                "complained",
-                Some(metadata),
-                recipients,
-                Some(SuppressionReason::Complained),
-            )
+            // A complaint comes from one person. When the ISP redacts who
+            // it was, SES lists every original recipient on that ISP's
+            // domain instead, and suppressing all of them would silence
+            // people who never complained. `not-spam` is the reporter saying
+            // the message is *not* spam. Both are still recorded, with the
+            // reason in the metadata, but only an attributable complaint
+            // suppresses the address.
+            let ambiguous = recipients.len() > 1;
+            let not_spam = complaint.complaint_feedback_type.as_deref() == Some("not-spam");
+            let metadata = serde_json::json!({
+                "complaint_feedback_type": complaint.complaint_feedback_type,
+                "ambiguous_recipients": ambiguous,
+            });
+            let suppression = (!ambiguous && !not_spam).then_some(SuppressionReason::Complained);
+            ("complained", Some(metadata), recipients, suppression)
         }),
         _ => None,
     };
@@ -1151,9 +1157,88 @@ EQ==\n\
             .metadata
             .expect("a complaint records its feedback type");
         assert_eq!(metadata["complaint_feedback_type"], "abuse");
+        assert_eq!(metadata["ambiguous_recipients"], false);
         assert_eq!(
             event.suppression_reason,
             Some(SuppressionReason::Complained)
+        );
+    }
+
+    #[test]
+    fn a_not_spam_complaint_is_recorded_without_suppressing_the_address() {
+        let body = event_publishing_body(
+            "Complaint",
+            r#",
+            "complaint": {
+                "complainedRecipients": [{"emailAddress": "recipient@example.com"}],
+                "timestamp": "2026-01-01T12:00:03.000Z",
+                "feedbackId": "0100000000000005-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-000000",
+                "complaintFeedbackType": "not-spam"
+            }"#,
+        );
+
+        let event = recorded(classify_ses_notification(&body));
+        assert_eq!(event.event_type, "complained");
+        assert_eq!(event.recipients, vec!["recipient@example.com"]);
+        let metadata = event
+            .metadata
+            .expect("a complaint records its feedback type");
+        assert_eq!(metadata["complaint_feedback_type"], "not-spam");
+        assert_eq!(
+            event.suppression_reason, None,
+            "the reporter said the message is not spam"
+        );
+    }
+
+    #[test]
+    fn a_redacted_complaint_naming_several_candidates_suppresses_none_of_them() {
+        let body = event_publishing_body(
+            "Complaint",
+            r#",
+            "complaint": {
+                "complainedRecipients": [
+                    {"emailAddress": "recipient@example.com"},
+                    {"emailAddress": "user@example.com"}
+                ],
+                "timestamp": "2026-01-01T12:00:03.000Z",
+                "feedbackId": "0100000000000006-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-000000",
+                "complaintFeedbackType": "abuse"
+            }"#,
+        );
+
+        let event = recorded(classify_ses_notification(&body));
+        assert_eq!(event.event_type, "complained");
+        assert_eq!(
+            event.recipients,
+            vec!["recipient@example.com", "user@example.com"]
+        );
+        let metadata = event
+            .metadata
+            .expect("a complaint records its feedback type");
+        assert_eq!(metadata["ambiguous_recipients"], true);
+        assert_eq!(
+            event.suppression_reason, None,
+            "only one of them complained, and SES cannot say which"
+        );
+    }
+
+    #[test]
+    fn a_complaint_without_a_feedback_type_still_suppresses_the_address() {
+        let body = event_publishing_body(
+            "Complaint",
+            r#",
+            "complaint": {
+                "complainedRecipients": [{"emailAddress": "recipient@example.com"}],
+                "timestamp": "2026-01-01T12:00:03.000Z",
+                "feedbackId": "0100000000000007-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-000000"
+            }"#,
+        );
+
+        let event = recorded(classify_ses_notification(&body));
+        assert_eq!(
+            event.suppression_reason,
+            Some(SuppressionReason::Complained),
+            "most ISPs send no feedback type with a real complaint"
         );
     }
 
