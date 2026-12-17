@@ -34952,11 +34952,22 @@ export type PublicIngressStatusResponse = {
      */
     effective_url: string;
     /**
+     * Set when the stored public ingress hostname sits inside the stored
+     * preview domain, with what to change: the hostname can collide with one
+     * Temps generates for an environment or a workspace preview. Settings
+     * saves are not blocked by it; changing either field so they no longer
+     * collide clears it. It does not change `configured`: reachability is
+     * checked separately, so an ingress host that is also unreachable sets
+     * `reason` and `configured: false` as well.
+     */
+    preview_domain_conflict?: string | null;
+    /**
      * Why callbacks will not arrive, when `configured` is false.
      */
     reason?: string | null;
     /**
-     * Console path that fixes it, when `configured` is false.
+     * Console path that fixes it, when `configured` is false or
+     * `preview_domain_conflict` is set.
      */
     setup_path?: string | null;
     /**
@@ -39757,6 +39768,23 @@ export type SelfUpdateAttempt = {
  * rather than clearing one only to hit the next.
  */
 export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
+
+/**
+ * Why an update cannot hand its public listeners to a successor and has to
+ * close them instead. Exactly one is reported — the most fundamental one
+ * wins, so the operator fixes the real obstacle first.
+ */
+export type SelfUpdateHandoffBlocker = 'not_serving_public_ports' | 'unsupported_os' | 'supervisor_cannot_follow' | 'unit_not_notify' | 'socket_path_too_long' | 'insufficient_memory';
+
+/**
+ * How an update puts the new binary into service.
+ *
+ * Reported in the capability so the operator knows BEFORE the click whether
+ * the public ports stay up, go down for a restart, or do not change at all —
+ * the three are minutes apart in consequence, and only one of them is
+ * zero-downtime (ADR-130).
+ */
+export type SelfUpdatePath = 'socket_handoff' | 'restart' | 'install';
 
 /**
  * Where an in-flight update has got to. Polled by the console so a long
@@ -46617,6 +46645,7 @@ export type UpdateCapabilityResponse = {
      * needs it whether or not an update exists.
      */
     current_version: string;
+    handoff_blocker?: SelfUpdateHandoffBlocker | null;
     last_attempt?: SelfUpdateAttempt | null;
     /**
      * The equivalent command to run by hand. Always present.
@@ -46653,6 +46682,17 @@ export type UpdateCapabilityResponse = {
      * What would restart the process: `systemd`, `launchd`, `container`, `none`.
      */
     supervisor: SupervisorKind;
+    /**
+     * How the new binary is put into service: `socket_handoff` (the public
+     * ports never close), `restart` (they close for the restart) or
+     * `install` (nothing changes until the operator restarts). ADR-130.
+     */
+    update_path: SelfUpdatePath;
+    /**
+     * Operator-facing explanation of `update_path`, naming the specific
+     * thing that decided it.
+     */
+    update_path_reason: string;
     /**
      * What a new worker installs to match this server: this release, or,
      * for a build made between releases (which no release contains), the
@@ -66289,6 +66329,10 @@ export type DeleteEmailDomainErrors = {
      */
     404: unknown;
     /**
+     * The domain still receives mail; remove receiving for it first
+     */
+    409: unknown;
+    /**
      * Internal server error (includes provider-side cleanup failure; the local record is still deleted)
      */
     500: unknown;
@@ -66776,7 +66820,7 @@ export type ApplyInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
      */
     403: unknown;
     /**
@@ -67468,6 +67512,10 @@ export type DeleteEmailProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * A domain of this provider still receives mail; remove receiving for it first
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -112082,6 +112130,10 @@ export type UpdateWebhookErrors = {
      * Webhook not found
      */
     404: unknown;
+    /**
+     * The webhook's subscription changed while this update was checked; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

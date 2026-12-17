@@ -69,7 +69,7 @@ async fn names_are_unique_per_owner_ignoring_case() {
     let db = test_db.connection_arc();
     let project = create_project(db.as_ref()).await;
     let owner = create_user(db.as_ref(), "mia").await;
-    let other = create_user(db.as_ref(), "ned").await;
+    let other = create_user(db.as_ref(), "noa").await;
     let service = GroupWorkflowService::new(db.clone());
 
     let first = service
@@ -293,4 +293,78 @@ async fn only_the_owner_changes_a_search_and_it_goes_with_them() {
             .total,
         0
     );
+}
+
+/// A new name with a control or bidi character is refused on create and on
+/// rename; a search saved with one before the check is kept when an edit
+/// sends its name back unchanged, and can be renamed to a clean name.
+#[tokio::test]
+async fn names_with_control_characters_are_refused_but_old_ones_still_save() {
+    let test_db = test_db!("saved search name characters");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let owner = create_user(db.as_ref(), "kai").await;
+    let service = GroupWorkflowService::new(db.clone());
+
+    let error = service
+        .create_saved_search(project, owner, "Open\u{202E}", false, open_in(None))
+        .await
+        .expect_err("a bidi override in a new name");
+    assert!(error.to_string().contains("U+202E"), "{error}");
+
+    let search = service
+        .create_saved_search(project, owner, "Open", false, open_in(None))
+        .await
+        .expect("create");
+    let error = service
+        .update_saved_search(
+            project,
+            search.id,
+            owner,
+            SavedSearchChange {
+                name: Some("Open\nnow".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a line break in a new name");
+    assert!(error.to_string().contains("U+000A"), "{error}");
+
+    // A name stored before the check, as an older release allowed.
+    let legacy = "Open\u{1b}[31m";
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE error_saved_searches SET name = $1 WHERE id = $2",
+        [legacy.into(), search.id.into()],
+    ))
+    .await
+    .expect("store a legacy name");
+    let kept = service
+        .update_saved_search(
+            project,
+            search.id,
+            owner,
+            SavedSearchChange {
+                name: Some(legacy.into()),
+                shared: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("an unchanged legacy name still saves");
+    assert_eq!(kept.name, legacy);
+    assert!(kept.shared);
+    let renamed = service
+        .update_saved_search(
+            project,
+            search.id,
+            owner,
+            SavedSearchChange {
+                name: Some("Open now".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a legacy name can be renamed to a clean one");
+    assert_eq!(renamed.name, "Open now");
 }
