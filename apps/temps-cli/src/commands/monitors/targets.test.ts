@@ -109,6 +109,7 @@ describe('locationLines', () => {
     project_id: 1,
     environment_id: null,
     accepted_statuses: [],
+    failure_threshold: 1,
     name: 'API',
     monitor_type: 'http',
     check_path: null,

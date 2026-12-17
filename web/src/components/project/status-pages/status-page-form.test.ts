@@ -54,6 +54,7 @@ function monitor(id: number, name: string): MonitorResponse {
     check_kind: 'environment',
     probe_from_nodes: false,
     check_interval_seconds: 60,
+    failure_threshold: 1,
     is_active: true,
     is_managed: false,
     created_at: '2026-10-01T00:00:00Z',
