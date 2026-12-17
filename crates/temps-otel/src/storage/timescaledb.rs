@@ -54,9 +54,7 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
 }
 
 /// The SQL predicate selecting one environment's logs, with the environment
-/// id bound at `$param_idx`. Columns are qualified with the table name, so
-/// the project checks inside the subqueries compare with the log row's
-/// project, not with the environment's own.
+/// id bound at `$param_idx`.
 ///
 /// - A log Temps deployed matches through its deployment, and only a
 ///   deployment of the log's own project.
@@ -72,15 +70,21 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
 ///   spans.
 /// - A platform record (recorded connections) of the environment has no
 ///   deployment and the environment's id as its `deployment` workload id.
+///
+/// No subquery refers to the log row, so Postgres runs each once per query
+/// (an init plan, or a hashed set for `IN`) rather than once per scanned
+/// row; the project checks compare the row with what the subqueries return.
 fn log_environment_filter_sql(param_idx: u32) -> String {
+    let environment = format!("FROM environments WHERE id = ${param_idx}");
     format!(
-        "(otel_log_events.deployment_id IN (SELECT id FROM deployments \
-         WHERE environment_id = ${param_idx} AND project_id = otel_log_events.project_id) \
-         OR (otel_log_events.deployment_id IS NULL AND EXISTS (\
-         SELECT 1 FROM environments e \
-         WHERE e.id = ${param_idx} AND e.project_id = otel_log_events.project_id \
-         AND COALESCE(otel_log_events.attributes ->> '{SENTRY_ENVIRONMENT_ATTRIBUTE}' = e.id::text, \
-         lower(otel_log_events.deployment_environment) IN (lower(e.name), lower(e.slug))))) \
+        "((otel_log_events.project_id, otel_log_events.deployment_id) IN \
+         (SELECT project_id, id FROM deployments WHERE environment_id = ${param_idx}) \
+         OR (otel_log_events.deployment_id IS NULL \
+         AND otel_log_events.project_id = (SELECT project_id {environment}) \
+         AND COALESCE(otel_log_events.attributes ->> '{SENTRY_ENVIRONMENT_ATTRIBUTE}' \
+         = (SELECT id::text {environment}), \
+         lower(otel_log_events.deployment_environment) IN \
+         (SELECT lower(name) {environment} UNION ALL SELECT lower(slug) {environment}))) \
          OR (otel_log_events.deployment_id IS NULL \
          AND otel_log_events.workload_kind = 'deployment' \
          AND otel_log_events.workload_id = ${param_idx}))"
@@ -4980,7 +4984,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            sql.contains("otel_log_events.deployment_id IN (SELECT id FROM deployments WHERE environment_id = $2 AND project_id = otel_log_events.project_id)"),
+            sql.contains("(otel_log_events.project_id, otel_log_events.deployment_id) IN (SELECT project_id, id FROM deployments WHERE environment_id = $2)"),
             "{sql}"
         );
         assert!(
@@ -4992,6 +4996,40 @@ mod tests {
         assert!(!sql.contains("$3"), "{sql}");
         assert_eq!(values.len(), 2);
         assert_eq!(next, 3);
+    }
+
+    /// Every subquery of the log environment filter is independent of the
+    /// log row: a correlated one runs again for each scanned row, which
+    /// turns an environment with a long deploy history into seconds per
+    /// page.
+    #[test]
+    fn the_log_environment_filter_has_no_correlated_subquery() {
+        let sql = log_environment_filter_sql(2);
+        let mut subqueries = 0;
+        let mut rest = sql.as_str();
+        while let Some(start) = rest.find("(SELECT ") {
+            let body = &rest[start + 1..];
+            let mut depth = 1;
+            let end = body
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(i)
+                })
+                .expect("balanced subquery");
+            let subquery = &body[..end];
+            assert!(
+                !subquery.contains("otel_log_events"),
+                "correlated subquery: {subquery}"
+            );
+            subqueries += 1;
+            rest = &body[end..];
+        }
+        assert!(subqueries >= 4, "{sql}");
     }
 
     fn ts(secs: i64) -> DateTime<Utc> {
