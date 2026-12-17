@@ -14467,3 +14467,152 @@ async fn test_proxy_route_state_migration_up_and_down() -> anyhow::Result<()> {
     Migrator::up(&db, None).await?;
     Ok(())
 }
+
+const EMAIL_INBOUND_TABLES: [&str; 8] = [
+    "email_inbound_domains",
+    "email_inbound_addresses",
+    "email_inbound_messages",
+    "email_inbound_attachments",
+    "email_inbound_unrouted",
+    "email_inbound_probes",
+    "email_inbound_rule_sets",
+    "email_inbound_receipts",
+];
+
+/// The webhook outbox `email.received` is stored in (a later migration,
+/// rolled back with this one in the test below).
+async fn existing_webhook_outbox_tables(db: &DatabaseConnection) -> anyhow::Result<Vec<String>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT table_name::text AS name FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_name LIKE 'webhook\\_outbox%' \
+             ORDER BY table_name"
+                .to_string(),
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get::<String>("", "name"))
+        .collect::<Result<_, _>>()?)
+}
+
+async fn existing_email_inbound_tables(db: &DatabaseConnection) -> anyhow::Result<Vec<String>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT table_name::text AS name FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_name LIKE 'email\\_inbound\\_%' \
+             ORDER BY table_name"
+                .to_string(),
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get::<String>("", "name"))
+        .collect::<Result<_, _>>()?)
+}
+
+#[tokio::test]
+async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!(
+            "⏭️  Skipping test_email_inbound_migration_up_down_and_up_again: using external database via TEMPS_TEST_DATABASE_URL"
+        );
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "⏭️  Skipping test_email_inbound_migration_up_down_and_up_again: Docker unavailable ({error})"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db_url = format!("postgresql://postgres:postgres@localhost:{port}/postgres");
+    let db = connect_with_retries(&db_url).await?;
+
+    let target = "m20261215_000001_create_email_inbound";
+    Migrator::up(&db, None).await?;
+    let mut expected: Vec<String> = EMAIL_INBOUND_TABLES.iter().map(|t| t.to_string()).collect();
+    expected.sort();
+    assert_eq!(existing_email_inbound_tables(&db).await?, expected);
+    let outbox = vec![
+        "webhook_outbox".to_string(),
+        "webhook_outbox_targets".to_string(),
+    ];
+    assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
+
+    // A message is stored once per (SES message, recipient), and an address
+    // once per domain: ingest's idempotency depends on these.
+    let indexes = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT indexdef FROM pg_indexes WHERE tablename LIKE 'email\\_inbound\\_%' \
+             AND indexdef LIKE 'CREATE UNIQUE INDEX%'"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "indexdef"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for needle in [
+        "email_inbound_messages USING btree (ses_message_id, recipient)",
+        "email_inbound_unrouted USING btree (ses_message_id, recipient)",
+        "email_inbound_addresses USING btree (inbound_domain_id, local_part)",
+        "email_inbound_rule_sets USING btree (account_id, region, name)",
+        "email_inbound_receipts USING btree (sns_message_id)",
+    ] {
+        assert!(
+            indexes.iter().any(|index| index.contains(needle)),
+            "no unique index on {needle}: {indexes:?}"
+        );
+    }
+
+    // An event is delivered under one id, and owed once per webhook.
+    let outbox_keys = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT indexdef FROM pg_indexes WHERE tablename LIKE 'webhook\\_outbox%' \
+             AND indexdef LIKE 'CREATE UNIQUE INDEX%'"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "indexdef"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for needle in [
+        "webhook_outbox USING btree (event_id)",
+        "webhook_outbox_targets USING btree (outbox_id, webhook_id)",
+    ] {
+        assert!(
+            outbox_keys.iter().any(|index| index.contains(needle)),
+            "no unique index on {needle}: {outbox_keys:?}"
+        );
+    }
+
+    roll_back_through(&db, target).await?;
+    assert!(existing_email_inbound_tables(&db).await?.is_empty());
+    assert!(existing_webhook_outbox_tables(&db).await?.is_empty());
+    Migrator::up(&db, None).await?;
+    assert_eq!(existing_email_inbound_tables(&db).await?, expected);
+    assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
+    Ok(())
+}

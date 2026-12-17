@@ -3,6 +3,7 @@
 
 import { EmailDomainsManagement } from '@/components/email/EmailDomainsManagement'
 import { EmailEventLog } from '@/components/email/EmailEventLog'
+import { InboundEmail } from '@/components/email/inbound/InboundEmail'
 import {
   EmailGetStarted,
   EmailStatsStrip,
@@ -20,7 +21,7 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useEffect } from 'react'
 import { useSearchParams } from 'react-router'
-import { Code, Mail } from 'lucide-react'
+import { Code, Inbox, Mail } from 'lucide-react'
 import { scrollToElementId } from '@/lib/scroll-to-element'
 
 /** Where the page's former tabs live now, so old links land on the content. */
@@ -35,7 +36,8 @@ export function Email() {
   const { setBreadcrumbs } = useBreadcrumbs()
   const [searchParams, setSearchParams] = useSearchParams()
   const tabParam = searchParams.get('tab')
-  const activeTab = tabParam === 'sdk' ? 'sdk' : 'overview'
+  const activeTab =
+    tabParam === 'sdk' || tabParam === 'inbound' ? tabParam : 'overview'
   const sections = useEmailOverviewSections()
 
   useEffect(() => {
@@ -60,7 +62,9 @@ export function Email() {
         title="Email"
         description="Send email from your own domains, and see what happened to each one."
         actions={
-          activeTab === 'overview' ? (
+          activeTab === 'inbound' ? (
+            <RefreshButton queryKeys={[['email-inbound']]} />
+          ) : activeTab === 'overview' ? (
             <RefreshButton
               queryKeys={[
                 ['email-stats'],
@@ -80,12 +84,15 @@ export function Email() {
       <Tabs
         value={activeTab}
         onValueChange={(value) =>
-          setSearchParams(value === 'sdk' ? { tab: 'sdk' } : {})
+          setSearchParams(value === 'overview' ? {} : { tab: value })
         }
       >
         <TabsList className="w-full lg:w-auto">
           <TabsTrigger value="overview" icon={Mail}>
             Overview
+          </TabsTrigger>
+          <TabsTrigger value="inbound" icon={Inbox}>
+            Inbound
           </TabsTrigger>
           <TabsTrigger value="sdk" icon={Code}>
             SDK
@@ -147,6 +154,10 @@ export function Email() {
           >
             <EmailEventLog />
           </section>
+        </TabsContent>
+
+        <TabsContent value="inbound" className="mt-6">
+          <InboundEmail />
         </TabsContent>
 
         <TabsContent value="sdk" className="mt-6">

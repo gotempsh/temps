@@ -23,7 +23,7 @@ pub use backup::{
     RecoverySetPublication, RetentionCleanupFailure, RetentionCleanupReport, S3SourceDeletion,
     ScheduleRunEntry, ScheduleRunJobEntry, ScheduleRunListResponse, ScheduleRunOutcome,
     ScheduleRunResponse, ScheduleRunSummary, ScheduleRunSummaryList, ServiceBackupEntry,
-    ServiceProjectScope, TriggerSource, NO_ARCHIVE_DESTINATION_COMMAND,
+    ServiceProjectScope, TriggerSource, NO_ARCHIVE_DESTINATION_COMMAND, SCHEDULE_BACKUP_TYPE,
 };
 pub use backup_alarms::{close_recovered_backup_alarms, BackupAlarmError};
 pub use capability::{BackupCapabilityError, ExternalServiceBackupCapability};

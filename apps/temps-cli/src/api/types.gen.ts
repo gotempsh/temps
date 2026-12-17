@@ -9535,7 +9535,10 @@ export type CreateAssistantConversationRequest = {
 };
 
 export type CreateBackupScheduleRequest = {
-    backup_type: string;
+    /**
+     * Always `full`: every scheduled run takes a full backup of each target.
+     */
+    backup_type: 'full';
     description?: string | null;
     enabled: boolean;
     /**
@@ -10198,6 +10201,24 @@ export type CreateGroupRouteRequest = {
      * The service that serves requests under the prefix.
      */
     target_project_id: number;
+};
+
+export type CreateInboundAddressRequest = {
+    /**
+     * Announce spam and DMARC failures with `email.received` too. Default
+     * false. Mail failing the virus scan is never announced.
+     */
+    deliver_suspicious?: boolean;
+    /**
+     * Part before `@`: letters, digits, `.`, `_`, `-`. Senders may add
+     * `+tag`, which routes here and is kept on the message.
+     */
+    local_part: string;
+    name?: string | null;
+    /**
+     * Project that owns the address's mail.
+     */
+    project_id: number;
 };
 
 export type CreateInboundFilterRequest = {
@@ -12603,6 +12624,13 @@ export type DeleteBlobResponse = {
      * Number of blobs deleted
      */
     deleted: number;
+};
+
+export type DeleteInboundDomainResponse = {
+    /**
+     * AWS resources Temps left in place, for the user to remove if wanted.
+     */
+    left_in_aws: Array<string>;
 };
 
 export type DeleteResponse = {
@@ -21417,8 +21445,22 @@ export type HealthCheckEntryResponse = {
     status: string;
 };
 
+export type HealthCheckResponse = {
+    fix?: string | null;
+    key: string;
+    reason: string;
+    status: HealthStatus;
+    title: string;
+};
+
 export type HealthResponse = {
     summaries: Array<HealthSummary>;
+};
+
+export type HealthSectionResponse = {
+    checks: Array<HealthCheckResponse>;
+    key: string;
+    title: string;
 };
 
 /**
@@ -22949,6 +22991,59 @@ export type ImportedHostVerdict = {
     success: boolean;
 };
 
+export type InboundAddressListResponse = {
+    data: Array<InboundAddressResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type InboundAddressResponse = {
+    /**
+     * `local_part@domain`, when the domain is known.
+     */
+    address?: string | null;
+    created_at: string;
+    deliver_suspicious: boolean;
+    id: number;
+    inbound_domain_id: number;
+    local_part: string;
+    name?: string | null;
+    project_id: number;
+    updated_at: string;
+};
+
+export type InboundAttachmentResponse = {
+    content_id?: string | null;
+    content_type: string;
+    /**
+     * API path that downloads it.
+     */
+    download_path: string;
+    filename?: string | null;
+    id: number;
+    size_bytes: number;
+};
+
+/**
+ * Whether receiving is set up, so the console can onboard instead of
+ * hiding the feature.
+ */
+export type InboundCapabilityResponse = {
+    active_domains: number;
+    configured: boolean;
+    /**
+     * What is missing, when not configured.
+     */
+    reason?: string | null;
+    receiving_domains: number;
+    /**
+     * Console path that fixes it.
+     */
+    setup_path?: string | null;
+};
+
 export type InboundCheck = {
     /**
      * Whether ports 80 and 443 were checked from outside the box.
@@ -22962,6 +23057,60 @@ export type InboundCheck = {
      * The answer, when checked.
      */
     reachable?: boolean | null;
+};
+
+export type InboundDailyCountResponse = {
+    /**
+     * Start of the UTC day.
+     */
+    day: string;
+    received: number;
+    suspicious: number;
+};
+
+export type InboundDomainListResponse = {
+    data: Array<InboundDomainResponse>;
+};
+
+export type InboundDomainResponse = {
+    bucket?: string | null;
+    created_at: string;
+    domain: string;
+    email_domain_id: number;
+    id: number;
+    /**
+     * Why the last setup step failed.
+     */
+    last_error?: string | null;
+    last_received_at?: string | null;
+    manual_rule?: ManualRuleResponse | null;
+    /**
+     * The MX record the domain needs.
+     */
+    mx_record: MxRecordResponse;
+    provider_id: number;
+    region: string;
+    retention_days: number;
+    rule_name: string;
+    /**
+     * What in the active rule set keeps mail from Temps' rule and how to fix
+     * it: the rule that stops evaluation (`rule_blocked`), the rule already
+     * holding Temps' rule name (`awaiting_rule`), or, while `active`, the
+     * addresses an earlier rule stops. Kept when a later setup step fails.
+     */
+    rule_problem?: string | null;
+    rule_set_name?: string | null;
+    rule_set_owned_by_temps: boolean;
+    /**
+     * `pending`, `awaiting_rule` (add the rule to your rule set),
+     * `rule_blocked` (the rule exists but an earlier rule stops evaluation
+     * before it; `rule_problem` says which rule and how to fix it) or
+     * `active`.
+     */
+    status: string;
+    subscription_confirmed_at?: string | null;
+    topic_arn?: string | null;
+    updated_at: string;
 };
 
 /**
@@ -23005,6 +23154,180 @@ export type InboundFiltersResponse = {
      */
     max_pattern_chars: number;
 };
+
+export type InboundHealthResponse = {
+    checked_at: string;
+    domain: string;
+    inbound_domain_id: number;
+    overall: HealthStatus;
+    sections: Array<HealthSectionResponse>;
+};
+
+export type InboundMessageListResponse = {
+    data: Array<InboundMessageSummaryResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type InboundMessageResponse = {
+    address_id?: number | null;
+    attachments: Array<InboundAttachmentResponse>;
+    /**
+     * A body was cut at 256 KB; the full message stays in S3.
+     */
+    body_truncated: boolean;
+    cc: Array<string>;
+    dkim_verdict?: string | null;
+    dmarc_verdict?: string | null;
+    from_address: string;
+    from_name?: string | null;
+    /**
+     * The sender's HTML, unsanitised: render it only in a sandboxed frame.
+     */
+    html_body?: string | null;
+    id: string;
+    in_reply_to?: string | null;
+    inbound_domain_id: number;
+    message_id_header?: string | null;
+    plus_tag?: string | null;
+    project_id: number;
+    received_at: string;
+    recipient: string;
+    reply_to?: string | null;
+    size_bytes: number;
+    spam_verdict?: string | null;
+    spf_verdict?: string | null;
+    subject?: string | null;
+    text_body?: string | null;
+    to: Array<string>;
+    virus_verdict?: string | null;
+};
+
+export type InboundMessageSummaryResponse = {
+    address_id?: number | null;
+    dkim_verdict?: string | null;
+    dmarc_verdict?: string | null;
+    from_address: string;
+    from_name?: string | null;
+    id: string;
+    inbound_domain_id: number;
+    plus_tag?: string | null;
+    project_id: number;
+    received_at: string;
+    recipient: string;
+    size_bytes: number;
+    spam_verdict?: string | null;
+    spf_verdict?: string | null;
+    subject?: string | null;
+    virus_verdict?: string | null;
+};
+
+export type InboundSenderCountResponse = {
+    dkim_fail: number;
+    dmarc_fail: number;
+    /**
+     * The sender address' domain, lowercase.
+     */
+    domain: string;
+    received: number;
+    spf_fail: number;
+    suspicious: number;
+};
+
+export type InboundSetupApplyRequest = {
+    email_domain_id: number;
+    /**
+     * Days to keep received mail, 1-365. Default 30.
+     */
+    retention_days?: number | null;
+};
+
+export type InboundSetupPlanRequest = {
+    /**
+     * The verified email domain that should also receive.
+     */
+    email_domain_id: number;
+};
+
+/**
+ * Everything setup would change, and what blocks it. Nothing changes until
+ * the user applies it.
+ */
+export type InboundSetupPlanResponse = {
+    /**
+     * Problems that stop setup, each with its fix. Empty means it can run.
+     */
+    blockers: Array<string>;
+    bucket?: string | null;
+    changes: Array<PlannedChangeResponse>;
+    /**
+     * The domain's MX hosts today, most preferred first.
+     */
+    current_mx: Array<string>;
+    domain: string;
+    email_domain_id: number;
+    existing?: InboundDomainResponse | null;
+    /**
+     * IAM permissions the provider's credentials need for receiving.
+     */
+    iam_policy: string;
+    /**
+     * The MX record the domain needs.
+     */
+    mx_record: MxRecordResponse;
+    provider_id: number;
+    region: string;
+    rule_name: string;
+    rule_set: RuleSetPlanResponse;
+    topic_name: string;
+    warnings: Array<string>;
+    webhook_url: string;
+};
+
+export type InboundStatsResponse = {
+    /**
+     * One entry per day, oldest first, zero on days without mail.
+     */
+    daily: Array<InboundDailyCountResponse>;
+    days: number;
+    /**
+     * The ten busiest sender domains, most mail first.
+     */
+    senders: Array<InboundSenderCountResponse>;
+    /**
+     * Start of the window: midnight UTC, `days - 1` days before today.
+     */
+    since: string;
+    totals: InboundVerdictCountsResponse;
+    /**
+     * Mail to addresses nobody created, within the window and the 7 days
+     * the unrouted log keeps. `null` when the request filters by project or
+     * address, or the caller may not read receiving domains.
+     */
+    unrouted?: number | null;
+};
+
+/**
+ * Received mail by SES verdict. `suspicious` is mail that failed the spam,
+ * virus or DMARC check.
+ */
+export type InboundVerdictCountsResponse = {
+    dkim_fail: number;
+    dmarc_fail: number;
+    received: number;
+    spam: number;
+    spf_fail: number;
+    suspicious: number;
+    virus: number;
+};
+
+/**
+ * Filter received mail by SES' checks. A check that did not run or was
+ * not reported never counts as failed.
+ */
+export type InboundVerdictFilter = 'suspicious' | 'clean' | 'spam' | 'virus' | 'dmarc_fail' | 'spf_fail' | 'dkim_fail';
 
 export type IncidentBucket = {
     active_incidents: number;
@@ -25496,6 +25819,19 @@ export type ManualAction = {
  */
 export type ManualActionTiming = 'before-migration' | 'after-migration' | 'within-hours';
 
+/**
+ * The rule for the user to add to their own active rule set.
+ */
+export type ManualRuleResponse = {
+    bucket: string;
+    cli_command: string;
+    object_key_prefix: string;
+    recipient: string;
+    rule_name: string;
+    rule_set_name: string;
+    topic_arn: string;
+};
+
 export type Maturity = 'stable' | 'beta' | 'experimental';
 
 export type McpDefinitionResponse = {
@@ -26912,6 +27248,13 @@ export type MultiNodeSettingsMasked = {
      * Whether control-plane↔agent mutual TLS is enforced.
      */
     require_mtls: boolean;
+};
+
+export type MxRecordResponse = {
+    name: string;
+    priority: number;
+    record_type: string;
+    value: string;
 };
 
 /**
@@ -31010,6 +31353,12 @@ export type PlaneIdentityResponse = {
     vxlan_vni?: number | null;
 };
 
+export type PlannedChangeResponse = {
+    action: string;
+    name: string;
+    resource: string;
+};
+
 /**
  * What a plan saw at a hostname it would write a record for.
  */
@@ -34008,11 +34357,22 @@ export type PublicIngressStatusResponse = {
      */
     effective_url: string;
     /**
+     * Set when the stored public ingress hostname sits inside the stored
+     * preview domain, with what to change: the hostname can collide with one
+     * Temps generates for an environment or a workspace preview. Settings
+     * saves are not blocked by it; changing either field so they no longer
+     * collide clears it. It does not change `configured`: reachability is
+     * checked separately, so an ingress host that is also unreachable sets
+     * `reason` and `configured: false` as well.
+     */
+    preview_domain_conflict?: string | null;
+    /**
      * Why callbacks will not arrive, when `configured` is false.
      */
     reason?: string | null;
     /**
-     * Console path that fixes it, when `configured` is false.
+     * Console path that fixes it, when `configured` is false or
+     * `preview_domain_conflict` is set.
      */
     setup_path?: string | null;
     /**
@@ -34743,6 +35103,13 @@ export type ReassignCustomDomainRequest = {
 
 export type ReauthorizationResponse = {
     authorization_url: string;
+};
+
+export type ReceiptRuleResponse = {
+    actions: Array<string>;
+    enabled: boolean;
+    name: string;
+    recipients: Array<string>;
 };
 
 /**
@@ -36597,6 +36964,22 @@ export type RotateClusterCaResponse = {
     revoked_enrollment_tokens: number;
 };
 
+export type RoundTripResponse = {
+    /**
+     * What happened; for a failure, where it stopped and what to check.
+     */
+    detail: string;
+    id: string;
+    inbound_domain_id: number;
+    latency_ms?: number | null;
+    received_at?: string | null;
+    recipient: string;
+    sent_at?: string | null;
+    state: RoundTripState;
+};
+
+export type RoundTripState = 'waiting' | 'received' | 'failed' | 'timed_out';
+
 export type RouteRefreshResponse = {
     /**
      * Human-readable message
@@ -36691,6 +37074,21 @@ export type RuleServe = {
 } | {
     kind: 'split';
     split: Array<VariantWeight>;
+};
+
+export type RuleSetPlanKind = 'create_and_activate' | 'add_to_temps_set' | 'user_owned' | 'unknown';
+
+export type RuleSetPlanResponse = {
+    /**
+     * Rules already in a user-owned set.
+     */
+    existing_rules: Array<ReceiptRuleResponse>;
+    kind: RuleSetPlanKind;
+    name?: string | null;
+    /**
+     * Whether Temps' rule is already in a user-owned set.
+     */
+    rule_present: boolean;
 };
 
 export type RunBackupRequest = {
@@ -45024,6 +45422,24 @@ export type UnroutedHostSettings = {
     block?: boolean;
 };
 
+export type UnroutedMailListResponse = {
+    data: Array<UnroutedMailResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type UnroutedMailResponse = {
+    from_address: string;
+    id: number;
+    received_at: string;
+    recipient: string;
+    spam_verdict?: string | null;
+    subject?: string | null;
+    virus_verdict?: string | null;
+};
+
 /**
  * A feature from the source platform that cannot be migrated
  */
@@ -46120,6 +46536,21 @@ export type UpdateIdenticalBuildsRequest = {
      * Defaults to `source` (same repository and path).
      */
     scope?: IdenticalBuildScope;
+};
+
+export type UpdateInboundAddressRequest = {
+    deliver_suspicious?: boolean | null;
+    /**
+     * New display name; an empty string clears it, absent keeps it.
+     */
+    name?: string | null;
+};
+
+export type UpdateInboundDomainRequest = {
+    /**
+     * Days to keep received mail, 1-365.
+     */
+    retention_days: number;
 };
 
 export type UpdateInboundFilterRequest = {
@@ -60981,6 +61412,10 @@ export type CreateBackupScheduleData = {
 
 export type CreateBackupScheduleErrors = {
     /**
+     * Invalid schedule: a backup_type other than full, a blank name, an invalid cron expression, a retention period out of range, or no targets
+     */
+    400: ProblemDetails;
+    /**
      * Unauthorized
      */
     401: ProblemDetails;
@@ -65033,6 +65468,10 @@ export type DeleteEmailDomainErrors = {
      */
     404: unknown;
     /**
+     * The domain still receives mail; remove receiving for it first
+     */
+    409: unknown;
+    /**
      * Internal server error (includes provider-side cleanup failure; the local record is still deleted)
      */
     500: unknown;
@@ -65339,6 +65778,780 @@ export type VerifyDomainResponses = {
 
 export type VerifyDomainResponse = VerifyDomainResponses[keyof VerifyDomainResponses];
 
+export type ListInboundAddressesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        inbound_domain_id?: number | null;
+        project_id?: number | null;
+        /**
+         * Page number, from 1. Default 1.
+         */
+        page?: number | null;
+        /**
+         * Items per page. Default 20, max 100.
+         */
+        page_size?: number | null;
+    };
+    url: '/email-inbound/addresses';
+};
+
+export type ListInboundAddressesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type ListInboundAddressesResponses = {
+    /**
+     * Addresses, newest first
+     */
+    200: InboundAddressListResponse;
+};
+
+export type ListInboundAddressesResponse = ListInboundAddressesResponses[keyof ListInboundAddressesResponses];
+
+export type DeleteInboundAddressData = {
+    body?: never;
+    path: {
+        /**
+         * Address ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/addresses/{id}';
+};
+
+export type DeleteInboundAddressErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+    /**
+     * Address not found
+     */
+    404: unknown;
+};
+
+export type DeleteInboundAddressResponses = {
+    /**
+     * Deleted
+     */
+    204: void;
+};
+
+export type DeleteInboundAddressResponse = DeleteInboundAddressResponses[keyof DeleteInboundAddressResponses];
+
+export type UpdateInboundAddressData = {
+    body: UpdateInboundAddressRequest;
+    path: {
+        /**
+         * Address ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/addresses/{id}';
+};
+
+export type UpdateInboundAddressErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+    /**
+     * Address not found
+     */
+    404: unknown;
+};
+
+export type UpdateInboundAddressResponses = {
+    /**
+     * Updated
+     */
+    200: InboundAddressResponse;
+};
+
+export type UpdateInboundAddressResponse = UpdateInboundAddressResponses[keyof UpdateInboundAddressResponses];
+
+export type GetInboundCapabilityData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/capability';
+};
+
+export type GetInboundCapabilityErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+};
+
+export type GetInboundCapabilityResponses = {
+    /**
+     * Receiving capability
+     */
+    200: InboundCapabilityResponse;
+};
+
+export type GetInboundCapabilityResponse = GetInboundCapabilityResponses[keyof GetInboundCapabilityResponses];
+
+export type ListInboundDomainsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/domains';
+};
+
+export type ListInboundDomainsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+};
+
+export type ListInboundDomainsResponses = {
+    /**
+     * Receiving domains
+     */
+    200: InboundDomainListResponse;
+};
+
+export type ListInboundDomainsResponse = ListInboundDomainsResponses[keyof ListInboundDomainsResponses];
+
+export type ApplyInboundSetupData = {
+    body: InboundSetupApplyRequest;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/domains';
+};
+
+export type ApplyInboundSetupErrors = {
+    /**
+     * Blocked: the detail lists each blocker and its fix
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
+     */
+    403: unknown;
+    /**
+     * Email domain or provider not found
+     */
+    404: unknown;
+    /**
+     * Another receiving domain has this name
+     */
+    409: unknown;
+    /**
+     * An AWS step failed; the detail names it
+     */
+    502: unknown;
+};
+
+export type ApplyInboundSetupResponses = {
+    /**
+     * Setup ran; see status
+     */
+    200: InboundDomainResponse;
+};
+
+export type ApplyInboundSetupResponse = ApplyInboundSetupResponses[keyof ApplyInboundSetupResponses];
+
+export type DeleteInboundDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}';
+};
+
+export type DeleteInboundDomainErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type DeleteInboundDomainResponses = {
+    /**
+     * Deleted
+     */
+    200: DeleteInboundDomainResponse;
+};
+
+export type DeleteInboundDomainResponse2 = DeleteInboundDomainResponses[keyof DeleteInboundDomainResponses];
+
+export type GetInboundDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}';
+};
+
+export type GetInboundDomainErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type GetInboundDomainResponses = {
+    /**
+     * Receiving domain
+     */
+    200: InboundDomainResponse;
+};
+
+export type GetInboundDomainResponse = GetInboundDomainResponses[keyof GetInboundDomainResponses];
+
+export type UpdateInboundDomainData = {
+    body: UpdateInboundDomainRequest;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}';
+};
+
+export type UpdateInboundDomainErrors = {
+    /**
+     * retention_days outside 1-365
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+    /**
+     * The bucket's expiration rule could not be changed
+     */
+    502: unknown;
+};
+
+export type UpdateInboundDomainResponses = {
+    /**
+     * Updated
+     */
+    200: InboundDomainResponse;
+};
+
+export type UpdateInboundDomainResponse = UpdateInboundDomainResponses[keyof UpdateInboundDomainResponses];
+
+export type CreateInboundAddressData = {
+    body: CreateInboundAddressRequest;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/addresses';
+};
+
+export type CreateInboundAddressErrors = {
+    /**
+     * Invalid local part
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+    /**
+     * Receiving domain or project not found
+     */
+    404: unknown;
+    /**
+     * The address already exists
+     */
+    409: unknown;
+};
+
+export type CreateInboundAddressResponses = {
+    /**
+     * Created
+     */
+    201: InboundAddressResponse;
+};
+
+export type CreateInboundAddressResponse = CreateInboundAddressResponses[keyof CreateInboundAddressResponses];
+
+export type GetInboundHealthData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: {
+        /**
+         * Skip the 60-second cache.
+         */
+        refresh?: boolean;
+    };
+    url: '/email-inbound/domains/{id}/health';
+};
+
+export type GetInboundHealthErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type GetInboundHealthResponses = {
+    /**
+     * Health report
+     */
+    200: InboundHealthResponse;
+};
+
+export type GetInboundHealthResponse = GetInboundHealthResponses[keyof GetInboundHealthResponses];
+
+export type RecheckInboundDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/recheck';
+};
+
+export type RecheckInboundDomainErrors = {
+    /**
+     * Blocked: the detail lists each blocker and its fix
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+    /**
+     * An AWS step failed; the detail names it
+     */
+    502: unknown;
+};
+
+export type RecheckInboundDomainResponses = {
+    /**
+     * Setup ran; see status
+     */
+    200: InboundDomainResponse;
+};
+
+export type RecheckInboundDomainResponse = RecheckInboundDomainResponses[keyof RecheckInboundDomainResponses];
+
+export type StartRoundTripData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/round-trip';
+};
+
+export type StartRoundTripErrors = {
+    /**
+     * Receiving is not set up yet
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type StartRoundTripResponses = {
+    /**
+     * Probe sent (or refused by SES; see state)
+     */
+    202: RoundTripResponse;
+};
+
+export type StartRoundTripResponse = StartRoundTripResponses[keyof StartRoundTripResponses];
+
+export type GetRoundTripData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+        /**
+         * Round-trip test ID
+         */
+        probe_id: string;
+    };
+    query?: never;
+    url: '/email-inbound/domains/{id}/round-trip/{probe_id}';
+};
+
+export type GetRoundTripErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain or test not found
+     */
+    404: unknown;
+};
+
+export type GetRoundTripResponses = {
+    /**
+     * Test status
+     */
+    200: RoundTripResponse;
+};
+
+export type GetRoundTripResponse = GetRoundTripResponses[keyof GetRoundTripResponses];
+
+export type ListUnroutedMailData = {
+    body?: never;
+    path: {
+        /**
+         * Receiving domain ID
+         */
+        id: number;
+    };
+    query?: {
+        page?: number | null;
+        page_size?: number | null;
+    };
+    url: '/email-inbound/domains/{id}/unrouted';
+};
+
+export type ListUnroutedMailErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Receiving domain not found
+     */
+    404: unknown;
+};
+
+export type ListUnroutedMailResponses = {
+    /**
+     * Unrouted mail, newest first
+     */
+    200: UnroutedMailListResponse;
+};
+
+export type ListUnroutedMailResponse = ListUnroutedMailResponses[keyof ListUnroutedMailResponses];
+
+export type ListInboundMessagesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: number | null;
+        inbound_domain_id?: number | null;
+        address_id?: number | null;
+        /**
+         * Substring of the sender address.
+         */
+        from?: string | null;
+        /**
+         * Catch up from a message: only messages stored after this one, oldest
+         * first. Pass the last message you handled; `page` is ignored. For an
+         * agent that polls, or that missed `email.received` events while down.
+         */
+        after?: string | null;
+        /**
+         * Only messages with these SES verdicts.
+         */
+        verdict?: InboundVerdictFilter | null;
+        /**
+         * Page number, from 1. Default 1.
+         */
+        page?: number | null;
+        /**
+         * Items per page. Default 20, max 100.
+         */
+        page_size?: number | null;
+    };
+    url: '/email-inbound/messages';
+};
+
+export type ListInboundMessagesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type ListInboundMessagesResponses = {
+    /**
+     * Received mail without bodies
+     */
+    200: InboundMessageListResponse;
+};
+
+export type ListInboundMessagesResponse = ListInboundMessagesResponses[keyof ListInboundMessagesResponses];
+
+export type GetInboundMessageData = {
+    body?: never;
+    path: {
+        /**
+         * Message ID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/email-inbound/messages/{id}';
+};
+
+export type GetInboundMessageErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Message not found
+     */
+    404: unknown;
+};
+
+export type GetInboundMessageResponses = {
+    /**
+     * The message
+     */
+    200: InboundMessageResponse;
+};
+
+export type GetInboundMessageResponse = GetInboundMessageResponses[keyof GetInboundMessageResponses];
+
+export type DownloadInboundAttachmentData = {
+    body?: never;
+    path: {
+        /**
+         * Message ID
+         */
+        id: string;
+        /**
+         * Attachment ID
+         */
+        attachment_id: number;
+    };
+    query?: never;
+    url: '/email-inbound/messages/{id}/attachments/{attachment_id}';
+};
+
+export type DownloadInboundAttachmentErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Message or attachment not found
+     */
+    404: unknown;
+    /**
+     * The raw message could not be read from S3
+     */
+    502: unknown;
+};
+
+export type DownloadInboundAttachmentResponses = {
+    /**
+     * The attachment's bytes
+     */
+    200: Blob | File;
+};
+
+export type DownloadInboundAttachmentResponse = DownloadInboundAttachmentResponses[keyof DownloadInboundAttachmentResponses];
+
+export type PlanInboundSetupData = {
+    body: InboundSetupPlanRequest;
+    path?: never;
+    query?: never;
+    url: '/email-inbound/setup/plan';
+};
+
+export type PlanInboundSetupErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or a deployment token
+     */
+    403: unknown;
+    /**
+     * Email domain or provider not found
+     */
+    404: unknown;
+    /**
+     * The provider's credentials could not be used
+     */
+    502: unknown;
+};
+
+export type PlanInboundSetupResponses = {
+    /**
+     * What setup would do
+     */
+    200: InboundSetupPlanResponse;
+};
+
+export type PlanInboundSetupResponse = PlanInboundSetupResponses[keyof PlanInboundSetupResponses];
+
+export type GetInboundStatsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        project_id?: number;
+        inbound_domain_id?: number;
+        address_id?: number;
+        /**
+         * Days to cover, ending today (UTC). Default 30, max 90.
+         */
+        days?: number;
+    };
+    url: '/email-inbound/stats';
+};
+
+export type GetInboundStatsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to the project
+     */
+    403: unknown;
+};
+
+export type GetInboundStatsResponses = {
+    /**
+     * Received-mail counts
+     */
+    200: InboundStatsResponse;
+};
+
+export type GetInboundStatsResponse = GetInboundStatsResponses[keyof GetInboundStatsResponses];
+
 export type ListEmailProvidersData = {
     body?: never;
     path?: never;
@@ -65438,6 +66651,10 @@ export type DeleteEmailProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * A domain of this provider still receives mail; remove receiving for it first
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -110095,6 +111312,10 @@ export type UpdateWebhookErrors = {
      */
     404: unknown;
     /**
+     * The webhook's subscription changed while this update was checked; nothing was changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -117154,6 +118375,38 @@ export type GetControlPlaneReachResponses = {
 };
 
 export type GetControlPlaneReachResponse = GetControlPlaneReachResponses[keyof GetControlPlaneReachResponses];
+
+export type SesInboundWebhookData = {
+    /**
+     * SNS envelope
+     */
+    body: string;
+    path?: never;
+    query?: never;
+    url: '/t/webhook/ses-inbound';
+};
+
+export type SesInboundWebhookErrors = {
+    /**
+     * Not an SNS envelope
+     */
+    400: unknown;
+    /**
+     * Unknown topic or invalid signature
+     */
+    403: unknown;
+    /**
+     * Not stored, or the signing certificate is unavailable; SNS retries
+     */
+    503: unknown;
+};
+
+export type SesInboundWebhookResponses = {
+    /**
+     * Accepted
+     */
+    200: unknown;
+};
 
 export type ListTeamsData = {
     body?: never;

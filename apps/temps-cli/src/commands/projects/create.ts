@@ -48,7 +48,7 @@ interface ProjectEnvVar {
   value: string
   is_secret: boolean
 }
-import { readEnvFile, findEnvFiles } from '../../lib/env-file.js'
+import { describeEnvValue, readEnvFile, findEnvFiles } from '../../lib/env-file.js'
 
 // Shared utilities (extracted to avoid duplication with setup wizard)
 import {
@@ -832,9 +832,10 @@ async function configureEnvironmentVariables(): Promise<ProjectEnvVar[]> {
       info(`Found ${entries.length} variable(s) in ${colors.bold(filePath)}:`)
       newline()
 
+      // Values are never shown, not even their start: this runs before the
+      // user says whether they are secrets.
       for (const [key, value] of entries) {
-        const masked = value.length > 30 ? `${value.substring(0, 30)}...` : value
-        keyValue(`  ${key}`, colors.muted(masked))
+        keyValue(`  ${key}`, colors.muted(describeEnvValue(value)))
       }
 
       newline()
