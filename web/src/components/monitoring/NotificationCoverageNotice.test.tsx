@@ -5,7 +5,8 @@ import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type { NotificationDeliveryCoverageResponse } from '@/api/client/types.gen'
-import { CoverageMessage, coverageQuery } from './NotificationCoverageNotice'
+import { CoverageMessage } from './NotificationCoverageNotice'
+import { coverageQuery } from './notificationRouteUtils'
 
 function render(coverage: NotificationDeliveryCoverageResponse) {
   return renderToStaticMarkup(
@@ -77,9 +78,13 @@ describe('CoverageMessage', () => {
 })
 
 describe('coverageQuery', () => {
-  test('asks about the rule\'s own project and source', () => {
+  test("asks about the rule's own project and source", () => {
     expect(
-      coverageQuery({ severity: 'error', projectId: 7, source: 'error_tracking' })
+      coverageQuery({
+        severity: 'error',
+        projectId: 7,
+        source: 'error_tracking',
+      })
     ).toEqual({ severity: 'error', project_id: 7, source: 'error_tracking' })
   })
 

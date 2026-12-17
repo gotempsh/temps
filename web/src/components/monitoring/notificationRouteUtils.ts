@@ -166,3 +166,20 @@ export const routeUpdateBody = <
     ...(sameRouteSources(saved.sources, sources) ? {} : { sources }),
   }
 }
+
+// What the rule's notifications carry, so coverage matches the routes they really reach.
+export function coverageQuery({
+  severity,
+  projectId,
+  source,
+}: {
+  severity: string
+  projectId?: number
+  source?: NotificationSource
+}) {
+  return {
+    severity,
+    ...(projectId != null ? { project_id: projectId } : {}),
+    ...(source ? { source } : {}),
+  }
+}

@@ -8,6 +8,7 @@ import type {
 } from '@/api/client/types.gen'
 import { Skeleton } from '@/components/ui/skeleton'
 import { locationPath, withReturnTo } from '@/lib/safe-return-to'
+import { coverageQuery } from './notificationRouteUtils'
 import { Callout } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useLocation } from 'react-router'
@@ -21,19 +22,6 @@ interface NotificationCoverageNoticeProps {
   source?: NotificationSource
   /** Runs before leaving for provider/route setup, e.g. to save a draft. */
   onLeave?: () => void
-}
-
-// What the rule's notifications carry, so coverage matches the routes they really reach.
-export function coverageQuery({
-  severity,
-  projectId,
-  source,
-}: Pick<NotificationCoverageNoticeProps, 'severity' | 'projectId' | 'source'>) {
-  return {
-    severity,
-    ...(projectId != null ? { project_id: projectId } : {}),
-    ...(source ? { source } : {}),
-  }
 }
 
 const linkClass = 'font-medium underline underline-offset-4'
