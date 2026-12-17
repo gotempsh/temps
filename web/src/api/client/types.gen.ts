@@ -39667,7 +39667,8 @@ export type SecurityConfig = {
  */
 export type SecurityHeadersConfig = {
     /**
-     * Custom CSP (only used if preset is "custom")
+     * Content-Security-Policy. Setting it, or any other header here,
+     * replaces the preset's headers rather than overriding this one.
      */
     contentSecurityPolicy?: string | null;
     /**
@@ -39682,19 +39683,25 @@ export type SecurityHeadersConfig = {
      */
     enabled?: boolean | null;
     /**
-     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom"
+     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom".
+     * Its headers are sent only while none of the four headers below is
+     * set: setting any of them replaces the whole preset, so only the
+     * headers set here are sent. "disabled" sends none, even then.
      */
     preset?: string | null;
     /**
-     * Referrer-Policy override
+     * Referrer-Policy. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     referrerPolicy?: string | null;
     /**
-     * HSTS override
+     * Strict-Transport-Security (HSTS). Setting it, or any other header
+     * here, replaces the preset's headers rather than overriding this one.
      */
     strictTransportSecurity?: string | null;
     /**
-     * X-Frame-Options override
+     * X-Frame-Options. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     xFrameOptions?: string | null;
 };
