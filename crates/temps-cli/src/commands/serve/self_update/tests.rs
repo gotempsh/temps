@@ -183,6 +183,7 @@ fn updater(dir: &Path, disabled_by_flag: bool, supervisor: SupervisorKind) -> Bi
         data_dir: dir.to_path_buf(),
         disabled_by_flag,
         supervisor,
+        systemd_restart: None,
         topology_caveat: None,
         update_status: Arc::new(UpdateStatusSlot::new()),
         state: Arc::new(RwLock::new(UpdaterState::default())),
@@ -1106,4 +1107,303 @@ fn test_capability_reports_migration_progress_from_state() {
         Some("m20260811_add_column")
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A system unit `temps.service` with `Restart={restart}` and no exit-status
+/// settings.
+fn unit_policy(restart: &str) -> SystemdRestartPolicy {
+    SystemdRestartPolicy {
+        unit: "temps.service".to_string(),
+        scope: SystemdScope::System,
+        restart: restart.to_string(),
+        success_exit_status: Vec::new(),
+        prevent_exit_status: Vec::new(),
+        force_exit_status: Vec::new(),
+    }
+}
+
+/// A systemd updater whose unit has this policy.
+fn updater_with_policy(dir: &Path, policy: SystemdRestartPolicy) -> BinarySelfUpdater {
+    let mut updater = updater(dir, false, SupervisorKind::Systemd);
+    updater.systemd_restart = Some(policy);
+    updater
+}
+
+/// A systemd updater whose unit has `Restart={restart}`.
+fn updater_with_restart(dir: &Path, restart: &str) -> BinarySelfUpdater {
+    updater_with_policy(dir, unit_policy(restart))
+}
+
+/// The default exit must be non-zero: `Restart=on-failure` and launchd's
+/// `KeepAlive.SuccessfulExit = false` treat a clean exit as a deliberate stop.
+#[test]
+fn test_default_update_exit_status_is_non_zero() {
+    assert_ne!(RESTART_EXIT_CODE, 0);
+}
+
+/// Each unit gets an exit status it restarts on: a clean 0 where that works
+/// (as before this policy check existed), 75 where only a failure restarts.
+#[test]
+fn test_update_exits_with_a_status_the_unit_restarts_on() {
+    assert_eq!(unit_policy("always").relaunch_exit_code(), Some(0));
+    assert_eq!(unit_policy("on-success").relaunch_exit_code(), Some(0));
+    assert_eq!(
+        unit_policy("on-failure").relaunch_exit_code(),
+        Some(RESTART_EXIT_CODE)
+    );
+    for restart in ["no", "on-abnormal", "on-abort", "on-watchdog"] {
+        assert_eq!(
+            unit_policy(restart).relaunch_exit_code(),
+            None,
+            "Restart={restart}"
+        );
+    }
+}
+
+/// `RestartPreventExitStatus=`, `SuccessExitStatus=` and
+/// `RestartForceExitStatus=` change which statuses restart the unit.
+#[test]
+fn test_exit_status_settings_override_restart() {
+    let mut always_but_not_0 = unit_policy("always");
+    always_but_not_0.prevent_exit_status = vec![0];
+    assert_eq!(
+        always_but_not_0.relaunch_exit_code(),
+        Some(RESTART_EXIT_CODE)
+    );
+
+    let mut always_but_neither = unit_policy("always");
+    always_but_neither.prevent_exit_status = vec![0, RESTART_EXIT_CODE];
+    assert_eq!(always_but_neither.relaunch_exit_code(), None);
+
+    let mut on_failure_75_is_success = unit_policy("on-failure");
+    on_failure_75_is_success.success_exit_status = vec![RESTART_EXIT_CODE];
+    assert_eq!(on_failure_75_is_success.relaunch_exit_code(), None);
+
+    let mut on_success_75_is_success = unit_policy("on-success");
+    on_success_75_is_success.prevent_exit_status = vec![0];
+    on_success_75_is_success.success_exit_status = vec![RESTART_EXIT_CODE];
+    assert_eq!(
+        on_success_75_is_success.relaunch_exit_code(),
+        Some(RESTART_EXIT_CODE)
+    );
+
+    let mut no_but_forced = unit_policy("no");
+    no_but_forced.force_exit_status = vec![RESTART_EXIT_CODE];
+    assert_eq!(no_but_forced.relaunch_exit_code(), Some(RESTART_EXIT_CODE));
+}
+
+/// The plan picks the unit's status under systemd, falls back to 75 when the
+/// policy is unknown or another supervisor runs temps, and turns manual when
+/// the unit would not start temps again.
+#[test]
+fn test_automatic_restart_plan_follows_the_unit() {
+    assert_eq!(
+        automatic_restart_plan(SupervisorKind::Systemd, Some(&unit_policy("always"))),
+        RestartPlan::Exit(0)
+    );
+    assert_eq!(
+        automatic_restart_plan(SupervisorKind::Systemd, Some(&unit_policy("on-failure"))),
+        RestartPlan::Exit(RESTART_EXIT_CODE)
+    );
+    assert_eq!(
+        automatic_restart_plan(SupervisorKind::Systemd, Some(&unit_policy("on-abnormal"))),
+        RestartPlan::Manual
+    );
+    assert_eq!(
+        automatic_restart_plan(SupervisorKind::Systemd, None),
+        RestartPlan::Exit(RESTART_EXIT_CODE)
+    );
+    assert_eq!(
+        automatic_restart_plan(SupervisorKind::Launchd, Some(&unit_policy("no"))),
+        RestartPlan::Exit(RESTART_EXIT_CODE)
+    );
+}
+
+#[test]
+fn test_units_that_relaunch_keep_the_automatic_restart() {
+    for restart in ["always", "on-failure", "on-success"] {
+        let dir = temp_dir(&format!("restart-{restart}"));
+        let cap = updater_with_restart(&dir, restart).capability(&policy(true));
+        assert!(cap.can_apply, "Restart={restart}");
+        assert_eq!(
+            cap.restart_mode,
+            SelfUpdateRestartMode::Automatic,
+            "Restart={restart}"
+        );
+        assert!(cap.caveat.is_none(), "Restart={restart}: {:?}", cap.caveat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A unit that would not start temps again after the update exits must not
+/// be exited: install, keep serving, and say how to finish.
+#[test]
+fn test_units_that_do_not_relaunch_get_a_manual_restart_and_say_why() {
+    for restart in ["no", "on-abnormal", "on-abort", "on-watchdog"] {
+        let dir = temp_dir(&format!("restart-{restart}"));
+        let cap = updater_with_restart(&dir, restart).capability(&policy(true));
+        assert!(cap.can_apply, "Restart={restart} still installs");
+        assert_eq!(
+            cap.restart_mode,
+            SelfUpdateRestartMode::Manual,
+            "Restart={restart}"
+        );
+        let caveat = cap.caveat.unwrap_or_default();
+        assert!(
+            caveat.contains(&format!("Restart={restart}")),
+            "caveat names the policy: {caveat}"
+        );
+        assert!(
+            caveat.contains("sudo systemctl restart temps.service"),
+            "caveat gives the command: {caveat}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `Restart=always` with both candidate statuses prevented is manual too, and
+/// the caveat names the setting responsible.
+#[test]
+fn test_prevented_exit_statuses_get_a_manual_restart() {
+    let dir = temp_dir("restart-prevented");
+    let mut unit = unit_policy("always");
+    unit.prevent_exit_status = vec![0, RESTART_EXIT_CODE];
+    let cap = updater_with_policy(&dir, unit).capability(&policy(true));
+    assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Manual);
+    let caveat = cap.caveat.unwrap_or_default();
+    assert!(
+        caveat.contains("RestartPreventExitStatus=0 75"),
+        "caveat names the setting: {caveat}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A user service is restarted through the user's manager, without sudo.
+#[test]
+fn test_user_service_caveat_uses_the_user_manager() {
+    let dir = temp_dir("restart-user");
+    let mut unit = unit_policy("no");
+    unit.scope = SystemdScope::User;
+    let caveat = updater_with_policy(&dir, unit)
+        .capability(&policy(true))
+        .caveat
+        .unwrap_or_default();
+    assert!(
+        caveat.contains("`systemctl --user restart temps.service`"),
+        "caveat targets the user manager: {caveat}"
+    );
+    assert!(
+        !caveat.contains("sudo"),
+        "no sudo for a user unit: {caveat}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An unreadable policy keeps the automatic restart: the non-zero exit
+/// already covers the policies that relaunch, and refusing would downgrade
+/// every install where `systemctl` is not on the PATH.
+#[test]
+fn test_unknown_systemd_policy_keeps_the_automatic_restart() {
+    let dir = temp_dir("restart-unknown");
+    let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(true));
+    assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Automatic);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The policy only matters under systemd.
+#[test]
+fn test_restart_policy_is_ignored_outside_systemd() {
+    let dir = temp_dir("restart-launchd");
+    let mut updater = updater(&dir, false, SupervisorKind::Launchd);
+    updater.systemd_restart = Some(unit_policy("no"));
+    let cap = updater.capability(&policy(true));
+    assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Automatic);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// While an installed update waits for its restart, another install would
+/// overwrite the rollback copy of the version still serving. It is refused
+/// with the reason and the command that activates the installed one.
+#[test]
+fn test_install_waiting_for_restart_blocks_another_update() {
+    let dir = temp_dir("pending-restart-blocks");
+    let updater = updater_with_restart(&dir, "no");
+    updater.set_phase(SelfUpdatePhase::PendingRestart, None);
+
+    let cap = updater.capability(&policy(true));
+    assert!(!cap.can_apply);
+    assert_eq!(cap.blocker, Some(SelfUpdateBlocker::InProgress));
+    let reason = cap.reason.unwrap_or_default();
+    assert!(
+        reason.contains("sudo systemctl restart temps.service"),
+        "reason says how to activate it: {reason}"
+    );
+
+    let err = updater
+        .start(None, Some(1), &policy(true))
+        .expect_err("must refuse a second install before the restart");
+    assert!(
+        matches!(
+            err,
+            SelfUpdateError::Unavailable {
+                blocker: SelfUpdateBlocker::InProgress,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // The claim itself refuses too, so a caller racing past the advisory
+    // blocker check cannot start a second install either.
+    assert!(matches!(
+        updater.try_claim(),
+        Err(SelfUpdateError::AlreadyRunning { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_service_unit_is_read_from_the_cgroup_listing() {
+    assert_eq!(
+        service_unit_from_cgroup("0::/system.slice/temps.service\n"),
+        Some(("temps.service".to_string(), SystemdScope::System))
+    );
+    // cgroup v1 lists one line per hierarchy.
+    assert_eq!(
+        service_unit_from_cgroup(
+            "12:pids:/system.slice/temps-eu.service\n1:name=systemd:/system.slice/temps-eu.service\n"
+        ),
+        Some(("temps-eu.service".to_string(), SystemdScope::System))
+    );
+    // A unit below a user manager belongs to that user's manager.
+    assert_eq!(
+        service_unit_from_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/temps.service\n"
+        ),
+        Some(("temps.service".to_string(), SystemdScope::User))
+    );
+    // A shell inside a session scope is not a service.
+    assert_eq!(
+        service_unit_from_cgroup("0::/user.slice/user-1000.slice/session-3.scope\n"),
+        None
+    );
+}
+
+#[test]
+fn test_restart_properties_are_parsed_from_systemctl_show() {
+    let parsed = parse_restart_properties(
+        "Restart=always\nSuccessExitStatus=75 SIGUSR1\nRestartPreventExitStatus=0 1\n\
+         RestartForceExitStatus=\n",
+    )
+    .expect("Restart= is present");
+    assert_eq!(
+        parsed,
+        RestartProperties {
+            restart: "always".to_string(),
+            success_exit_status: vec![75],
+            prevent_exit_status: vec![0, 1],
+            force_exit_status: Vec::new(),
+        }
+    );
+    assert_eq!(parse_restart_properties("Restart=\n"), None);
+    assert_eq!(parse_restart_properties(""), None);
 }
