@@ -193,7 +193,9 @@ impl From<InstantiationError> for Problem {
                 | TemplateEnvironmentError::MissingRequired { .. }
                 | TemplateEnvironmentError::UnsupportedGenerator { .. }
                 | TemplateEnvironmentError::AlreadyConfigured { .. }
-                | TemplateEnvironmentError::Unknown { .. } => {
+                | TemplateEnvironmentError::Unknown { .. }
+                | TemplateEnvironmentError::InvalidName { .. }
+                | TemplateEnvironmentError::SecretWithoutValue { .. } => {
                     instantiation_problem(StatusCode::BAD_REQUEST, "Invalid Variables", &error)
                 }
             },

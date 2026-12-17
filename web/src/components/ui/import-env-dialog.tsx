@@ -16,13 +16,15 @@ import {
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
+import {
+  describeImportErrors,
+  type EnvTextSource,
+  parseImportedEnv,
+  type ParsedEnvVariable,
+} from './import-env-parse'
 import { resolveEnvironmentSelection } from './import-env-selection'
 
-export interface ParsedEnvVariable {
-  key: string
-  value: string
-  selected: boolean
-}
+export type { ParsedEnvVariable } from './import-env-parse'
 
 export interface ImportEnvDialogProps {
   /**
@@ -121,54 +123,46 @@ export function ImportEnvDialog({
   const [isImporting, setIsImporting] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [rawContent, setRawContent] = useState('')
+  // The content reads differently as a console copy and a CLI export, and
+  // nothing in it says which: nothing is offered until the user picks one.
+  const [sourceChoiceNeeded, setSourceChoiceNeeded] = useState(false)
 
   /**
-   * Parse .env file content into key-value pairs
+   * Parse .env content with the raw editor's parser and report what was
+   * found, including any line that could not be imported.
    */
-  const parseEnvFile = (content: string): ParsedEnvVariable[] => {
-    const lines = content.split('\n')
-    const variables: ParsedEnvVariable[] = []
+  const readEnvContent = (
+    content: string,
+    emptyMessage: string,
+    source?: EnvTextSource
+  ) => {
+    const { variables, errors, needsSource } = parseImportedEnv(
+      content,
+      existingKeys,
+      source
+    )
+    setParsedVariables(variables)
+    setSourceChoiceNeeded(needsSource)
 
-    for (const line of lines) {
-      const trimmedLine = line.trim()
-
-      // Skip empty lines and comments
-      if (!trimmedLine || trimmedLine.startsWith('#')) {
-        continue
-      }
-
-      // Parse KEY=VALUE format
-      const equalIndex = trimmedLine.indexOf('=')
-      if (equalIndex > 0) {
-        const key = trimmedLine.substring(0, equalIndex).trim()
-        let value = trimmedLine.substring(equalIndex + 1).trim()
-
-        // Remove surrounding quotes and unescape sequences.
-        // Mirrors apps/temps-cli/src/lib/env-file.ts so CLI and UI imports
-        // agree on multiline values like NPM_RC.
-        if (
-          (value.startsWith('"') && value.endsWith('"')) ||
-          (value.startsWith("'") && value.endsWith("'"))
-        ) {
-          value = value
-            .substring(1, value.length - 1)
-            .replace(/\\n/g, '\n')
-            .replace(/\\"/g, '"')
-            .replace(/\\'/g, "'")
-        }
-
-        // Check if key already exists
-        const alreadyExists = existingKeys?.has(key) ?? false
-
-        variables.push({
-          key,
-          value,
-          selected: !alreadyExists, // Auto-select only new variables
-        })
-      }
+    if (needsSource) {
+      toast.info('Choose where this content came from', {
+        description:
+          'Its backslashes mean different things in a console copy and a CLI export.',
+      })
+    } else if (variables.length === 0) {
+      toast.error(emptyMessage, {
+        description: describeImportErrors(errors) || undefined,
+      })
+    } else if (errors.length > 0) {
+      toast.warning(
+        `Found ${variables.length} environment variable${variables.length !== 1 ? 's' : ''}; ${errors.length} line${errors.length !== 1 ? 's were' : ' was'} skipped`,
+        { description: describeImportErrors(errors) }
+      )
+    } else {
+      toast.success(
+        `Found ${variables.length} environment variable${variables.length !== 1 ? 's' : ''}`
+      )
     }
-
-    return variables
   }
 
   /**
@@ -182,16 +176,10 @@ export function ImportEnvDialog({
     reader.onload = (e) => {
       const content = e.target?.result as string
       setRawContent(content)
-      const parsed = parseEnvFile(content)
-      setParsedVariables(parsed)
-
-      if (parsed.length === 0) {
-        toast.error('No valid environment variables found in the file')
-      } else {
-        toast.success(
-          `Found ${parsed.length} environment variable${parsed.length !== 1 ? 's' : ''}`
-        )
-      }
+      readEnvContent(
+        content,
+        'No valid environment variables found in the file'
+      )
     }
     reader.readAsText(file)
   }
@@ -204,16 +192,12 @@ export function ImportEnvDialog({
       toast.error('Please paste or upload .env file content')
       return
     }
-    const parsed = parseEnvFile(rawContent)
-    setParsedVariables(parsed)
+    readEnvContent(rawContent, 'No valid environment variables found')
+  }
 
-    if (parsed.length === 0) {
-      toast.error('No valid environment variables found')
-    } else {
-      toast.success(
-        `Found ${parsed.length} environment variable${parsed.length !== 1 ? 's' : ''}`
-      )
-    }
+  /** Read the content again as the source the user picked. */
+  const chooseSource = (source: EnvTextSource) => {
+    readEnvContent(rawContent, 'No valid environment variables found', source)
   }
 
   /**
@@ -273,6 +257,7 @@ export function ImportEnvDialog({
 
       // Reset state
       setParsedVariables([])
+      setSourceChoiceNeeded(false)
       setSelectedEnvironments(undefined)
       setRawContent('')
       if (fileInputRef.current) {
@@ -337,6 +322,39 @@ export function ImportEnvDialog({
               Parse content
             </Button>
           </div>
+
+          {sourceChoiceNeeded && (
+            <div
+              role="group"
+              aria-label="Where this content came from"
+              className="space-y-2 rounded-md border p-3"
+            >
+              <p className="text-sm">
+                Backslashes here read differently in a console copy and a CLI
+                export. Where is this content from?
+              </p>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Copied with Copy as .env in the console"
+                  onClick={() => chooseSource('console')}
+                >
+                  Console copy
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  title="Written by temps envs vars export"
+                  onClick={() => chooseSource('cli')}
+                >
+                  CLI export
+                </Button>
+              </div>
+            </div>
+          )}
 
           {parsedVariables.length > 0 && (
             <>
@@ -444,6 +462,7 @@ export function ImportEnvDialog({
             onClick={() => {
               onOpenChange(false)
               setParsedVariables([])
+              setSourceChoiceNeeded(false)
               setSelectedEnvironments([])
               setRawContent('')
               if (fileInputRef.current) {

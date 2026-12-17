@@ -135,6 +135,19 @@ pub fn unroutable_host_reason(host: &str) -> Option<String> {
     None
 }
 
+/// The preview domain as the collision check compares it: no surrounding
+/// whitespace, no `*.` wildcard prefix, no trailing dot, lowercase.
+///
+/// Two spellings that normalize to the same value name the same namespace,
+/// so a save that only re-spells the preview domain has not changed it.
+pub fn normalize_preview_domain(preview_domain: &str) -> String {
+    preview_domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// Why `host` cannot be the public ingress hostname given the preview domain,
 /// or `None` when the two do not collide.
 ///
@@ -155,11 +168,7 @@ pub fn preview_namespace_conflict(
     preview_domain: &str,
 ) -> Option<PublicIngressUrlError> {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let preview = preview_domain
-        .trim()
-        .trim_start_matches("*.")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let preview = normalize_preview_domain(preview_domain);
     if host.is_empty() || preview.is_empty() {
         return None;
     }
@@ -297,6 +306,18 @@ impl AppSettings {
     /// the ingress host and there is no second platform hostname.
     pub fn public_ingress_hostname(&self) -> Option<String> {
         url_host(self.explicit_public_ingress_url()?)
+    }
+
+    /// Why the stored `public_ingress_url` collides with the stored preview
+    /// domain, or `None` when it does not (or no ingress URL is set).
+    ///
+    /// A save refuses to create this pair, but one can already be stored: it
+    /// predates the rule, or it was written by a path that does not check it.
+    /// Such a pair is kept as it is, so that unrelated settings still save,
+    /// and reported through the public ingress status for the operator to fix.
+    pub fn public_ingress_preview_conflict(&self) -> Option<PublicIngressUrlError> {
+        let host = self.public_ingress_hostname()?;
+        preview_namespace_conflict(&host, &self.preview_domain)
     }
 
     /// The ingress hostname, only when it is a hostname of its own.
@@ -491,6 +512,60 @@ mod tests {
             preview_namespace_conflict("hooks.example.com", "apps.example.com"),
             None
         );
+    }
+
+    #[test]
+    fn preview_domain_spellings_of_the_same_namespace_normalize_equal() {
+        for spelling in [
+            "preview.example.test",
+            " *.Preview.Example.Test. ",
+            "PREVIEW.example.test.",
+        ] {
+            assert_eq!(
+                normalize_preview_domain(spelling),
+                "preview.example.test",
+                "{spelling:?}"
+            );
+        }
+        assert_ne!(
+            normalize_preview_domain("preview.example.test"),
+            normalize_preview_domain("apps.example.test")
+        );
+    }
+
+    #[test]
+    fn a_stored_ingress_url_inside_the_stored_preview_domain_is_reported() {
+        let colliding = AppSettings {
+            public_ingress_url: Some("https://ingress.preview.example.test".into()),
+            preview_domain: "*.preview.example.test".into(),
+            ..Default::default()
+        };
+        let conflict = colliding
+            .public_ingress_preview_conflict()
+            .expect("the stored pair collides");
+        assert_eq!(
+            conflict,
+            PublicIngressUrlError::InsidePreviewDomain {
+                host: "ingress.preview.example.test".into(),
+                preview_domain: "preview.example.test".into(),
+            }
+        );
+
+        let apart = AppSettings {
+            public_ingress_url: Some("https://hooks.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(apart.public_ingress_preview_conflict(), None);
+
+        // With no explicit ingress URL there is no second hostname to collide.
+        let unset = AppSettings {
+            public_ingress_url: None,
+            external_url: Some("https://console.preview.example.test".into()),
+            preview_domain: "preview.example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(unset.public_ingress_preview_conflict(), None);
     }
 
     #[test]

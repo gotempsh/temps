@@ -105,6 +105,51 @@ async fn plan_reads_only_and_lists_every_change() {
 }
 
 #[tokio::test]
+async fn a_create_only_caller_cannot_change_a_domain_that_already_has_a_receiving_row() {
+    let Some(test_db) = database().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let fx = fixture(&db, None).await;
+    let aws = FakeAws::default();
+    let setup = service(
+        &db,
+        fx.provider_service.clone(),
+        &aws,
+        Arc::new(FakeMx::default()),
+    );
+    // Created by another request: the row the create-only call finds.
+    let first = setup
+        .apply_as(fx.email_domain.id, Some(30), WEBHOOK, false)
+        .await
+        .unwrap()
+        .domain;
+    let changes_before = mutations(&aws).len();
+
+    let error = setup
+        .apply_as(fx.email_domain.id, Some(1), WEBHOOK, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, InboundError::EditNotPermitted { inbound_domain_id, .. } if inbound_domain_id == first.id),
+        "{error}"
+    );
+    assert_eq!(setup.get(first.id).await.unwrap().retention_days, 30);
+    assert_eq!(
+        mutations(&aws).len(),
+        changes_before,
+        "nothing changed in AWS"
+    );
+
+    // A caller that may edit changes it.
+    let edited = setup
+        .apply_as(fx.email_domain.id, Some(7), WEBHOOK, true)
+        .await
+        .unwrap();
+    assert_eq!(edited.domain.retention_days, 7);
+}
+
+#[tokio::test]
 async fn apply_without_an_active_rule_set_creates_and_activates_temps_set() {
     let Some(test_db) = database().await else {
         return;

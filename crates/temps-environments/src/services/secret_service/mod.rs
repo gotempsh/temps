@@ -153,8 +153,8 @@ fn invalid_character(index: usize, c: char, allowed: &str) -> String {
 /// conservative shape: uppercase letters, digits, and underscores; must start
 /// with a letter or underscore; max 255 chars.
 fn validate_secret_key(key: &str) -> Result<(), SecretError> {
-    // The environment variable name rule every key in Temps follows.
-    temps_core::names::check_env_var_key("key", key).map_err(|error| {
+    // The shell-identifier rule secret keys have always used.
+    temps_core::names::check_identifier_env_var_key("key", key).map_err(|error| {
         let reason = match error {
             temps_core::names::NameError::Empty { .. } => "key cannot be empty".to_string(),
             temps_core::names::NameError::TooLong { length, max, .. } => {
