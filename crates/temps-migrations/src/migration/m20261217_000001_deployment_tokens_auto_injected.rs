@@ -13,9 +13,10 @@
 //!
 //! Existing rows default to `false`. The backfill marks, per project and
 //! environment (the project-wide scope included), the newest token the
-//! pipeline minted: one with no creator and no sandbox, other than an agent
-//! workflow run's (`workflow-run-*`, the only other creator-less kind). Its
-//! name is not relied on, since an owner may have renamed it. Older releases
+//! pipeline minted: a `dt_` token with no creator and no sandbox that is not
+//! an agent workflow run's (`workflow-run-*`). The other creator-less kind, a
+//! CI build's (`ci-build-*`), carries the `tbr_` prefix instead. The name is
+//! not otherwise relied on, since an owner may have renamed the token. Older releases
 //! minted a replacement only when the previous one had become unusable, so
 //! the newest is the one deploys were using; the superseded ones, and every
 //! user-created or sandbox token, keep `false`. Marking only one lets
@@ -54,6 +55,7 @@ impl MigrationTrait for Migration {
                FROM deployment_tokens \
                WHERE created_by IS NULL \
                  AND sandbox_id IS NULL \
+                 AND left(token_prefix, 3) = 'dt_' \
                  AND name NOT LIKE 'workflow-run-%' \
                ORDER BY project_id, environment_id, created_at DESC, id DESC)",
         )

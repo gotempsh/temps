@@ -14619,9 +14619,9 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
 
 /// #2410: `deployment_tokens.auto_injected` marks, per project and
 /// environment, only the newest token the deploy pipeline minted (no
-/// creator, no sandbox, not a workflow run's; renamed or not), so the
-/// pipeline stops reusing or replacing anyone else's and older superseded
-/// tokens are not shown as injected. A unique index then refuses a second
+/// creator, no sandbox, not a workflow run's or a CI build's; renamed or
+/// not), so the pipeline stops reusing or replacing anyone else's and older
+/// superseded tokens are not shown as injected. A unique index then refuses a second
 /// injected token in a scope; `down` drops both.
 #[tokio::test]
 async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
@@ -14686,7 +14686,9 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
           now() - interval '1 day',now()),\
          (9707,9701,'Auto-generated project token (2)','h7','dt_g','[\"*\"]',true,NULL,NULL,NULL,\
           now() - interval '1 day',now()),\
-         (9708,9703,'My app token','h8','dt_h','[\"events:write\"]',true,NULL,NULL,NULL,now(),now());",
+         (9708,9703,'My app token','h8','dt_h','[\"events:write\"]',true,NULL,NULL,NULL,now(),now()),\
+         (9710,9701,'ci-build-7','h10','tbr_','[\"build:execute\"]',true,NULL,NULL,\
+          now() + interval '1 hour',now() + interval '1 minute',now());",
     )
     .await?;
 
@@ -14705,8 +14707,8 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
         marked,
         vec![9701, 9702, 9708],
         "only the newest of the pipeline's own tokens per scope is marked, whatever its \
-         state or name; the ones it superseded, a user's, a sandbox's and a workflow run's \
-         are not"
+         state or name; the ones it superseded, a user's, a sandbox's, a workflow run's and a \
+         newer CI build's are not"
     );
     let second = db
         .execute_unprepared(
