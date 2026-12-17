@@ -34357,11 +34357,22 @@ export type PublicIngressStatusResponse = {
      */
     effective_url: string;
     /**
+     * Set when the stored public ingress hostname sits inside the stored
+     * preview domain, with what to change: the hostname can collide with one
+     * Temps generates for an environment or a workspace preview. Settings
+     * saves are not blocked by it; changing either field so they no longer
+     * collide clears it. It does not change `configured`: reachability is
+     * checked separately, so an ingress host that is also unreachable sets
+     * `reason` and `configured: false` as well.
+     */
+    preview_domain_conflict?: string | null;
+    /**
      * Why callbacks will not arrive, when `configured` is false.
      */
     reason?: string | null;
     /**
-     * Console path that fixes it, when `configured` is false.
+     * Console path that fixes it, when `configured` is false or
+     * `preview_domain_conflict` is set.
      */
     setup_path?: string | null;
     /**

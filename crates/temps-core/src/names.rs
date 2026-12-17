@@ -13,8 +13,10 @@
 //! the invisible formatting characters that reorder or hide text.
 //!
 //! [`env_var_key`] is the rule for an environment variable name: the shape a
-//! container runtime accepts, so a bad key is refused when it is saved rather
-//! than failing the next deployment. [`check_length`] bounds a free-form value
+//! container runtime accepts (`discovery.type` included), so a bad key is
+//! refused when it is saved rather than failing the next deployment.
+//! [`identifier_env_var_key`] is the stricter shell-identifier rule for names
+//! a shell or a Compose file also interpolates, such as secrets. [`check_length`] bounds a free-form value
 //! before it reaches a column with a size limit, so the caller gets a 400 that
 //! names the field instead of a database error.
 //!
@@ -207,11 +209,43 @@ pub fn renamed_display_name(
     display_name(field, raw, max_chars)
 }
 
-/// Refuse `key` unless it is an environment variable name as given: ASCII
-/// letters, digits and `_`, not starting with a digit, at most
-/// [`MAX_ENV_VAR_KEY_LEN`] bytes. Nothing is trimmed; [`env_var_key`] trims
-/// first.
-pub fn check_env_var_key(field: &'static str, key: &str) -> Result<(), NameError> {
+/// Which characters an environment variable name may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyShape {
+    /// What a container runtime hands to the process unchanged: ASCII
+    /// letters, digits, `_`, `.` and `-`, not starting with a digit. This is
+    /// the rule Kubernetes has long applied to container environment
+    /// variables, and it keeps names that images document, such as
+    /// `discovery.type`.
+    Container,
+    /// A shell identifier: ASCII letters, digits and `_`, not starting with a
+    /// digit.
+    Identifier,
+}
+
+impl KeyShape {
+    fn allows(self, c: char) -> bool {
+        c.is_ascii_alphanumeric()
+            || c == '_'
+            || (self == KeyShape::Container && (c == '.' || c == '-'))
+    }
+
+    fn allowed(self) -> &'static str {
+        match self {
+            KeyShape::Container => "(allowed: A-Z, a-z, 0-9, _, ., -)",
+            KeyShape::Identifier => "(allowed: A-Z, a-z, 0-9, _)",
+        }
+    }
+
+    fn start_rule(self) -> &'static str {
+        match self {
+            KeyShape::Container => "it must start with a letter, an underscore, a dot or a hyphen",
+            KeyShape::Identifier => "it must start with a letter or an underscore",
+        }
+    }
+}
+
+fn check_key_shape(field: &'static str, key: &str, shape: KeyShape) -> Result<(), NameError> {
     let mut chars = key.chars();
     let Some(first) = chars.next() else {
         return Err(NameError::Empty { field });
@@ -228,17 +262,31 @@ pub fn check_env_var_key(field: &'static str, key: &str) -> Result<(), NameError
         key: echoed(key),
         reason,
     };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(refuse(
-            "it must start with a letter or an underscore".to_string(),
-        ));
+    if first.is_ascii_digit() || !shape.allows(first) {
+        return Err(refuse(shape.start_rule().to_string()));
     }
     for (index, c) in chars.enumerate() {
-        if !(c.is_ascii_alphanumeric() || c == '_') {
-            return Err(refuse(invalid_key_character(index + 2, c)));
+        if !shape.allows(c) {
+            return Err(refuse(invalid_key_character(index + 2, c, shape)));
         }
     }
     Ok(())
+}
+
+/// Refuse `key` unless it is an environment variable name as given: ASCII
+/// letters, digits, `_`, `.` and `-`, not starting with a digit, at most
+/// [`MAX_ENV_VAR_KEY_LEN`] bytes. Nothing is trimmed; [`env_var_key`] trims
+/// first.
+pub fn check_env_var_key(field: &'static str, key: &str) -> Result<(), NameError> {
+    check_key_shape(field, key, KeyShape::Container)
+}
+
+/// Refuse `key` unless it is a shell identifier as given: ASCII letters,
+/// digits and `_`, not starting with a digit, at most [`MAX_ENV_VAR_KEY_LEN`]
+/// bytes. For names that are also interpolated by a shell or a Compose file,
+/// such as secrets. Nothing is trimmed.
+pub fn check_identifier_env_var_key(field: &'static str, key: &str) -> Result<(), NameError> {
+    check_key_shape(field, key, KeyShape::Identifier)
 }
 
 /// Why a key was refused for the character at `position` (1-based). The
@@ -246,18 +294,18 @@ pub fn check_env_var_key(field: &'static str, key: &str) -> Result<(), NameError
 /// so the error never repeats more of the input than that; one that would
 /// not show (whitespace, a control or formatting character) is named by its
 /// code point.
-fn invalid_key_character(position: usize, c: char) -> String {
-    const ALLOWED: &str = "(allowed: A-Z, a-z, 0-9, _)";
+fn invalid_key_character(position: usize, c: char, shape: KeyShape) -> String {
+    let allowed = shape.allowed();
     if position > MAX_ECHOED_CHARS {
-        return format!("invalid character at position {position} {ALLOWED}");
+        return format!("invalid character at position {position} {allowed}");
     }
     if c.is_whitespace() || is_control_or_line_break(c) || is_invisible_formatting(c) {
         format!(
-            "invalid character {} at position {position} {ALLOWED}",
+            "invalid character {} at position {position} {allowed}",
             codepoint(c)
         )
     } else {
-        format!("invalid character '{c}' at position {position} {ALLOWED}")
+        format!("invalid character '{c}' at position {position} {allowed}")
     }
 }
 
@@ -266,6 +314,14 @@ fn invalid_key_character(position: usize, c: char) -> String {
 pub fn env_var_key(field: &'static str, raw: &str) -> Result<String, NameError> {
     let key = raw.trim();
     check_env_var_key(field, key)?;
+    Ok(key.to_string())
+}
+
+/// The shell identifier to store for `raw`: trimmed, then checked with
+/// [`check_identifier_env_var_key`].
+pub fn identifier_env_var_key(field: &'static str, raw: &str) -> Result<String, NameError> {
+    let key = raw.trim();
+    check_identifier_env_var_key(field, key)?;
     Ok(key.to_string())
 }
 
@@ -392,7 +448,16 @@ mod tests {
 
     #[test]
     fn valid_environment_variable_names_are_accepted_and_trimmed() {
-        for key in ["DATABASE_URL", "_private", "a", "Mixed_Case_2"] {
+        for key in [
+            "DATABASE_URL",
+            "_private",
+            "a",
+            "Mixed_Case_2",
+            "discovery.type",
+            "app.mode",
+            "A-B",
+            ".hidden",
+        ] {
             assert_eq!(env_var_key("key", key), Ok(key.to_string()));
         }
         assert_eq!(env_var_key("key", "  API_URL "), Ok("API_URL".to_string()));
@@ -423,8 +488,8 @@ mod tests {
             "A B",
             "A=B",
             "export API_URL",
-            "A-B",
-            "A.B",
+            "A:B",
+            "A/B",
             "CAFÉ",
             "A\nB",
         ] {
@@ -441,15 +506,44 @@ mod tests {
         assert_eq!(
             env_var_key("key", "A=B").unwrap_err().to_string(),
             "key \"A=B\" is not a valid environment variable name: invalid character '=' at \
-             position 2 (allowed: A-Z, a-z, 0-9, _)"
+             position 2 (allowed: A-Z, a-z, 0-9, _, ., -)"
         );
         assert_eq!(
             env_var_key("key", "A\nB").unwrap_err().to_string(),
             "key \"A\\nB\" is not a valid environment variable name: invalid character \
-             U+000A at position 2 (allowed: A-Z, a-z, 0-9, _)"
+             U+000A at position 2 (allowed: A-Z, a-z, 0-9, _, ., -)"
         );
         assert_eq!(
             env_var_key("key", "9LIVES").unwrap_err().to_string(),
+            "key \"9LIVES\" is not a valid environment variable name: it must start with \
+             a letter, an underscore, a dot or a hyphen"
+        );
+    }
+
+    #[test]
+    fn an_identifier_key_refuses_dots_and_hyphens() {
+        assert_eq!(
+            identifier_env_var_key("key", " API_URL "),
+            Ok("API_URL".to_string())
+        );
+        for key in ["discovery.type", "A-B", ".hidden", "-x"] {
+            let error = identifier_env_var_key("key", key).unwrap_err();
+            assert!(
+                matches!(error, NameError::InvalidEnvVarKey { .. }),
+                "{key:?}: {error:?}"
+            );
+        }
+        assert_eq!(
+            check_identifier_env_var_key("key", "A.B")
+                .unwrap_err()
+                .to_string(),
+            "key \"A.B\" is not a valid environment variable name: invalid character '.' at \
+             position 2 (allowed: A-Z, a-z, 0-9, _)"
+        );
+        assert_eq!(
+            check_identifier_env_var_key("key", "9LIVES")
+                .unwrap_err()
+                .to_string(),
             "key \"9LIVES\" is not a valid environment variable name: it must start with \
              a letter or an underscore"
         );
@@ -463,12 +557,12 @@ mod tests {
 
     #[test]
     fn a_long_refused_key_is_shortened_in_the_error() {
-        let key = format!("{}-", "A".repeat(200));
+        let key = format!("{}=", "A".repeat(200));
         let message = env_var_key("key", &key).unwrap_err().to_string();
         assert!(message.contains('…'), "{message}");
         assert!(!message.contains(&"A".repeat(65)), "{message}");
         // The refused character lies beyond the excerpt, so it is not quoted.
-        assert!(!message.contains("'-'"), "{message}");
+        assert!(!message.contains("'='"), "{message}");
         assert!(
             message.contains("invalid character at position 201"),
             "{message}"

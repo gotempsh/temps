@@ -212,6 +212,16 @@ export function RawEnvironmentVariablesEditor({
   const draftScope = `${environment?.id ?? 'none'}`
   const text = draft?.scope === draftScope ? draft.text : baselineText
   const parsed = useMemo(() => parseEnvText(text), [text])
+  // Copy as .env writes the draft's variables as serializeEnvText does, not
+  // the text as typed: an import reads backslashes by telling this format
+  // from a CLI export, and a hand-typed line (an unquoted `C:\tools`) would
+  // make it read every other value as a CLI export. A draft with problems is
+  // not copied, since its broken lines would be left out.
+  const copyText = useMemo(
+    () =>
+      parsed.errors.length === 0 ? serializeEnvText(parsed.entries) : null,
+    [parsed]
+  )
   const changes = useMemo(
     () =>
       environment && reveal.data
@@ -458,9 +468,12 @@ export function RawEnvironmentVariablesEditor({
 
         <DialogFooter className="gap-2 sm:justify-between">
           <CopyButton
-            value={text}
+            value={copyText ?? ''}
             label="Copy as .env"
-            disabled={!reveal.data || reviewing}
+            title={
+              copyText === null ? 'Fix the problems above to copy' : undefined
+            }
+            disabled={!reveal.data || reviewing || copyText === null}
             className="h-9 rounded-md border px-3"
           >
             Copy as .env
