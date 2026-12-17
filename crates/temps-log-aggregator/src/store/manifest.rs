@@ -102,7 +102,7 @@ pub enum Inserted {
     Created(i64),
     /// A row was already stored under the storage key; `live` is false
     /// when it has been tombstoned.
-    Existing { seq: i64, live: bool },
+    Existing { id: Uuid, seq: i64, live: bool },
 }
 
 /// The `log_chunks` manifest repository.
@@ -738,7 +738,7 @@ impl ManifestRepo {
         // to refer to the same object.
         let rows = self
             .query_all(
-                "SELECT seq, deleted_at IS NULL AS live FROM log_chunks \
+                "SELECT id, seq, deleted_at IS NULL AS live FROM log_chunks \
                  WHERE storage_key = $1 AND format_version >= 2"
                     .to_string(),
                 vec![meta.storage_key.clone().into()],
@@ -750,6 +750,7 @@ impl ManifestRepo {
                 storage_key: meta.storage_key.clone(),
             })?;
         Ok(Inserted::Existing {
+            id: row.try_get::<Uuid>("", "id")?,
             seq: row.try_get::<i64>("", "seq")?,
             live: row.try_get::<bool>("", "live")?,
         })

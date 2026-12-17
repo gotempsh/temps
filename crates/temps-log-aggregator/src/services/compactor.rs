@@ -263,13 +263,6 @@ impl CompactorService {
         self
     }
 
-    /// Forget retired chunks in the line index. Never fatal to compaction —
-    /// but never just logged and dropped either: `seqs` is durably enqueued
-    /// in `log_line_forget_backlog` *before* the immediate attempt, so a
-    /// failure (or a crash between the two) leaves `ForgetSweeper` something
-    /// to retry until the index actually confirms the rows are gone (ADR-047
-    /// §8a; see the "Backend Switch Skips Reindexing" / "Failed Tombstones
-    /// Preserve Deleted Rows" review findings this replaced).
     /// Take back a merged chunk this pass published but could not swap in:
     /// tombstone its row, so readers stop seeing it and GC removes the object
     /// after the grace period, and forget its index rows. Best effort; each
@@ -284,7 +277,8 @@ impl CompactorService {
 
     /// Finish a merge whose sources were not retired. The replacement is
     /// withdrawn whenever the sources are known to be untouched by this
-    /// pass, whether a source had already gone (a purge or retention got
+    /// pass, whichever pass stored it (one stored by an earlier, interrupted
+    /// pass is a copy of these same sources), whether a source had already gone (a purge or retention got
     /// there first: the replacement holds deleted lines) or the transaction
     /// did not commit (the replacement is a duplicate, or holds lines a
     /// purge removed meanwhile). Withdrawing also forgets its index rows,
@@ -294,7 +288,6 @@ impl CompactorService {
     async fn settle_unretired(
         &self,
         retirement: Retirement,
-        created: bool,
         id: uuid::Uuid,
         seq: i64,
         storage_key: &str,
@@ -307,15 +300,11 @@ impl CompactorService {
                     storage_key,
                     "a source chunk was deleted while it was being merged; withdrawing the merged chunk"
                 );
-                if created {
-                    self.withdraw_replacement(id, seq, storage_key).await;
-                }
+                self.withdraw_replacement(id, seq, storage_key).await;
                 Ok(CompactionReport::default())
             }
             Retirement::NotApplied(e) => {
-                if created {
-                    self.withdraw_replacement(id, seq, storage_key).await;
-                }
+                self.withdraw_replacement(id, seq, storage_key).await;
                 Err(e)
             }
             Retirement::InDoubt(e) => {
@@ -336,6 +325,13 @@ impl CompactorService {
         }
     }
 
+    /// Forget retired chunks in the line index. Never fatal to compaction —
+    /// but never just logged and dropped either: `seqs` is durably enqueued
+    /// in `log_line_forget_backlog` *before* the immediate attempt, so a
+    /// failure (or a crash between the two) leaves `ForgetSweeper` something
+    /// to retry until the index actually confirms the rows are gone (ADR-047
+    /// §8a; see the "Backend Switch Skips Reindexing" / "Failed Tombstones
+    /// Preserve Deleted Rows" review findings this replaced).
     async fn forget_in_index(&self, seqs: &[i64], why: &str) {
         if seqs.is_empty() {
             return;
@@ -582,10 +578,18 @@ impl CompactorService {
         // its hash), but the sources may only be retired for a live one: a
         // tombstoned row would hide the merged chunk, and its object is due
         // for deletion.
-        let (seq, created) = match self.manifests.insert_reporting(&meta).await? {
-            Inserted::Created(seq) => (seq, true),
-            Inserted::Existing { seq, live: true } => (seq, false),
-            Inserted::Existing { seq, live: false } => {
+        // `row_id` is the row now standing for this content: the one just
+        // inserted, or the one an earlier pass stored under the same key.
+        let (row_id, seq, created) = match self.manifests.insert_reporting(&meta).await? {
+            Inserted::Created(seq) => (meta.id, seq, true),
+            Inserted::Existing {
+                id,
+                seq,
+                live: true,
+            } => (id, seq, false),
+            Inserted::Existing {
+                seq, live: false, ..
+            } => {
                 warn!(
                     container_id = identity.container_id,
                     seq,
@@ -609,7 +613,16 @@ impl CompactorService {
         // already there, and its object, belong to an earlier pass.
         let segments = [Arc::new(log_lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
-            Ok(IndexOutcome::Indexed) => self.manifests.mark_indexed(seq).await?,
+            Ok(IndexOutcome::Indexed) => {
+                if let Err(e) = self.manifests.mark_indexed(seq).await {
+                    // The sources are untouched; without this the merged
+                    // chunk and its sources would both stay live.
+                    drop(segments);
+                    return self
+                        .settle_unretired(Retirement::NotApplied(e), row_id, seq, &storage_key)
+                        .await;
+                }
+            }
             Ok(IndexOutcome::Skipped) => {}
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
@@ -656,7 +669,7 @@ impl CompactorService {
         let retirement = self.manifests.retire_if_all_live(&ids).await;
         if !matches!(retirement, Retirement::Retired) {
             return self
-                .settle_unretired(retirement, created, meta.id, seq, &storage_key)
+                .settle_unretired(retirement, row_id, seq, &storage_key)
                 .await;
         }
         let seqs: Vec<i64> = run.iter().map(|m| m.seq).collect();
@@ -1669,7 +1682,6 @@ mod tests {
                 Retirement::InDoubt(LogAggregatorError::Validation {
                     message: "test: commit reply lost".into(),
                 }),
-                true,
                 merged.id,
                 merged.seq,
                 &merged.storage_key,
@@ -1691,7 +1703,6 @@ mod tests {
                 Retirement::InDoubt(LogAggregatorError::Validation {
                     message: "test: commit reply lost".into(),
                 }),
-                true,
                 merged.id,
                 merged.seq,
                 &merged.storage_key,
@@ -1724,7 +1735,6 @@ mod tests {
                 Retirement::NotApplied(LogAggregatorError::Validation {
                     message: "test: update failed".into(),
                 }),
-                true,
                 merged.id,
                 merged.seq,
                 &merged.storage_key,
@@ -1782,6 +1792,107 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("aborted")
+        );
+    }
+
+    /// An earlier, interrupted pass left its merged chunk live. When a purge
+    /// takes one of the sources while they are merged again, that chunk
+    /// holds the purged lines too, and is withdrawn like one this pass made.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_refused_retirement_withdraws_an_earlier_merged_chunk() {
+        let Some(fx) = SwapFixture::new("swap-refused-old-0000013").await else {
+            return;
+        };
+        let merged = fx.interrupted_swap().await;
+        let sink = Arc::new(PurgingSink {
+            manifests: fx.manifests.clone(),
+            victim: fx.sources[0].id,
+            forgotten: Mutex::new(Vec::new()),
+        });
+        let report = fx
+            .compactor()
+            .with_line_index(sink.clone())
+            .merge_group(fx.group().await)
+            .await
+            .unwrap();
+        assert_eq!(report.chunks_out, 0, "{report:?}");
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        assert_eq!(
+            live_ids,
+            fx.sources[1..].iter().map(|m| m.id).collect::<HashSet<_>>(),
+            "the earlier merged chunk is withdrawn; the sources the purge left stay"
+        );
+        assert_eq!(*sink.forgotten.lock().unwrap(), [merged.seq]);
+    }
+
+    /// Breaks the next `mark_indexed` (by renaming the column it writes)
+    /// once the merged chunk is indexed.
+    struct BreakMarkIndexedSink {
+        db: Arc<DatabaseConnection>,
+        forgotten: Mutex<Vec<i64>>,
+    }
+
+    impl BreakMarkIndexedSink {
+        async fn rename(&self, from: &str, to: &str) {
+            self.db
+                .execute(Statement::from_string(
+                    DbBackend::Postgres,
+                    format!("ALTER TABLE log_chunks RENAME COLUMN {from} TO {to}"),
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for BreakMarkIndexedSink {
+        async fn index_chunk(
+            &self,
+            _seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            self.rename("indexed_at", "indexed_at_broken").await;
+            Ok(IndexOutcome::Indexed)
+        }
+
+        async fn forget_chunks(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            self.forgotten.lock().unwrap().extend_from_slice(seqs);
+            Ok(())
+        }
+    }
+
+    /// A database error recording that the merged chunk was indexed comes
+    /// before the sources are touched; the merged chunk is withdrawn so the
+    /// lines are not left live twice.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_mark_indexed_withdraws_the_merged_chunk() {
+        let Some(fx) = SwapFixture::new("swap-mark-indexed-000014").await else {
+            return;
+        };
+        let sink = Arc::new(BreakMarkIndexedSink {
+            db: fx.db.connection_arc(),
+            forgotten: Mutex::new(Vec::new()),
+        });
+        let result = fx
+            .compactor()
+            .with_line_index(sink.clone())
+            .merge_group(fx.group().await)
+            .await;
+        sink.rename("indexed_at_broken", "indexed_at").await;
+        assert!(result.is_err(), "the failure is reported");
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        assert_eq!(
+            live_ids,
+            fx.source_ids().into_iter().collect::<HashSet<_>>(),
+            "only the sources are live"
+        );
+        assert_eq!(
+            sink.forgotten.lock().unwrap().len(),
+            1,
+            "the merged chunk's index rows are forgotten"
         );
     }
 
