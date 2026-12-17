@@ -65,18 +65,26 @@ import {
   deploymentTokenDeleteConsequences,
   deploymentTokenErrorMessage,
   activeToggleTitle,
+  canToggleActive,
   injectedTokenNote,
+  injectedTokenTitle,
   validateDeploymentTokenInput,
 } from './deployment-token-form'
 
 /** The line under the token deploys inject, saying whether they still do. */
-function InjectedTokenNote({ token }: { token: DeploymentTokenResponse }) {
+function InjectedTokenNote({
+  token,
+  tokens,
+}: {
+  token: DeploymentTokenResponse
+  tokens: readonly DeploymentTokenResponse[]
+}) {
   const note = injectedTokenNote(token)
   if (!note) return null
   return (
     <div
       className="text-xs text-muted-foreground"
-      title="Temps injects this token into the project's deployments as TEMPS_API_TOKEN and CRON_SECRET. Narrowed permissions are kept. Deactivate it to stop injecting a token; delete it to have a new full-access one minted on the next deploy."
+      title={injectedTokenTitle(token, tokens)}
     >
       {note}
     </div>
@@ -371,7 +379,7 @@ export function DeploymentTokensSettings({
                       <div className="font-medium [overflow-wrap:anywhere]">
                         {token.name}
                       </div>
-                      <InjectedTokenNote token={token} />
+                      <InjectedTokenNote token={token} tokens={tokens} />
                     </TableCell>
                     <TableCell className="hidden md:table-cell font-mono text-xs">
                       {token.token_prefix}…
@@ -404,8 +412,10 @@ export function DeploymentTokensSettings({
                             })
                           }
                           disabled={
-                            activeMutation.isPending &&
-                            activeMutation.variables?.path.token_id === token.id
+                            !canToggleActive(token) ||
+                            (activeMutation.isPending &&
+                              activeMutation.variables?.path.token_id ===
+                                token.id)
                           }
                         >
                           {activeMutation.isPending &&
@@ -581,7 +591,7 @@ export function DeploymentTokensSettings({
         }}
         resourceType="deployment token"
         resourceName={deleteTarget?.name ?? ''}
-        consequences={deploymentTokenDeleteConsequences(deleteTarget)}
+        consequences={deploymentTokenDeleteConsequences(deleteTarget, tokens)}
         isPending={deleteMutation.isPending}
         onConfirm={() => {
           if (!deleteTarget) return

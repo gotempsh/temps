@@ -53,8 +53,10 @@ pub struct DeploymentTokenResponse {
     /// project's deployments as `TEMPS_API_TOKEN` (also `CRON_SECRET` and the
     /// OTLP exporter's credential). Its state is respected on every deploy:
     /// narrowed permissions are kept, and while it is deactivated or expired
-    /// deployments get no token. Delete it to have a new full-access one
-    /// minted on the next deploy.
+    /// deployments get no token. Once it is deleted, the next deploy mints a
+    /// new full-access one, unless an environment's deploy falls back to a
+    /// project-wide injected token. At most one token per project and
+    /// environment (or project-wide) carries it.
     pub auto_injected: bool,
 }
 
@@ -395,6 +397,18 @@ fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
         })
 }
 
+/// Whether a stored permission list grants full access, as the source-map
+/// upload endpoint requires (`*` or its long form `full_access`).
+fn token_grants_full_access(permissions: Option<&serde_json::Value>) -> bool {
+    permissions
+        .and_then(|value| value.as_array())
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .any(|grant| matches!(grant.as_str(), Some("*") | Some("full_access")))
+        })
+}
+
 /// `base`, or `base (2)`, `base (3)`, ... : the first not in `taken`.
 fn first_free_token_name(base: &str, taken: &std::collections::HashSet<String>) -> String {
     if !taken.contains(base) {
@@ -442,6 +456,9 @@ pub struct IssuedDeploymentToken {
     /// its owner narrowed below that is still issued, but must not be handed
     /// to the OTLP exporter, whose every export would be refused.
     pub can_write_telemetry: bool,
+    /// Whether it grants full access, which source-map uploads require. Only
+    /// then may it default `SENTRY_AUTH_TOKEN` for the build.
+    pub can_upload_source_maps: bool,
 }
 
 impl std::fmt::Debug for IssuedDeploymentToken {
@@ -450,6 +467,7 @@ impl std::fmt::Debug for IssuedDeploymentToken {
             .field("token", &"***")
             .field("token_id", &self.token_id)
             .field("can_write_telemetry", &self.can_write_telemetry)
+            .field("can_upload_source_maps", &self.can_upload_source_maps)
             .finish()
     }
 }
@@ -982,10 +1000,11 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
-        // Choosing a free name and inserting it are not atomic, so concurrent
-        // deployments of one project can collide on the unique
-        // `(project_id, name)` index. Start over on that conflict: the winner's
-        // token is then reused, or the next free name is taken.
+        // Looking for the injected token and inserting one are not atomic, so
+        // concurrent deployments of one scope can both mint. The second insert
+        // collides on the unique index allowing one injected token per scope
+        // (or on the `(project_id, name)` one); start over on that conflict and
+        // the winner's token is reused.
         let mut attempt = 1;
         loop {
             match self
@@ -1066,6 +1085,7 @@ impl DeploymentTokenService {
         if let Some(token_model) = existing_token {
             let token_id = token_model.id;
             let can_write_telemetry = token_grants_events_write(token_model.permissions.as_ref());
+            let can_upload_source_maps = token_grants_full_access(token_model.permissions.as_ref());
             // Decrypt and return the stored token value
             if let Some(ref encrypted_token) = token_model.encrypted_token {
                 let decrypted_token = self
@@ -1081,6 +1101,7 @@ impl DeploymentTokenService {
                     token: decrypted_token,
                     token_id,
                     can_write_telemetry,
+                    can_upload_source_maps,
                 }));
             } else {
                 // Token exists but encrypted_token is not stored (legacy token)
@@ -1116,6 +1137,7 @@ impl DeploymentTokenService {
                     token: new_token,
                     token_id,
                     can_write_telemetry,
+                    can_upload_source_maps,
                 }));
             }
         }
@@ -1181,6 +1203,7 @@ impl DeploymentTokenService {
             token,
             token_id: inserted.id,
             can_write_telemetry: true,
+            can_upload_source_maps: true,
         }))
     }
 

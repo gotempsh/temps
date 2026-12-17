@@ -172,8 +172,8 @@ async fn serve(db: &DatabaseConnection, environment: &environments::Model, deplo
         .expect("mark current");
 }
 
-/// A token of `environment` that the deploy pipeline would inject from now
-/// on: marked `auto_injected`, and newer than any it injected before.
+/// A token of `environment` that the deploy pipeline injects from now on,
+/// in place of the one it injected before.
 async fn create_token(
     db: &Arc<DatabaseConnection>,
     environment: &environments::Model,
@@ -194,6 +194,18 @@ async fn create_token(
         )
         .await
         .expect("token insert");
+    // One injected token per scope: the earlier one stops being it (it
+    // keeps working for the app started with it).
+    temps_entities::deployment_tokens::Entity::update_many()
+        .col_expr(
+            temps_entities::deployment_tokens::Column::AutoInjected,
+            Expr::value(false),
+        )
+        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(environment.project_id))
+        .filter(temps_entities::deployment_tokens::Column::EnvironmentId.eq(environment.id))
+        .exec(db.as_ref())
+        .await
+        .expect("unmark the earlier token");
     temps_entities::deployment_tokens::Entity::update_many()
         .col_expr(
             temps_entities::deployment_tokens::Column::AutoInjected,

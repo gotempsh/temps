@@ -97,7 +97,16 @@ export function deploymentTokenErrorMessage(error: unknown): string {
 export interface InjectedTokenState {
   auto_injected: boolean
   is_active: boolean
+  environment_id?: number | null
   expires_at?: string | null
+}
+
+/** Whether the token's expiry has passed (a revoked token's has). */
+export function deploymentTokenExpired(
+  token: Pick<InjectedTokenState, 'expires_at'>,
+  now: number = Date.now()
+): boolean {
+  return token.expires_at != null && new Date(token.expires_at).getTime() <= now
 }
 
 /**
@@ -110,32 +119,78 @@ export function injectedTokenNote(
   now: number = Date.now()
 ): string | null {
   if (!token.auto_injected) return null
-  const expired =
-    token.expires_at != null && new Date(token.expires_at).getTime() <= now
-  if (!token.is_active || expired) {
+  if (deploymentTokenExpired(token, now)) {
+    return 'Expired: deploys get no TEMPS_API_TOKEN'
+  }
+  if (!token.is_active) {
     return 'Deploys get no TEMPS_API_TOKEN while this is inactive'
   }
   return 'Injected into deploys as TEMPS_API_TOKEN'
 }
 
+/**
+ * What deploys of `token`'s scope fall back to once it is deleted: the
+ * project-wide injected token for an environment's token, when there is one;
+ * otherwise a newly minted one.
+ */
+function hasProjectWideFallback(
+  token: InjectedTokenState,
+  tokens: readonly InjectedTokenState[]
+): boolean {
+  return (
+    token.environment_id != null &&
+    tokens.some((other) => other.auto_injected && other.environment_id == null)
+  )
+}
+
 /** What deleting a token does, for its confirmation dialog. */
 export function deploymentTokenDeleteConsequences(
-  token: Pick<InjectedTokenState, 'auto_injected'> | null
+  token: InjectedTokenState | null,
+  tokens: readonly InjectedTokenState[] = []
 ): string {
   const revoked =
     'The token is permanently revoked. Any deployed application still using it will lose API access immediately.'
   if (!token?.auto_injected) return revoked
-  return `${revoked} The next deploy mints a new full-access TEMPS_API_TOKEN; deactivate the token instead to stop injecting one.`
+  const next = hasProjectWideFallback(token, tokens)
+    ? 'Later deploys of its environment use the project-wide injected token instead'
+    : 'The next deploy mints a new full-access TEMPS_API_TOKEN'
+  return `${revoked} ${next}; deactivate the token instead to stop injecting one.`
+}
+
+/** The tooltip of the injected token's note in the token list. */
+export function injectedTokenTitle(
+  token: InjectedTokenState,
+  tokens: readonly InjectedTokenState[] = []
+): string {
+  const afterDelete = hasProjectWideFallback(token, tokens)
+    ? 'once deleted, deploys of its environment use the project-wide injected token'
+    : 'delete it to have a new full-access one minted on the next deploy'
+  return `Temps injects this token into the project's deployments as TEMPS_API_TOKEN and CRON_SECRET. Narrowed permissions are kept. Deactivate it to stop injecting a token; ${afterDelete}.`
+}
+
+/**
+ * Whether the Activate / Deactivate button applies. An expired token stays
+ * unusable whatever `is_active` says, so activating it is not offered.
+ */
+export function canToggleActive(
+  token: Pick<InjectedTokenState, 'is_active' | 'expires_at'>,
+  now: number = Date.now()
+): boolean {
+  return token.is_active || !deploymentTokenExpired(token, now)
 }
 
 /** The tooltip of a token's Activate / Deactivate button. */
 export function activeToggleTitle(
-  token: Pick<InjectedTokenState, 'auto_injected' | 'is_active'>
+  token: Pick<InjectedTokenState, 'auto_injected' | 'is_active' | 'expires_at'>,
+  now: number = Date.now()
 ): string {
   if (token.is_active) {
     return token.auto_injected
       ? 'Stop the token working; later deploys get no TEMPS_API_TOKEN until it is activated again'
       : 'Stop the token working until it is activated again'
+  }
+  if (deploymentTokenExpired(token, now)) {
+    return 'The token has expired; activating it would not make it work again'
   }
   return token.auto_injected
     ? 'Let the token work again; later deploys inject it again'

@@ -14618,10 +14618,11 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
 }
 
 /// #2410: `deployment_tokens.auto_injected` marks, per project and
-/// environment, only the newest token the deploy pipeline minted (no creator,
-/// no sandbox, its default name), so the pipeline stops reusing or replacing
-/// anyone else's and older superseded tokens are not shown as injected;
-/// `down` drops it.
+/// environment, only the newest token the deploy pipeline minted (no
+/// creator, no sandbox, not a workflow run's; renamed or not), so the
+/// pipeline stops reusing or replacing anyone else's and older superseded
+/// tokens are not shown as injected. A unique index then refuses a second
+/// injected token in a scope; `down` drops both.
 #[tokio::test]
 async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261217_000001_deployment_tokens_auto_injected";
@@ -14670,7 +14671,8 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
          INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
          created_at,updated_at) VALUES (9701,'Inject test','repo','owner','/','main','nodejs',\
          'inject-test',now(),now()),(9702,'Inject other','repo','owner','/','main','nodejs',\
-         'inject-other',now(),now());
+         'inject-other',now(),now()),(9703,'Inject renamed','repo','owner','/','main','nodejs',\
+         'inject-renamed',now(),now());
          INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
          (9701,'sbx_inject_one','one',9701,'running');
          INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
@@ -14683,7 +14685,8 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
          (9706,9702,'Auto-generated for environment 4','h6','dt_f','[\"kv:read\"]',true,NULL,NULL,NULL,\
           now() - interval '1 day',now()),\
          (9707,9701,'Auto-generated project token (2)','h7','dt_g','[\"*\"]',true,NULL,NULL,NULL,\
-          now() - interval '1 day',now());",
+          now() - interval '1 day',now()),\
+         (9708,9703,'My app token','h8','dt_h','[\"events:write\"]',true,NULL,NULL,NULL,now(),now());",
     )
     .await?;
 
@@ -14700,13 +14703,33 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(
         marked,
-        vec![9701, 9702],
+        vec![9701, 9702, 9708],
         "only the newest of the pipeline's own tokens per scope is marked, whatever its \
-         state; the ones it superseded, a user's, a sandbox's and a workflow run's are not"
+         state or name; the ones it superseded, a user's, a sandbox's and a workflow run's \
+         are not"
+    );
+    let second = db
+        .execute_unprepared(
+            "INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+             is_active,auto_injected,created_at,updated_at) VALUES \
+             (9709,9701,'Second injected','h9','dt_i','[\"*\"]',true,true,now(),now())",
+        )
+        .await;
+    assert!(
+        second.is_err(),
+        "a second injected token in a project's scope is refused"
     );
 
     roll_back_through(&db, MIGRATION).await?;
     assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+    let index = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('idx_deployment_tokens_one_injected_per_scope') IS NULL AS gone",
+        ))
+        .await?
+        .expect("row");
+    assert!(index.try_get::<bool>("", "gone")?);
     Migrator::up(&db, None).await?;
     assert!(column_exists(&db, "deployment_tokens", "auto_injected").await?);
     Ok(())

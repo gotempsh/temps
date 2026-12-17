@@ -400,6 +400,9 @@ impl PublicBuildValues {
 struct DeploymentVariables {
     values: std::collections::HashMap<String, String>,
     public: PublicBuildValues,
+    /// Whether the injected `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`
+    /// for the build's source-map upload, which requires full access.
+    token_uploads_source_maps: bool,
 }
 
 /// Derive an opaque, stable namespace for BuildKit cache mounts.
@@ -574,7 +577,7 @@ impl WorkflowPlanner {
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
-    ) -> anyhow::Result<(std::collections::HashMap<String, String>, PublicBuildValues)> {
+    ) -> anyhow::Result<DeploymentVariables> {
         use std::collections::{BTreeMap, HashMap};
         use temps_entities::{env_var_environments, env_vars, project_services};
 
@@ -955,6 +958,7 @@ impl WorkflowPlanner {
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
         let mut otel_token = None;
+        let mut token_uploads_source_maps = false;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
@@ -969,12 +973,14 @@ impl WorkflowPlanner {
                         Some(deployment.id),
                     )
                     .await;
-                otel_token = super::env_resolver::insert_deployment_token(
+                let injected = super::env_resolver::insert_deployment_token(
                     &mut env_vars_map,
                     outcome,
                     project.id,
                     environment.id,
                 );
+                otel_token = injected.otel_token;
+                token_uploads_source_maps = injected.uploads_source_maps;
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1046,7 +1052,11 @@ impl WorkflowPlanner {
             env_vars_map.len(),
             env_vars_map.keys().cloned().collect::<Vec<_>>().join(", ")
         );
-        Ok((env_vars_map, public_values))
+        Ok(DeploymentVariables {
+            values: env_vars_map,
+            public: public_values,
+            token_uploads_source_maps,
+        })
     }
 
     /// Gathers secrets visible to this deployment, decrypted and keyed by name.
@@ -1611,9 +1621,10 @@ impl WorkflowPlanner {
         deployment: &deployments::Model,
         on_worker: bool,
     ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-        let (mut env_vars, _) = self
+        let mut env_vars = self
             .gather_environment_variables(project, environment, deployment)
-            .await?;
+            .await?
+            .values;
         env_vars.remove(BUILDKIT_CACHE_MOUNT_NAMESPACE_ARG);
         let default_port = if project.preset == temps_entities::preset::Preset::DockerCompose {
             None
@@ -1673,7 +1684,11 @@ impl WorkflowPlanner {
         );
 
         // Gather environment variables for the deployment
-        let (mut env_vars, mut public_values) = self
+        let DeploymentVariables {
+            values: mut env_vars,
+            public: mut public_values,
+            token_uploads_source_maps,
+        } = self
             .gather_environment_variables(project, environment, deployment)
             .await?;
 
@@ -1801,6 +1816,7 @@ impl WorkflowPlanner {
                     DeploymentVariables {
                         values: env_vars,
                         public: public_values,
+                        token_uploads_source_maps,
                     },
                     remote_env_plan,
                     secrets,
@@ -1841,6 +1857,7 @@ impl WorkflowPlanner {
         let DeploymentVariables {
             values: mut env_vars,
             public: mut public_values,
+            token_uploads_source_maps,
         } = variables;
         let mut jobs = Vec::new();
 
@@ -1887,10 +1904,15 @@ impl WorkflowPlanner {
                 env_vars.insert("SENTRY_URL".to_string(), sentry_url);
             }
         }
-        if let Some(api_token) = env_vars.get("TEMPS_API_TOKEN").cloned() {
-            env_vars
-                .entry("SENTRY_AUTH_TOKEN".to_string())
-                .or_insert(api_token);
+        // Only a full-access token can upload source maps; a narrowed one
+        // would be refused, so it is not offered (a SENTRY_AUTH_TOKEN the
+        // project set is kept either way).
+        if token_uploads_source_maps {
+            if let Some(api_token) = env_vars.get("TEMPS_API_TOKEN").cloned() {
+                env_vars
+                    .entry("SENTRY_AUTH_TOKEN".to_string())
+                    .or_insert(api_token);
+            }
         }
         for (name, value) in [
             ("SENTRY_ORG", "default".to_string()),

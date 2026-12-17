@@ -5,7 +5,7 @@
 //! `TEMPS_API_TOKEN`.
 //!
 //! Before this column the pipeline reused any active token with no expiry
-//! that grants `events:write`, whoever created it, and minted a fresh
+//! that grants `events:write`, whoever had created it, and minted a fresh
 //! full-access token whenever none qualified. Revoking the injected token,
 //! giving it an expiry or narrowing it below `events:write` therefore did
 //! not last: the next deploy minted a replacement. With the column the
@@ -13,17 +13,23 @@
 //!
 //! Existing rows default to `false`. The backfill marks, per project and
 //! environment (the project-wide scope included), the newest token the
-//! pipeline minted: no creator, no sandbox and the name it gives them
-//! (`Auto-generated project token`, `Auto-generated for environment <id>`,
-//! with an optional ` (n)` suffix). That is the one deploys were using:
-//! older releases minted a replacement only when the previous one had become
-//! unusable. The superseded ones and every user-created token keep `false`,
-//! so the console does not present them as injected, and deleting the token
-//! in use lets the next deploy mint a new one instead of picking up an older
-//! row. `deployment_tokens` holds a handful of rows per project, so one
-//! `UPDATE` after the metadata-only `ADD COLUMN` is enough.
+//! pipeline minted: one with no creator and no sandbox, other than an agent
+//! workflow run's (`workflow-run-*`, the only other creator-less kind). Its
+//! name is not relied on, since an owner may have renamed it. Older releases
+//! minted a replacement only when the previous one had become unusable, so
+//! the newest is the one deploys were using; the superseded ones, and every
+//! user-created or sandbox token, keep `false`. Marking only one lets
+//! deleting the token in use mint a new one instead of picking up an older
+//! row, and the console does not show the others as injected.
 //!
-//! `down` drops the column; the previous binary never reads it.
+//! A partial unique index then allows one injected token per project and
+//! environment, so two deployments racing to mint one cannot both succeed:
+//! the loser retries and reuses the winner's. `deployment_tokens` holds a
+//! handful of rows per project, so the `UPDATE` and the index build after
+//! the metadata-only `ADD COLUMN` are cheap.
+//!
+//! `down` drops the index and the column; the previous binary never reads
+//! them.
 
 use sea_orm_migration::prelude::*;
 
@@ -48,18 +54,24 @@ impl MigrationTrait for Migration {
                FROM deployment_tokens \
                WHERE created_by IS NULL \
                  AND sandbox_id IS NULL \
-                 AND (name LIKE 'Auto-generated project token%' \
-                      OR name LIKE 'Auto-generated for environment %') \
+                 AND name NOT LIKE 'workflow-run-%' \
                ORDER BY project_id, environment_id, created_at DESC, id DESC)",
+        )
+        .await?;
+        db.execute_unprepared(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_deployment_tokens_one_injected_per_scope \
+             ON deployment_tokens (project_id, COALESCE(environment_id, 0)) \
+             WHERE auto_injected",
         )
         .await?;
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared("ALTER TABLE deployment_tokens DROP COLUMN IF EXISTS auto_injected")
+        let db = manager.get_connection();
+        db.execute_unprepared("DROP INDEX IF EXISTS idx_deployment_tokens_one_injected_per_scope")
+            .await?;
+        db.execute_unprepared("ALTER TABLE deployment_tokens DROP COLUMN IF EXISTS auto_injected")
             .await?;
         Ok(())
     }

@@ -1106,6 +1106,8 @@ async fn narrowing_the_injected_token_sticks() {
     );
     assert_eq!(next.token, original.token, "no replacement is minted");
     assert!(!next.can_write_telemetry);
+    assert!(!next.can_upload_source_maps);
+    assert!(original.can_upload_source_maps);
     let tokens = DeploymentTokenEntity::find()
         .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
         .all(service.db.as_ref())
@@ -1379,34 +1381,53 @@ async fn an_environments_own_injected_token_wins_over_a_project_wide_one() {
     ));
 }
 
-/// Where older releases left several injected tokens for one scope (each
-/// minted when the previous one was skipped), the newest is the one in use.
+/// One injected token per scope: the database refuses a second, which is
+/// what turns a race between two deployments minting one into a retry that
+/// reuses the winner's.
 #[tokio::test]
-async fn the_newest_injected_token_of_a_scope_is_the_one_issued() {
-    let Some((_db, service, project)) = setup_test_env().await else {
+async fn a_second_injected_token_in_a_scope_is_refused() {
+    let Some((db, service, project)) = setup_test_env().await else {
         return;
     };
-    let mut newest = None;
-    for name in [
-        "Auto-generated project token",
-        "Auto-generated project token (2)",
-    ] {
-        let created = service
-            .create_token(project.id, None, named(name))
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
             .await
-            .unwrap();
-        mark_injected(&service, created.id).await;
-        newest = Some(created);
-    }
-    let newest = newest.unwrap();
-    let returned = issued(
+            .unwrap(),
+    );
+    issued(
         service
             .get_or_create_deployment_token(project.id, None, None)
             .await
             .unwrap(),
     );
-    assert_eq!(returned.token_id, newest.id);
-    assert_eq!(returned.token, newest.token);
+    let other = service
+        .create_token(
+            project.id,
+            None,
+            CreateDeploymentTokenRequest {
+                environment_id: Some(environment.id),
+                ..named("another")
+            },
+        )
+        .await
+        .unwrap();
+    let stored = DeploymentTokenEntity::find_by_id(other.id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut second: DeploymentTokenActiveModel = stored.into();
+    second.auto_injected = Set(true);
+    let error = second
+        .update(service.db.as_ref())
+        .await
+        .expect_err("a second injected token for the environment");
+    assert!(matches!(
+        error.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    ));
 }
 
 #[test]
@@ -1434,6 +1455,7 @@ fn an_issued_tokens_debug_output_hides_the_secret() {
         token: "dt_secret_value".to_string(),
         token_id: 7,
         can_write_telemetry: true,
+        can_upload_source_maps: true,
     };
     let rendered = format!("{issued:?}");
     assert!(!rendered.contains("dt_secret_value"), "{rendered}");
@@ -1466,6 +1488,13 @@ async fn test_concurrent_get_or_create_all_receive_a_token() {
         tokens.iter().all(|token| token.token == tokens[0].token),
         "every deployment gets the one injected token"
     );
+    let injected = DeploymentTokenEntity::find()
+        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
+        .filter(temps_entities::deployment_tokens::Column::AutoInjected.eq(true))
+        .count(service.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(injected, 1);
 }
 
 // ── Security: run token revocation ────────────────────────────────────────
