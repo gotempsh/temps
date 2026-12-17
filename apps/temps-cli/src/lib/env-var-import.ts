@@ -232,8 +232,10 @@ export async function applyEnvVariables(
     // A line-based .env parser turns each line of a multi-line value into a
     // "name" holding part of that value (a password in a JSON blob, say).
     // Such a name is never sent and never printed: the server's refusal would
-    // quote it, and so would our message.
-    if (!isValidEnvVarName(key)) {
+    // quote it, and so would our message. A variable the project already has
+    // under a name saved before these rules (`1LEGACY`) is the exception: the
+    // server still updates it under that unchanged name.
+    if (!isValidEnvVarName(key) && !existing.some(variable => variable.key === key)) {
       invalidNames++
       continue
     }

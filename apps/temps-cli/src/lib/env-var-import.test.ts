@@ -444,4 +444,34 @@ describe('applyEnvVariables', () => {
     expect(plain.calls).toEqual(['create NODE_ENV'])
     expect(plain.secret).toEqual([])
   })
+
+  test('a variable saved under a name these rules now refuse can still be updated', async () => {
+    const legacy = variable(3, '1LEGACY', [PRODUCTION])
+    const updating = api()
+    expect(await applyEnvVariables({ '1LEGACY': 'new' }, [legacy], true, [PRODUCTION], updating, () => {})).toEqual({
+      created: 0,
+      updated: 1,
+      skipped: 0,
+      failed: 0,
+    })
+    expect(updating.calls).toEqual(['update 3 1LEGACY'])
+
+    const keeping = api()
+    expect(await applyEnvVariables({ '1LEGACY': 'new' }, [legacy], false, [PRODUCTION], keeping, () => {})).toEqual({
+      created: 0,
+      updated: 0,
+      skipped: 1,
+      failed: 0,
+    })
+
+    // A new variable under such a name is still never sent.
+    const failures: string[] = []
+    const creating = api()
+    const counts = await applyEnvVariables({ '2NEW': 'x' }, [legacy], true, [PRODUCTION], creating, message =>
+      failures.push(message),
+    )
+    expect(creating.calls).toEqual([])
+    expect(counts.failed).toBe(1)
+    expect(failures.join('\n')).not.toContain('2NEW')
+  })
 })
