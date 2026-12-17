@@ -972,11 +972,17 @@ impl HttpChecksService {
             };
             match tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                self.notifications.send_notification(notification),
+                self.notifications.send_notification_confirmed(notification),
             )
             .await
             {
-                Ok(Ok(())) => notified = fingerprint,
+                Ok(Ok(true)) => notified = fingerprint,
+                // No route matched or the send was throttled: keep the old fingerprint so the next regular run tries again.
+                Ok(Ok(false)) => tracing::debug!(
+                    project_id = row.project_id,
+                    check_id = row.id,
+                    "HTTP check notification reached no destination; it stays pending"
+                ),
                 Ok(Err(_)) | Err(_) => {
                     retry = true;
                     tracing::warn!(
@@ -1998,6 +2004,30 @@ mod tests {
             Ok(true)
         }
     }
+    struct UnroutedNotifications(std::sync::Mutex<Vec<NotificationData>>);
+    #[async_trait]
+    impl NotificationService for UnroutedNotifications {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.0.lock().unwrap().push(notification);
+            Ok(())
+        }
+        async fn send_notification_confirmed(
+            &self,
+            notification: NotificationData,
+        ) -> Result<bool, NotificationError> {
+            self.0.lock().unwrap().push(notification);
+            Ok(false)
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+    }
     struct ResponseTransport(u16);
     #[async_trait]
     impl HttpCheckTransport for ResponseTransport {
@@ -2063,6 +2093,46 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn a_notification_no_route_accepted_is_not_recorded_as_sent() {
+        let mut service = service(
+            MockDatabase::new(DatabaseBackend::Postgres).append_exec_results([
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+                MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                },
+            ]),
+        );
+        let notifications = Arc::new(UnroutedNotifications(Default::default()));
+        service.notifications = notifications.clone();
+        service.transport = Arc::new(ResponseTransport(401));
+        let mut record = row();
+        let mut spec = temps_credential_checks::provider_presets().remove(0).spec;
+        spec.credential_header = None;
+        record.encrypted_spec = service
+            .encryption
+            .encrypt_string(&serde_json::to_string(&spec).unwrap())
+            .unwrap();
+        record.encrypted_credential = None;
+        record.lease_token = Some("test-lease".into());
+        service.execute(record).await.unwrap();
+        assert_eq!(notifications.0.lock().unwrap().len(), 1);
+        let db = Arc::try_unwrap(service.db).expect("the test holds the only connection");
+        let log = format!("{:?}", db.into_transaction_log());
+        let finish = log
+            .split("SET \\\"last_notified_fingerprint\\\" = $1")
+            .nth(1)
+            .expect("the run should be finished");
+        assert!(
+            finish.contains("values: Some(Values([String(Some(\"\")),"),
+            "the fingerprint must stay unsent when no destination accepted it: {finish}"
+        );
+    }
+
     #[tokio::test]
     async fn stale_worker_does_not_notify_after_credential_rotation() {
         let mut service = service(
