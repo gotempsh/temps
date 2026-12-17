@@ -10,6 +10,7 @@ import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { parseEnvFile } from '../../lib/env-file.js'
+import { resolveEnvVarValues, resolveEnvVarValuesOneByOne } from './values.js'
 import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
   getEnvironments,
@@ -20,7 +21,6 @@ import {
   deleteEnvironmentVariable,
   updateEnvironmentVariable,
   updateEnvironmentSettings,
-  getEnvironmentVariableValue,
   getProjectBySlug,
   getEnvironmentCrons,
   getCronById,
@@ -464,8 +464,7 @@ async function listEnvVars(
   }
 
   // The list masks every regular value as `***`, so --show-values reveals
-  // each one through the audited per-key endpoint, as `vars get` and
-  // `export` do. Without the flag nothing is revealed (and nothing audited).
+  // them through the audited reveal, as `vars get` and `export` do. Without the flag nothing is revealed (and nothing audited).
   const revealed = new Map<number, string>()
   const unreadable: string[] = []
   if (options.showValues) {
@@ -611,10 +610,11 @@ async function getEnvVar(
 
   // The list endpoint masks every value to "***" regardless of is_secret --
   // resolve real plaintext for the non-secret rows we're about to print
-  // through the same audited per-key endpoint `vars export` uses, rather
-  // than echoing the masked placeholder for a command whose whole point is
-  // showing this one variable's value.
-  const { resolved: resolvedValues } = await resolveEnvVarValues(
+  // through the audited per-key endpoint, rather than echoing the masked
+  // placeholder for a command whose whole point is showing this one
+  // variable's value. Per key, not the bulk reveal: only this key's value is
+  // revealed and audited.
+  const { resolved: resolvedValues } = await resolveEnvVarValuesOneByOne(
     projectId,
     matchingVars.filter(v => !v.is_secret),
   )
@@ -1136,44 +1136,6 @@ async function importEnvVars(
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }
-}
-
-/**
- * Resolve real plaintext values for a set of variables.
- *
- * The list endpoint deliberately masks every value as `***` so a bulk read can
- * never become a credential dump — plaintext is only available one key at a
- * time through the audited reveal endpoint. Anything that writes a .env file
- * has to go through here, or it writes `KEY=***` over the user's real config.
- *
- * Secrets are skipped by the caller (they have no readable value at all).
- * A failed reveal is reported, never silently substituted.
- */
-async function resolveEnvVarValues(
-  projectId: number,
-  vars: EnvironmentVariableResponse[],
-  environmentId?: number
-): Promise<{ resolved: Map<number, string>; failed: string[] }> {
-  // Keyed by row id, not key: the same name can exist as separate rows in
-  // separate environments, and keying by name would print one row's value
-  // under the other's line.
-  const resolved = new Map<number, string>()
-  const failed: string[] = []
-
-  for (const v of vars) {
-    const result = await getEnvironmentVariableValue({
-      client,
-      path: { project_id: projectId, key: v.key },
-      query: { environment_id: environmentId, var_id: v.id },
-    })
-    if (result.error || !result.data) {
-      failed.push(v.key)
-      continue
-    }
-    resolved.set(v.id, result.data.value)
-  }
-
-  return { resolved, failed }
 }
 
 async function exportEnvVars(

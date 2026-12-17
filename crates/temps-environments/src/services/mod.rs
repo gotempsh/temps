@@ -20,6 +20,6 @@ pub use secret_service::*;
 pub use shield_mode::{environment_shield_write, project_shield_write};
 mod types;
 pub use types::{
-    DeletedEnvVar, EnvVarEnvironment, EnvVarWithEnvironments, SecretEnvironmentRef,
-    SecretWithEnvironments, UpdateEnvVarOutcome,
+    DeletedEnvVar, EnvVarEnvironment, EnvVarValues, EnvVarWithEnvironments, RevealedEnvVar,
+    SecretEnvironmentRef, SecretWithEnvironments, UpdateEnvVarOutcome,
 };

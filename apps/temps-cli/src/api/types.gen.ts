@@ -16960,6 +16960,23 @@ export type EnvironmentVariableValueResponse = {
     value: string;
 };
 
+/**
+ * Every regular variable of a project (or of one environment) with its
+ * plaintext, from one audited reveal.
+ */
+export type EnvironmentVariableValuesResponse = {
+    /**
+     * Keys of the marked secrets in the same scope. Secrets are write-only:
+     * they are named here so a copy or a comparison knows they exist, and
+     * their values are never returned.
+     */
+    omitted_secret_keys: Array<string>;
+    /**
+     * Regular variables, in the list's order (by key, then ID).
+     */
+    variables: Array<RevealedEnvironmentVariableResponse>;
+};
+
 export type EnvironmentVolumeListResponse = {
     page: number;
     page_size: number;
@@ -36835,6 +36852,22 @@ export type RetryWorkflowRunRequest = {
      * Defaults to the entry that failed, or the end of the journal.
      */
     from_sequence?: number | null;
+};
+
+/**
+ * A regular environment variable with its plaintext value.
+ */
+export type RevealedEnvironmentVariableResponse = {
+    created_at: string;
+    environments: Array<EnvironmentInfo>;
+    id: number;
+    /**
+     * Include this environment variable in preview environments
+     */
+    include_in_preview: boolean;
+    key: string;
+    updated_at: string;
+    value: string;
 };
 
 /**
@@ -95138,6 +95171,51 @@ export type GetResolvedEnvironmentVariableValueResponses = {
 };
 
 export type GetResolvedEnvironmentVariableValueResponse = GetResolvedEnvironmentVariableValueResponses[keyof GetResolvedEnvironmentVariableValueResponses];
+
+export type GetEnvironmentVariableValuesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only the variables of this environment, as the list filters them.
+         */
+        environment_id?: number | null;
+    };
+    url: '/projects/{project_id}/env-vars/values';
+};
+
+export type GetEnvironmentVariableValuesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions to reveal values
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error, or the reveal could not be audited
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentVariableValuesResponses = {
+    /**
+     * Regular variables with their plaintext values
+     */
+    200: EnvironmentVariableValuesResponse;
+};
+
+export type GetEnvironmentVariableValuesResponse = GetEnvironmentVariableValuesResponses[keyof GetEnvironmentVariableValuesResponses];
 
 export type DetectEnvCredentialData = {
     body?: never;

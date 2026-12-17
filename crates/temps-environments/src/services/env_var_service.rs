@@ -12,7 +12,10 @@ use temps_entities::{env_var_environments, env_vars, environments};
 use thiserror::Error;
 
 use super::secret_suggestion::{secret_suggestion, SecretSuggestionReason};
-use super::types::{DeletedEnvVar, EnvVarEnvironment, EnvVarWithEnvironments, UpdateEnvVarOutcome};
+use super::types::{
+    DeletedEnvVar, EnvVarEnvironment, EnvVarValues, EnvVarWithEnvironments, RevealedEnvVar,
+    UpdateEnvVarOutcome,
+};
 
 #[derive(Error, Debug)]
 pub enum EnvVarError {
@@ -385,6 +388,23 @@ impl EnvVarService {
         }
 
         Ok(result)
+    }
+
+    /// The rows [`Self::get_environment_variables`] lists, split for a bulk
+    /// reveal: regular variables keep their plaintext, and marked secrets
+    /// are reduced to their key, since a secret is never revealed.
+    ///
+    /// It reads nothing the per-key reveal could not; the caller checks the
+    /// reveal permission and audits the call once for all the keys.
+    pub async fn get_environment_variable_values(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<EnvVarValues, EnvVarError> {
+        let listed = self
+            .get_environment_variables(project_id, environment_id)
+            .await?;
+        Ok(split_revealable(listed))
     }
 
     /// One variable of `project_id`, exactly as
@@ -1122,9 +1142,76 @@ impl EnvVarService {
     }
 }
 
+/// Split a listing into the regular variables, whose plaintext may be
+/// revealed, and the keys of the write-only secrets. A row with no readable
+/// plaintext is reported by key, never returned as an empty value.
+fn split_revealable(listed: Vec<EnvVarWithEnvironments>) -> EnvVarValues {
+    let mut values = EnvVarValues {
+        variables: Vec::with_capacity(listed.len()),
+        omitted_secret_keys: Vec::new(),
+    };
+    for variable in listed {
+        match (variable.is_secret, variable.value) {
+            (false, Some(value)) => values.variables.push(RevealedEnvVar {
+                id: variable.id,
+                key: variable.key,
+                value,
+                created_at: variable.created_at,
+                updated_at: variable.updated_at,
+                environments: variable.environments,
+                include_in_preview: variable.include_in_preview,
+            }),
+            _ => values.omitted_secret_keys.push(variable.key),
+        }
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(id: i32, key: &str, is_secret: bool) -> EnvVarWithEnvironments {
+        EnvVarWithEnvironments {
+            id,
+            project_id: 7,
+            key: key.to_string(),
+            value: (!is_secret).then(|| format!("value-of-{key}")),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            environments: Vec::new(),
+            include_in_preview: false,
+            is_secret,
+            secret_suggestion: None,
+        }
+    }
+
+    /// A bulk reveal returns the regular values in the list's order and
+    /// names the secrets by key only.
+    #[test]
+    fn a_bulk_reveal_keeps_regular_values_and_names_only_the_secrets() {
+        let values = split_revealable(vec![
+            listed(1, "API_URL", false),
+            listed(2, "STRIPE_KEY", true),
+            listed(3, "DATABASE_URL", false),
+        ]);
+        let revealed: Vec<(i32, &str, &str)> = values
+            .variables
+            .iter()
+            .map(|v| (v.id, v.key.as_str(), v.value.as_str()))
+            .collect();
+        assert_eq!(
+            revealed,
+            [
+                (1, "API_URL", "value-of-API_URL"),
+                (3, "DATABASE_URL", "value-of-DATABASE_URL"),
+            ]
+        );
+        assert_eq!(values.omitted_secret_keys, ["STRIPE_KEY"]);
+
+        let empty = split_revealable(Vec::new());
+        assert!(empty.variables.is_empty() && empty.omitted_secret_keys.is_empty());
+    }
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 
     fn make_encryption_service() -> Arc<EncryptionService> {

@@ -558,6 +558,14 @@ describe('vars list --show-values', () => {
     updated_at: '2026-01-01T00:00:00Z',
     environments: [{ id: 7, name: 'Production', slug: 'production' }],
   })
+  const revealed = (id: number, key: string, value: string) => ({
+    ...variable(id, key),
+    value,
+  })
+  const forbidden = () => new Response(
+    JSON.stringify({ title: 'Forbidden', status: 403 }),
+    { status: 403, headers: { 'content-type': 'application/problem+json' } }
+  )
   const routes = {
     'GET /projects/by-slug/app': { id: 4, slug: 'app' },
     'GET /projects/4/environments': [{ id: 7, name: 'Production', slug: 'production' }],
@@ -566,12 +574,17 @@ describe('vars list --show-values', () => {
       variable(12, 'API_URL'),
       variable(13, 'DB_PASSWORD', true),
     ],
-    'GET /projects/4/env-vars/LOG_LEVEL/value': { value: 'debug' },
-    'GET /projects/4/env-vars/API_URL/value': { value: 'https://api.example.com' },
+    'GET /projects/4/env-vars/values': {
+      variables: [
+        revealed(11, 'LOG_LEVEL', 'debug'),
+        revealed(12, 'API_URL', 'https://api.example.com'),
+      ],
+      omitted_secret_keys: ['DB_PASSWORD'],
+    },
   }
   const reveals = (requests: string[]) => requests.filter(r => r.includes('/value'))
 
-  test('shows each revealed value, never the list placeholder', async () => {
+  test('reveals every value in one request, never the list placeholder', async () => {
     const run = await runWithApi(registerEnvironmentsCommands,
       ['environments', 'vars', '-p', 'app', 'list', '--show-values'], routes)
     expect(run.error).toBeUndefined()
@@ -581,10 +594,7 @@ describe('vars list --show-values', () => {
     expect(run.stdout).not.toContain('***')
     // A write-only secret is labelled and never asked for.
     expect(run.stdout).toContain('(secret)')
-    expect(reveals(run.requests)).toEqual([
-      'GET /projects/4/env-vars/LOG_LEVEL/value?var_id=11',
-      'GET /projects/4/env-vars/API_URL/value?var_id=12',
-    ])
+    expect(reveals(run.requests)).toEqual(['GET /projects/4/env-vars/values'])
   })
 
   test('reveals nothing without the flag', async () => {
@@ -596,33 +606,50 @@ describe('vars list --show-values', () => {
     expect(reveals(run.requests)).toEqual([])
   })
 
-  test('a refused reveal is marked and fails the command', async () => {
+  test('a refused reveal marks every value and fails the command', async () => {
     const run = await runWithApi(registerEnvironmentsCommands,
       ['environments', 'vars', '-p', 'app', 'list', '--show-values'],
-      {
-        ...routes,
-        'GET /projects/4/env-vars/API_URL/value': new Response(
-          JSON.stringify({ title: 'Forbidden', status: 403 }),
-          { status: 403, headers: { 'content-type': 'application/problem+json' } }
-        ),
-      })
+      { ...routes, 'GET /projects/4/env-vars/values': forbidden() })
     expect(run.exitCode).not.toBe(0)
-    expect(run.stdout).toContain('debug')
     expect(run.stdout).toContain('(not readable)')
     expect(run.stdout).not.toContain('***')
+    expect(run.stderr).toContain('LOG_LEVEL')
     expect(run.stderr).toContain('API_URL')
     expect(run.stderr).toContain('secrets:read')
   })
 
-  test('--json carries revealed values, and null for a secret or a refused reveal', async () => {
+  test('against a server without the bulk reveal, each value is revealed by key', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'vars', '-p', 'app', 'list', '--show-values'],
+      {
+        ...routes,
+        'GET /projects/4/env-vars/values': new Response(
+          JSON.stringify({ title: 'Not Found', status: 404 }),
+          { status: 404, headers: { 'content-type': 'application/problem+json' } }
+        ),
+        'GET /projects/4/env-vars/LOG_LEVEL/value': { value: 'debug' },
+        'GET /projects/4/env-vars/API_URL/value': forbidden(),
+      })
+    expect(run.exitCode).not.toBe(0)
+    expect(run.stdout).toContain('debug')
+    expect(run.stdout).toContain('(not readable)')
+    expect(run.stderr).toContain('API_URL')
+    expect(reveals(run.requests)).toEqual([
+      'GET /projects/4/env-vars/values',
+      'GET /projects/4/env-vars/LOG_LEVEL/value?var_id=11',
+      'GET /projects/4/env-vars/API_URL/value?var_id=12',
+    ])
+  })
+
+  test('--json carries revealed values, and null for a secret or a value not returned', async () => {
     const run = await runWithApi(registerEnvironmentsCommands,
       ['environments', 'vars', '-p', 'app', 'list', '--show-values', '--json'],
       {
         ...routes,
-        'GET /projects/4/env-vars/API_URL/value': new Response(
-          JSON.stringify({ title: 'Forbidden', status: 403 }),
-          { status: 403, headers: { 'content-type': 'application/problem+json' } }
-        ),
+        'GET /projects/4/env-vars/values': {
+          variables: [revealed(11, 'LOG_LEVEL', 'debug')],
+          omitted_secret_keys: ['DB_PASSWORD'],
+        },
       })
     expect(run.exitCode).not.toBe(0)
     const rows = JSON.parse(run.stdout) as Array<{ key: string; value: string | null }>
@@ -630,6 +657,17 @@ describe('vars list --show-values', () => {
       ['LOG_LEVEL', 'debug'],
       ['API_URL', null],
       ['DB_PASSWORD', null],
+    ])
+  })
+
+  test('vars get reveals only the requested key', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'vars', '-p', 'app', 'get', 'LOG_LEVEL'],
+      { ...routes, 'GET /projects/4/env-vars/LOG_LEVEL/value': { value: 'debug' } })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('debug')
+    expect(reveals(run.requests)).toEqual([
+      'GET /projects/4/env-vars/LOG_LEVEL/value?var_id=11',
     ])
   })
 })
