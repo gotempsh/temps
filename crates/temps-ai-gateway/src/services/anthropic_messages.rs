@@ -11,7 +11,8 @@
 //! limits and usage logging apply as on `/ai/v1/chat/completions`.
 //! With the shared administrator key, a request may not use what that check
 //! and that pricing cannot see: account state (files, containers, threads),
-//! other models (fallbacks, the advisor tool), fast mode or compaction.
+//! any model but the top-level one (fallbacks, the advisor tool), fast mode,
+//! US-only inference or compaction.
 
 use std::fmt;
 use std::sync::Arc;
@@ -49,8 +50,15 @@ const MAX_BETA_NAME_LEN: usize = 128;
 const MAX_BETAS: usize = 32;
 
 /// Fields that hold the caller's own data, never something Anthropic looks up
-/// in the account: tool inputs and schemas, output schemas, request metadata.
-const CALLER_DATA_FIELDS: [&str; 4] = ["input", "input_schema", "output_config", "metadata"];
+/// in the account or a model it runs: tool inputs, schemas and examples,
+/// output schemas, request metadata.
+const CALLER_DATA_FIELDS: [&str; 5] = [
+    "input",
+    "input_schema",
+    "input_examples",
+    "output_config",
+    "metadata",
+];
 
 /// Fields that name an object stored in the provider account: an uploaded
 /// file, a code-execution container, a server-side message thread.
@@ -336,8 +344,8 @@ fn check_credentials(
     Ok(())
 }
 
-/// The parts of a request that change which models run or what a token
-/// costs. Everything else in the body is skipped without being built.
+/// The top-level fields that change what a request costs or which models
+/// it may run. Everything else in the body is skipped without being built.
 #[derive(Deserialize)]
 struct PricedView {
     #[serde(default)]
@@ -345,15 +353,11 @@ struct PricedView {
     #[serde(default)]
     speed: Option<String>,
     #[serde(default)]
-    tools: Option<Vec<ToolView>>,
+    inference_geo: Option<String>,
+    #[serde(default)]
+    compaction: Option<IgnoredAny>,
     #[serde(default)]
     context_management: Option<ContextManagementView>,
-}
-
-#[derive(Deserialize)]
-struct ToolView {
-    #[serde(default)]
-    model: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -368,13 +372,14 @@ struct EditView {
     kind: Option<String>,
 }
 
-/// Features the gateway can neither check against the model catalog nor
-/// price from the reply's top-level `usage`: server-side fallbacks and tools
-/// that run another model (the advisor), which bill those models' attempts
-/// under `usage.iterations`; compaction, which bills its extra pass there
-/// too; and fast mode, which costs a multiple of the model's price. With the
-/// shared administrator key the operator pays for them and the project budget
-/// would not see them, so they need the caller's own key.
+/// Top-level features the gateway cannot price from the reply's top-level
+/// `usage` at the model's rate: server-side fallbacks, which bill their
+/// attempts under `usage.iterations`; compaction, on demand or as a context
+/// edit, which bills its extra pass there too; fast mode and US-only
+/// inference, which cost a multiple of the model's rate. With the shared
+/// administrator key the operator pays for them and the project budget would
+/// not see them, so they need the caller's own key. A `model` nested anywhere
+/// else (a tool such as the advisor) is refused by [`reject_shared_state`].
 fn reject_unpriced_features(body: &[u8]) -> Result<(), AiGatewayError> {
     let view: PricedView =
         serde_json::from_slice(body).map_err(|error| AiGatewayError::Validation {
@@ -382,8 +387,6 @@ fn reject_unpriced_features(body: &[u8]) -> Result<(), AiGatewayError> {
         })?;
     let feature = if view.fallbacks.is_some() {
         Some("'fallbacks' runs models other than the requested one")
-    } else if view.tools.iter().flatten().any(|tool| tool.model.is_some()) {
-        Some("A tool with its own 'model' runs a model other than the requested one")
     } else if view
         .speed
         .as_deref()
@@ -391,12 +394,19 @@ fn reject_unpriced_features(body: &[u8]) -> Result<(), AiGatewayError> {
     {
         Some("'speed' other than \"standard\" is priced above the model's rate")
     } else if view
-        .context_management
-        .and_then(|management| management.edits)
-        .iter()
-        .flatten()
-        .filter_map(|edit| edit.kind.as_deref())
-        .any(|kind| kind.starts_with("compact"))
+        .inference_geo
+        .as_deref()
+        .is_some_and(|geo| geo != "global")
+    {
+        Some("'inference_geo' other than \"global\" is priced above the model's rate")
+    } else if view.compaction.is_some()
+        || view
+            .context_management
+            .and_then(|management| management.edits)
+            .iter()
+            .flatten()
+            .filter_map(|edit| edit.kind.as_deref())
+            .any(|kind| kind.starts_with("compact"))
     {
         Some("Compaction bills an extra model pass")
     } else {
@@ -404,12 +414,16 @@ fn reject_unpriced_features(body: &[u8]) -> Result<(), AiGatewayError> {
     };
     match feature {
         None => Ok(()),
-        Some(feature) => Err(AiGatewayError::Validation {
-            message: format!(
-                "{feature}, which the gateway's shared key cannot check against the model \
-                 catalog or price. Send your own Anthropic key in X-Provider-Api-Key to use it."
-            ),
-        }),
+        Some(feature) => Err(shared_key_refusal(feature)),
+    }
+}
+
+fn shared_key_refusal(feature: &str) -> AiGatewayError {
+    AiGatewayError::Validation {
+        message: format!(
+            "{feature}, which the gateway's shared key cannot check against the model catalog \
+             or price. Send your own Anthropic key in X-Provider-Api-Key to use it."
+        ),
     }
 }
 
@@ -425,13 +439,21 @@ fn usage_of(body: &[u8]) -> Option<UsageInfo> {
         .map(|usage| usage.to_usage_info())
 }
 
-/// Requests that name provider account state. With the shared administrator
-/// key that account belongs to every gateway caller, and the gateway cannot
-/// tell whose a file or container is, so these need the caller's own key.
+/// Requests the shared administrator key cannot scope to one caller, found
+/// anywhere in the body outside the caller's own data:
+///
+/// - provider account state (a file, a container, a server-side thread). That
+///   account belongs to every gateway caller, and the gateway cannot tell
+///   whose an object is;
+/// - a `model` other than the top-level one, wherever a tool or a future
+///   feature names it (the advisor tool, in `tools` or added inside
+///   `messages`). Only the top-level model is checked against the catalog
+///   and priced.
+///
 /// The body is walked without being built, so a large one costs no memory.
 fn reject_shared_state(body: &[u8]) -> Result<(), AiGatewayError> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let found = Walk
+    let found = Walk { nested: false }
         .deserialize(&mut deserializer)
         .and_then(|found| deserializer.end().map(|()| found))
         .map_err(|error| AiGatewayError::Validation {
@@ -439,21 +461,36 @@ fn reject_shared_state(body: &[u8]) -> Result<(), AiGatewayError> {
         })?;
     match found {
         None => Ok(()),
-        Some(field) => Err(AiGatewayError::Validation {
+        Some(Found::AccountState(field)) => Err(AiGatewayError::Validation {
             message: format!(
                 "'{field}' refers to state stored in the provider account, which the gateway's \
                  shared key cannot scope to you. Send your own Anthropic key in \
                  X-Provider-Api-Key to use it."
             ),
         }),
+        Some(Found::NestedModel) => Err(shared_key_refusal(
+            "A nested 'model' (such as the advisor tool's) runs a model other than the \
+             requested one",
+        )),
     }
 }
 
-/// Walks a JSON value and answers the first account-state field it holds.
-struct Walk;
+/// What the walk refuses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Found {
+    AccountState(&'static str),
+    NestedModel,
+}
+
+/// Walks a JSON value and answers the first field the shared key refuses.
+/// `nested` is false only for the request object itself, whose `model` is
+/// the one the gateway checked.
+struct Walk {
+    nested: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for Walk {
-    type Value = Option<&'static str>;
+    type Value = Option<Found>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_any(self)
@@ -461,7 +498,7 @@ impl<'de> DeserializeSeed<'de> for Walk {
 }
 
 impl<'de> Visitor<'de> for Walk {
-    type Value = Option<&'static str>;
+    type Value = Option<Found>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a JSON value")
@@ -493,7 +530,7 @@ impl<'de> Visitor<'de> for Walk {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut found = None;
-        while let Some(field) = seq.next_element_seed(Walk)? {
+        while let Some(field) = seq.next_element_seed(Walk { nested: true })? {
             found = found.or(field);
         }
         Ok(found)
@@ -510,11 +547,16 @@ impl<'de> Visitor<'de> for Walk {
                 }
                 Field::AccountState(name) => {
                     if map.next_value::<Option<IgnoredAny>>()?.is_some() {
-                        found = found.or(Some(name));
+                        found = found.or(Some(Found::AccountState(name)));
                     }
                 }
-                Field::Other => {
-                    let inner = map.next_value_seed(Walk)?;
+                Field::Model if self.nested => {
+                    if map.next_value::<Option<IgnoredAny>>()?.is_some() {
+                        found = found.or(Some(Found::NestedModel));
+                    }
+                }
+                Field::Model | Field::Other => {
+                    let inner = map.next_value_seed(Walk { nested: true })?;
                     found = found.or(inner);
                 }
             }
@@ -526,6 +568,7 @@ impl<'de> Visitor<'de> for Walk {
 enum Field {
     CallerData,
     AccountState(&'static str),
+    Model,
     Other,
 }
 
@@ -550,6 +593,9 @@ impl<'de> Visitor<'de> for FieldName {
     fn visit_str<E: de::Error>(self, key: &str) -> Result<Field, E> {
         if CALLER_DATA_FIELDS.contains(&key) {
             return Ok(Field::CallerData);
+        }
+        if key == "model" {
+            return Ok(Field::Model);
         }
         Ok(ACCOUNT_STATE_FIELDS
             .iter()
@@ -789,7 +835,20 @@ mod tests {
             ),
             (
                 r#"{"model":"claude-haiku-5-5","tools":[{"name":"open","input_schema":{}},{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}],"messages":[]}"#,
-                "A tool with its own 'model'",
+                "A nested 'model'",
+            ),
+            (
+                // The advisor added mid-conversation rather than in `tools`.
+                r#"{"model":"claude-haiku-5-5","tools":[],"messages":[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}}}]}]}"#,
+                "A nested 'model'",
+            ),
+            (
+                r#"{"model":"claude-opus-5-5","inference_geo":"us","messages":[]}"#,
+                "'inference_geo' other than \"global\"",
+            ),
+            (
+                r#"{"model":"claude-opus-5-5","compaction":{"type":"summarize"},"messages":[]}"#,
+                "Compaction bills an extra model pass",
             ),
             (
                 r#"{"model":"claude-opus-5-5","speed":"fast","messages":[]}"#,
@@ -824,11 +883,14 @@ mod tests {
 
     #[test]
     fn priced_features_at_their_defaults_pass_on_the_shared_key() {
-        // Standard speed, null fallbacks, tools without a model and edits that
-        // only clear context bill nothing beyond the reply's top-level usage.
+        // Standard speed, global inference, null fallbacks, tools without a
+        // model (a tool's own data may name one) and edits that only clear
+        // context bill nothing beyond the reply's top-level usage.
         let body = r#"{
             "model":"claude-opus-5-5","speed":"standard","fallbacks":null,
-            "tools":[{"name":"open","input_schema":{"properties":{"model":{"type":"string"}}}},{"name":"m","model":null}],
+            "inference_geo":"global","compaction":null,
+            "tools":[{"name":"open","input_schema":{"properties":{"model":{"type":"string"}}},
+                      "input_examples":[{"model":"a value the caller's tool takes"}]},{"name":"m","model":null}],
             "context_management":{"edits":[{"type":"clear_tool_uses_20250919"},{"type":"clear_thinking_20251015"}]},
             "messages":[{"role":"user","content":[{"type":"tool_use","id":"t","name":"open","input":{"model":"x","speed":"fast"}}]}]
         }"#;
