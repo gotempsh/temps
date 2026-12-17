@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { getNotificationDeliveryCoverageOptions } from '@/api/client/@tanstack/react-query.gen'
-import type { NotificationDeliveryCoverageResponse } from '@/api/client/types.gen'
+import type {
+  NotificationDeliveryCoverageResponse,
+  NotificationSource,
+} from '@/api/client/types.gen'
 import { Skeleton } from '@/components/ui/skeleton'
 import { locationPath, withReturnTo } from '@/lib/safe-return-to'
 import { Callout } from '@temps-sdk/ds'
@@ -12,8 +15,25 @@ import { Link, useLocation } from 'react-router'
 interface NotificationCoverageNoticeProps {
   /** Notification severity the rule fires at (what routes match on). */
   severity: string
+  /** Project the rule belongs to, so routes filtered on other projects don't count. */
+  projectId?: number
+  /** Kind of notification the rule sends, so routes filtered on other kinds don't count. */
+  source?: NotificationSource
   /** Runs before leaving for provider/route setup, e.g. to save a draft. */
   onLeave?: () => void
+}
+
+// What the rule's notifications carry, so coverage matches the routes they really reach.
+export function coverageQuery({
+  severity,
+  projectId,
+  source,
+}: Pick<NotificationCoverageNoticeProps, 'severity' | 'projectId' | 'source'>) {
+  return {
+    severity,
+    ...(projectId != null ? { project_id: projectId } : {}),
+    ...(source ? { source } : {}),
+  }
 }
 
 const linkClass = 'font-medium underline underline-offset-4'
@@ -25,11 +45,15 @@ const linkClass = 'font-medium underline underline-offset-4'
  */
 export function NotificationCoverageNotice({
   severity,
+  projectId,
+  source,
   onLeave,
 }: NotificationCoverageNoticeProps) {
   const location = useLocation()
   const coverage = useQuery({
-    ...getNotificationDeliveryCoverageOptions({ query: { severity } }),
+    ...getNotificationDeliveryCoverageOptions({
+      query: coverageQuery({ severity, projectId, source }),
+    }),
   })
 
   if (coverage.isPending) return <Skeleton className="h-14 w-full" />

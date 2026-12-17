@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type { NotificationDeliveryCoverageResponse } from '@/api/client/types.gen'
-import { CoverageMessage } from './NotificationCoverageNotice'
+import { CoverageMessage, coverageQuery } from './NotificationCoverageNotice'
 
 function render(coverage: NotificationDeliveryCoverageResponse) {
   return renderToStaticMarkup(
@@ -73,5 +73,19 @@ describe('CoverageMessage', () => {
     expect(html).not.toContain('notify anyone yet')
     expect(html).toContain('Error notifications go to 2 providers')
     expect(html).toContain('(all projects)')
+  })
+})
+
+describe('coverageQuery', () => {
+  test('asks about the rule\'s own project and source', () => {
+    expect(
+      coverageQuery({ severity: 'error', projectId: 7, source: 'error_tracking' })
+    ).toEqual({ severity: 'error', project_id: 7, source: 'error_tracking' })
+  })
+
+  test('leaves out what the form does not know', () => {
+    expect(coverageQuery({ severity: 'warning' })).toEqual({
+      severity: 'warning',
+    })
   })
 })

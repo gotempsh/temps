@@ -353,6 +353,8 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
         <CardContent className="space-y-6">
           <NotificationCoverageNotice
             severity={errorRulePrioritySeverity(watchedPriority)}
+            projectId={projectId}
+            source="error_tracking"
             onLeave={() => saveFormDraft(draftKey, form.getValues())}
           />
           <Form {...form}>

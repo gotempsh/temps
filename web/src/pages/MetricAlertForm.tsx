@@ -899,6 +899,8 @@ function AlertFormBody({
 
       <NotificationCoverageNotice
         severity={watchedSeverity}
+        projectId={project.id}
+        source="metric_alert"
         onLeave={() => {
           saveFormDraft(draftKey, form.getValues())
           if (stashedMetricFields.current) {
