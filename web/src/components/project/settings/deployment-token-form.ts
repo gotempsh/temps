@@ -109,6 +109,22 @@ export function deploymentTokenExpired(
   return token.expires_at != null && new Date(token.expires_at).getTime() <= now
 }
 
+/** The status badge of a token: an expired one says so whatever `is_active` says. */
+export function deploymentTokenStatus(
+  token: Pick<InjectedTokenState, 'is_active' | 'expires_at'>,
+  now: number = Date.now()
+): {
+  label: 'Active' | 'Inactive' | 'Expired'
+  variant: 'default' | 'secondary'
+} {
+  if (deploymentTokenExpired(token, now)) {
+    return { label: 'Expired', variant: 'secondary' }
+  }
+  return token.is_active
+    ? { label: 'Active', variant: 'default' }
+    : { label: 'Inactive', variant: 'secondary' }
+}
+
 /**
  * What the token list says under the token deploys inject as
  * `TEMPS_API_TOKEN`, or `null` for any other token. Deploys respect its

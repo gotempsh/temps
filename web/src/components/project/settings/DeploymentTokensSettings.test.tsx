@@ -7,6 +7,7 @@ import {
   canToggleActive,
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
+  deploymentTokenStatus,
   deploymentTokenErrorMessage,
   injectedTokenNote,
   injectedTokenTitle,
@@ -151,4 +152,26 @@ test('the activate toggle says what it does to deploys, and is not offered for a
     true
   )
   expect(canToggleActive({ is_active: false }, now)).toBe(true)
+})
+
+test('an expired token shows as Expired whatever is_active says', () => {
+  const now = Date.parse('2026-12-17T12:00:00Z')
+  expect(deploymentTokenStatus({ is_active: true }, now).label).toBe('Active')
+  expect(deploymentTokenStatus({ is_active: false }, now).label).toBe(
+    'Inactive'
+  )
+  for (const is_active of [true, false]) {
+    expect(
+      deploymentTokenStatus(
+        { is_active, expires_at: '2026-12-01T00:00:00Z' },
+        now
+      ).label
+    ).toBe('Expired')
+  }
+  expect(
+    deploymentTokenStatus(
+      { is_active: true, expires_at: '2027-01-01T00:00:00Z' },
+      now
+    ).label
+  ).toBe('Active')
 })

@@ -13,10 +13,16 @@
 //!
 //! Existing rows default to `false`. The backfill marks, per project and
 //! environment (the project-wide scope included), the newest token the
-//! pipeline minted: a `dt_` token with no creator and no sandbox that is not
-//! an agent workflow run's (`workflow-run-*`). The other creator-less kind, a
-//! CI build's (`ci-build-*`), carries the `tbr_` prefix instead. The name is
-//! not otherwise relied on, since an owner may have renamed the token. Older releases
+//! pipeline minted: a `dt_` token with no creator and no sandbox that either
+//! still has the name the pipeline gave it (`Auto-generated project token`,
+//! `Auto-generated for environment <id>`, optionally ` (n)`), whatever its
+//! state, or was renamed but is still permanent (no expiry). Every other
+//! creator-less kind was minted with an expiry and a name of its own: an
+//! agent workflow run's (`workflow-run-*`), a CI build's (`ci-build-*`, with
+//! a `tbr_` prefix too) and, in older releases, a workspace session's
+//! (`workspace-session-*`); those names are excluded as well. A renamed
+//! token that was also revoked is not recognised, and the next deploy mints
+//! a new one. Older releases
 //! minted a replacement only when the previous one had become unusable, so
 //! the newest is the one deploys were using; the superseded ones, and every
 //! user-created or sandbox token, keep `false`. Marking only one lets
@@ -56,7 +62,12 @@ impl MigrationTrait for Migration {
                WHERE created_by IS NULL \
                  AND sandbox_id IS NULL \
                  AND left(token_prefix, 3) = 'dt_' \
-                 AND name NOT LIKE 'workflow-run-%' \
+                 AND (name LIKE 'Auto-generated project token%' \
+                      OR name LIKE 'Auto-generated for environment %' \
+                      OR (expires_at IS NULL \
+                          AND name NOT LIKE 'workflow-run-%' \
+                          AND name NOT LIKE 'workspace-session-%' \
+                          AND name NOT LIKE 'ci-build-%')) \
                ORDER BY project_id, environment_id, created_at DESC, id DESC)",
         )
         .await?;

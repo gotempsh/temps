@@ -63,6 +63,7 @@ import type { DeploymentTokenResponse } from '@/api/client/types.gen'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
+  deploymentTokenStatus as tokenStatus,
   deploymentTokenErrorMessage,
   activeToggleTitle,
   canToggleActive,
@@ -385,10 +386,8 @@ export function DeploymentTokensSettings({
                       {token.token_prefix}…
                     </TableCell>
                     <TableCell>
-                      <Badge
-                        variant={token.is_active ? 'default' : 'secondary'}
-                      >
-                        {token.is_active ? 'Active' : 'Inactive'}
+                      <Badge variant={tokenStatus(token).variant}>
+                        {tokenStatus(token).label}
                       </Badge>
                     </TableCell>
                     <TableCell className="hidden md:table-cell text-sm text-muted-foreground">
@@ -398,37 +397,40 @@ export function DeploymentTokensSettings({
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          title={activeToggleTitle(token)}
-                          onClick={() =>
-                            activeMutation.mutate({
-                              path: {
-                                project_id: project.id,
-                                token_id: token.id,
-                              },
-                              body: { is_active: !token.is_active },
-                            })
-                          }
-                          disabled={
-                            !canToggleActive(token) ||
-                            (activeMutation.isPending &&
-                              activeMutation.variables?.path.token_id ===
-                                token.id)
-                          }
-                        >
-                          {activeMutation.isPending &&
-                          activeMutation.variables?.path.token_id ===
-                            token.id ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <Power className="h-4 w-4" />
-                          )}
-                          <span className="max-sm:sr-only ml-1">
-                            {token.is_active ? 'Deactivate' : 'Activate'}
-                          </span>
-                        </Button>
+                        {/* A disabled button gets no hover, so the reason
+                            sits on a wrapper that does. */}
+                        <span title={activeToggleTitle(token)}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              activeMutation.mutate({
+                                path: {
+                                  project_id: project.id,
+                                  token_id: token.id,
+                                },
+                                body: { is_active: !token.is_active },
+                              })
+                            }
+                            disabled={
+                              !canToggleActive(token) ||
+                              (activeMutation.isPending &&
+                                activeMutation.variables?.path.token_id ===
+                                  token.id)
+                            }
+                          >
+                            {activeMutation.isPending &&
+                            activeMutation.variables?.path.token_id ===
+                              token.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Power className="h-4 w-4" />
+                            )}
+                            <span className="max-sm:sr-only ml-1">
+                              {token.is_active ? 'Deactivate' : 'Activate'}
+                            </span>
+                          </Button>
+                        </span>
                         <Button
                           size="sm"
                           variant="outline"
