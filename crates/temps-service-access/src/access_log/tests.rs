@@ -621,13 +621,25 @@ async fn a_failed_read_of_open_alarms_is_retried_with_backoff_until_it_works() {
     assert!(writer.open_alarms.next_at.is_none(), "nothing left to read");
 }
 
-#[test]
-fn the_retry_delay_stops_growing_at_its_cap() {
-    let mut delay = OPEN_ALARMS_FIRST_RETRY;
-    for _ in 0..20 {
-        delay = (delay * 2).min(OPEN_ALARMS_MAX_RETRY);
+#[tokio::test]
+async fn the_retry_delay_stops_growing_at_its_cap() {
+    let (mut writer, _, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
+    let failed = || super::writer::OpenAlarms {
+        open: Vec::new(),
+        unread: vec![VaultAlarm::AccessDenied],
+    };
+    let mut delays = Vec::new();
+    for _ in 0..6 {
+        writer.apply_open_alarms(failed());
+        delays.push(writer.open_alarms.delay.as_secs());
     }
-    assert_eq!(delay, OPEN_ALARMS_MAX_RETRY);
+    assert_eq!(delays, [30, 60, 120, 240, 300, 300]);
+    assert_eq!(writer.open_alarms.delay, OPEN_ALARMS_MAX_RETRY);
+    // A read that works ends the retries and starts the backoff over.
+    writer.apply_open_alarms(super::writer::OpenAlarms::default());
+    assert!(writer.open_alarms.next_at.is_none());
+    writer.apply_open_alarms(failed());
+    assert_eq!(writer.open_alarms.delay, OPEN_ALARMS_FIRST_RETRY);
 }
 
 #[test]
