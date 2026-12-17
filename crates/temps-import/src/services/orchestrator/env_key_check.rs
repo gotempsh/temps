@@ -19,13 +19,23 @@ const RULE_ID: &str = "import.env_vars.keys";
 const RULE_NAME: &str = "Environment variable names";
 
 /// The result of checking every name the import copies into the project: the
-/// values not marked secret, which are the ones execution passes to project
-/// creation (secret values are left out and set again by hand).
-pub(crate) fn check_env_var_keys(plan: &ImportPlan) -> ValidationResult {
+/// values not marked secret, and the secret ones too when the importer copies
+/// secret values (`copies_secret_values`, as Coolify and Dokploy do). An
+/// importer that leaves secret values behind never passes those names to
+/// project creation; they are set again by hand.
+pub(crate) fn check_env_var_keys(
+    plan: &ImportPlan,
+    copies_secret_values: bool,
+) -> ValidationResult {
     let mut problems = Vec::new();
     let mut affected = Vec::new();
     let mut seen = HashSet::new();
-    for variable in plan.deployment.env_vars.iter().filter(|v| !v.is_secret) {
+    for variable in plan
+        .deployment
+        .env_vars
+        .iter()
+        .filter(|v| copies_secret_values || !v.is_secret)
+    {
         match temps_core::names::env_var_key("key", &variable.key) {
             Ok(key) => {
                 if !seen.insert(key.clone()) {
@@ -78,6 +88,11 @@ mod tests {
     use temps_import_types::plan::EnvironmentVariable;
     use temps_import_types::ValidationReport;
 
+    /// The check as run for an importer that copies secret values.
+    fn check_env_var_keys_copying(plan: &ImportPlan) -> ValidationResult {
+        check_env_var_keys(plan, true)
+    }
+
     fn plan_with(vars: &[(&str, bool)]) -> ImportPlan {
         let mut plan = super::super::tests::create_test_plan();
         plan.deployment.env_vars = vars
@@ -94,7 +109,7 @@ mod tests {
 
     #[test]
     fn dotted_names_that_images_document_pass() {
-        let result = check_env_var_keys(&plan_with(&[
+        let result = check_env_var_keys_copying(&plan_with(&[
             ("discovery.type", false),
             ("app.mode", false),
             ("NODE_ENV", false),
@@ -104,7 +119,7 @@ mod tests {
 
     #[test]
     fn a_name_project_creation_refuses_fails_the_plan() {
-        let result = check_env_var_keys(&plan_with(&[("NODE_ENV", false), ("A B", false)]));
+        let result = check_env_var_keys_copying(&plan_with(&[("NODE_ENV", false), ("A B", false)]));
         assert!(!result.passed);
         assert_eq!(result.level, ValidationLevel::Critical);
         assert!(result.message.contains("\"A B\""), "{}", result.message);
@@ -116,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_name_given_twice_after_trimming_fails_the_plan() {
-        let result = check_env_var_keys(&plan_with(&[("FOO", false), (" FOO ", false)]));
+        let result = check_env_var_keys_copying(&plan_with(&[("FOO", false), (" FOO ", false)]));
         assert!(!result.passed);
         assert!(
             result.message.contains("'FOO' is given more than once"),
@@ -126,8 +141,23 @@ mod tests {
     }
 
     #[test]
-    fn secret_values_are_not_checked_because_they_are_not_copied() {
-        let result = check_env_var_keys(&plan_with(&[("A B", true)]));
+    fn a_secret_name_is_checked_when_its_value_is_copied() {
+        // Coolify and Dokploy copy secret values into the project, so a name
+        // project creation refuses must stop the import before services exist.
+        let result = check_env_var_keys(&plan_with(&[("API TOKEN", true)]), true);
+        assert!(!result.passed);
+        assert!(
+            result.message.contains("\"API TOKEN\""),
+            "{}",
+            result.message
+        );
+        let twice = check_env_var_keys(&plan_with(&[("TOKEN", false), (" TOKEN", true)]), true);
+        assert!(!twice.passed, "{}", twice.message);
+    }
+
+    #[test]
+    fn a_secret_name_is_not_checked_when_its_value_is_left_behind() {
+        let result = check_env_var_keys(&plan_with(&[("A B", true)]), false);
         assert!(result.passed, "{}", result.message);
     }
 }

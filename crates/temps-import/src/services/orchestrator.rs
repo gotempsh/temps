@@ -611,7 +611,10 @@ impl ImportOrchestrator {
         // execution may create services before the project, so a name project
         // creation would refuse must stop the import here, not halfway.
         let mut validation = importer.validate(&snapshot, &plan);
-        validation.add_result(env_key_check::check_env_var_keys(&plan));
+        validation.add_result(env_key_check::check_env_var_keys(
+            &plan,
+            importer.copies_secret_values(),
+        ));
 
         // Generate session ID
         let session_id = Uuid::new_v4().to_string();
