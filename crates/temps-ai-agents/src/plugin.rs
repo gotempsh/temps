@@ -174,6 +174,30 @@ fn host_sandbox_choice(
     }
 }
 
+/// Turns on the Docker provider's credential proxy mounts, with its audit
+/// batches going to an [`temps_service_access_runtime::AuditSlot`]
+/// registered here. The service-access plugin is registered after this one
+/// and attaches the vault access log to the slot; until then each batch is
+/// summarised in a log line, as on worker nodes.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Unix-socket mounts need the Docker daemon on this host's filesystem, so only Linux calls it"
+    )
+)]
+fn with_audited_service_access(
+    provider: DockerSandboxProvider,
+    context: &ServiceRegistrationContext,
+) -> DockerSandboxProvider {
+    let audit = Arc::new(temps_service_access_runtime::AuditSlot::default());
+    context.register_service(Arc::clone(&audit));
+    provider.with_service_access(
+        temps_sandbox_providers::microsandbox::host_data_dir().join("service-access-mounts"),
+        audit,
+    )
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "legacy runtime env config; follow-up: move to a DB-backed setting (P0.7 follow-up). TEMPS_ALLOW_LOCAL_SANDBOX"
@@ -965,10 +989,7 @@ impl TempsPlugin for AgentsPlugin {
                     // Unix sockets must live on the daemon host, not a Docker
                     // Desktop client filesystem. Other hosts remain unavailable.
                     #[cfg(target_os = "linux")]
-                    let provider = provider.with_service_access_root(
-                        temps_sandbox_providers::microsandbox::host_data_dir()
-                            .join("service-access-mounts"),
-                    );
+                    let provider = with_audited_service_access(provider, context);
                     let provider = Arc::new(provider);
                     provider
                         .quarantine_stale_sandboxes()

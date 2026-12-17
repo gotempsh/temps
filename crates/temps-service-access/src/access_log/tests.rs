@@ -1,0 +1,672 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::{collections::HashMap, sync::Arc, sync::Mutex};
+
+use chrono::{Duration, Utc};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
+use temps_alarms::alarm_service::{AlarmError, AlarmSeverity, AlarmType, FireAlarmRequest};
+use temps_service_access_runtime::{AuditEvent, AuditOutcome, AuditShipper};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::{
+    alerts::{AlarmSink, AlertAction, AlertWindow, VaultAlarm},
+    event::AccessEvent,
+    resolve::{GrantCache, GrantResolution},
+    store::StoredEvent,
+    writer::{apply_alarm, AccessLogShipper, DropCounter, Writer},
+    *,
+};
+
+const RULE: &str = "6b1f2a4c-0d3e-4f5a-9b8c-7d6e5f4a3b2c";
+
+fn grant_of_rule() -> String {
+    format!("grant_{}", Uuid::parse_str(RULE).unwrap().simple())
+}
+
+/// An event shaped like the data plane's `proxy_event`: session details,
+/// the binding's labels, and the request.
+fn proxy_event(action: &str, outcome: AuditOutcome) -> AuditEvent {
+    AuditEvent::new("node:00000000-0000-4000-8000-000000000001", action, outcome)
+        .detail("scope", "temps:project:7")
+        .detail("session_id", "8f0e1d2c-3b4a-4596-8778-695a4b3c2d1e")
+        .detail("label.sandbox_id", "42")
+        .detail("label.runtime_id", "1c2b3a49-5867-4f3e-8d2c-1b0a9f8e7d6c")
+        .detail("host", "api.example.com:443")
+        .detail("method", "POST")
+        .detail("path", "/v1/messages")
+}
+
+fn brokered(action: &str) -> AuditEvent {
+    proxy_event(action, AuditOutcome::Success)
+        .target(format!("rule:{RULE}"))
+        .detail("credential_id", "3a2b1c0d-9e8f-4a6b-8c5d-4e3f2a1b0c9d")
+        .detail("request_id", "req-1")
+}
+
+#[test]
+fn conversion_keeps_only_named_fields_and_allowlisted_details() {
+    let secret = "sk-live-do-not-store";
+    let event = brokered("proxy.response")
+        .detail("status", "401")
+        .detail("duration_ms", "37")
+        // What a future data plane, or a mistake, might add: none of it is
+        // copied.
+        .detail("authorization", format!("Bearer {secret}"))
+        .detail("header.x-api-key", secret)
+        .detail("body", format!("{{\"key\":\"{secret}\"}}"))
+        .detail("substituted", "ANTHROPIC_API_KEY")
+        .detail("mcp_tool", "delete_everything")
+        .detail("query", format!("token={secret}"));
+    let converted = AccessEvent::from_audit(&event);
+    let stored = format!("{converted:?}");
+    assert!(!stored.contains(secret), "{stored}");
+    assert!(!stored.contains("ANTHROPIC_API_KEY"));
+    assert!(!stored.contains("delete_everything"));
+    assert_eq!(
+        converted
+            .detail
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["credential_id", "request_id"]
+    );
+    assert!(converted
+        .detail
+        .keys()
+        .all(|key| DETAIL_ALLOWLIST.contains(&key.as_str())));
+    assert_eq!(converted.event_id, event.id.to_string());
+    assert_eq!(converted.at, event.at);
+    assert_eq!(converted.grant_id, Some(grant_of_rule()));
+    assert_eq!(converted.sandbox_id, Some(42));
+    assert_eq!(converted.project_id, Some(7));
+    assert_eq!(converted.method.as_deref(), Some("POST"));
+    assert_eq!(converted.host.as_deref(), Some("api.example.com:443"));
+    assert_eq!(converted.path.as_deref(), Some("/v1/messages"));
+    assert_eq!(converted.status, Some(401));
+    assert_eq!(converted.duration_ms, Some(37));
+    assert!(converted.is_credential_rejection());
+}
+
+#[test]
+fn a_query_string_never_survives_even_if_the_data_plane_sent_one() {
+    let event = proxy_event("proxy.deny", AuditOutcome::Denied)
+        .detail("path", "/v1/models?api_key=sk-live-123#frag");
+    let converted = AccessEvent::from_audit(&event);
+    assert_eq!(converted.path.as_deref(), Some("/v1/models"));
+    assert!(!format!("{converted:?}").contains("sk-live-123"));
+}
+
+#[test]
+fn identity_comes_from_trusted_labels_and_scope_and_ignores_garbage() {
+    // A projectless sandbox's scope names the sandbox.
+    let event = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+        .detail("scope", "temps:sandbox:9")
+        .target("rule:not-a-uuid");
+    let converted = AccessEvent::from_audit(&event);
+    assert_eq!(
+        (
+            converted.sandbox_id,
+            converted.project_id,
+            converted.grant_id
+        ),
+        (Some(9), None, None)
+    );
+    for bad in ["0", "-3", "abc", ""] {
+        let event = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.sandbox_id", bad)
+            .detail("scope", format!("temps:project:{bad}"));
+        let converted = AccessEvent::from_audit(&event);
+        assert_eq!((converted.sandbox_id, converted.project_id), (None, None));
+    }
+    assert_eq!(
+        event::grant_id_of_target(&format!("rule:{}", Uuid::nil())),
+        None
+    );
+}
+
+fn resolution() -> GrantResolution {
+    GrantResolution {
+        grant_id: grant_of_rule(),
+        sandbox_id: 42,
+        project_id: Some(7),
+        service_id: "svc_model".into(),
+        service_name: Some("Model API".into()),
+        session_id: Some("session_1".into()),
+        vault_id: Some("vault_1".into()),
+    }
+}
+
+#[test]
+fn a_grant_resolves_who_and_what_and_unmatched_events_keep_their_labels() {
+    let grants = HashMap::from([(grant_of_rule(), resolution())]);
+    let stored = StoredEvent::resolve(AccessEvent::from_audit(&brokered("proxy.inject")), &grants);
+    assert_eq!(stored.consumer_id.as_deref(), Some("consumer_sandbox_42"));
+    assert_eq!(stored.session_id.as_deref(), Some("session_1"));
+    assert_eq!(stored.vault_id.as_deref(), Some("vault_1"));
+    assert_eq!(stored.service_id.as_deref(), Some("svc_model"));
+
+    // A refusal that matched no rule has no grant: the binding's label still
+    // names the sandbox.
+    let refused = StoredEvent::resolve(
+        AccessEvent::from_audit(&proxy_event("proxy.deny", AuditOutcome::Denied)),
+        &grants,
+    );
+    assert_eq!(refused.consumer_id.as_deref(), Some("consumer_sandbox_42"));
+    assert_eq!(refused.project_id, Some(7));
+    assert_eq!((refused.vault_id, refused.service_id), (None, None));
+}
+
+fn stored(event: AuditEvent) -> StoredEvent {
+    StoredEvent::resolve(
+        AccessEvent::from_audit(&event),
+        &HashMap::from([(grant_of_rule(), resolution())]),
+    )
+}
+
+fn fires(actions: &[AlertAction]) -> Vec<(VaultAlarm, u32)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            AlertAction::Fire(fire) => Some((fire.alarm, fire.count)),
+            AlertAction::Resolve { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn denied_requests_fire_once_at_the_threshold_and_resolve_after_a_quiet_window() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut fired = Vec::new();
+    for _ in 0..DENIED_THRESHOLD - 1 {
+        fired.extend(window.observe(&refused, start));
+    }
+    assert!(fired.is_empty(), "nothing below the threshold");
+    let at_threshold = window.observe(&refused, start);
+    assert_eq!(
+        fires(&at_threshold),
+        [(VaultAlarm::AccessDenied, DENIED_THRESHOLD)]
+    );
+    let AlertAction::Fire(fire) = &at_threshold[0] else {
+        panic!("expected a fire")
+    };
+    let request = fire.request();
+    assert_eq!(request.alarm_type, AlarmType::VaultAccessDenied);
+    assert_eq!(request.project_id, Some(7));
+    assert!(request.message.contains("consumer_sandbox_42"));
+    assert!(request.message.contains("20 requests"));
+    let metadata = request.metadata.unwrap();
+    assert_eq!(metadata["consumer_id"], "consumer_sandbox_42");
+    assert_eq!(metadata["count"], 20);
+    // Past the threshold in the same window: no second alarm.
+    for _ in 0..50 {
+        assert!(window.observe(&refused, start).is_empty());
+    }
+    // The window it fired in was over the threshold: still firing.
+    let next = start + Duration::seconds(ALERT_WINDOW_SECS);
+    assert!(window.rotate(next).is_empty());
+    assert_eq!(window.firing(), 1);
+    // A whole window below the threshold resolves it.
+    for _ in 0..5 {
+        window.observe(&refused, next);
+    }
+    let resolved = window.rotate(next + Duration::seconds(ALERT_WINDOW_SECS));
+    assert_eq!(
+        resolved,
+        [AlertAction::Resolve {
+            alarm: VaultAlarm::AccessDenied,
+            project_id: Some(7)
+        }]
+    );
+    assert_eq!(window.firing(), 0);
+}
+
+#[test]
+fn a_window_still_over_the_threshold_keeps_the_alarm_and_idle_windows_resolve_it() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    for _ in 0..DENIED_THRESHOLD {
+        window.observe(&refused, start);
+    }
+    let second = start + Duration::seconds(ALERT_WINDOW_SECS);
+    let mut actions = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        actions.extend(window.observe(&refused, second));
+    }
+    // It fires again in the new window (the alarm service's cooldown
+    // absorbs the repeat) and is not resolved.
+    assert_eq!(
+        fires(&actions),
+        [(VaultAlarm::AccessDenied, DENIED_THRESHOLD)]
+    );
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, AlertAction::Resolve { .. })));
+    // Nothing at all for two windows: resolved on the next tick.
+    let resolved = window.rotate(second + Duration::seconds(3 * ALERT_WINDOW_SECS));
+    assert_eq!(resolved.len(), 1);
+}
+
+#[test]
+fn only_401_and_403_responses_count_as_rejected_credentials_per_service() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    for status in ["200", "404", "429", "500"] {
+        for _ in 0..REJECTED_THRESHOLD {
+            assert!(window
+                .observe(
+                    &stored(brokered("proxy.response").detail("status", status)),
+                    start
+                )
+                .is_empty());
+        }
+    }
+    // An inject is not a response, whatever it carries.
+    for _ in 0..REJECTED_THRESHOLD {
+        assert!(window
+            .observe(
+                &stored(brokered("proxy.inject").detail("status", "401")),
+                start
+            )
+            .is_empty());
+    }
+    let mut actions = Vec::new();
+    for status in ["401", "403"]
+        .iter()
+        .cycle()
+        .take(REJECTED_THRESHOLD as usize)
+    {
+        actions.extend(window.observe(
+            &stored(brokered("proxy.response").detail("status", *status)),
+            start,
+        ));
+    }
+    assert_eq!(
+        fires(&actions),
+        [(VaultAlarm::CredentialRejected, REJECTED_THRESHOLD)]
+    );
+    let AlertAction::Fire(fire) = &actions[0] else {
+        panic!("expected a fire")
+    };
+    let request = fire.request();
+    assert_eq!(request.alarm_type, AlarmType::VaultCredentialRejected);
+    assert_eq!(request.severity, AlarmSeverity::Critical);
+    assert_eq!(request.project_id, Some(7));
+    assert!(request.message.contains("Model API"));
+    let metadata = request.metadata.unwrap();
+    assert_eq!(metadata["access_service_id"], "svc_model");
+    assert_eq!(metadata["vault_id"], "vault_1");
+}
+
+#[test]
+fn the_counters_are_capped() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    for sandbox in 1..=(MAX_ALERT_KEYS as i32 + 10) {
+        let event = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("scope", "temps:project:7")
+            .detail("label.sandbox_id", sandbox.to_string());
+        window.observe(&stored(event), start);
+    }
+    // A key past the cap is never counted, so it can never fire.
+    let late = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+        .detail("scope", "temps:project:7")
+        .detail("label.sandbox_id", (MAX_ALERT_KEYS as i32 + 5).to_string());
+    let late = stored(late);
+    for _ in 0..DENIED_THRESHOLD * 2 {
+        assert!(window.observe(&late, start).is_empty());
+    }
+}
+
+#[derive(Default)]
+struct RecordingAlarms {
+    fired: Mutex<Vec<FireAlarmRequest>>,
+    resolved: Mutex<Vec<(Option<i32>, AlarmType)>>,
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for RecordingAlarms {
+    async fn fire(&self, request: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        self.fired.lock().unwrap().push(request);
+        Ok(Some(1))
+    }
+    async fn resolve(
+        &self,
+        project_id: Option<i32>,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.resolved.lock().unwrap().push((project_id, alarm_type));
+        Ok(vec![1])
+    }
+}
+
+#[tokio::test]
+async fn alert_actions_fire_and_resolve_by_project_and_type() {
+    let alarms = RecordingAlarms::default();
+    let mut window = AlertWindow::new(Utc::now());
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut actions = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        actions.extend(window.observe(&refused, Utc::now()));
+    }
+    actions.push(AlertAction::Resolve {
+        alarm: VaultAlarm::CredentialRejected,
+        project_id: Some(7),
+    });
+    for action in actions {
+        apply_alarm(&alarms, action).await;
+    }
+    let fired = alarms.fired.lock().unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].alarm_type, AlarmType::VaultAccessDenied);
+    assert_eq!(fired[0].project_id, Some(7));
+    assert_eq!(
+        *alarms.resolved.lock().unwrap(),
+        [(Some(7), AlarmType::VaultCredentialRejected)]
+    );
+}
+
+#[tokio::test]
+async fn a_full_channel_drops_counts_and_never_blocks_the_data_plane() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let dropped = Arc::new(DropCounter::default());
+    let shipper = AccessLogShipper::for_tests(tx, Arc::clone(&dropped));
+    let batch = [brokered("proxy.inject"), brokered("proxy.response")];
+    shipper.ship(&batch).await.unwrap();
+    // The channel is full now; a second batch must return at once, Ok.
+    tokio::time::timeout(std::time::Duration::from_millis(100), shipper.ship(&batch))
+        .await
+        .expect("ship must not wait for the writer")
+        .unwrap();
+    assert_eq!(dropped.total(), 2);
+    assert_eq!(rx.recv().await.unwrap().len(), 2);
+    // A stopped writer is a drop too, not an error the batcher would retry.
+    drop(rx);
+    shipper.ship(&batch).await.unwrap();
+    assert_eq!(dropped.total(), 4);
+}
+
+/// A real database, or `None` (with a message) when Docker is unavailable.
+async fn database() -> Option<temps_test_utils::TestDatabase> {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping vault access log database test: Docker unavailable");
+        return None;
+    }
+    Some(
+        temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap(),
+    )
+}
+
+async fn seed(db: &DatabaseConnection) {
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id,name,email) VALUES (9701,'Log user','log@example.com'); \
+         INSERT INTO sandboxes (id,public_id,name,user_id,status,backend) \
+           VALUES (42,'sbx_log','log box',9701,'running','docker'), \
+                  (43,'sbx_other','other box',9701,'running','docker'); \
+         INSERT INTO sandbox_access_services(id,name,policy,max_ttl_seconds,enabled) \
+           VALUES('svc_model','Model API','{{}}',60,true); \
+         INSERT INTO access_vaults(id,name,service_ids) VALUES('vault_1','Team vault',ARRAY['svc_model']); \
+         INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds) \
+           VALUES('bundle_1','vault_1','Bundle',ARRAY['svc_model'],60); \
+         INSERT INTO access_vault_links(id,vault_id,sandbox_id) VALUES('link_1','vault_1',42); \
+         INSERT INTO sandbox_service_grants(id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at) \
+           VALUES('{grant}','svc_model',42,1,'{{}}',9701,now()+interval '60 seconds'); \
+         INSERT INTO access_sessions(id,vault_id,link_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at) \
+           VALUES('session_1','vault_1','link_1','bundle_1','Bundle',1,'sandbox','sbx_log',42,9701,'{{}}',ARRAY['{grant}'],now(),now()+interval '60 seconds')",
+        grant = grant_of_rule()
+    ))
+    .await
+    .unwrap();
+}
+
+fn writer(db: Arc<DatabaseConnection>) -> (Writer, Arc<DropCounter>, mpsc::Receiver<AlertAction>) {
+    let dropped = Arc::new(DropCounter::default());
+    let (alarm_tx, alarm_rx) = mpsc::channel(64);
+    (
+        Writer {
+            db,
+            dropped: Arc::clone(&dropped),
+            grants: GrantCache::default(),
+            window: AlertWindow::new(Utc::now()),
+            alarm_tx,
+        },
+        dropped,
+        alarm_rx,
+    )
+}
+
+#[derive(sea_orm::FromQueryResult, Debug)]
+struct StoredRow {
+    action: String,
+    outcome: String,
+    consumer_id: Option<String>,
+    sandbox_id: Option<i32>,
+    session_id: Option<String>,
+    grant_id: Option<String>,
+    service_id: Option<String>,
+    vault_id: Option<String>,
+    path: Option<String>,
+    status: Option<i16>,
+    detail: serde_json::Value,
+}
+
+async fn stored_rows(db: &DatabaseConnection) -> Vec<StoredRow> {
+    use sea_orm::FromQueryResult;
+    StoredRow::find_by_statement(sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT action, outcome, consumer_id, sandbox_id, session_id, grant_id, service_id, \
+         vault_id, path, status, detail FROM vault_access_events ORDER BY at, action",
+    ))
+    .all(db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    let (mut writer, dropped, _alarms) = writer(db.clone());
+
+    let secret = "sk-live-never-stored";
+    let inject = brokered("proxy.inject")
+        .detail("authorization", format!("Bearer {secret}"))
+        .detail("path", format!("/v1/messages?key={secret}"));
+    let mut response = brokered("proxy.response")
+        .detail("status", "200")
+        .detail("duration_ms", "12");
+    response.at = inject.at + Duration::milliseconds(5);
+    let mut refused = proxy_event("proxy.deny", AuditOutcome::Denied)
+        .detail("reason", "no rule allows POST /admin");
+    refused.at = inject.at + Duration::milliseconds(10);
+    let batch: Vec<AccessEvent> = [&inject, &response, &refused]
+        .into_iter()
+        .map(AccessEvent::from_audit)
+        .collect();
+
+    writer.flush(&mut batch.clone()).await;
+    // A retried batch (the data plane resends until it is accepted) is not
+    // stored twice.
+    writer.flush(&mut batch.clone()).await;
+    let rows = stored_rows(db.as_ref()).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(writer.grants.len(), 1, "the grant's resolution is cached");
+
+    let inject_row = &rows[0];
+    assert_eq!(inject_row.action, "proxy.inject");
+    assert_eq!(
+        inject_row.consumer_id.as_deref(),
+        Some("consumer_sandbox_42")
+    );
+    assert_eq!(inject_row.sandbox_id, Some(42));
+    assert_eq!(inject_row.session_id.as_deref(), Some("session_1"));
+    assert_eq!(inject_row.grant_id, Some(grant_of_rule()));
+    assert_eq!(inject_row.service_id.as_deref(), Some("svc_model"));
+    assert_eq!(inject_row.vault_id.as_deref(), Some("vault_1"));
+    assert_eq!(inject_row.path.as_deref(), Some("/v1/messages"));
+    assert_eq!(rows[1].status, Some(200));
+    let refused_row = &rows[2];
+    assert_eq!(refused_row.outcome, "denied");
+    assert_eq!(
+        refused_row.consumer_id.as_deref(),
+        Some("consumer_sandbox_42")
+    );
+    assert_eq!(refused_row.vault_id, None);
+    assert_eq!(refused_row.detail["reason"], "no rule allows POST /admin");
+
+    // Nothing anywhere in the table carries the header, query or secret.
+    let everything = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT row_to_json(e)::text AS row FROM vault_access_events e",
+        ))
+        .await
+        .unwrap();
+    for row in everything {
+        let text: String = row.try_get("", "row").unwrap();
+        assert!(!text.contains(secret), "{text}");
+        assert!(!text.to_lowercase().contains("authorization"), "{text}");
+        assert!(!text.contains("key="), "{text}");
+    }
+
+    // Events the shipper had to drop leave a gap row with their count.
+    dropped.add_for_tests(128);
+    writer.flush(&mut Vec::new()).await;
+    let rows = stored_rows(db.as_ref()).await;
+    let gap = rows
+        .iter()
+        .find(|row| row.action == DROPPED_ACTION)
+        .expect("a gap row");
+    assert_eq!(gap.outcome, "failure");
+    assert_eq!(gap.detail["dropped_events"], 128);
+    test.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_log_lists_newest_first_with_names_filters_and_pages() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    let (mut writer, _, _alarms) = writer(db.clone());
+    let base = Utc::now() - Duration::minutes(10);
+    let mut events = Vec::new();
+    for i in 0..25 {
+        let mut event = brokered("proxy.inject");
+        event.at = base + Duration::seconds(i);
+        events.push(AccessEvent::from_audit(&event));
+    }
+    let mut other =
+        proxy_event("proxy.deny", AuditOutcome::Denied).detail("label.sandbox_id", "43");
+    other.at = base + Duration::seconds(100);
+    events.push(AccessEvent::from_audit(&other));
+    writer.flush(&mut events).await;
+
+    let service = AccessLogService::new(db.clone());
+    let all = service
+        .list(VaultAccessEventQuery::default())
+        .await
+        .unwrap();
+    assert_eq!((all.total, all.items.len(), all.page_size), (26, 20, 20));
+    assert_eq!(all.items[0].action, "proxy.deny", "newest first");
+    assert!(all.items.windows(2).all(|pair| pair[0].at >= pair[1].at));
+
+    let vault = service
+        .list(VaultAccessEventQuery {
+            vault_id: Some("vault_1".into()),
+            page: Some(2),
+            page_size: Some(10),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!((vault.total, vault.items.len()), (25, 10));
+    let item = &vault.items[0];
+    assert_eq!(item.vault_name.as_deref(), Some("Team vault"));
+    assert_eq!(item.service_name.as_deref(), Some("Model API"));
+    assert_eq!(item.sandbox_id.as_deref(), Some("sbx_log"));
+    assert_eq!(item.sandbox_name.as_deref(), Some("log box"));
+    let json = serde_json::to_string(item).unwrap();
+    assert!(json.contains("Z\""), "dates are UTC with a Z: {json}");
+
+    let other_sandbox = service
+        .list(VaultAccessEventQuery {
+            sandbox_id: Some("sbx_other".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(other_sandbox.total, 1);
+    assert_eq!(
+        other_sandbox.items[0].consumer_id.as_deref(),
+        Some("consumer_sandbox_43")
+    );
+    let denied = service
+        .list(VaultAccessEventQuery {
+            outcome: Some("denied".into()),
+            consumer_id: Some("consumer_sandbox_43".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied.total, 1);
+    let window = service
+        .list(VaultAccessEventQuery {
+            since: Some(base + Duration::seconds(10)),
+            until: Some(base + Duration::seconds(20)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(window.total, 10);
+    let capped = service
+        .list(VaultAccessEventQuery {
+            page_size: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(capped.page_size, MAX_PAGE_SIZE);
+    test.cleanup().await;
+}
+
+#[tokio::test]
+async fn invalid_filters_are_refused_before_any_query() {
+    // A mock with no results fails any query, so these must not reach it.
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let service = AccessLogService::new(db);
+    let now = Utc::now();
+    for query in [
+        VaultAccessEventQuery {
+            outcome: Some("maybe".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            since: Some(now),
+            until: Some(now - Duration::seconds(1)),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            vault_id: Some(String::new()),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            service.list(query).await,
+            Err(AccessLogError::InvalidFilter { .. })
+        ));
+    }
+}
