@@ -306,10 +306,14 @@ impl AlertWindow {
 
     /// Tracks an alarm as open: one raised before a restart, or one whose
     /// resolution did not take effect, so the next quiet window closes it
-    /// (again) and a lasting problem does not raise a second one.
-    pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) {
+    /// (again) and a lasting problem does not raise a second one. Returns
+    /// whether it is tracked: not when [`MAX_ALERT_KEYS`] alarms already are.
+    pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) -> bool {
         if self.firing.len() < MAX_ALERT_KEYS || self.firing.contains(&key) {
             self.firing.insert(key);
+            true
+        } else {
+            false
         }
     }
 

@@ -19,11 +19,14 @@
 //! events (~512 bytes each once converted) wait in the channel, about 4 MB,
 //! plus one buffer of up to [`MAX_ROWS_PER_INSERT`] rows. Alarm work goes
 //! through its own channel of [`ALARM_QUEUE`] actions, so a slow
-//! notification never holds up writing.
+//! notification never holds up writing. A change that did not take effect is
+//! reported back through [`AlarmFeedbackBox`], one entry per alarm and
+//! project, so a burst of failures cannot lose one.
 
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock, PoisonError,
 };
 use std::time::Duration;
 
@@ -51,6 +54,10 @@ const INSERT_ATTEMPTS: u32 = 3;
 const ALARM_DEADLINE: Duration = Duration::from_secs(15);
 /// Longest one database call of the writer may take.
 pub(super) const DB_DEADLINE: Duration = Duration::from_secs(10);
+/// After a failed read of the alarms left open before a restart, the next
+/// read waits this long, doubling up to [`OPEN_ALARMS_MAX_RETRY`].
+pub(super) const OPEN_ALARMS_FIRST_RETRY: Duration = Duration::from_secs(30);
+pub(super) const OPEN_ALARMS_MAX_RETRY: Duration = Duration::from_secs(300);
 
 /// Events the log has lost and not yet reported with a gap row, and the
 /// running total for the process.
@@ -175,7 +182,7 @@ fn spawn(
 ) -> (Arc<AccessLogShipper>, Vec<JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel(CHANNEL_BATCHES);
     let (alarm_tx, alarm_rx) = mpsc::channel(ALARM_QUEUE);
-    let (feedback_tx, feedback_rx) = mpsc::channel(ALARM_QUEUE);
+    let feedback = Arc::new(AlarmFeedbackBox::default());
     let dropped = Arc::new(DropCounter::default());
     let writer = Writer {
         db: Arc::clone(&db),
@@ -183,13 +190,15 @@ fn spawn(
         grants: GrantCache::default(),
         window: AlertWindow::new(Utc::now()),
         alarm_tx,
-        feedback: feedback_rx,
+        feedback: Arc::clone(&feedback),
+        alarms: Arc::clone(&alarms),
+        open_alarms: OpenAlarmsRead::default(),
         upstream_seen: upstream(),
         upstream,
     };
     let tasks = vec![
-        tokio::spawn(writer.run(rx, Arc::clone(&alarms))),
-        tokio::spawn(run_alarms(alarm_rx, alarms, db, feedback_tx)),
+        tokio::spawn(writer.run(rx)),
+        tokio::spawn(run_alarms(alarm_rx, alarms, db, feedback)),
     ];
     (Arc::new(AccessLogShipper { tx, dropped }), tasks)
 }
@@ -205,13 +214,101 @@ pub enum AlarmFeedback {
     ResolveFailed((VaultAlarm, Option<i32>)),
 }
 
+impl AlarmFeedback {
+    fn key(self) -> (VaultAlarm, Option<i32>) {
+        match self {
+            Self::FireFailed(key) | Self::ResolveFailed(key) => key,
+        }
+    }
+}
+
+/// Alarm changes that did not take effect, reported by the alarm task and
+/// applied by the writer on its next tick. It keeps one entry per alarm and
+/// project, the latest report winning, so its size is bounded by the alarms
+/// that can exist (two per project), not by how many changes fail at once:
+/// unlike a full queue, it never drops a report.
+#[derive(Default)]
+pub struct AlarmFeedbackBox {
+    reports: Mutex<HashMap<(VaultAlarm, Option<i32>), AlarmFeedback>>,
+}
+
+impl AlarmFeedbackBox {
+    pub(super) fn report(&self, feedback: AlarmFeedback) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(feedback.key(), feedback);
+    }
+
+    fn take(&self) -> Vec<AlarmFeedback> {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .map(|(_, feedback)| feedback)
+            .collect()
+    }
+}
+
+/// What one read of the alarms left open before a restart found.
+#[derive(Debug, Default)]
+pub(super) struct OpenAlarms {
+    pub(super) open: Vec<(VaultAlarm, Option<i32>)>,
+    /// Alarm types whose open alarms could not be read.
+    pub(super) unread: Vec<VaultAlarm>,
+}
+
+/// Reads the projects with an open alarm of each type, at most
+/// [`MAX_ALERT_KEYS`] per type.
+pub(super) async fn read_open_alarms(alarms: &dyn AlarmSink, types: &[VaultAlarm]) -> OpenAlarms {
+    let mut read = OpenAlarms::default();
+    for &alarm in types {
+        let alarm_type = alarm.alarm_type();
+        match tokio::time::timeout(
+            ALARM_DEADLINE,
+            alarms.open_projects(alarm_type, MAX_ALERT_KEYS as u64),
+        )
+        .await
+        {
+            Ok(Ok(projects)) => read
+                .open
+                .extend(projects.into_iter().map(|project_id| (alarm, project_id))),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, alarm_type = alarm_type.as_str(), "Cannot read open vault access alarms; trying again later");
+                read.unread.push(alarm);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    alarm_type = alarm_type.as_str(),
+                    "Reading open vault access alarms timed out; trying again later"
+                );
+                read.unread.push(alarm);
+            }
+        }
+    }
+    read
+}
+
+/// The retry of a failed read of the alarms left open before a restart: in
+/// its own task, so a slow alarm service never holds up writing.
+#[derive(Default)]
+pub(super) struct OpenAlarmsRead {
+    pub(super) unread: Vec<VaultAlarm>,
+    pub(super) next_at: Option<tokio::time::Instant>,
+    pub(super) delay: Duration,
+    pub(super) running: Option<JoinHandle<OpenAlarms>>,
+}
+
 pub(super) struct Writer {
     pub(super) db: Arc<DatabaseConnection>,
     pub(super) dropped: Arc<DropCounter>,
     pub(super) grants: GrantCache,
     pub(super) window: AlertWindow,
     pub(super) alarm_tx: mpsc::Sender<AlertAction>,
-    pub(super) feedback: mpsc::Receiver<AlarmFeedback>,
+    pub(super) feedback: Arc<AlarmFeedbackBox>,
+    /// Read only for the alarms left open before a restart.
+    pub(super) alarms: Arc<dyn AlarmSink>,
+    pub(super) open_alarms: OpenAlarmsRead,
     /// Events the proxy dropped before shipping, and how many of them the
     /// log has already counted.
     pub(super) upstream: UpstreamDrops,
@@ -219,9 +316,8 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    async fn run(mut self, mut rx: mpsc::Receiver<Vec<AccessEvent>>, alarms: Arc<dyn AlarmSink>) {
-        self.track_open_alarms(alarms.as_ref()).await;
-        drop(alarms);
+    async fn run(mut self, mut rx: mpsc::Receiver<Vec<AccessEvent>>) {
+        self.track_open_alarms().await;
         let mut buffer: Vec<AccessEvent> = Vec::with_capacity(MAX_ROWS_PER_INSERT);
         let mut tick = tokio::time::interval(MAX_BUFFER_AGE);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -244,6 +340,7 @@ impl Writer {
                     self.count_upstream_drops();
                     self.flush(&mut buffer).await;
                     self.apply_feedback();
+                    self.retry_open_alarms().await;
                     let actions = self.window.rotate(Utc::now());
                     self.queue_alarms(actions);
                 }
@@ -253,31 +350,78 @@ impl Writer {
 
     /// Alarms raised before a restart are still open in the database: track
     /// them, so a quiet window closes them and a lasting problem does not
-    /// raise them a second time.
-    pub(super) async fn track_open_alarms(&mut self, alarms: &dyn AlarmSink) {
-        for alarm in [VaultAlarm::AccessDenied, VaultAlarm::CredentialRejected] {
-            let alarm_type = alarm.alarm_type();
-            match tokio::time::timeout(
-                ALARM_DEADLINE,
-                alarms.open_projects(alarm_type, MAX_ALERT_KEYS as u64),
-            )
-            .await
-            {
-                Ok(Ok(projects)) => {
-                    for project_id in projects {
-                        self.window.reopen((alarm, project_id));
-                    }
-                }
-                Ok(Err(error)) => tracing::warn!(
-                    %error,
-                    alarm_type = alarm_type.as_str(),
-                    "Cannot read open vault access alarms; ones raised before a restart close by hand"
-                ),
-                Err(_) => tracing::warn!(
-                    alarm_type = alarm_type.as_str(),
-                    "Reading open vault access alarms timed out; ones raised before a restart close by hand"
-                ),
+    /// raise them a second time. Read before the first event is counted; a
+    /// read that fails is retried in the background with backoff.
+    pub(super) async fn track_open_alarms(&mut self) {
+        let read = read_open_alarms(
+            self.alarms.as_ref(),
+            &[VaultAlarm::AccessDenied, VaultAlarm::CredentialRejected],
+        )
+        .await;
+        self.apply_open_alarms(read);
+    }
+
+    pub(super) fn apply_open_alarms(&mut self, read: OpenAlarms) {
+        let found = read.open.len();
+        let untracked = read
+            .open
+            .into_iter()
+            .filter(|&key| !self.window.reopen(key))
+            .count();
+        if untracked > 0 || found >= MAX_ALERT_KEYS {
+            tracing::warn!(
+                found,
+                untracked,
+                cap = MAX_ALERT_KEYS,
+                "More vault access alarms are open than the access log tracks; the ones beyond \
+                 the cap stay open until closed by hand"
+            );
+        }
+        let retry = &mut self.open_alarms;
+        retry.unread = read.unread;
+        if retry.unread.is_empty() {
+            retry.next_at = None;
+            retry.delay = OPEN_ALARMS_FIRST_RETRY;
+        } else {
+            retry.delay = if retry.next_at.is_none() {
+                OPEN_ALARMS_FIRST_RETRY
+            } else {
+                (retry.delay * 2).min(OPEN_ALARMS_MAX_RETRY)
+            };
+            retry.next_at = Some(tokio::time::Instant::now() + retry.delay);
+        }
+    }
+
+    /// Takes the result of a retried read once it has finished, and starts
+    /// the next one when it is due. Never waits: it awaits only a read that
+    /// has already finished.
+    pub(super) async fn retry_open_alarms(&mut self) {
+        if let Some(running) = self.open_alarms.running.take() {
+            if !running.is_finished() {
+                self.open_alarms.running = Some(running);
+                return;
             }
+            let read = match running.await {
+                Ok(read) => read,
+                // A panic or a cancel: read every type again.
+                _ => OpenAlarms {
+                    open: Vec::new(),
+                    unread: std::mem::take(&mut self.open_alarms.unread),
+                },
+            };
+            self.apply_open_alarms(read);
+            return;
+        }
+        let due = self
+            .open_alarms
+            .next_at
+            .is_some_and(|at| tokio::time::Instant::now() >= at);
+        if due && !self.open_alarms.unread.is_empty() {
+            let alarms = Arc::clone(&self.alarms);
+            let types = self.open_alarms.unread.clone();
+            self.open_alarms.running = Some(tokio::spawn(async move {
+                read_open_alarms(alarms.as_ref(), &types).await
+            }));
         }
     }
 
@@ -362,7 +506,7 @@ impl Writer {
                 match action {
                     AlertAction::Fire(fire) => self.window.forget(fire.key()),
                     AlertAction::Resolve { alarm, project_id } => {
-                        self.window.reopen((alarm, project_id))
+                        self.window.reopen((alarm, project_id));
                     }
                 }
             }
@@ -370,10 +514,12 @@ impl Writer {
     }
 
     pub(super) fn apply_feedback(&mut self) {
-        while let Ok(feedback) = self.feedback.try_recv() {
+        for feedback in self.feedback.take() {
             match feedback {
                 AlarmFeedback::FireFailed(key) => self.window.forget(key),
-                AlarmFeedback::ResolveFailed(key) => self.window.reopen(key),
+                AlarmFeedback::ResolveFailed(key) => {
+                    self.window.reopen(key);
+                }
             }
         }
     }
@@ -402,21 +548,19 @@ pub(super) async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
     db: Arc<DatabaseConnection>,
-    feedback: mpsc::Sender<AlarmFeedback>,
+    feedback: Arc<AlarmFeedbackBox>,
 ) {
     while let Some(action) = rx.recv().await {
         let alarms = Arc::clone(&alarms);
         let db = Arc::clone(&db);
-        let feedback = feedback.clone();
+        let feedback = Arc::clone(&feedback);
         let change = tokio::spawn(async move {
             let mut action = action;
             if let AlertAction::Fire(fire) = &mut action {
                 name_sandbox(db.as_ref(), fire).await;
             }
             if let Some(failed) = apply_alarm(alarms.as_ref(), action).await {
-                if feedback.try_send(failed).is_err() {
-                    tracing::warn!(?failed, "Vault access alarm feedback queue is full; the alarm keeps its last known state");
-                }
+                feedback.report(failed);
             }
         });
         if tokio::time::timeout(ALARM_DEADLINE, change).await.is_err() {

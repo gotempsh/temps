@@ -11,13 +11,14 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
-    alerts::{AlarmSink, AlertAction, AlertWindow, VaultAlarm},
+    alerts::{AlarmSink, AlertAction, AlertWindow, VaultAlarm, MAX_ALERT_KEYS},
     event::AccessEvent,
     resolve::{GrantCache, GrantResolution},
     store::StoredEvent,
     writer::{
         apply_alarm, name_sandbox, run_alarms, with_deadline, AccessLogShipper, AlarmFeedback,
-        DropCounter, TimedOut, Writer,
+        AlarmFeedbackBox, DropCounter, OpenAlarmsRead, TimedOut, Writer, ALARM_QUEUE,
+        OPEN_ALARMS_FIRST_RETRY, OPEN_ALARMS_MAX_RETRY,
     },
     *,
 };
@@ -453,7 +454,7 @@ async fn a_fire_that_fails_is_handed_back_and_the_writer_forgets_it() {
     let (mut writer, _, _alarms, feedback) = writer_with_queue(mock_db(), 1);
     writer.window = window;
     assert_eq!(writer.window.firing(), 1);
-    feedback.try_send(failed.unwrap()).unwrap();
+    feedback.report(failed.unwrap());
     writer.apply_feedback();
     assert_eq!(writer.window.firing(), 0);
 }
@@ -471,7 +472,7 @@ async fn a_resolve_that_fails_stays_open_and_the_next_quiet_window_tries_again()
 
     let (mut writer, _, _alarms, feedback) = writer_with_queue(mock_db(), 4);
     writer.window = AlertWindow::new(start);
-    feedback.try_send(failed.unwrap()).unwrap();
+    feedback.report(failed.unwrap());
     writer.apply_feedback();
     assert_eq!(writer.window.firing(), 1, "still open, so tracked");
     let again = writer
@@ -520,7 +521,8 @@ async fn alarms_open_before_a_restart_are_tracked_closed_when_quiet_and_not_rais
     };
     let (mut writer, _, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
     writer.window = AlertWindow::new(start);
-    writer.track_open_alarms(&alarms).await;
+    writer.alarms = Arc::new(alarms);
+    writer.track_open_alarms().await;
     assert_eq!(writer.window.firing(), 1);
     // Still refusing after the restart: no second alarm.
     let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
@@ -543,10 +545,136 @@ async fn alarms_open_before_a_restart_are_tracked_closed_when_quiet_and_not_rais
             project_id: Some(7)
         }]
     );
-    // An alarm service that cannot answer leaves nothing tracked.
+    // An alarm service that cannot answer leaves nothing tracked yet.
     let (mut blind, _, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
-    blind.track_open_alarms(&FailingAlarms).await;
+    blind.alarms = Arc::new(FailingAlarms);
+    blind.track_open_alarms().await;
     assert_eq!(blind.window.firing(), 0);
+    assert_eq!(
+        blind.open_alarms.unread.len(),
+        2,
+        "both types are read again"
+    );
+}
+
+/// Cannot answer `open_projects` for the first `failures` calls, then
+/// reports one open alarm of each type for project 7.
+struct FlakyAlarms {
+    failures: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for FlakyAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        Ok(Some(1))
+    }
+    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+        Ok(vec![1])
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        let left = self.failures.load(std::sync::atomic::Ordering::Relaxed);
+        if left > 0 {
+            self.failures
+                .store(left - 1, std::sync::atomic::Ordering::Relaxed);
+            return Err(unavailable());
+        }
+        Ok(vec![Some(7)])
+    }
+}
+
+/// Lets a spawned read run to completion on the paused clock.
+async fn settle() {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_of_open_alarms_is_retried_with_backoff_until_it_works() {
+    let (mut writer, _, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
+    // Both types fail at startup, then once more on the first retry.
+    writer.alarms = Arc::new(FlakyAlarms { failures: 3.into() });
+    writer.track_open_alarms().await;
+    assert_eq!(writer.window.firing(), 0);
+    assert_eq!(writer.open_alarms.delay, OPEN_ALARMS_FIRST_RETRY);
+
+    // Not due yet: nothing starts.
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.running.is_none());
+
+    tokio::time::advance(OPEN_ALARMS_FIRST_RETRY).await;
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.running.is_some(), "due: a read starts");
+    settle().await;
+    writer.retry_open_alarms().await;
+    // One type read, the other failed again: tracked, and retried later.
+    assert_eq!(writer.window.firing(), 1);
+    assert_eq!(writer.open_alarms.unread.len(), 1);
+    assert_eq!(writer.open_alarms.delay, OPEN_ALARMS_FIRST_RETRY * 2);
+
+    tokio::time::advance(OPEN_ALARMS_FIRST_RETRY * 2).await;
+    writer.retry_open_alarms().await;
+    settle().await;
+    writer.retry_open_alarms().await;
+    assert_eq!(writer.window.firing(), 2, "both alarms are tracked");
+    assert!(writer.open_alarms.unread.is_empty());
+    assert!(writer.open_alarms.next_at.is_none(), "nothing left to read");
+}
+
+#[test]
+fn the_retry_delay_stops_growing_at_its_cap() {
+    let mut delay = OPEN_ALARMS_FIRST_RETRY;
+    for _ in 0..20 {
+        delay = (delay * 2).min(OPEN_ALARMS_MAX_RETRY);
+    }
+    assert_eq!(delay, OPEN_ALARMS_MAX_RETRY);
+}
+
+#[test]
+fn open_alarms_beyond_the_cap_are_reported_untracked() {
+    let mut window = AlertWindow::new(Utc::now());
+    for project in 0..MAX_ALERT_KEYS as i32 {
+        assert!(window.reopen((VaultAlarm::AccessDenied, Some(project))));
+    }
+    assert!(!window.reopen((VaultAlarm::CredentialRejected, Some(1))));
+    assert!(
+        window.reopen((VaultAlarm::AccessDenied, Some(1))),
+        "already tracked"
+    );
+    assert_eq!(window.firing(), MAX_ALERT_KEYS);
+}
+
+#[tokio::test]
+async fn every_failed_change_comes_back_however_many_fail_at_once() {
+    // More failures than the alarm queue holds: none is lost.
+    let failures = ALARM_QUEUE * 3;
+    let (tx, rx) = mpsc::channel(failures);
+    for project in 0..failures as i32 {
+        tx.send(AlertAction::Resolve {
+            alarm: VaultAlarm::CredentialRejected,
+            project_id: Some(project),
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    let feedback = Arc::new(AlarmFeedbackBox::default());
+    run_alarms(
+        rx,
+        Arc::new(FailingAlarms),
+        mock_db(),
+        Arc::clone(&feedback),
+    )
+    .await;
+
+    let (mut writer, _, _alarms, _) = writer_with_queue(mock_db(), 4);
+    writer.feedback = feedback;
+    writer.apply_feedback();
+    assert_eq!(
+        writer.window.firing(),
+        failures,
+        "every resolution stays open"
+    );
 }
 
 #[test]
@@ -665,7 +793,7 @@ fn writer(db: Arc<DatabaseConnection>) -> (Writer, Arc<DropCounter>, mpsc::Recei
     (writer, dropped, alarm_rx)
 }
 
-type Feedback = mpsc::Sender<AlarmFeedback>;
+type Feedback = Arc<AlarmFeedbackBox>;
 
 fn writer_with_queue(
     db: Arc<DatabaseConnection>,
@@ -678,7 +806,7 @@ fn writer_with_queue(
 ) {
     let dropped = Arc::new(DropCounter::default());
     let (alarm_tx, alarm_rx) = mpsc::channel(alarm_queue);
-    let (feedback_tx, feedback_rx) = mpsc::channel(alarm_queue);
+    let feedback = Arc::new(AlarmFeedbackBox::default());
     (
         Writer {
             db,
@@ -686,13 +814,15 @@ fn writer_with_queue(
             grants: GrantCache::default(),
             window: AlertWindow::new(Utc::now()),
             alarm_tx,
-            feedback: feedback_rx,
+            feedback: Arc::clone(&feedback),
+            alarms: Arc::new(RecordingAlarms::default()),
+            open_alarms: OpenAlarmsRead::default(),
             upstream: Arc::new(|| 0),
             upstream_seen: 0,
         },
         dropped,
         alarm_rx,
-        feedback_tx,
+        feedback,
     )
 }
 
@@ -1010,7 +1140,7 @@ impl AlarmSink for SlowAlarms {
 async fn a_slow_alarm_change_is_left_to_finish_while_later_ones_go_ahead() {
     let alarms = Arc::new(SlowAlarms::default());
     let (tx, rx) = mpsc::channel(4);
-    let (feedback_tx, mut feedback_rx) = mpsc::channel(4);
+    let feedback = Arc::new(AlarmFeedbackBox::default());
     let key = (VaultAlarm::CredentialRejected, Some(7));
     tx.send(AlertAction::Fire(super::alerts::FireVaultAlarm {
         alarm: key.0,
@@ -1031,12 +1161,14 @@ async fn a_slow_alarm_change_is_left_to_finish_while_later_ones_go_ahead() {
     .await
     .unwrap();
     drop(tx);
-    run_alarms(rx, alarms.clone(), mock_db(), feedback_tx).await;
+    run_alarms(rx, alarms.clone(), mock_db(), Arc::clone(&feedback)).await;
     // The slow fire was not cancelled: it finished after the resolve that
     // was queued behind it, and reported its failure back.
-    assert_eq!(
-        feedback_rx.recv().await,
-        Some(AlarmFeedback::FireFailed(key))
-    );
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    let (mut writer, _, _alarms, _) = writer_with_queue(mock_db(), 4);
+    writer.feedback = feedback;
+    assert!(writer.window.reopen(key));
+    writer.apply_feedback();
+    assert_eq!(writer.window.firing(), 0, "the failed fire is forgotten");
     assert_eq!(*alarms.finished.lock().unwrap(), ["resolve", "fire"]);
 }
