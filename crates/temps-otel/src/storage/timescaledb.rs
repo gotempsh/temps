@@ -4956,7 +4956,10 @@ mod tests {
             sql.contains("otel_log_events.deployment_id IN (SELECT id FROM deployments WHERE environment_id = $2)"),
             "{sql}"
         );
-        assert!(sql.contains("otel_log_events.workload_kind = 'deployment'"), "{sql}");
+        assert!(
+            sql.contains("otel_log_events.workload_kind = 'deployment'"),
+            "{sql}"
+        );
         assert!(
             sql.contains("otel_log_events.workload_id IN (SELECT id FROM deployments WHERE environment_id = $2)"),
             "{sql}"

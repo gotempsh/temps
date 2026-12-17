@@ -582,7 +582,9 @@ async fn environment_filter_finds_platform_records_of_a_deployment() {
         environment_id: Set(staging_id),
         slug: Set("staging-1".into()),
         state: Set("completed".into()),
-        metadata: Set(Some(temps_entities::deployments::DeploymentMetadata::default())),
+        metadata: Set(Some(
+            temps_entities::deployments::DeploymentMetadata::default(),
+        )),
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
         ..Default::default()
