@@ -324,7 +324,7 @@ async fn a_cpu_alarm_clears_after_as_many_healthy_checks_as_it_took_to_fire() {
 }
 
 #[tokio::test]
-async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification_per_source() {
+async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification_with_both_sources() {
     let Some(fixture) = exit_fixture().await else {
         return;
     };
@@ -345,29 +345,34 @@ async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification_per_s
 
     assert_eq!(fixture.alarm_row(oom.id).await.status, "resolved");
     assert_eq!(fixture.alarm_row(memory.id).await.status, "resolved");
-    // Routes can filter by source, so the deployment and metric alert recoveries go apart.
+    // One recovery carrying both sources: a destination taking both gets it once.
     let sent = notifications.sent();
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    let lifecycle = sent
-        .iter()
-        .find(|n| n.source == Some(NotificationSource::Deployment))
-        .expect("the OOM recovery is a deployment notification");
+    assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
-        lifecycle.message.contains("without restarting or exiting"),
+        sent[0].message.contains("without restarting or exiting"),
         "{}",
-        lifecycle.message
+        sent[0].message
     );
-    let resource = sent
-        .iter()
-        .find(|n| n.source == Some(NotificationSource::MetricAlert))
-        .expect("the memory recovery is a metric alert notification");
     assert!(
-        resource.message.contains("Memory back"),
+        sent[0].message.contains("Memory back"),
         "{}",
-        resource.message
+        sent[0].message
+    );
+    let mut sources: Vec<NotificationSource> = sent[0]
+        .source
+        .into_iter()
+        .chain(sent[0].extra_sources.iter().copied())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(
+        sources,
+        vec![
+            NotificationSource::MetricAlert,
+            NotificationSource::Deployment
+        ]
     );
 
     // Both stretches are marked cleared: the next poll resolves nothing.
     monitor.check_all_containers().await.unwrap();
-    assert_eq!(notifications.sent().len(), 2);
+    assert_eq!(notifications.sent().len(), 1);
 }

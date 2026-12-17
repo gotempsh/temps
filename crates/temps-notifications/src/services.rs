@@ -3,7 +3,9 @@
 
 use crate::error::{config_parse_reason, webhook_url_display, NotificationError, Result};
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
-use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
+use crate::types::{
+    Notification, NotificationPriority, NotificationSeverity, NotificationSource, NotificationType,
+};
 use crate::{
     NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService, RouteQuery,
     RouteTestDelivery, RouteTestDeliveryStatus,
@@ -2390,7 +2392,7 @@ impl NotificationService {
         );
         if notification.project_id.is_none()
             && notification.environment_id.is_none()
-            && notification.source.is_none()
+            && notification.sources().is_empty()
         {
             return base;
         }
@@ -2399,7 +2401,17 @@ impl NotificationService {
             "scope[project={},environment={},source={}]:{base}",
             part(notification.project_id.map(|id| id.to_string())),
             part(notification.environment_id.map(|id| id.to_string())),
-            part(notification.source.map(|source| source.to_string())),
+            part(
+                Some(
+                    notification
+                        .sources()
+                        .iter()
+                        .map(NotificationSource::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
+                .filter(|sources| !sources.is_empty())
+            ),
         )
     }
 
@@ -3938,6 +3950,7 @@ fn notification_from_core(notification_data: NotificationData) -> Notification {
         project_id: notification_data.project_id,
         environment_id: notification_data.environment_id,
         source: notification_data.source,
+        extra_sources: notification_data.extra_sources,
     }
 }
 

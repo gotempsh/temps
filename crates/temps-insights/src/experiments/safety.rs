@@ -370,6 +370,7 @@ impl SafetyChecker {
             project_id: Some(project_id),
             environment_id: None,
             source: Some(NotificationSource::MetricAlert),
+            extra_sources: Vec::new(),
         };
         match self
             .notifications

@@ -357,23 +357,15 @@ impl AlarmService {
         }
     }
 
-    /// One recovery notification per notification source for a container
-    /// whose alarms cleared, so a route that forwards only one source still
-    /// receives the recovery of its own alarms.
+    /// One recovery notification for a container whose alarms cleared,
+    /// carrying the recorded `resolution_detail` of each. It carries the
+    /// notification source of every alarm, so a destination that forwards any
+    /// of them receives it, and one that forwards several receives it once.
     async fn send_container_recovery_notification(
         &self,
         container_id: i32,
         resolved: &[alarms::Model],
     ) {
-        for group in recovery_groups(resolved) {
-            self.send_container_recovery_group(container_id, &group)
-                .await;
-        }
-    }
-
-    /// One recovery notification for alarms of one source, carrying the
-    /// recorded `resolution_detail` of each.
-    async fn send_container_recovery_group(&self, container_id: i32, resolved: &[alarms::Model]) {
         let [first, ..] = resolved else {
             return;
         };
@@ -410,6 +402,7 @@ impl AlarmService {
             .await;
         metadata.insert("status".to_string(), "resolved".to_string());
         metadata.insert("container".to_string(), container_name.clone());
+        let sources = recovery_sources(resolved);
 
         let notification = NotificationData {
             id: uuid::Uuid::new_v4().to_string(),
@@ -426,8 +419,8 @@ impl AlarmService {
             bypass_throttling: false,
             project_id: first.project_id,
             environment_id: first.environment_id,
-            source: AlarmType::parse_alarm_type(&first.alarm_type)
-                .map(|alarm_type| alarm_type.notification_source()),
+            source: sources.first().copied(),
+            extra_sources: sources.iter().skip(1).copied().collect(),
         };
         if let Err(e) = self
             .notification_service
@@ -442,19 +435,17 @@ impl AlarmService {
     }
 }
 
-/// Resolved alarms grouped by the notification source routes filter on, in
-/// the order of their first alarm.
-fn recovery_groups(resolved: &[alarms::Model]) -> Vec<Vec<alarms::Model>> {
-    let mut groups: Vec<(Option<NotificationSource>, Vec<alarms::Model>)> = Vec::new();
-    for alarm in resolved {
-        let source = AlarmType::parse_alarm_type(&alarm.alarm_type)
-            .map(|alarm_type| alarm_type.notification_source());
-        match groups.iter_mut().find(|(key, _)| *key == source) {
-            Some((_, group)) => group.push(alarm.clone()),
-            None => groups.push((source, vec![alarm.clone()])),
-        }
-    }
-    groups.into_iter().map(|(_, group)| group).collect()
+/// The notification sources of the resolved alarms, sorted and without
+/// repeats, whatever order the alarms come in.
+fn recovery_sources(resolved: &[alarms::Model]) -> Vec<NotificationSource> {
+    let mut sources: Vec<NotificationSource> = resolved
+        .iter()
+        .filter_map(|alarm| AlarmType::parse_alarm_type(&alarm.alarm_type))
+        .map(|alarm_type| alarm_type.notification_source())
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    sources
 }
 
 /// The `metadata.resolution_detail` an automatic resolve recorded.
@@ -634,64 +625,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_combined_recovery_reaches_the_routes_of_each_source() {
-        let Some(fx) = alarm_db("combined_recovery_per_source").await else {
+    async fn a_combined_recovery_is_one_notification_carrying_every_source() {
+        let Some(fx) = alarm_db("combined_recovery_sources").await else {
             return;
         };
-        let container = fx.container("web").await;
         let fired = Utc::now() - Duration::hours(1);
-        let restart = fx
-            .alarm(Some(container.id), "container_restart", "firing", fired)
-            .await;
-        let crash = fx
-            .alarm(Some(container.id), "container_crash", "firing", fired)
-            .await;
-        let cpu = fx
-            .alarm(Some(container.id), "high_cpu", "firing", fired)
-            .await;
+        // Either alarm may be the older one: the recovery must not depend on which.
+        for (name, first, second) in [
+            ("lifecycle-first", "container_restart", "high_cpu"),
+            ("metric-first", "high_cpu", "container_restart"),
+        ] {
+            let container = fx.container(name).await;
+            let older = fx.alarm(Some(container.id), first, "firing", fired).await;
+            let newer = fx.alarm(Some(container.id), second, "firing", fired).await;
+            let before = fx.notifications.sent().len();
 
-        let resolved = fx
-            .service
-            .resolve_cleared_container_alarms(
-                container.id,
-                &[
-                    ClearedCondition {
-                        alarm_types: &CONTAINER_LIFECYCLE_ALARM_TYPES,
-                        detail: "Stable for 10 minutes.",
-                    },
-                    ClearedCondition {
-                        alarm_types: &[AlarmType::HighCpu],
-                        detail: "CPU back at 10%.",
-                    },
-                ],
-            )
-            .await
-            .unwrap();
+            let resolved = fx
+                .service
+                .resolve_cleared_container_alarms(
+                    container.id,
+                    &[
+                        ClearedCondition {
+                            alarm_types: &CONTAINER_LIFECYCLE_ALARM_TYPES,
+                            detail: "Stable for 10 minutes.",
+                        },
+                        ClearedCondition {
+                            alarm_types: &[AlarmType::HighCpu],
+                            detail: "CPU back at 10%.",
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(resolved, vec![restart.id, crash.id, cpu.id]);
-        let sent = fx.notifications.sent();
-        assert_eq!(sent.len(), 2, "one recovery message per source: {sent:?}");
-        let deployment = sent
-            .iter()
-            .find(|notification| notification.source == Some(NotificationSource::Deployment))
-            .expect("the lifecycle alarms recover under their own source");
-        assert!(
-            deployment.title.contains("2 alarms"),
-            "{}",
-            deployment.title
-        );
-        assert!(deployment.message.contains("Stable for 10 minutes."));
-        assert!(!deployment.message.contains("CPU back at 10%."));
-        let metric = sent
-            .iter()
-            .find(|notification| notification.source == Some(NotificationSource::MetricAlert))
-            .expect("the CPU alarm recovers under the metric alert source");
-        assert!(
-            metric.message.contains("CPU back at 10%."),
-            "{}",
-            metric.message
-        );
-        assert_eq!(metric.project_id, Some(fx.project_id));
+            assert_eq!(resolved, vec![older.id, newer.id], "{name}");
+            let sent = fx.notifications.sent();
+            assert_eq!(
+                sent.len() - before,
+                1,
+                "{name}: one recovery, so a destination accepting both sources gets it once: {sent:?}"
+            );
+            let recovery = sent.last().expect("a recovery notification");
+            assert!(
+                recovery.title.contains("2 alarms"),
+                "{name}: {}",
+                recovery.title
+            );
+            assert!(
+                recovery.message.contains("Stable for 10 minutes."),
+                "{name}"
+            );
+            assert!(recovery.message.contains("CPU back at 10%."), "{name}");
+            assert_eq!(
+                recovery.source,
+                Some(NotificationSource::MetricAlert),
+                "{name}"
+            );
+            assert_eq!(
+                recovery.extra_sources,
+                vec![NotificationSource::Deployment],
+                "{name}: a destination filtered on either source still receives it"
+            );
+            assert_eq!(recovery.project_id, Some(fx.project_id), "{name}");
+        }
     }
 
     #[tokio::test]

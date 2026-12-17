@@ -861,6 +861,7 @@ impl OutageDetectionService {
             project_id: Some(event.project_id),
             environment_id: event.environment_id,
             source: Some(NotificationSource::Uptime),
+            extra_sources: Vec::new(),
         };
 
         self.notification_service
@@ -908,6 +909,7 @@ impl OutageDetectionService {
             project_id: Some(event.project_id),
             environment_id: event.environment_id,
             source: Some(NotificationSource::Uptime),
+            extra_sources: Vec::new(),
         };
 
         self.notification_service

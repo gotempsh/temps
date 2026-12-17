@@ -155,6 +155,10 @@ pub struct Notification {
     /// What raised the notification; routes filtered by source match on it.
     #[serde(default)]
     pub source: Option<NotificationSource>,
+    /// Further sources of a combined notification; a route filtered by
+    /// source receives it when it accepts any of them.
+    #[serde(default)]
+    pub extra_sources: Vec<NotificationSource>,
 }
 
 impl Default for Notification {
@@ -172,6 +176,7 @@ impl Default for Notification {
             project_id: None,
             environment_id: None,
             source: None,
+            extra_sources: Vec::new(),
         }
     }
 }
@@ -235,6 +240,18 @@ impl Notification {
     pub fn with_source(mut self, source: NotificationSource) -> Self {
         self.source = Some(source);
         self
+    }
+
+    /// Every source of the notification, sorted and without repeats.
+    pub fn sources(&self) -> Vec<NotificationSource> {
+        let mut sources: Vec<NotificationSource> = self
+            .source
+            .into_iter()
+            .chain(self.extra_sources.iter().copied())
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        sources
     }
 
     /// Add metadata

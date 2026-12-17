@@ -98,13 +98,39 @@ enum Scope<T> {
     Exactly(Option<T>),
 }
 
+/// The sources of one notification, as a bit per [`NotificationSource`], so a
+/// combined notification matches a route that accepts any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceSet(u8);
+
+impl SourceSet {
+    fn of(sources: impl IntoIterator<Item = NotificationSource>) -> Self {
+        Self(
+            sources
+                .into_iter()
+                .fold(0, |bits, source| bits | Self::bit(source)),
+        )
+    }
+
+    fn bit(source: NotificationSource) -> u8 {
+        NotificationSource::ALL
+            .iter()
+            .position(|candidate| *candidate == source)
+            .map_or(0, |index| 1 << index)
+    }
+
+    fn contains(self, source: NotificationSource) -> bool {
+        self.0 & Self::bit(source) != 0
+    }
+}
+
 /// What routes are matched against, besides the severity: a notification's
 /// project, environment and source, or the part of them a form already knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteQuery {
     project: Scope<i32>,
     environment: Scope<i32>,
-    source: Scope<NotificationSource>,
+    source: Scope<SourceSet>,
 }
 
 impl RouteQuery {
@@ -120,11 +146,13 @@ impl RouteQuery {
 
     /// Exactly this notification: one without a project skips routes filtered
     /// by project, and one without a source skips routes filtered by source.
+    /// A notification with several sources reaches a route accepting any.
     pub fn for_notification(notification: &Notification) -> Self {
+        let sources = notification.sources();
         Self {
             project: Scope::Exactly(notification.project_id),
             environment: Scope::Exactly(notification.environment_id),
-            source: Scope::Exactly(notification.source),
+            source: Scope::Exactly((!sources.is_empty()).then(|| SourceSet::of(sources))),
         }
     }
 
@@ -140,7 +168,9 @@ impl RouteQuery {
         Self {
             project: known(project_id),
             environment: known(environment_id),
-            source: source.map_or(Scope::Any, |source| Scope::Exactly(Some(source))),
+            source: source.map_or(Scope::Any, |source| {
+                Scope::Exactly(Some(SourceSet::of([source])))
+            }),
         }
     }
 
@@ -151,7 +181,10 @@ impl RouteQuery {
         match self.source {
             Scope::Any => !sources.is_empty(),
             Scope::Exactly(None) => false,
-            Scope::Exactly(Some(source)) => sources.iter().any(|stored| stored == source.as_str()),
+            Scope::Exactly(Some(accepted)) => sources
+                .iter()
+                .filter_map(|stored| NotificationSource::parse(stored))
+                .any(|stored| accepted.contains(stored)),
         }
     }
 
@@ -2322,6 +2355,109 @@ pub(crate) mod tests {
             .cleanup_all_tables()
             .await
             .expect("deleted project test data should clean up");
+    }
+
+    #[tokio::test]
+    async fn a_combined_notification_reaches_each_destination_of_its_sources_once() {
+        let test_db = routing_test_database_or_skip!();
+        let db = test_db.db.as_ref();
+        let now = Utc::now();
+        let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+            name: Set(name.to_string()),
+            provider_type: Set("slack".to_string()),
+            config: Set("test-config".to_string()),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let shared = insert_provider("shared channel")
+            .insert(db)
+            .await
+            .expect("provider");
+        let deploys = insert_provider("deploy channel")
+            .insert(db)
+            .await
+            .expect("provider");
+        let metrics = insert_provider("metrics channel")
+            .insert(db)
+            .await
+            .expect("provider");
+        let service = NotificationRoutingService::new(test_db.connection_arc());
+        for (name, provider_id, sources) in [
+            (
+                "Shared, both kinds",
+                shared.id,
+                vec!["deployment", "metric_alert"],
+            ),
+            ("Shared, everything", shared.id, vec![]),
+            ("Deployments", deploys.id, vec!["deployment"]),
+            ("Metric alerts", metrics.id, vec!["metric_alert"]),
+        ] {
+            service
+                .create(CreateNotificationRoute {
+                    name: name.to_string(),
+                    enabled: true,
+                    min_severity: "debug".to_string(),
+                    max_severity: "emergency".to_string(),
+                    provider_ids: vec![provider_id],
+                    sources: sources.into_iter().map(str::to_string).collect(),
+                    ..Default::default()
+                })
+                .await
+                .expect("route should create");
+        }
+
+        for (primary, extra) in [
+            (
+                NotificationSource::Deployment,
+                NotificationSource::MetricAlert,
+            ),
+            (
+                NotificationSource::MetricAlert,
+                NotificationSource::Deployment,
+            ),
+        ] {
+            let mut recovery = Notification::new("Resolved: 2 alarms", "Both cleared");
+            recovery.source = Some(primary);
+            recovery.extra_sources = vec![extra];
+            let reached: Vec<i32> = service
+                .resolve_provider_models(
+                    NotificationSeverity::Info,
+                    &RouteQuery::for_notification(&recovery),
+                )
+                .await
+                .expect("routing should resolve")
+                .into_iter()
+                .map(|provider| provider.id)
+                .collect();
+            let mut sorted = reached.clone();
+            sorted.sort_unstable();
+            let mut expected = vec![shared.id, deploys.id, metrics.id];
+            expected.sort_unstable();
+            assert_eq!(
+                sorted, expected,
+                "{primary}+{extra}: each destination once, including the one per source"
+            );
+        }
+
+        let mut lifecycle_only = Notification::new("Resolved: restart", "Cleared");
+        lifecycle_only.source = Some(NotificationSource::Deployment);
+        assert_eq!(
+            provider_ids_for(
+                &service,
+                NotificationSeverity::Info,
+                RouteQuery::for_notification(&lifecycle_only)
+            )
+            .await,
+            HashSet::from([shared.id, deploys.id]),
+            "a single-source notification still skips the other source's destination"
+        );
+
+        test_db
+            .cleanup_all_tables()
+            .await
+            .expect("combined notification test data should clean up");
     }
 
     #[tokio::test]

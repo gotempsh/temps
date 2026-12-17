@@ -131,6 +131,10 @@ pub struct NotificationData {
     /// What raised the notification. Routes filtered by source match on it;
     /// `None` reaches only routes without a source filter.
     pub source: Option<NotificationSource>,
+    /// Further sources of a notification that combines several, such as one
+    /// recovery for a container's lifecycle and metric alarms. A route
+    /// filtered by source receives it when it accepts any of them.
+    pub extra_sources: Vec<NotificationSource>,
 }
 
 /// What raised a notification, for routes that forward only some kinds.
@@ -236,6 +240,7 @@ impl Default for NotificationData {
             project_id: None,
             environment_id: None,
             source: None,
+            extra_sources: Vec::new(),
         }
     }
 }

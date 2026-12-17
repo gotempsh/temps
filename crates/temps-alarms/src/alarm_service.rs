@@ -2173,6 +2173,7 @@ impl AlarmService {
             project_id: request.project_id,
             environment_id: request.environment_id,
             source: Some(request.alarm_type.notification_source()),
+            extra_sources: Vec::new(),
         };
 
         if let Err(e) = self
@@ -2233,6 +2234,7 @@ impl AlarmService {
             project_id: Some(project_id),
             environment_id: None,
             source: Some(NotificationSource::MetricAlert),
+            extra_sources: Vec::new(),
         };
 
         if let Err(e) = self
@@ -2275,6 +2277,7 @@ impl AlarmService {
             environment_id: alarm.environment_id,
             source: AlarmType::parse_alarm_type(&alarm.alarm_type)
                 .map(|alarm_type| alarm_type.notification_source()),
+            extra_sources: Vec::new(),
         };
 
         if let Err(e) = self
