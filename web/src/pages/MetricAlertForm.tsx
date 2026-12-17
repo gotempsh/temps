@@ -121,6 +121,7 @@ import {
 import { alertPresetFromParams } from '@/lib/release-health'
 import { useGoBack } from '@/hooks/useGoBack'
 import { NotificationCoverageNotice } from '@/components/monitoring/NotificationCoverageNotice'
+import { metricRuleCoverageEnvironment } from '@/components/monitoring/notificationRouteUtils'
 import {
   clearFormDraft,
   mergeFormDraft,
@@ -897,11 +898,14 @@ function AlertFormBody({
         />
       )}
 
-      {/* Metric alert notifications never carry an environment */}
+      {/* A rule created here carries no environment. One that came from a
+          deployment's config can be scoped to its environment, which the rule
+          response does not say, so an existing rule's coverage is reported
+          as depending on the environment. */}
       <NotificationCoverageNotice
         severity={watchedSeverity}
         projectId={project.id}
-        environment="none"
+        environment={metricRuleCoverageEnvironment(existing !== null)}
         source="metric_alert"
         onLeave={() => {
           saveFormDraft(draftKey, form.getValues())

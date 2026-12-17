@@ -138,3 +138,52 @@ describe('coverageQuery', () => {
     })
   })
 })
+
+describe('CoverageMessage for a rule watching every environment', () => {
+  const staging: NotificationDeliveryCoverageResponse = {
+    ...base,
+    configured: true,
+    route_ids: [1],
+    provider_ids: [2],
+    reason: null,
+    setup_path: null,
+  }
+  const renderEvery = (every: NotificationDeliveryCoverageResponse) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <CoverageMessage
+          coverage={staging}
+          everyEnvironment={every}
+          returnTo="/projects/demo/errors/alert-rules/new"
+          scoped
+        />
+      </MemoryRouter>
+    )
+
+  test('warns when only a route narrowed to one environment reaches anyone', () => {
+    const html = renderEvery({
+      ...base,
+      reason:
+        'No enabled notification route sends error notifications to an enabled provider',
+    })
+    expect(html).toContain('Only some environments notify anyone')
+    expect(html).toContain('reach no one')
+    expect(html).not.toContain('for this project.')
+  })
+
+  test('separates what every environment reaches from what some do', () => {
+    const html = renderEvery({
+      ...staging,
+      provider_ids: [],
+      cloud_delivery: true,
+    })
+    expect(html).toContain('Temps Cloud from every environment')
+    expect(html).toContain('up to 1 provider')
+  })
+
+  test('keeps the plain message when every environment reaches the same providers', () => {
+    const html = renderEvery(staging)
+    expect(html).toContain('Error notifications go to 1 provider')
+    expect(html).toContain('for this project.')
+  })
+})

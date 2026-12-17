@@ -49,9 +49,30 @@ export function NotificationCoverageNotice({
       query: coverageQuery({ severity, projectId, environment, source }),
     }),
   })
+  // When the environment depends on the event, a route narrowed to one
+  // environment counts above but misses the others: ask what every
+  // environment (and events without one) still reaches.
+  const environmentDependent =
+    environment === undefined && projectId !== undefined
+  const everyEnvironment = useQuery({
+    ...getNotificationDeliveryCoverageOptions({
+      query: coverageQuery({
+        severity,
+        projectId,
+        environment: 'none',
+        source,
+      }),
+    }),
+    enabled: environmentDependent,
+  })
 
-  if (coverage.isPending) return <Skeleton className="h-14 w-full" />
-  if (coverage.isError) {
+  if (
+    coverage.isPending ||
+    (environmentDependent && everyEnvironment.isPending)
+  ) {
+    return <Skeleton className="h-14 w-full" />
+  }
+  if (coverage.isError || (environmentDependent && everyEnvironment.isError)) {
     return (
       <p className="text-sm text-muted-foreground">
         Could not check whether this rule will notify anyone. Review{' '}
@@ -65,6 +86,9 @@ export function NotificationCoverageNotice({
   return (
     <CoverageMessage
       coverage={coverage.data}
+      everyEnvironment={
+        environmentDependent ? everyEnvironment.data : undefined
+      }
       returnTo={locationPath(location)}
       onLeave={onLeave}
       scoped={projectId !== undefined || source !== undefined}
@@ -74,11 +98,19 @@ export function NotificationCoverageNotice({
 
 export function CoverageMessage({
   coverage,
+  everyEnvironment,
   returnTo,
   onLeave,
   scoped = false,
 }: {
   coverage: NotificationDeliveryCoverageResponse
+  /**
+   * What a notification from an environment no route selects (or with none)
+   * reaches, when the rule's environment depends on the event. `coverage`
+   * then counts routes narrowed to one environment, which no single event
+   * reaches all of.
+   */
+  everyEnvironment?: NotificationDeliveryCoverageResponse
   returnTo: string
   onLeave?: () => void
   /** Coverage was asked for this rule's project or kind, not all of them. */
@@ -104,27 +136,59 @@ export function CoverageMessage({
       </Callout>
     )
   }
+  const destinations = describeDestinations(coverage)
+  const routesLink = (
+    <Link
+      to="/settings/notifications?tab=routes"
+      onClick={onLeave}
+      className={linkClass}
+    >
+      notification routes
+    </Link>
+  )
+  if (
+    everyEnvironment &&
+    everyEnvironment.provider_ids.length < coverage.provider_ids.length
+  ) {
+    if (!everyEnvironment.configured) {
+      return (
+        <Callout tone="warning" title="Only some environments notify anyone">
+          {capitalize(coverage.severity)} notifications go to {destinations}{' '}
+          only from the environments a route selects. Alerts from other
+          environments of this project, or with no environment, reach no one.
+          Review {routesLink}, or pick the environment this rule watches.
+        </Callout>
+      )
+    }
+    return (
+      <p className="text-sm text-muted-foreground">
+        {capitalize(coverage.severity)} notifications go to{' '}
+        {describeDestinations(everyEnvironment)} from every environment of this
+        project, and to up to {destinations} from the environments a route
+        selects, set in {routesLink}.
+      </p>
+    )
+  }
+  return (
+    <p className="text-sm text-muted-foreground">
+      {capitalize(coverage.severity)} notifications go to {destinations}, set in{' '}
+      {routesLink}
+      {scoped ? ' for this project.' : ' (all projects).'}
+    </p>
+  )
+}
+
+function describeDestinations(
+  coverage: NotificationDeliveryCoverageResponse
+): string {
   const providerCount = coverage.provider_ids.length
-  const destinations = [
+  return [
     providerCount > 0 &&
       `${providerCount} ${providerCount === 1 ? 'provider' : 'providers'}`,
     coverage.cloud_delivery && 'Temps Cloud',
   ]
     .filter(Boolean)
     .join(' and ')
-  return (
-    <p className="text-sm text-muted-foreground">
-      {capitalize(coverage.severity)} notifications go to {destinations}, set in{' '}
-      <Link
-        to="/settings/notifications?tab=routes"
-        onClick={onLeave}
-        className={linkClass}
-      >
-        notification routes
-      </Link>
-      {scoped ? ' for this project.' : ' (all projects).'}
-    </p>
-  )
 }
 
 function capitalize(value: string): string {
