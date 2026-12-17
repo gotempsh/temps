@@ -243,6 +243,33 @@ mod security_headers_tests {
         Ok(())
     }
 
+    /// A header of the project's own replaces the preset as a whole, as the
+    /// `SecurityHeadersConfig` field descriptions say: the strict preset's CSP,
+    /// HSTS and Referrer-Policy are not sent alongside it.
+    #[tokio::test]
+    async fn a_header_of_the_projects_own_replaces_the_whole_preset() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let lb = load_balancer(dir.path())?;
+        let project = project_with_security(SecurityConfig {
+            headers: Some(SecurityHeadersConfig {
+                preset: Some("strict".to_string()),
+                x_frame_options: Some("SAMEORIGIN".to_string()),
+                ..SecurityHeadersConfig::default()
+            }),
+            ..SecurityConfig::default()
+        });
+        let mut response = ResponseHeader::build(200, None)?;
+
+        lb.apply_security_headers(&mut response, Some(&project))
+            .await?;
+
+        assert_eq!(header(&response, "X-Frame-Options"), Some("SAMEORIGIN"));
+        assert!(header(&response, "Content-Security-Policy").is_none());
+        assert!(header(&response, "Strict-Transport-Security").is_none());
+        assert!(header(&response, "Referrer-Policy").is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_project_that_disables_security_gets_no_headers() -> anyhow::Result<()> {
         let dir = TempDir::new()?;

@@ -1047,6 +1047,21 @@ mod tests {
             (shared(true, 7), shared(true, 3), "3/min", "3/min"),
             (shared(true, 7), shared(false, 3), "none", "instance"),
             (shared(false, 7), shared(true, 3), "3/min", "3/min"),
+            // An environment's older limits are on only through the project's
+            // shared on, so the console keeps a project's shared on when one of
+            // its features goes back to "not set".
+            (
+                json!({ "enabled": true }),
+                json!({ "rateLimiting": { "maxRequestsPerMinute": 3 } }),
+                "3/min",
+                "3/min",
+            ),
+            (
+                json!({}),
+                json!({ "rateLimiting": { "maxRequestsPerMinute": 3 } }),
+                "none",
+                "instance",
+            ),
         ] {
             let case = format!("project {project}, environment {environment}");
             assert_eq!(
