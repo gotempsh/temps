@@ -4,6 +4,7 @@
 import { expect, test } from 'bun:test'
 
 import {
+  isSavedButNotApplied,
   buildUpdateParameters,
   envOverridesUnavailableReason,
   formatParameterValue,
@@ -131,4 +132,24 @@ test('a field edited but not yet held by the form takes the loaded value', () =>
   expect(refreshParameterInputs({ port: '5432' }, {}, () => true)).toEqual({
     port: '5432',
   })
+})
+
+test('a 409 that stored the edit is told apart from one that did not', () => {
+  const problem = (title: string, status = 409) => ({
+    type: 'about:blank',
+    title,
+    status,
+    detail: 'synthetic',
+  })
+  expect(isSavedButNotApplied(problem('Host Port Not Applied'))).toBe(true)
+  expect(
+    isSavedButNotApplied(problem('Environment Overrides Not Applied'))
+  ).toBe(true)
+  // Refused before anything was saved, or not a 409 at all.
+  expect(isSavedButNotApplied(problem('Change Would Lose Data'))).toBe(false)
+  expect(isSavedButNotApplied(problem('Host Port Not Applied', 500))).toBe(
+    false
+  )
+  expect(isSavedButNotApplied(undefined)).toBe(false)
+  expect(isSavedButNotApplied('Host Port Not Applied')).toBe(false)
 })

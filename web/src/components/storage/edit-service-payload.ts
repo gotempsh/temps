@@ -113,3 +113,29 @@ export function buildUpdateParameters({
   }
   return out
 }
+
+/**
+ * The titles of the 409 the server answers when an edit was saved but could
+ * not be applied to the running container (an edited host port, or
+ * environment overrides, whose replacement was refused or rolled back).
+ */
+const SAVED_BUT_NOT_APPLIED_TITLES = new Set([
+  'Host Port Not Applied',
+  'Environment Overrides Not Applied',
+])
+
+/**
+ * Whether a failed save still stored the edit: the server answers 409 with
+ * one of the titles above. The form must then treat what it sent as the
+ * stored value, or setting a field back to its previous value would send
+ * nothing and the server would retry the edit the user just reverted.
+ */
+export function isSavedButNotApplied(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const problem = error as { status?: unknown; title?: unknown }
+  return (
+    problem.status === 409 &&
+    typeof problem.title === 'string' &&
+    SAVED_BUT_NOT_APPLIED_TITLES.has(problem.title)
+  )
+}

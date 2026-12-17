@@ -2213,6 +2213,7 @@ export function ServiceDetail() {
         onOpenChange={setIsEditDialogOpen}
         service={service.service}
         currentParameters={service.current_parameters}
+        onSavedNotApplied={() => refetch()}
         onSuccess={() => {
           clearParameterReveals()
           refetch()

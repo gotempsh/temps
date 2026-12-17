@@ -67,3 +67,70 @@ test('an unsaved edit never carries over to another service', async () => {
     ).toBe('300')
   )
 })
+
+// A port the server saved but could not bind (409 "Host Port Not Applied")
+// is the stored value: typing the previous port back must send it, or the
+// server would retry the port the user just reverted.
+test('a port saved but not applied can be set back from the open dialog', async () => {
+  const sent: Array<Record<string, unknown>> = []
+  let attempt = 0
+  mockApi({
+    'GET /external-services/types/redis/parameters': () =>
+      jsonResponse([{ name: 'port', type: 'string', required: false }]),
+    'PUT /external-services/7': async (request) => {
+      const body = (await request.json()) as {
+        parameters: Record<string, unknown>
+      }
+      sent.push(body.parameters)
+      attempt += 1
+      return attempt === 1
+        ? jsonResponse(
+            {
+              type: 'about:blank',
+              title: 'Host Port Not Applied',
+              status: 409,
+              detail: 'The edited host port of service cache was not applied',
+            },
+            409
+          )
+        : jsonResponse({ ...service(7, 'cache'), service_type: 'redis' })
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  let refetched = 0
+  render(
+    <QueryClientProvider client={client}>
+      <EditServiceDialog
+        open
+        onOpenChange={() => {}}
+        service={{ ...service(7, 'cache'), service_type: 'redis' }}
+        currentParameters={{ port: '6379' }}
+        onSuccess={() => {}}
+        onSavedNotApplied={() => {
+          refetched += 1
+        }}
+      />
+    </QueryClientProvider>
+  )
+
+  const port = (await screen.findByLabelText('port')) as HTMLInputElement
+  await waitFor(() => expect(port.value).toBe('6379'))
+  fireEvent.change(port, { target: { value: '6390' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({ port: '6390' })
+  await waitFor(() => expect(refetched).toBe(1))
+
+  fireEvent.change(port, { target: { value: '6379' } })
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ port: '6379' })
+})
