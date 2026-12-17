@@ -77,6 +77,24 @@ pub struct ManifestCursor {
     pub id: Uuid,
 }
 
+/// How [`ManifestRepo::retire_if_all_live`] ended.
+#[derive(Debug)]
+pub enum Retirement {
+    /// Every row was live and is now tombstoned.
+    Retired,
+    /// A row was no longer live, so nothing was changed.
+    Refused,
+    /// The transaction did not commit, so nothing was changed.
+    NotApplied(LogAggregatorError),
+    /// The commit failed and whether it was applied could not be established.
+    InDoubt(LogAggregatorError),
+}
+
+/// Lookups of a failed commit's outcome before calling it in doubt.
+const COMMIT_RESOLVE_ATTEMPTS: u32 = 10;
+/// Wait between those lookups while the commit is still in progress.
+const COMMIT_RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// What [`ManifestRepo::insert_reporting`] did with a manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inserted {
@@ -738,21 +756,46 @@ impl ManifestRepo {
     }
 
     /// Tombstone every row in `ids` in one transaction, but only if all of
-    /// them are still live; otherwise change nothing and return `false`.
-    /// Compaction retires its sources this way, so a source that a purge or
-    /// retention tombstoned while the merge was running is never stood in
-    /// for by a replacement that still holds its lines.
-    pub async fn retire_if_all_live(&self, ids: &[Uuid]) -> Result<bool, LogAggregatorError> {
+    /// them are still live. Compaction retires its sources this way, so a
+    /// source that a purge or retention tombstoned while the merge was
+    /// running is never stood in for by a replacement that still holds its
+    /// lines.
+    ///
+    /// The answer is always definite about what happened except when the
+    /// commit itself fails: the database can apply a commit and lose the
+    /// reply. That outcome is then looked up by transaction id, waiting a
+    /// short while for a commit still in progress, and reported as
+    /// [`Retirement::InDoubt`] only if it cannot be established.
+    pub async fn retire_if_all_live(&self, ids: &[Uuid]) -> Retirement {
         if ids.is_empty() {
-            return Ok(true);
+            return Retirement::Retired;
         }
-        let wanted: std::collections::HashSet<&Uuid> = ids.iter().collect();
-        let txn = self
-            .db
-            .begin()
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>().len() as u64;
+        let txn = match self.db.begin().await {
+            Ok(txn) => txn,
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        let xid = match txn
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT txid_current() AS xid",
+            ))
             .await
-            .map_err(LogAggregatorError::Database)?;
-        let retired = txn
+        {
+            Ok(Some(row)) => match row.try_get::<i64>("", "xid") {
+                Ok(xid) => xid,
+                Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+            },
+            Ok(None) => {
+                return Retirement::NotApplied(LogAggregatorError::Database(
+                    sea_orm::DbErr::RecordNotFound(format!(
+                        "txid_current() returned no row while retiring {wanted} log chunk(s)"
+                    )),
+                ))
+            }
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        let retired = match txn
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "UPDATE log_chunks SET deleted_at = now() \
@@ -760,48 +803,67 @@ impl ManifestRepo {
                 [Value::from(ids.to_vec())],
             ))
             .await
-            .map_err(LogAggregatorError::Database)?
-            .rows_affected();
-        if retired != wanted.len() as u64 {
-            // Dropping the transaction would also roll back; say so.
-            txn.rollback().await.map_err(LogAggregatorError::Database)?;
-            return Ok(false);
+        {
+            Ok(result) => result.rows_affected(),
+            // Dropping the transaction rolls it back; it never reached COMMIT.
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        if retired != wanted {
+            // COMMIT is never sent, so nothing can have been applied even if
+            // the rollback itself fails (the server aborts the transaction
+            // when the connection goes).
+            if let Err(e) = txn.rollback().await {
+                tracing::warn!(xid, error = %e, "rollback of a refused log chunk retirement failed; it was never committed");
+            }
+            return Retirement::Refused;
         }
-        txn.commit().await.map_err(LogAggregatorError::Database)?;
-        Ok(true)
+        match txn.commit().await {
+            Ok(()) => Retirement::Retired,
+            Err(e) => {
+                self.resolve_commit(xid, LogAggregatorError::Database(e))
+                    .await
+            }
+        }
     }
 
-    /// Tombstone `id`, but only if every row in `guard` is still live, checked
-    /// in the same statement. Returns whether `id` was tombstoned.
-    ///
-    /// Compaction withdraws a merged chunk this way after retiring its
-    /// sources failed with an error: a failed commit does not prove the
-    /// commit was not applied, and if the sources were retired the merged
-    /// chunk is the only live copy of their lines.
-    pub async fn tombstone_if_all_live(
+    /// What became of transaction `xid` after its COMMIT returned `error`.
+    async fn resolve_commit(&self, xid: i64, error: LogAggregatorError) -> Retirement {
+        for attempt in 0..COMMIT_RESOLVE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(COMMIT_RESOLVE_WAIT).await;
+            }
+            match self.transaction_status(xid).await {
+                Ok(Some(status)) if status == "committed" => {
+                    tracing::warn!(xid, error = %error, "log chunk retirement reported an error but committed");
+                    return Retirement::Retired;
+                }
+                Ok(Some(status)) if status == "aborted" => return Retirement::NotApplied(error),
+                // "in progress": the commit is still being resolved.
+                Ok(Some(_)) => {}
+                // Too old to look up, or the lookup failed: try again.
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Retirement::InDoubt(error)
+    }
+
+    /// `txid_status` of a transaction: `committed`, `aborted` or
+    /// `in progress`, or `None` when it is too old to tell.
+    pub(crate) async fn transaction_status(
         &self,
-        id: Uuid,
-        guard: &[Uuid],
-    ) -> Result<bool, LogAggregatorError> {
-        let wanted = guard.iter().collect::<std::collections::HashSet<_>>().len() as i64;
-        let tombstoned = self
-            .db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE log_chunks SET deleted_at = now() \
-                 WHERE id = $1 AND deleted_at IS NULL \
-                   AND (SELECT COUNT(*) FROM log_chunks \
-                        WHERE id = ANY($2::uuid[]) AND deleted_at IS NULL) = $3",
-                [
-                    Value::from(id),
-                    Value::from(guard.to_vec()),
-                    Value::from(wanted),
-                ],
-            ))
-            .await
-            .map_err(LogAggregatorError::Database)?
-            .rows_affected();
-        Ok(tombstoned > 0)
+        xid: i64,
+    ) -> Result<Option<String>, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT txid_status($1) AS status".to_string(),
+                vec![xid.into()],
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .map(|row| row.try_get::<Option<String>>("", "status"))
+            .transpose()?
+            .flatten())
     }
 
     /// Tombstone: set `deleted_at = now()` for `ids`, returning how many rows

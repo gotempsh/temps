@@ -13,12 +13,13 @@
 //! manifest → index it → retire the originals in one transaction, and only
 //! if every one of them is still live. If a purge or retention tombstoned an
 //! original meanwhile, the merged chunk is withdrawn instead, so compaction
-//! never republishes deleted lines. If retiring the originals fails with an
-//! error, which does not say whether the commit was applied, the merged
-//! chunk is withdrawn only when the database confirms every original is
-//! still live. A crash, or a failure that leaves that unconfirmed, between
-//! inserting the manifest and retiring the originals leaves both readable:
-//! a duplicate, never a gap. A later pass
+//! never republishes deleted lines. If the retirement fails, the merged
+//! chunk is withdrawn as well once the database confirms it did not commit;
+//! a failed COMMIT is resolved by looking up its transaction's status, and
+//! while that stays unknown the merged chunk is kept, since it may be the
+//! only live copy. A crash, or an outcome left unknown, between inserting
+//! the manifest and retiring the originals leaves both readable: a
+//! duplicate, never a gap. A later pass
 //! over the same day re-tombstones the originals when they are merged alone
 //! again (the same content gets the same key), but when the merged chunk
 //! falls into their group the lines it holds are written twice.
@@ -44,8 +45,9 @@ use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
-use crate::store::manifest::Inserted;
+use crate::store::manifest::{Inserted, Retirement};
 use crate::store::manifest::{Manifest, ManifestRepo};
+use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
 use sha2::{Digest, Sha256};
 
@@ -280,31 +282,57 @@ impl CompactorService {
         self.forget_in_index(&[seq], "withdrawn").await;
     }
 
-    /// Retiring the sources failed with an error, which does not say whether
-    /// it was applied: the commit may have reached the database before the
-    /// connection dropped. Withdraw the replacement only if the database
-    /// confirms every source is still live, so it is a plain duplicate.
-    /// Otherwise it may be the only live copy of their lines, and it stays.
-    async fn withdraw_after_retire_error(
+    /// Finish a merge whose sources were not retired. The replacement is
+    /// withdrawn whenever the sources are known to be untouched by this
+    /// pass, whether a source had already gone (a purge or retention got
+    /// there first: the replacement holds deleted lines) or the transaction
+    /// did not commit (the replacement is a duplicate, or holds lines a
+    /// purge removed meanwhile). Withdrawing also forgets its index rows,
+    /// even when a purge already tombstoned it. When the commit's outcome
+    /// is unknown the replacement stays: if the sources were retired it is
+    /// the only live copy of their lines.
+    async fn settle_unretired(
         &self,
+        retirement: Retirement,
+        created: bool,
         id: uuid::Uuid,
         seq: i64,
         storage_key: &str,
-        sources: &[uuid::Uuid],
-    ) {
-        match self.manifests.tombstone_if_all_live(id, sources).await {
-            Ok(true) => self.forget_in_index(&[seq], "withdrawn").await,
-            Ok(false) => warn!(
-                seq,
-                storage_key,
-                "retiring the sources of a merged log chunk failed and they are no longer all live; keeping the merged chunk"
-            ),
-            Err(e) => error!(
-                seq,
-                storage_key,
-                error = %e,
-                "could not withdraw a merged log chunk; it stays live next to its sources"
-            ),
+    ) -> Result<CompactionReport, LogAggregatorError> {
+        match retirement {
+            Retirement::Retired => Ok(CompactionReport::default()),
+            Retirement::Refused => {
+                warn!(
+                    seq,
+                    storage_key,
+                    "a source chunk was deleted while it was being merged; withdrawing the merged chunk"
+                );
+                if created {
+                    self.withdraw_replacement(id, seq, storage_key).await;
+                }
+                Ok(CompactionReport::default())
+            }
+            Retirement::NotApplied(e) => {
+                if created {
+                    self.withdraw_replacement(id, seq, storage_key).await;
+                }
+                Err(e)
+            }
+            Retirement::InDoubt(e) => {
+                error!(
+                    seq,
+                    storage_key,
+                    error = %e,
+                    "could not tell whether a merged log chunk's sources were retired; keeping the merged chunk"
+                );
+                // A purge may have tombstoned the merged chunk after its own
+                // forget ran and before this pass indexed it; a tombstoned
+                // chunk's index rows must go either way.
+                if let Ok(None) = self.manifests.by_seq(&LogAccessScope::All, seq).await {
+                    self.forget_in_index(&[seq], "withdrawn").await;
+                }
+                Err(e)
+            }
         }
     }
 
@@ -625,27 +653,11 @@ impl CompactorService {
         // while this merge ran means the replacement holds lines that were
         // deleted: withdraw it rather than publish them again.
         let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
-        let all_retired = match self.manifests.retire_if_all_live(&ids).await {
-            Ok(all_retired) => all_retired,
-            Err(e) => {
-                if created {
-                    self.withdraw_after_retire_error(meta.id, seq, &storage_key, &ids)
-                        .await;
-                }
-                return Err(e);
-            }
-        };
-        if !all_retired {
-            warn!(
-                container_id = identity.container_id,
-                seq,
-                storage_key,
-                "a source chunk was deleted while it was being merged; withdrew the merged chunk"
-            );
-            if created {
-                self.withdraw_replacement(meta.id, seq, &storage_key).await;
-            }
-            return Ok(CompactionReport::default());
+        let retirement = self.manifests.retire_if_all_live(&ids).await;
+        if !matches!(retirement, Retirement::Retired) {
+            return self
+                .settle_unretired(retirement, created, meta.id, seq, &storage_key)
+                .await;
         }
         let seqs: Vec<i64> = run.iter().map(|m| m.seq).collect();
         self.forget_in_index(&seqs, "compacted").await;
@@ -1574,64 +1586,202 @@ mod tests {
         assert_eq!(live_ids, expected, "nothing was retired or removed");
     }
 
-    /// Retiring the sources can fail after the commit reached the database
-    /// (the reply was lost). The sources are then gone, and withdrawing the
-    /// merged chunk too would leave no live copy of their lines, so it is
-    /// only withdrawn when every source is confirmed still live.
+    /// Purges every chunk of the fixture's project (the merged chunk
+    /// included) when asked to index, which is after the merged chunk is
+    /// inserted and before the sources retire.
+    struct PurgeAllSink {
+        manifests: Arc<ManifestRepo>,
+        forgotten: Mutex<Vec<i64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for PurgeAllSink {
+        async fn index_chunk(
+            &self,
+            _seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            self.manifests
+                .purge_project(7, Utc::now() + chrono::Duration::days(1))
+                .await?;
+            Ok(IndexOutcome::Indexed)
+        }
+
+        async fn forget_chunks(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            self.forgotten.lock().unwrap().extend_from_slice(seqs);
+            Ok(())
+        }
+    }
+
+    /// A purge that takes the merged chunk too leaves nothing to tombstone
+    /// when the merge withdraws it, but the rows the merge indexed after the
+    /// purge's own forget must still be forgotten, or the purged lines stay
+    /// in histograms and attribute search.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_retire_error_withdraws_the_merged_chunk_only_while_its_sources_are_live() {
-        let Some(fx) = SwapFixture::new("swap-retire-err-00000008").await else {
+    async fn a_purge_of_the_merged_chunk_still_forgets_its_index_rows() {
+        let Some(fx) = SwapFixture::new("swap-purge-all-000000009").await else {
+            return;
+        };
+        let sink = Arc::new(PurgeAllSink {
+            manifests: fx.manifests.clone(),
+            forgotten: Mutex::new(Vec::new()),
+        });
+        let report = fx
+            .compactor()
+            .with_line_index(sink.clone())
+            .merge_group(fx.group().await)
+            .await
+            .unwrap();
+        assert_eq!(report.chunks_out, 0, "{report:?}");
+        assert!(fx.live().await.is_empty(), "everything was purged");
+        let forgotten = sink.forgotten.lock().unwrap().clone();
+        assert_eq!(
+            forgotten.len(),
+            1,
+            "the merged chunk is forgotten: {forgotten:?}"
+        );
+        assert!(
+            fx.sources.iter().all(|m| !forgotten.contains(&m.seq)),
+            "only the merged chunk: {forgotten:?}"
+        );
+    }
+
+    /// When a failed commit's outcome cannot be established, the merged
+    /// chunk stays whatever the sources look like: a commit still being
+    /// resolved shows them live now and retires them a moment later, and
+    /// withdrawing the merged chunk then would leave no live copy.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retirement_in_doubt_keeps_the_merged_chunk() {
+        let Some(fx) = SwapFixture::new("swap-in-doubt-0000000010").await else {
             return;
         };
         let sink = Arc::new(RecordingSink::default());
         let compactor = fx.compactor().with_line_index(sink.clone());
-
-        // The retirement was applied: the sources are tombstoned and the
-        // merged chunk is the only live copy. It must stay.
-        let report = compactor.merge_group(fx.group().await).await.unwrap();
-        assert_eq!(report.chunks_out, 1, "{report:?}");
-        let merged = fx.live().await.into_iter().next().unwrap();
+        // The merged chunk and its sources are all live: what a commit still
+        // in progress looks like from another connection.
+        let merged = fx.interrupted_swap().await;
         sink.events.lock().unwrap().clear();
-        compactor
-            .withdraw_after_retire_error(
+        let result = compactor
+            .settle_unretired(
+                Retirement::InDoubt(LogAggregatorError::Validation {
+                    message: "test: commit reply lost".into(),
+                }),
+                true,
                 merged.id,
                 merged.seq,
                 &merged.storage_key,
-                &fx.source_ids(),
             )
             .await;
-        assert_eq!(
-            fx.live().await.iter().map(|m| m.id).collect::<Vec<_>>(),
-            [merged.id],
-            "the merged chunk is kept when its sources were retired"
-        );
+        assert!(result.is_err(), "the failure is reported");
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        assert!(live_ids.contains(&merged.id), "the merged chunk is kept");
         assert!(
             sink.events.lock().unwrap().is_empty(),
             "nothing is forgotten in the index"
         );
 
-        // The retirement was not applied: every source is still live, so the
-        // merged chunk is a plain duplicate and is withdrawn.
-        fx.set_live(&fx.source_ids(), true).await;
-        compactor
-            .withdraw_after_retire_error(
+        // A purge took the merged chunk before the commit failed: it stays
+        // tombstoned, and the rows this pass indexed for it are forgotten.
+        fx.set_live(&[merged.id], false).await;
+        let _ = compactor
+            .settle_unretired(
+                Retirement::InDoubt(LogAggregatorError::Validation {
+                    message: "test: commit reply lost".into(),
+                }),
+                true,
                 merged.id,
                 merged.seq,
                 &merged.storage_key,
-                &fx.source_ids(),
             )
             .await;
+        assert_eq!(
+            *sink.events.lock().unwrap(),
+            [format!("forget [{}]", merged.seq)],
+            "a tombstoned merged chunk's index rows are forgotten"
+        );
+    }
+
+    /// A retirement known not to have committed changed nothing, so the
+    /// merged chunk is withdrawn even when a purge took some of its sources
+    /// meanwhile: it holds their deleted lines, and the sources still live
+    /// hold the rest.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retirement_that_did_not_commit_withdraws_the_merged_chunk() {
+        let Some(fx) = SwapFixture::new("swap-not-applied-0000011").await else {
+            return;
+        };
+        let sink = Arc::new(RecordingSink::default());
+        let compactor = fx.compactor().with_line_index(sink.clone());
+        let merged = fx.interrupted_swap().await;
+        fx.set_live(&[fx.sources[0].id], false).await;
+        sink.events.lock().unwrap().clear();
+        let result = compactor
+            .settle_unretired(
+                Retirement::NotApplied(LogAggregatorError::Validation {
+                    message: "test: update failed".into(),
+                }),
+                true,
+                merged.id,
+                merged.seq,
+                &merged.storage_key,
+            )
+            .await;
+        assert!(result.is_err(), "the failure is reported");
         let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
         assert_eq!(
             live_ids,
-            fx.source_ids().into_iter().collect::<HashSet<_>>(),
-            "only the sources are live"
+            fx.sources[1..].iter().map(|m| m.id).collect::<HashSet<_>>(),
+            "only the sources the purge left are live"
         );
         assert_eq!(
             *sink.events.lock().unwrap(),
             [format!("forget [{}]", merged.seq)],
             "the withdrawn chunk's index rows are forgotten"
+        );
+    }
+
+    /// A failed commit is resolved by its transaction id: the status of a
+    /// committed and of a rolled-back transaction are told apart.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_transaction_status_tells_committed_from_aborted() {
+        use sea_orm::TransactionTrait;
+        let Some(fx) = SwapFixture::new("swap-txid-status-0000012").await else {
+            return;
+        };
+        let conn = fx.db.connection_arc();
+        let xid_of = |row: Option<sea_orm::QueryResult>| -> i64 {
+            row.unwrap().try_get::<i64>("", "xid").unwrap()
+        };
+        let select_xid =
+            || Statement::from_string(DbBackend::Postgres, "SELECT txid_current() AS xid");
+
+        let txn = conn.begin().await.unwrap();
+        let committed = xid_of(txn.query_one(select_xid()).await.unwrap());
+        txn.commit().await.unwrap();
+        let txn = conn.begin().await.unwrap();
+        let aborted = xid_of(txn.query_one(select_xid()).await.unwrap());
+        txn.rollback().await.unwrap();
+
+        assert_eq!(
+            fx.manifests
+                .transaction_status(committed)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("committed")
+        );
+        assert_eq!(
+            fx.manifests
+                .transaction_status(aborted)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("aborted")
         );
     }
 
