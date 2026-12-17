@@ -37,7 +37,8 @@ pub use lost_node_services::{
 };
 mod replica_return;
 use pinned_recovery::{
-    blocked_recovery_alarm, failover_alarm_text, unavailable_pins, BlockedRecovery, FailoverSummary,
+    blocked_recovery_alarm, failover_alarm_text, unavailable_pins, under_replicated_alarm,
+    BlockedRecovery, FailoverSummary, UnderReplicated,
 };
 pub use replica_return::{restore_recovered_replicas, ReplicaReturnSummary};
 pub use temps_nodes::services::node_health::{
@@ -818,7 +819,8 @@ async fn settle_failover_pass(
             pass.complete = false;
         }
     }
-    let raised = raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await;
+    let raised = raise_blocked_recovery_alarms(node, &pass.blocked, alarm_service).await
+        & raise_under_replicated_alarms(node, &pass.under_replicated, alarm_service).await;
     retire_after_blocked_alarms(node.id, pass, raised, targets, redeployed_environments).await;
 }
 
@@ -842,6 +844,9 @@ async fn retire_after_blocked_alarms(
                 blocked.placement.project_id,
                 blocked.placement.environment_id,
             ));
+        }
+        for short in &pass.under_replicated {
+            redeployed_environments.remove(&(short.project_id, short.environment_id));
         }
         if !pass.retire_after_alarm.is_empty() {
             tracing::warn!(
@@ -911,6 +916,47 @@ async fn raise_blocked_recovery_alarms(
                 environment_id = recovery.placement.environment_id,
                 "Failover: failed to raise the alarm that {} can't fail over: {}",
                 recovery.placement.label(),
+                e
+            );
+        }
+    }
+    raised
+}
+
+/// Raise one alarm per environment failover left below its replica count.
+/// Returns `false` when one could not be raised, so the pass is retried
+/// before its replicas are retired.
+async fn raise_under_replicated_alarms(
+    node: &nodes::Model,
+    under_replicated: &[UnderReplicated],
+    alarm_service: Option<&std::sync::Arc<AlarmService>>,
+) -> bool {
+    let Some(alarm_service) = alarm_service else {
+        for short in under_replicated {
+            tracing::error!(
+                node_id = node.id,
+                project_id = short.project_id,
+                environment_id = short.environment_id,
+                "Failover: {} stays below its replica count and no alarm service is available \
+                 to tell the operator",
+                short.label()
+            );
+        }
+        return true;
+    };
+    let mut raised = true;
+    for short in under_replicated {
+        if let Err(e) = alarm_service
+            .fire_alarm(under_replicated_alarm(short, node.id, &node.name))
+            .await
+        {
+            raised = false;
+            tracing::error!(
+                node_id = node.id,
+                project_id = short.project_id,
+                environment_id = short.environment_id,
+                "Failover: failed to raise the alarm that {} is below its replica count: {}",
+                short.label(),
                 e
             );
         }
@@ -1028,6 +1074,9 @@ struct FailoverPass {
     /// Environments whose placement allows no node that can run them now:
     /// not redeployed, alarmed on instead.
     blocked: Vec<BlockedRecovery>,
+    /// Environments left serving below their replica count, each alarmed on
+    /// before its replicas here are retired.
+    under_replicated: Vec<UnderReplicated>,
     /// Deployments of [`Self::blocked`] environments still serving from
     /// other nodes, whose replicas here are retired only once the alarm is
     /// raised: until then they keep the deployment visible to the next
@@ -1267,11 +1316,19 @@ async fn restore_lost_capacity(
                 dep.deployment_id,
                 reason
             );
-            pass.summary.under_replicated.push(format!(
-                "project {}/environment {}",
-                dep.project_id, dep.environment_id
-            ));
-            true
+            let short = UnderReplicated {
+                project_id: dep.project_id,
+                environment_id: dep.environment_id,
+                deployment_id: dep.deployment_id,
+                lost: dep.containers_on_node,
+                reason,
+            };
+            pass.summary.under_replicated.push(short.label());
+            pass.under_replicated.push(short);
+            // Retired once its alarm is raised, like a blocked environment's:
+            // until then a later pass still finds the deployment to report.
+            pass.retire_after_alarm.push(dep.deployment_id);
+            false
         }
         Err(e) => {
             pass.complete = false;

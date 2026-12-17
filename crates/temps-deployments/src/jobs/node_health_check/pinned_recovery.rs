@@ -196,6 +196,66 @@ pub(crate) fn blocked_recovery_alarm(
     }
 }
 
+/// A deployment that keeps serving from other nodes with fewer replicas than
+/// configured: its replicas on the failed node have nothing to be re-created
+/// from (no recorded image or source).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnderReplicated {
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub deployment_id: i32,
+    /// Replicas lost with the node.
+    pub lost: usize,
+    pub reason: String,
+}
+
+impl UnderReplicated {
+    pub fn label(&self) -> String {
+        format!(
+            "project {}/environment {}",
+            self.project_id, self.environment_id
+        )
+    }
+}
+
+/// The alarm for one environment failover left below its replica count. Its
+/// own alarm, scoped to the environment, so it is not lost to the cooldown
+/// of the node's failover alarm (which an earlier, incomplete pass may have
+/// already raised without it).
+pub(crate) fn under_replicated_alarm(
+    short: &UnderReplicated,
+    node_id: i32,
+    node_name: &str,
+) -> FireAlarmRequest {
+    let label = short.label();
+    FireAlarmRequest {
+        project_id: Some(short.project_id),
+        environment_id: Some(short.environment_id),
+        deployment_id: Some(short.deployment_id),
+        container_id: None,
+        service_id: None,
+        // Node-scoped: closes when the node recovers and its replicas return.
+        alarm_type: AlarmType::NodeFailover,
+        severity: AlarmSeverity::Critical,
+        title: format!("{label} is below its replica count after node '{node_name}' failed"),
+        message: format!(
+            "Node '{node_name}' (id {node_id}) went offline with {lost} replica(s) of deployment \
+             {deployment_id} of {label}. It keeps serving from its replicas on other nodes, but \
+             the lost ones cannot be re-created automatically: {reason}. Deploy {label} again to \
+             restore its replica count, or bring '{node_name}' back online.",
+            lost = short.lost,
+            deployment_id = short.deployment_id,
+            reason = short.reason,
+        ),
+        metadata: Some(serde_json::json!({
+            "node_id": node_id,
+            "node_name": node_name,
+            "reason": "lost_replicas_not_recreatable",
+            "lost_replicas": short.lost,
+        })),
+    }
+}
+
 /// Which environments one node's failover redeployed, and which it could
 /// not, by `<project>/<environment>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -540,6 +600,46 @@ mod tests {
             !message.contains("No environment depended on it alone"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn an_environment_below_its_replica_count_gets_its_own_alarm() {
+        let short = UnderReplicated {
+            project_id: 3,
+            environment_id: 9,
+            deployment_id: 61,
+            lost: 1,
+            reason: "it records no Git repository, image reference or uploaded source bundle"
+                .to_string(),
+        };
+        let alarm = under_replicated_alarm(&short, 2, "worker-2");
+        assert_eq!(
+            alarm.title,
+            "project 3/environment 9 is below its replica count after node 'worker-2' failed"
+        );
+        assert!(
+            alarm.message.contains("1 replica(s) of deployment 61"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            alarm.message.contains("records no Git repository"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            alarm
+                .message
+                .contains("Deploy project 3/environment 9 again"),
+            "{}",
+            alarm.message
+        );
+        assert_eq!(alarm.project_id, Some(3));
+        assert_eq!(alarm.environment_id, Some(9));
+        assert_eq!(alarm.deployment_id, Some(61));
+        assert_eq!(alarm.alarm_type, AlarmType::NodeFailover);
+        let metadata = alarm.metadata.expect("metadata");
+        assert_eq!(metadata["node_id"], 2, "closes when the node recovers");
     }
 
     #[test]

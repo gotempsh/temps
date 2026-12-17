@@ -802,7 +802,13 @@ async fn a_deployment_with_nothing_to_rebuild_from_keeps_serving_as_it_is() {
         vec!["project 3/environment 9".to_string()],
         "the failover alarm names it as below its replica count"
     );
-    assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
+    assert_eq!(pass.under_replicated.len(), 1);
+    assert_eq!(pass.under_replicated[0].deployment_id, 61);
+    assert_eq!(pass.under_replicated[0].lost, 1);
+    // Its own alarm is raised before its replicas here are retired, so a
+    // failed alarm leaves the deployment for the next pass to report.
+    assert!(targets.retired.lock().expect("lock").is_empty());
+    assert_eq!(pass.retire_after_alarm, vec![61]);
 }
 
 /// A later pass finds a deployment only through its replicas still in
@@ -885,6 +891,56 @@ async fn an_alarm_that_could_not_be_raised_leaves_the_pass_to_retry() {
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())]),
         &pass.blocked,
+    )
+    .await;
+    assert!(!ok);
+}
+
+/// Like [`raised`], for the alarms of environments left below their replica
+/// count.
+async fn raised_short(mock: MockDatabase, short: &[UnderReplicated]) -> (bool, String) {
+    let db = std::sync::Arc::new(mock.into_connection());
+    let alarms = std::sync::Arc::new(AlarmService::new(
+        db.clone(),
+        std::sync::Arc::new(NoNotifications),
+        std::sync::Arc::new(NoQueue),
+    ));
+    let node = make_node(2, "worker-2", "offline", 600);
+    let ok = raise_under_replicated_alarms(&node, short, Some(&alarms)).await;
+    drop(alarms);
+    let log = std::sync::Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    (ok, format!("{log:?}"))
+}
+
+/// An environment left below its replica count gets its own alarm, so a
+/// cooldown on the node's failover alarm (raised by an earlier, incomplete
+/// pass) cannot hide it; a failure to raise it leaves the pass to retry.
+#[tokio::test]
+async fn an_environment_left_short_is_alarmed_on_its_own_and_retried_when_that_fails() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+
+    let (ok, sql) = raised_short(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .append_query_results([vec![inserted(9)]]),
+        &pass.under_replicated,
+    )
+    .await;
+    assert!(ok);
+    assert!(sql.contains("INSERT INTO"), "{sql}");
+    assert!(
+        sql.contains("project 3/environment 9 is below its replica count"),
+        "{sql}"
+    );
+
+    let (ok, _) = raised_short(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())]),
+        &pass.under_replicated,
     )
     .await;
     assert!(!ok);
