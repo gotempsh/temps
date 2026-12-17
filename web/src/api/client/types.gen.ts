@@ -39815,6 +39815,23 @@ export type SelfUpdateAttempt = {
 export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
 
 /**
+ * Why an update cannot hand its public listeners to a successor and has to
+ * close them instead. Exactly one is reported — the most fundamental one
+ * wins, so the operator fixes the real obstacle first.
+ */
+export type SelfUpdateHandoffBlocker = 'not_serving_public_ports' | 'unsupported_os' | 'supervisor_cannot_follow' | 'unit_not_notify' | 'socket_path_too_long' | 'insufficient_memory';
+
+/**
+ * How an update puts the new binary into service.
+ *
+ * Reported in the capability so the operator knows BEFORE the click whether
+ * the public ports stay up, go down for a restart, or do not change at all —
+ * the three are minutes apart in consequence, and only one of them is
+ * zero-downtime (ADR-130).
+ */
+export type SelfUpdatePath = 'socket_handoff' | 'restart' | 'install';
+
+/**
  * Where an in-flight update has got to. Polled by the console so a long
  * download shows progress instead of an indefinite spinner.
  */
@@ -46673,6 +46690,7 @@ export type UpdateCapabilityResponse = {
      * needs it whether or not an update exists.
      */
     current_version: string;
+    handoff_blocker?: SelfUpdateHandoffBlocker | null;
     last_attempt?: SelfUpdateAttempt | null;
     /**
      * The equivalent command to run by hand. Always present.
@@ -46709,6 +46727,17 @@ export type UpdateCapabilityResponse = {
      * What would restart the process: `systemd`, `launchd`, `container`, `none`.
      */
     supervisor: SupervisorKind;
+    /**
+     * How the new binary is put into service: `socket_handoff` (the public
+     * ports never close), `restart` (they close for the restart) or
+     * `install` (nothing changes until the operator restarts). ADR-130.
+     */
+    update_path: SelfUpdatePath;
+    /**
+     * Operator-facing explanation of `update_path`, naming the specific
+     * thing that decided it.
+     */
+    update_path_reason: string;
     /**
      * What a new worker installs to match this server: this release, or,
      * for a build made between releases (which no release contains), the

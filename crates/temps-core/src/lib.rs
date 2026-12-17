@@ -38,6 +38,7 @@ pub mod feature_maturity;
 pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
+pub mod handoff;
 pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
@@ -134,13 +135,14 @@ pub use docker_handle::{
     WORKER_NODE_REQUIRED_TYPE, WORKER_NODE_SETUP_PATH,
 };
 pub use docker_socket_grant::{DockerSocketGrant, DOCKER_SOCKET_PROJECTS_ENV};
+pub use handoff::{HandoffGates, ReleaseHold, ReleaseSignal};
 pub use pagination::PageQuery;
 pub use problemdetails::ProblemDetails;
 pub use self_update::{
     ReleaseCheckResult, ReleaseComparison, SelfUpdateAttempt, SelfUpdateBlocker,
-    SelfUpdateCapability, SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy,
-    SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater, StartedSelfUpdate, SupervisorKind,
-    SELF_UPDATE_JOURNAL_FILE,
+    SelfUpdateCapability, SelfUpdateError, SelfUpdateHandoffBlocker, SelfUpdatePath,
+    SelfUpdatePhase, SelfUpdatePolicy, SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater,
+    StartedSelfUpdate, SupervisorKind, SELF_UPDATE_JOURNAL_FILE,
 };
 pub use serve_profile::{
     policy_or_default, LocalWorkloadPolicy, PROFILE_CONTROL_PLANE, PROFILE_FULL,
