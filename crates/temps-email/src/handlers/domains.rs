@@ -82,6 +82,11 @@ impl From<EmailError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            EmailError::ReceivingStillConfigured { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Receiving Still Configured")
+                    .with_detail(error.to_string())
+            }
             EmailError::IdempotencyConflict { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Idempotency Key Conflict")
                 .with_detail(error.to_string()),
@@ -956,6 +961,7 @@ pub async fn verify_domain(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "The domain still receives mail; remove receiving for it first"),
         (status = 500, description = "Internal server error (includes provider-side cleanup failure; the local record is still deleted)")
     ),
     security(("bearer_auth" = []))
@@ -979,6 +985,10 @@ pub async fn delete_email_domain(
         .domain_service
         .delete(id, query.delete_from_provider)
         .await;
+    // Refused before anything changed: nothing to audit.
+    if let Err(error @ EmailError::ReceivingStillConfigured { .. }) = delete_result {
+        return Err(error.into());
+    }
 
     // The domain's Temps-side row is gone in both the success case and the
     // ProviderCleanupFailed case (see DomainService::delete) -- audit the

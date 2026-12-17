@@ -821,6 +821,9 @@ impl DomainService {
     /// not silently un-register it elsewhere unless the caller explicitly
     /// asks for that.
     ///
+    /// Refused (`ReceivingStillConfigured`) while a receiving domain is set up
+    /// on it, since the database would delete its stored mail with it.
+    ///
     /// Regardless of `delete_from_provider`, a provider-side failure (network
     /// error, revoked credentials, the identity-domain mismatch guard
     /// rejecting a stale UUID) never blocks removing Temps' own record — an
@@ -828,6 +831,15 @@ impl DomainService {
     /// local row is also what the authorization/sending checks use.
     pub async fn delete(&self, id: i32, delete_from_provider: bool) -> Result<(), EmailError> {
         let domain = self.get(id).await?;
+        // Before the provider-side identity is touched: a refused deletion
+        // changes nothing.
+        crate::services::refuse_while_receiving(
+            self.db.as_ref(),
+            "email domain",
+            id,
+            temps_entities::email_inbound_domains::Column::DomainId,
+        )
+        .await?;
 
         debug!(
             "Deleting domain: {} (delete_from_provider: {})",
@@ -2039,6 +2051,73 @@ mod tests {
             remaining.is_none(),
             "local record must still be deleted even though the provider was skipped"
         );
+    }
+
+    /// Deleting a sending domain or provider that still receives mail would
+    /// cascade into the receiving domain and its stored mail and leave the
+    /// SES receipt rule behind: refused with nothing removed. A domain of the
+    /// same provider that does not receive still deletes.
+    #[tokio::test]
+    async fn a_domain_or_provider_that_still_receives_mail_is_not_deleted() {
+        use sea_orm::PaginatorTrait;
+        use temps_entities::email_inbound_domains;
+        let Some((db, domain_service, provider_service)) = setup_test_env().await else {
+            return;
+        };
+        let provider = create_test_provider(&provider_service).await;
+        let receiving = create_test_domain(&db.db, provider.id, "in.example.com").await;
+        let neighbour = create_test_domain(&db.db, provider.id, "send-only.example.com").await;
+        email_inbound_domains::ActiveModel {
+            provider_id: Set(provider.id),
+            domain_id: Set(receiving.id),
+            domain: Set("in.example.com".to_string()),
+            region: Set("us-east-1".to_string()),
+            status: Set("active".to_string()),
+            rule_name: Set("temps-inbound-test".to_string()),
+            retention_days: Set(30),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let refused = domain_service.delete(receiving.id, false).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(EmailError::ReceivingStillConfigured { receiving_domains, .. })
+                    if receiving_domains == "in.example.com"
+            ),
+            "{refused:?}"
+        );
+        let refused = provider_service.delete(provider.id).await;
+        assert!(
+            matches!(refused, Err(EmailError::ReceivingStillConfigured { .. })),
+            "{refused:?}"
+        );
+        let problem = temps_core::problemdetails::Problem::from(refused.unwrap_err());
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+
+        // Nothing was removed.
+        assert!(email_domains::Entity::find_by_id(receiving.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            email_inbound_domains::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            1
+        );
+        // The neighbour, which receives nothing, still deletes.
+        domain_service.delete(neighbour.id, false).await.unwrap();
+        assert!(email_domains::Entity::find_by_id(neighbour.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Opting in to `delete_from_provider` must actually route through the

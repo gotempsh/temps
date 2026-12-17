@@ -35,3 +35,33 @@ pub use validation::{
     ReachabilityStatus, SmtpResult, SyntaxResult, ValidateEmailRequest, ValidateEmailResponse,
     ValidationConfig, ValidationService,
 };
+
+/// Refuses to delete the `resource` row `id` while a receiving domain points
+/// at it through `column`: the foreign key would delete that domain and the
+/// mail it stored, and leave its SES receipt rule accepting mail.
+pub(crate) async fn refuse_while_receiving(
+    db: &sea_orm::DatabaseConnection,
+    resource: &'static str,
+    id: i32,
+    column: temps_entities::email_inbound_domains::Column,
+) -> Result<(), crate::errors::EmailError> {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+    use temps_entities::email_inbound_domains;
+
+    let receiving: Vec<String> = email_inbound_domains::Entity::find()
+        .select_only()
+        .column(email_inbound_domains::Column::Domain)
+        .filter(column.eq(id))
+        .order_by_asc(email_inbound_domains::Column::Domain)
+        .into_tuple()
+        .all(db)
+        .await?;
+    if receiving.is_empty() {
+        return Ok(());
+    }
+    Err(crate::errors::EmailError::ReceivingStillConfigured {
+        resource,
+        id,
+        receiving_domains: receiving.join(", "),
+    })
+}

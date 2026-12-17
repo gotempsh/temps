@@ -289,8 +289,17 @@ impl ProviderService {
     }
 
     /// Delete a provider
+    /// Refused (`ReceivingStillConfigured`) while a receiving domain uses the
+    /// provider, since the database would delete its stored mail with it.
     pub async fn delete(&self, id: i32) -> Result<(), EmailError> {
         let provider = self.get(id).await?;
+        crate::services::refuse_while_receiving(
+            self.db.as_ref(),
+            "email provider",
+            id,
+            temps_entities::email_inbound_domains::Column::ProviderId,
+        )
+        .await?;
 
         email_providers::Entity::delete_by_id(provider.id)
             .exec(self.db.as_ref())
