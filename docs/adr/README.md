@@ -148,6 +148,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [127](./127-postgres-ha-apps-reach-the-primary-only-through-the-endpoint.md) | PostgreSQL HA apps reach the primary only through the stable endpoint | Accepted | supersedes in part [011](./011-internal-dns-ha-databases.md) |
 | [128](./128-dns-provider-record-scope.md) | A DNS provider can be limited to part of its zones | Accepted |  |
 | [129](./129-post-quantum-cryptography-migration.md) | Post-quantum cryptography migration | Proposed |  |
+| [130](./130-zero-downtime-self-update-socket-handoff.md) | Zero-downtime self-update through a socket handoff | Proposed |  |
 
 ## Supporting documents
 

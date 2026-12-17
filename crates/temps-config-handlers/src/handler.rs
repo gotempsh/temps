@@ -1594,6 +1594,8 @@ impl AppSettingsResponse {
         temps_config::SelfUpdateSettings,
         temps_core::SelfUpdateAttempt,
         temps_core::SelfUpdateBlocker,
+        temps_core::SelfUpdateHandoffBlocker,
+        temps_core::SelfUpdatePath,
         temps_core::SelfUpdatePhase,
         temps_core::SelfUpdateRestartMode,
         temps_core::SelfUpdateStatus,
@@ -2182,6 +2184,16 @@ pub struct UpdateCapabilityResponse {
     /// it only installs the binary and the operator restarts on their own
     /// schedule. Lets the console set expectations before the click.
     pub restart_mode: temps_core::SelfUpdateRestartMode,
+    /// How the new binary is put into service: `socket_handoff` (the public
+    /// ports never close), `restart` (they close for the restart) or
+    /// `install` (nothing changes until the operator restarts). ADR-130.
+    pub update_path: temps_core::SelfUpdatePath,
+    /// Operator-facing explanation of `update_path`, naming the specific
+    /// thing that decided it.
+    pub update_path_reason: String,
+    /// Set iff `update_path` is not `socket_handoff`: the one obstacle to a
+    /// zero-downtime handoff, so the operator can clear it.
+    pub handoff_blocker: Option<temps_core::SelfUpdateHandoffBlocker>,
     /// Binary that would be replaced.
     pub binary_path: String,
     /// Phase of an in-flight attempt: `idle` when none is running.
@@ -2269,6 +2281,11 @@ fn updater_unavailable_response(allowed: bool) -> UpdateCapabilityResponse {
         channel_is_pinned: false,
         supervisor: temps_core::SupervisorKind::None,
         restart_mode: temps_core::SelfUpdateRestartMode::Manual,
+        update_path: temps_core::SelfUpdatePath::Install,
+        update_path_reason: "This process does not manage the temps binary, so it puts no new \
+                             version into service."
+            .to_string(),
+        handoff_blocker: None,
         binary_path: String::new(),
         phase: temps_core::SelfUpdatePhase::Idle,
         phase_error: None,
@@ -2367,6 +2384,9 @@ async fn get_update_capability(
         channel_is_pinned: capability.channel_is_pinned,
         supervisor: capability.supervisor,
         restart_mode: capability.restart_mode,
+        update_path: capability.update_path,
+        update_path_reason: capability.update_path_reason,
+        handoff_blocker: capability.handoff_blocker,
         // Host filesystem layout is only useful to someone who can actually
         // run an update; readers with `settings:read` alone get nothing from
         // it but a hint about where the install lives.
