@@ -55,6 +55,11 @@ use sha2::{Digest, Sha256};
 /// deleted. Longer than any search budget by a wide margin.
 pub const GC_GRACE: Duration = Duration::from_secs(60 * 60);
 
+/// Attempts at tombstoning a merged chunk that could not be swapped in, and
+/// the delay before the first retry (doubling after each).
+const WITHDRAW_ATTEMPTS: u32 = 4;
+const WITHDRAW_RETRY_DELAY: Duration = Duration::from_millis(200);
+
 /// Containers with fewer live chunks than this in a day are left alone.
 const MIN_CHUNKS_TO_COMPACT: u32 = 4;
 
@@ -265,14 +270,27 @@ impl CompactorService {
 
     /// Take back a merged chunk this pass published but could not swap in:
     /// tombstone its row, so readers stop seeing it and GC removes the object
-    /// after the grace period, and forget its index rows. Best effort; each
-    /// failure is logged.
-    async fn withdraw_replacement(&self, id: uuid::Uuid, seq: i64, storage_key: &str) {
-        if let Err(e) = self.manifests.mark_deleted(&[id]).await {
+    /// after the grace period, and forget its index rows. The tombstone is
+    /// retried a few times; if it still fails, the error is logged and
+    /// returned so the pass counts the container as failed. An already
+    /// tombstoned row (a purge got there first) still has its index rows
+    /// forgotten.
+    async fn withdraw_replacement(
+        &self,
+        id: uuid::Uuid,
+        seq: i64,
+        storage_key: &str,
+    ) -> Result<(), LogAggregatorError> {
+        let ids = [id];
+        let retry = temps_core::retry::RetryConfig::new(WITHDRAW_ATTEMPTS)
+            .with_base_delay(WITHDRAW_RETRY_DELAY)
+            .with_max_delay(WITHDRAW_RETRY_DELAY * 4);
+        if let Err(e) = retry.retry(|| self.manifests.mark_deleted(&ids)).await {
             error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; it stays live next to its sources");
-            return;
+            return Err(e);
         }
         self.forget_in_index(&[seq], "withdrawn").await;
+        Ok(())
     }
 
     /// Finish a merge whose sources were not retired. The replacement is
@@ -300,11 +318,13 @@ impl CompactorService {
                     storage_key,
                     "a source chunk was deleted while it was being merged; withdrawing the merged chunk"
                 );
-                self.withdraw_replacement(id, seq, storage_key).await;
+                self.withdraw_replacement(id, seq, storage_key).await?;
                 Ok(CompactionReport::default())
             }
             Retirement::NotApplied(e) => {
-                self.withdraw_replacement(id, seq, storage_key).await;
+                // A failed withdrawal is logged there; the error that stopped
+                // the swap is the one reported.
+                let _ = self.withdraw_replacement(id, seq, storage_key).await;
                 Err(e)
             }
             Retirement::InDoubt(e) => {
@@ -537,6 +557,25 @@ impl CompactorService {
                 seq = source.seq,
                 storage_key,
                 "compacted chunk equals one of its sources; leaving the group as it is"
+            );
+            return Ok(CompactionReport::default());
+        }
+        // A tombstoned row under this key is an earlier pass's withdrawal of
+        // this exact merge, and GC deletes the object behind it (the object
+        // first, then the row). Writing the object again could land between
+        // those two deletes, leaving the next insert a live row with no
+        // object; so stop before writing anything. Once GC has removed the
+        // row it has already deleted the object, and a later pass publishes
+        // afresh.
+        if let Some(Inserted::Existing {
+            seq, live: false, ..
+        }) = self.manifests.stored_under(&storage_key).await?
+        {
+            warn!(
+                container_id = identity.container_id,
+                seq,
+                storage_key,
+                "compacted chunk's key belongs to a tombstoned manifest awaiting GC; keeping sources"
             );
             return Ok(CompactionReport::default());
         }
@@ -1363,6 +1402,8 @@ mod tests {
         storage: Arc<dyn LogStorage>,
         manifests: Arc<ManifestRepo>,
         sources: Vec<Manifest>,
+        /// The UTC day the sources were written into.
+        window: (DateTime<Utc>, DateTime<Utc>),
     }
 
     impl SwapFixture {
@@ -1413,6 +1454,7 @@ mod tests {
                 storage,
                 manifests,
                 sources,
+                window: (start, end),
             })
         }
 
@@ -1452,8 +1494,11 @@ mod tests {
                 .unwrap();
         }
 
+        /// Live manifests in the window the sources were written to (not
+        /// recomputed, so a test running across UTC midnight still looks at
+        /// the same day).
         async fn live(&self) -> Vec<Manifest> {
-            let (start, end) = CompactorService::previous_day(Utc::now());
+            let (start, end) = self.window;
             self.manifests
                 .for_container_window(&self.sources[0].labels.container_id, start, end)
                 .await
@@ -1793,6 +1838,23 @@ mod tests {
                 .as_deref(),
             Some("aborted")
         );
+
+        // A COMMIT that reported an error is settled by that status: a
+        // swap of the two would withdraw the only live copy of retired
+        // sources, or leave a duplicate beside live ones.
+        let lost_reply = || {
+            LogAggregatorError::Database(sea_orm::DbErr::Custom(
+                "connection closed during COMMIT".to_string(),
+            ))
+        };
+        assert!(matches!(
+            fx.manifests.resolve_commit(committed, lost_reply()).await,
+            Retirement::Retired
+        ));
+        assert!(matches!(
+            fx.manifests.resolve_commit(aborted, lost_reply()).await,
+            Retirement::NotApplied(_)
+        ));
     }
 
     /// An earlier, interrupted pass left its merged chunk live. When a purge
@@ -1915,6 +1977,136 @@ mod tests {
             fx.source_ids().into_iter().collect::<HashSet<_>>(),
             "every source is still live"
         );
+    }
+
+    /// While GC is deleting a withdrawn merged chunk (object first, then
+    /// row), merging the same sources again must not write that object
+    /// back: once the row is gone the next insert would publish a live row
+    /// whose object GC just deleted.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_merge_whose_key_awaits_gc_writes_nothing() {
+        let Some(fx) = SwapFixture::new("swap-gc-key-00000000015").await else {
+            return;
+        };
+        let merged = fx.interrupted_swap().await;
+        fx.set_live(&[merged.id], false).await;
+        // GC has deleted the object and not yet the row.
+        fx.storage.delete_chunk(&merged.storage_key).await.unwrap();
+        let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
+        assert_eq!(report.chunks_out, 0, "{report:?}");
+        assert!(
+            !fx.storage.chunk_exists(&merged.storage_key).await.unwrap(),
+            "the object under a tombstoned key is not written again"
+        );
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        assert_eq!(
+            live_ids,
+            fx.source_ids().into_iter().collect::<HashSet<_>>(),
+            "every source is still live"
+        );
+    }
+
+    /// Retiring the sources queues their index forget in the same
+    /// transaction, so a retirement whose COMMIT reply is lost still leaves
+    /// the forget sweeper their rows; a refused one queues nothing.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retiring_sources_queues_their_index_forget_with_the_tombstones() {
+        let Some(fx) = SwapFixture::new("swap-retire-queue-00016").await else {
+            return;
+        };
+        fx.set_live(&[fx.sources[0].id], false).await;
+        assert!(matches!(
+            fx.manifests.retire_if_all_live(&fx.source_ids()).await,
+            Retirement::Refused
+        ));
+        assert!(
+            fx.manifests.pending_forgets(100).await.unwrap().is_empty(),
+            "a refused retirement queues nothing"
+        );
+
+        fx.set_live(&[fx.sources[0].id], true).await;
+        assert!(matches!(
+            fx.manifests.retire_if_all_live(&fx.source_ids()).await,
+            Retirement::Retired
+        ));
+        let queued: HashSet<i64> = fx
+            .manifests
+            .pending_forgets(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            queued,
+            fx.sources.iter().map(|m| m.seq).collect::<HashSet<_>>()
+        );
+    }
+
+    /// Tombstones a source while the merge is indexed, as [`PurgingSink`]
+    /// does, and makes the database refuse to tombstone the merged chunk.
+    struct PurgeAndBlockWithdrawalSink {
+        manifests: Arc<ManifestRepo>,
+        db: Arc<DatabaseConnection>,
+        victim: uuid::Uuid,
+    }
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for PurgeAndBlockWithdrawalSink {
+        async fn index_chunk(
+            &self,
+            seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            self.manifests.mark_deleted(&[self.victim]).await?;
+            self.db
+                .execute(Statement::from_string(
+                    DbBackend::Postgres,
+                    "CREATE OR REPLACE FUNCTION block_withdrawal() RETURNS trigger \
+                     LANGUAGE plpgsql AS $$ BEGIN \
+                     RAISE EXCEPTION 'tombstoning chunk % is blocked', OLD.seq; END $$",
+                ))
+                .await?;
+            self.db
+                .execute(Statement::from_string(
+                    DbBackend::Postgres,
+                    format!(
+                        "CREATE TRIGGER block_withdrawal BEFORE UPDATE ON log_chunks \
+                         FOR EACH ROW WHEN (OLD.seq = {seq} AND NEW.deleted_at IS NOT NULL) \
+                         EXECUTE FUNCTION block_withdrawal()"
+                    ),
+                ))
+                .await?;
+            Ok(IndexOutcome::Indexed)
+        }
+
+        async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            Ok(())
+        }
+    }
+
+    /// A purge took a source mid-merge, so the merged chunk holds purged
+    /// lines and must be withdrawn. When that withdrawal cannot be made the
+    /// merge reports a failure instead of a clean skip.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_withdrawal_that_fails_after_a_refused_retirement_is_reported() {
+        let Some(fx) = SwapFixture::new("swap-withdraw-fail-0017").await else {
+            return;
+        };
+        let sink = Arc::new(PurgeAndBlockWithdrawalSink {
+            manifests: fx.manifests.clone(),
+            db: fx.db.connection_arc(),
+            victim: fx.sources[0].id,
+        });
+        let result = fx
+            .compactor()
+            .with_line_index(sink)
+            .merge_group(fx.group().await)
+            .await;
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[derive(Default)]

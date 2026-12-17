@@ -734,33 +734,44 @@ impl ManifestRepo {
         }
 
         // Conflict: another writer already inserted this v2 storage_key.
-        // Fetch that v2 row rather than selecting legacy metadata that happens
-        // to refer to the same object.
+        self.stored_under(&meta.storage_key).await?.ok_or_else(|| {
+            LogAggregatorError::ManifestConflictUnresolved {
+                storage_key: meta.storage_key.clone(),
+            }
+        })
+    }
+
+    /// The v2 row stored under `storage_key`, as [`Inserted::Existing`]
+    /// (live or tombstoned), or `None` when there is none. Legacy v1 rows
+    /// that happen to refer to the same object are not considered.
+    pub async fn stored_under(
+        &self,
+        storage_key: &str,
+    ) -> Result<Option<Inserted>, LogAggregatorError> {
         let rows = self
             .query_all(
                 "SELECT id, seq, deleted_at IS NULL AS live FROM log_chunks \
                  WHERE storage_key = $1 AND format_version >= 2"
                     .to_string(),
-                vec![meta.storage_key.clone().into()],
+                vec![storage_key.into()],
             )
             .await?;
-        let row = rows
-            .first()
-            .ok_or_else(|| LogAggregatorError::ManifestConflictUnresolved {
-                storage_key: meta.storage_key.clone(),
-            })?;
-        Ok(Inserted::Existing {
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(Inserted::Existing {
             id: row.try_get::<Uuid>("", "id")?,
             seq: row.try_get::<i64>("", "seq")?,
             live: row.try_get::<bool>("", "live")?,
-        })
+        }))
     }
 
     /// Tombstone every row in `ids` in one transaction, but only if all of
     /// them are still live. Compaction retires its sources this way, so a
     /// source that a purge or retention tombstoned while the merge was
     /// running is never stood in for by a replacement that still holds its
-    /// lines.
+    /// lines. The retired rows are queued for the line index forget
+    /// (`log_line_forget_backlog`) in the same transaction.
     ///
     /// The answer is always definite about what happened except when the
     /// commit itself fails: the database can apply a commit and lose the
@@ -818,6 +829,23 @@ impl ManifestRepo {
             }
             return Retirement::Refused;
         }
+        // Queue the retired rows for the line index forget in the same
+        // transaction, so the queue entries commit exactly when the
+        // tombstones do. A COMMIT whose reply is lost then still leaves
+        // `ForgetSweeper` the sources to forget, and one that did not apply
+        // queues nothing that would forget live chunks.
+        if let Err(e) = txn
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = ANY($1::uuid[]) \
+                 ON CONFLICT (chunk_seq) DO NOTHING",
+                [Value::from(ids.to_vec())],
+            ))
+            .await
+        {
+            return Retirement::NotApplied(LogAggregatorError::Database(e));
+        }
         match txn.commit().await {
             Ok(()) => Retirement::Retired,
             Err(e) => {
@@ -828,7 +856,7 @@ impl ManifestRepo {
     }
 
     /// What became of transaction `xid` after its COMMIT returned `error`.
-    async fn resolve_commit(&self, xid: i64, error: LogAggregatorError) -> Retirement {
+    pub(crate) async fn resolve_commit(&self, xid: i64, error: LogAggregatorError) -> Retirement {
         for attempt in 0..COMMIT_RESOLVE_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(COMMIT_RESOLVE_WAIT).await;
