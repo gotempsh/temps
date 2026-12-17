@@ -11,8 +11,9 @@
 //! limits and usage logging apply as on `/ai/v1/chat/completions`.
 //! With the shared administrator key, a request may not use what that check
 //! and that pricing cannot see: account state (files, containers, threads),
-//! any model but the top-level one (fallbacks, the advisor tool), fast mode,
-//! US-only inference or compaction.
+//! any model but the top-level one (fallbacks, the advisor tool), server
+//! tools billed per use (web search, code execution), fast mode, US-only
+//! inference or compaction.
 
 use std::fmt;
 use std::sync::Arc;
@@ -448,12 +449,16 @@ fn usage_of(body: &[u8]) -> Option<UsageInfo> {
 /// - a `model` other than the top-level one, wherever a tool or a future
 ///   feature names it (the advisor tool, in `tools` or added inside
 ///   `messages`). Only the top-level model is checked against the catalog
-///   and priced.
+///   and priced;
+/// - a server tool Anthropic bills a fee for on top of tokens (web search per
+///   search, code execution per container hour), in `tools` or added inside
+///   `messages`. The gateway prices tokens only, so the project budget would
+///   not see the fee.
 ///
 /// The body is walked without being built, so a large one costs no memory.
 fn reject_shared_state(body: &[u8]) -> Result<(), AiGatewayError> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let found = Walk { nested: false }
+    let found = Walk::ROOT
         .deserialize(&mut deserializer)
         .and_then(|found| deserializer.end().map(|()| found))
         .map_err(|error| AiGatewayError::Validation {
@@ -472,7 +477,27 @@ fn reject_shared_state(body: &[u8]) -> Result<(), AiGatewayError> {
             "A nested 'model' (such as the advisor tool's) runs a model other than the \
              requested one",
         )),
+        Some(Found::FeeTool(tool)) => Err(shared_key_refusal(&format!(
+            "The {tool} server tool is billed per use on top of tokens"
+        ))),
     }
+}
+
+/// Server tools billed per use on top of tokens, by the prefix of their
+/// versioned type (`web_search_20260318`). A result block in the history
+/// (`web_search_tool_result`) is not a tool definition and has no fee.
+const FEE_TOOL_PREFIXES: [(&str, &str); 2] = [
+    ("web_search_", "web search"),
+    ("code_execution_", "code execution"),
+];
+
+/// The fee-bearing server tool a `type` value defines, if any.
+fn fee_tool(kind: &str) -> Option<&'static str> {
+    FEE_TOOL_PREFIXES.iter().find_map(|(prefix, tool)| {
+        kind.strip_prefix(prefix)
+            .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|_| *tool)
+    })
 }
 
 /// What the walk refuses.
@@ -480,13 +505,28 @@ fn reject_shared_state(body: &[u8]) -> Result<(), AiGatewayError> {
 enum Found {
     AccountState(&'static str),
     NestedModel,
+    FeeTool(&'static str),
 }
 
 /// Walks a JSON value and answers the first field the shared key refuses.
 /// `nested` is false only for the request object itself, whose `model` is
 /// the one the gateway checked.
+#[derive(Clone, Copy)]
 struct Walk {
     nested: bool,
+    /// The value being walked is that of a `type` key.
+    type_value: bool,
+}
+
+impl Walk {
+    const ROOT: Walk = Walk {
+        nested: false,
+        type_value: false,
+    };
+    const NESTED: Walk = Walk {
+        nested: true,
+        type_value: false,
+    };
 }
 
 impl<'de> DeserializeSeed<'de> for Walk {
@@ -520,8 +560,13 @@ impl<'de> Visitor<'de> for Walk {
         Ok(None)
     }
 
-    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(None)
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        // Only a `type` value names a tool; any other string is data.
+        Ok(self
+            .type_value
+            .then(|| fee_tool(value))
+            .flatten()
+            .map(Found::FeeTool))
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -530,7 +575,7 @@ impl<'de> Visitor<'de> for Walk {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut found = None;
-        while let Some(field) = seq.next_element_seed(Walk { nested: true })? {
+        while let Some(field) = seq.next_element_seed(Walk::NESTED)? {
             found = found.or(field);
         }
         Ok(found)
@@ -555,8 +600,15 @@ impl<'de> Visitor<'de> for Walk {
                         found = found.or(Some(Found::NestedModel));
                     }
                 }
+                Field::Type => {
+                    let inner = map.next_value_seed(Walk {
+                        nested: true,
+                        type_value: true,
+                    })?;
+                    found = found.or(inner);
+                }
                 Field::Model | Field::Other => {
-                    let inner = map.next_value_seed(Walk { nested: true })?;
+                    let inner = map.next_value_seed(Walk::NESTED)?;
                     found = found.or(inner);
                 }
             }
@@ -569,6 +621,7 @@ enum Field {
     CallerData,
     AccountState(&'static str),
     Model,
+    Type,
     Other,
 }
 
@@ -594,8 +647,10 @@ impl<'de> Visitor<'de> for FieldName {
         if CALLER_DATA_FIELDS.contains(&key) {
             return Ok(Field::CallerData);
         }
-        if key == "model" {
-            return Ok(Field::Model);
+        match key {
+            "model" => return Ok(Field::Model),
+            "type" => return Ok(Field::Type),
+            _ => {}
         }
         Ok(ACCOUNT_STATE_FIELDS
             .iter()
@@ -843,6 +898,14 @@ mod tests {
                 "A nested 'model'",
             ),
             (
+                r#"{"model":"claude-opus-5-5","tools":[{"type":"web_search_20260318","name":"web_search","max_uses":3}],"messages":[]}"#,
+                "The web search server tool is billed per use",
+            ),
+            (
+                r#"{"model":"claude-opus-5-5","messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"code_execution_20250825","name":"code_execution"}}}]}]}"#,
+                "The code execution server tool is billed per use",
+            ),
+            (
                 r#"{"model":"claude-opus-5-5","inference_geo":"us","messages":[]}"#,
                 "'inference_geo' other than \"global\"",
             ),
@@ -914,13 +977,15 @@ mod tests {
             "thinking":{"type":"adaptive"},
             "output_config":{"effort":"high","format":{"type":"json_schema","schema":{"properties":{"file_id":{"type":"string"}}}}},
             "tools":[{"name":"open","input_schema":{"type":"object","properties":{"file_id":{"type":"string"},"container":{"type":"string"}}}},
-                     {"type":"web_search_20260318","name":"web_search","max_uses":3}],
+                     {"type":"web_fetch_20260318","name":"web_fetch","max_uses":3}],
             "messages":[
               {"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
               {"role":"assistant","content":[
                 {"type":"thinking","thinking":"","signature":"EqQBCkYIBxgCKkA="},
                 {"type":"tool_use","id":"toolu_1","name":"open","input":{"file_id":"f","container":"c","thread":"t"}}]},
-              {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}
+              {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"},
+                {"type":"text","text":"web_search_20260318"}]},
+              {"role":"assistant","content":[{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]}]}
             ]}"#;
         check_credentials(
             &credentials(CredentialType::System, "https://api.anthropic.com"),
@@ -928,6 +993,26 @@ mod tests {
             MESSAGES_ENDPOINT,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn fee_tools_are_recognised_by_their_versioned_type_only() {
+        assert_eq!(fee_tool("web_search_20250305"), Some("web search"));
+        assert_eq!(fee_tool("code_execution_20250825"), Some("code execution"));
+        assert_eq!(fee_tool("web_search_tool_result"), None);
+        assert_eq!(fee_tool("code_execution_tool_result"), None);
+        assert_eq!(fee_tool("web_fetch_20260318"), None);
+        assert_eq!(fee_tool("web_search_"), None);
+    }
+
+    #[test]
+    fn a_null_count_in_the_usage_reads_as_zero() {
+        let usage = usage_of(
+            br#"{"usage":{"input_tokens":12,"output_tokens":5,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}"#,
+        )
+        .expect("a null cache count keeps the rest of the usage");
+        assert_eq!(usage.prompt_tokens, 12);
+        assert_eq!(usage.completion_tokens, 5);
     }
 
     #[test]
