@@ -53,6 +53,17 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
     )
 }
 
+/// [`environment_filter_sql`] for logs, plus platform records (recorded connections) about one of the environment's deployments.
+fn log_environment_filter_sql(param_idx: u32) -> String {
+    format!(
+        "({} OR (otel_log_events.deployment_id IS NULL \
+         AND otel_log_events.workload_kind = 'deployment' \
+         AND otel_log_events.workload_id IN \
+         (SELECT id FROM deployments WHERE environment_id = ${param_idx})))",
+        environment_filter_sql("otel_log_events.", param_idx)
+    )
+}
+
 // ── Interval / aggregation helpers ─────────────────────────────────────────
 //
 // These are ported verbatim from the ClickHouse backend so both paths share
@@ -4421,7 +4432,7 @@ fn log_filter(query: &LogQuery) -> StorageResult<(String, Vec<sea_orm::Value>, u
     if let Some(environment_id) = query.environment_id {
         // Qualified, so the project inside the predicate's subqueries is the
         // log row's, not the environment's.
-        where_clauses.push(environment_filter_sql("otel_log_events.", param_idx));
+        where_clauses.push(log_environment_filter_sql(param_idx));
         values.push(environment_id.into());
         param_idx += 1;
     }
@@ -4930,6 +4941,29 @@ mod tests {
         .unwrap();
         assert!(!sql.contains("project_id"), "{sql}");
         assert_eq!(values.len(), 2);
+    }
+
+    /// A log environment filter also selects platform records about the environment's deployments, binding the id once.
+    #[test]
+    fn a_log_environment_filter_includes_platform_records_of_its_deployments() {
+        let (sql, values, next) = log_filter(&LogQuery {
+            project_id: 7,
+            environment_id: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            sql.contains("otel_log_events.deployment_id IN (SELECT id FROM deployments WHERE environment_id = $2)"),
+            "{sql}"
+        );
+        assert!(sql.contains("otel_log_events.workload_kind = 'deployment'"), "{sql}");
+        assert!(
+            sql.contains("otel_log_events.workload_id IN (SELECT id FROM deployments WHERE environment_id = $2)"),
+            "{sql}"
+        );
+        assert!(!sql.contains("$3"), "{sql}");
+        assert_eq!(values.len(), 2);
+        assert_eq!(next, 3);
     }
 
     fn ts(secs: i64) -> DateTime<Utc> {

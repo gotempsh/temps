@@ -26,7 +26,8 @@ afterEach(() => {
 
 /** Renders the logs page under a project bar and records every log query. */
 function renderWithBar(
-  selection: ProjectEnvironmentContextValue['selection']
+  selection: ProjectEnvironmentContextValue['selection'],
+  path = '/logs?env=staging'
 ) {
   const requests: URL[] = []
   client.setConfig({
@@ -51,7 +52,7 @@ function renderWithBar(
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <MemoryRouter initialEntries={['/logs?env=staging']}>
+      <MemoryRouter initialEntries={[path]}>
         <AiAssistantProvider>
           <BreadcrumbProvider>
             <ProjectEnvironmentContext.Provider value={bar}>
@@ -99,7 +100,33 @@ test('with every environment picked, the logs list sends no environment', async 
   } as unknown as ProjectEnvironmentContextValue['selection'])
 
   await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+  expect(requests.some((url) => url.searchParams.has('environment_id'))).toBe(
+    false
+  )
+})
+
+test('a pinned workload lifts the environment the bar picked', async () => {
+  const staging = {
+    id: 5,
+    name: 'Staging',
+    slug: 'staging',
+  } as EnvironmentResponse
+  const requests = renderWithBar(
+    {
+      environment: staging,
+      all: false,
+      source: 'url',
+    } as ProjectEnvironmentContextValue['selection'],
+    '/logs?env=staging&workload_kind=sandbox&workload_id=42'
+  )
+
+  await waitFor(() => expect(requests.length).toBeGreaterThan(0))
   expect(
-    requests.some((url) => url.searchParams.has('environment_id'))
-  ).toBe(false)
+    requests.every(
+      (url) =>
+        !url.searchParams.has('environment_id') &&
+        url.searchParams.get('workload_kind') === 'sandbox' &&
+        url.searchParams.get('workload_id') === '42'
+    )
+  ).toBe(true)
 })

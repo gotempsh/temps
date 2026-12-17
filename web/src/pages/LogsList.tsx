@@ -126,6 +126,8 @@ export default function LogsList({ project }: LogsListProps) {
     () => workloadFilter(state.workload_kind, state.workload_id),
     [state.workload_kind, state.workload_id]
   )
+  // A pinned workload is narrower than an environment (a sandbox has none), so it lifts the environment filter.
+  const logsEnvironmentId = workload ? undefined : environmentId
   const attributeFilter = useMemo<LogAttributePredicate | undefined>(() => {
     return state.attribute_key
       ? {
@@ -178,7 +180,7 @@ export default function LogsList({ project }: LogsListProps) {
     traceId,
     attributeFilter,
     workload,
-    environmentId,
+    logsEnvironmentId,
   ])
 
   const { startTime, endTime } = useMemo(() => {
@@ -190,7 +192,7 @@ export default function LogsList({ project }: LogsListProps) {
     ...queryLogsOptions({
       query: {
         project_id: project.id,
-        environment_id: environmentId,
+        environment_id: logsEnvironmentId,
         attribute_key: attributeFilter?.key,
         attribute_value: attributeFilter?.value,
         attribute_type: attributeFilter?.type,
