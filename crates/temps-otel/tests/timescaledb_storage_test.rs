@@ -1863,31 +1863,66 @@ async fn test_get_storage_quota_disabled_skips_database() {
     assert!(!exceeded);
 }
 
-// ── Retention is a no-op (Timescale's policy is the source of truth) ─
+// ── Retention: Timescale's policies expire the hypertables, the sweep the summaries ─
 
+/// `apply_retention` deletes no hypertable row and sweeps trace summaries on the `otel_spans` retention window.
 #[tokio::test]
-async fn test_apply_retention_is_a_noop() {
-    // `apply_retention` was changed to a no-op. The OTel hypertables
-    // enforce retention via `add_retention_policy(..., INTERVAL '90 days')`
-    // registered in `m20260225_000001_create_otel_tables` — Timescale
-    // calls `drop_chunks` internally, which is atomic and chunk-aware.
-    //
-    // The previous app-level `DELETE FROM otel_metrics WHERE timestamp <
-    // NOW() - …` raced with the native policy: planner snapshots a chunk
-    // list, the policy worker drops one of those chunks, the executor
-    // hits the stale OID → `chunk not found`. That error bubbled up as
-    // a migration failure in prod logs.
-    //
-    // This test pins the contract that `apply_retention` always returns
-    // 0 regardless of how much old data exists. A regression that
-    // re-adds the app-level DELETE would need to delete this test or it
-    // would fail.
-    let Some((_db, storage)) = setup_storage().await else {
+async fn apply_retention_sweeps_trace_summaries_on_the_span_retention_window() {
+    use sea_orm::ConnectionTrait;
+    let Some((test_db, storage)) = setup_storage().await else {
         return;
     };
+    let db = test_db.db.as_ref();
+    let span_at = |trace: &str, age_days: i64| {
+        let mut span = sample_span(
+            1,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            "GET /",
+            SpanKind::Server,
+            SpanStatusCode::Ok,
+            5.0,
+        );
+        span.start_time = Utc::now() - Duration::days(age_days);
+        span.end_time = span.start_time + Duration::milliseconds(5);
+        span
+    };
+    storage
+        .store_spans(vec![span_at("old-trace", 40), span_at("new-trace", 1)])
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "SELECT remove_retention_policy('otel_spans', if_exists => true); \
+         SELECT add_retention_policy('otel_spans', INTERVAL '30 days')",
+    )
+    .await
+    .unwrap();
 
-    let deleted = storage.apply_retention(1).await.unwrap();
-    assert_eq!(deleted, 0, "apply_retention must never report deletions");
+    assert_eq!(storage.apply_retention(0).await.unwrap(), 1);
+
+    let count = |sql: &'static str| async move {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sql.to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap()
+    };
+    // The old summary is gone, the recent one stays.
+    assert_eq!(
+        count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'old-trace'").await,
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'new-trace'").await,
+        1
+    );
+    // Spans are left to the TimescaleDB policy, never deleted by the application.
+    assert_eq!(count("SELECT count(*) AS n FROM otel_spans").await, 2);
 }
 
 // ── Project isolation ───────────────────────────────────────────────
