@@ -3,6 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import {
+  activeToggleTitle,
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
   deploymentTokenErrorMessage,
@@ -100,4 +101,16 @@ test('warns that deleting the injected token mints a new one on the next deploy'
   expect(deploymentTokenDeleteConsequences({ auto_injected: true })).toContain(
     'The next deploy mints a new full-access TEMPS_API_TOKEN'
   )
+})
+
+test('the activate toggle says what it does to deploys for the injected token', () => {
+  expect(activeToggleTitle({ auto_injected: true, is_active: true })).toContain(
+    'later deploys get no TEMPS_API_TOKEN'
+  )
+  expect(
+    activeToggleTitle({ auto_injected: true, is_active: false })
+  ).toContain('later deploys inject it again')
+  expect(
+    activeToggleTitle({ auto_injected: false, is_active: true })
+  ).not.toContain('TEMPS_API_TOKEN')
 })

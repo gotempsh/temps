@@ -14617,9 +14617,11 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     Ok(())
 }
 
-/// #2410: `deployment_tokens.auto_injected` marks only the tokens the deploy
-/// pipeline minted (no creator, no sandbox, its default name), so the
-/// pipeline stops reusing or replacing anyone else's; `down` drops it.
+/// #2410: `deployment_tokens.auto_injected` marks, per project and
+/// environment, only the newest token the deploy pipeline minted (no creator,
+/// no sandbox, its default name), so the pipeline stops reusing or replacing
+/// anyone else's and older superseded tokens are not shown as injected;
+/// `down` drops it.
 #[tokio::test]
 async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261217_000001_deployment_tokens_auto_injected";
@@ -14667,16 +14669,21 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
          (9701,'Token owner','owner@example.com',now(),now());
          INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
          created_at,updated_at) VALUES (9701,'Inject test','repo','owner','/','main','nodejs',\
-         'inject-test',now(),now());
+         'inject-test',now(),now()),(9702,'Inject other','repo','owner','/','main','nodejs',\
+         'inject-other',now(),now());
          INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
          (9701,'sbx_inject_one','one',9701,'running');
          INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
          is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
          (9701,9701,'Auto-generated project token','h1','dt_a','[\"*\"]',true,NULL,NULL,NULL,now(),now()),\
-         (9702,9701,'Auto-generated for environment 4 (2)','h2','dt_b','[\"*\"]',false,NULL,NULL,now(),now(),now()),\
+         (9702,9702,'Auto-generated for environment 4 (2)','h2','dt_b','[\"*\"]',false,NULL,NULL,now(),now(),now()),\
          (9703,9701,'Auto-generated project token (3)','h3','dt_c','[\"*\"]',true,9701,NULL,NULL,now(),now()),\
          (9704,9701,'Auto-generated for environment 5','h4','dt_d','[\"*\"]',true,NULL,9701,NULL,now(),now()),\
-         (9705,9701,'workflow-run-agent-1','h5','dt_e','[\"*\"]',true,NULL,NULL,now(),now(),now());",
+         (9705,9701,'workflow-run-agent-1','h5','dt_e','[\"*\"]',true,NULL,NULL,now(),now(),now()),\
+         (9706,9702,'Auto-generated for environment 4','h6','dt_f','[\"kv:read\"]',true,NULL,NULL,NULL,\
+          now() - interval '1 day',now()),\
+         (9707,9701,'Auto-generated project token (2)','h7','dt_g','[\"*\"]',true,NULL,NULL,NULL,\
+          now() - interval '1 day',now());",
     )
     .await?;
 
@@ -14694,8 +14701,8 @@ async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::
     assert_eq!(
         marked,
         vec![9701, 9702],
-        "only the pipeline's own tokens are marked, whatever their state; a user's, a \
-         sandbox's and a workflow run's are not"
+        "only the newest of the pipeline's own tokens per scope is marked, whatever its \
+         state; the ones it superseded, a user's, a sandbox's and a workflow run's are not"
     );
 
     roll_back_through(&db, MIGRATION).await?;

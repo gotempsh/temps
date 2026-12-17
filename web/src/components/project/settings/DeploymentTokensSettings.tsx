@@ -9,6 +9,7 @@ import {
   deleteDeploymentTokenMutation,
   getEnvironmentsOptions,
   rotateDeploymentTokenMutation,
+  updateDeploymentTokenMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
 import {
@@ -55,7 +56,7 @@ import {
 } from '@/components/ui/select'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Loader2, RefreshCw, Trash2, Key, Plus } from 'lucide-react'
+import { Loader2, RefreshCw, Trash2, Key, Plus, Power } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
@@ -63,6 +64,7 @@ import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
   deploymentTokenErrorMessage,
+  activeToggleTitle,
   injectedTokenNote,
   validateDeploymentTokenInput,
 } from './deployment-token-form'
@@ -223,6 +225,36 @@ export function DeploymentTokensSettings({
     },
   })
 
+  const activeMutation = useMutation({
+    ...updateDeploymentTokenMutation(),
+    onSuccess: (data) => {
+      toast.success(
+        data.is_active
+          ? 'Deployment token activated'
+          : 'Deployment token deactivated'
+      )
+      queryClient.invalidateQueries({
+        queryKey: listDeploymentTokensQueryKey({
+          path: { project_id: project.id },
+          query: { page: 1, page_size: 100 },
+        }),
+      })
+    },
+    onError: (error, variables) => {
+      if (
+        handleSensitiveActionError(error, () =>
+          activeMutation.mutate(variables)
+        )
+      ) {
+        return
+      }
+      const problem = error as { detail?: string; message?: string }
+      toast.error(
+        problem.detail || problem.message || 'Failed to update deployment token'
+      )
+    },
+  })
+
   const rotateMutation = useMutation({
     ...rotateDeploymentTokenMutation(),
     onSuccess: (data) => {
@@ -358,6 +390,35 @@ export function DeploymentTokensSettings({
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          title={activeToggleTitle(token)}
+                          onClick={() =>
+                            activeMutation.mutate({
+                              path: {
+                                project_id: project.id,
+                                token_id: token.id,
+                              },
+                              body: { is_active: !token.is_active },
+                            })
+                          }
+                          disabled={
+                            activeMutation.isPending &&
+                            activeMutation.variables?.path.token_id === token.id
+                          }
+                        >
+                          {activeMutation.isPending &&
+                          activeMutation.variables?.path.token_id ===
+                            token.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Power className="h-4 w-4" />
+                          )}
+                          <span className="max-sm:sr-only ml-1">
+                            {token.is_active ? 'Deactivate' : 'Activate'}
+                          </span>
+                        </Button>
                         <Button
                           size="sm"
                           variant="outline"

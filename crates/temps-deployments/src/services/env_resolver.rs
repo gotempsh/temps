@@ -204,11 +204,6 @@ pub(super) async fn otlp_endpoint(
     }
 }
 
-/// Header values in `OTEL_EXPORTER_OTLP_HEADERS` use URL encoding, so the
-/// space in the Bearer scheme must be encoded. The diagnostic slug uses an
-/// explicit hex transport header so Unicode and delimiter characters cannot
-/// corrupt the header-list grammar. Authentication still relies only on the
-/// token.
 /// Puts the deployment's Temps API token in `env_vars` as `TEMPS_API_TOKEN`
 /// and `CRON_SECRET`, and returns the token the OTLP exporter may
 /// authenticate with.
@@ -273,6 +268,11 @@ pub(super) fn insert_deployment_token(
     }
 }
 
+/// Header values in `OTEL_EXPORTER_OTLP_HEADERS` use URL encoding, so the
+/// space in the Bearer scheme must be encoded. The diagnostic slug uses an
+/// explicit hex transport header so Unicode and delimiter characters cannot
+/// corrupt the header-list grammar. Authentication still relies only on the
+/// token.
 pub(super) fn otel_exporter_headers(
     token: Option<&str>,
     existing_headers: Option<&str>,

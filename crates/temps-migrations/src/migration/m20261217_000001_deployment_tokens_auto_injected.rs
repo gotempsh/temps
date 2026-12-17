@@ -11,12 +11,17 @@
 //! not last: the next deploy minted a replacement. With the column the
 //! pipeline looks only at the token it injects and respects its state.
 //!
-//! Existing rows default to `false`. The backfill marks the tokens the
+//! Existing rows default to `false`. The backfill marks, per project and
+//! environment (the project-wide scope included), the newest token the
 //! pipeline minted: no creator, no sandbox and the name it gives them
 //! (`Auto-generated project token`, `Auto-generated for environment <id>`,
-//! with an optional ` (n)` suffix). A user-created token keeps `false`.
-//! `deployment_tokens` holds a handful of rows per project, so one `UPDATE`
-//! after the metadata-only `ADD COLUMN` is enough.
+//! with an optional ` (n)` suffix). That is the one deploys were using:
+//! older releases minted a replacement only when the previous one had become
+//! unusable. The superseded ones and every user-created token keep `false`,
+//! so the console does not present them as injected, and deleting the token
+//! in use lets the next deploy mint a new one instead of picking up an older
+//! row. `deployment_tokens` holds a handful of rows per project, so one
+//! `UPDATE` after the metadata-only `ADD COLUMN` is enough.
 //!
 //! `down` drops the column; the previous binary never reads it.
 
@@ -34,12 +39,18 @@ impl MigrationTrait for Migration {
              ADD COLUMN IF NOT EXISTS auto_injected boolean NOT NULL DEFAULT false",
         )
         .await?;
+        // `DISTINCT ON` treats NULL environment ids as one group, so the
+        // project-wide scope gets its one newest token like each environment.
         db.execute_unprepared(
             "UPDATE deployment_tokens SET auto_injected = true \
-             WHERE created_by IS NULL \
-               AND sandbox_id IS NULL \
-               AND (name LIKE 'Auto-generated project token%' \
-                    OR name LIKE 'Auto-generated for environment %')",
+             WHERE id IN ( \
+               SELECT DISTINCT ON (project_id, environment_id) id \
+               FROM deployment_tokens \
+               WHERE created_by IS NULL \
+                 AND sandbox_id IS NULL \
+                 AND (name LIKE 'Auto-generated project token%' \
+                      OR name LIKE 'Auto-generated for environment %') \
+               ORDER BY project_id, environment_id, created_at DESC, id DESC)",
         )
         .await?;
         Ok(())

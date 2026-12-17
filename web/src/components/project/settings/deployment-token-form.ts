@@ -127,3 +127,17 @@ export function deploymentTokenDeleteConsequences(
   if (!token?.auto_injected) return revoked
   return `${revoked} The next deploy mints a new full-access TEMPS_API_TOKEN; deactivate the token instead to stop injecting one.`
 }
+
+/** The tooltip of a token's Activate / Deactivate button. */
+export function activeToggleTitle(
+  token: Pick<InjectedTokenState, 'auto_injected' | 'is_active'>
+): string {
+  if (token.is_active) {
+    return token.auto_injected
+      ? 'Stop the token working; later deploys get no TEMPS_API_TOKEN until it is activated again'
+      : 'Stop the token working until it is activated again'
+  }
+  return token.auto_injected
+    ? 'Let the token work again; later deploys inject it again'
+    : 'Let the token work again'
+}
