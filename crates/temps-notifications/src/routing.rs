@@ -73,6 +73,20 @@ pub struct UpdateNotificationRoute {
     pub sources: Option<Vec<String>>,
 }
 
+/// A requested project filter: the rows to store, and the environment rows
+/// a whole-project row makes redundant, which are validated but not stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct NormalizedProjects {
+    kept: Vec<NotificationRouteProject>,
+    redundant: Vec<NotificationRouteProject>,
+}
+
+impl NormalizedProjects {
+    fn requested(&self) -> Vec<NotificationRouteProject> {
+        self.kept.iter().chain(&self.redundant).copied().collect()
+    }
+}
+
 /// One dimension of a [`RouteQuery`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope<T> {
@@ -471,11 +485,13 @@ impl NotificationRoutingService {
             .unwrap_or_default()
     }
 
-    /// Sorts and deduplicates, and drops environment rows of a project the
-    /// route already forwards whole.
+    /// Sorts and deduplicates, and sets apart the environment rows of a
+    /// project the route already forwards whole: they are not stored, but
+    /// they are still validated, so a foreign environment is refused rather
+    /// than silently dropped.
     fn normalize_projects(
         mut projects: Vec<NotificationRouteProject>,
-    ) -> Result<Vec<NotificationRouteProject>, NotificationRouteError> {
+    ) -> Result<NormalizedProjects, NotificationRouteError> {
         projects.sort_unstable();
         projects.dedup();
         let whole: HashSet<i32> = projects
@@ -483,14 +499,16 @@ impl NotificationRoutingService {
             .filter(|row| row.environment_id.is_none())
             .map(|row| row.project_id)
             .collect();
-        projects.retain(|row| row.environment_id.is_none() || !whole.contains(&row.project_id));
-        if projects.len() > Self::MAX_PROJECTS {
+        let (kept, redundant): (Vec<_>, Vec<_>) = projects
+            .into_iter()
+            .partition(|row| row.environment_id.is_none() || !whole.contains(&row.project_id));
+        if kept.len() > Self::MAX_PROJECTS {
             return Err(NotificationRouteError::TooManyProjects {
-                count: projects.len(),
+                count: kept.len(),
                 max: Self::MAX_PROJECTS,
             });
         }
-        Ok(projects)
+        Ok(NormalizedProjects { kept, redundant })
     }
 
     async fn validate_projects<C>(
@@ -776,7 +794,7 @@ impl NotificationRoutingService {
         let max_severity = Self::normalize_max_severity(input.max_severity)?;
         Self::validate_severity_range(&min_severity, &max_severity)?;
         let provider_ids = Self::normalize_provider_ids(input.provider_ids)?;
-        let projects = Self::normalize_projects(input.projects)?;
+        let normalized_projects = Self::normalize_projects(input.projects)?;
         let sources = Self::normalize_sources(input.sources)?;
         let transaction =
             self.db
@@ -788,7 +806,8 @@ impl NotificationRoutingService {
                     source,
                 })?;
         Self::validate_providers(&transaction, &provider_ids, None).await?;
-        Self::validate_projects(&transaction, &projects, None).await?;
+        Self::validate_projects(&transaction, &normalized_projects.requested(), None).await?;
+        let projects = normalized_projects.kept;
         let now = Utc::now();
         let route = notification_routes::ActiveModel {
             name: Set(name.clone()),
@@ -873,7 +892,7 @@ impl NotificationRoutingService {
             .provider_ids
             .map(Self::normalize_provider_ids)
             .transpose()?;
-        let projects = input.projects.map(Self::normalize_projects).transpose()?;
+        let normalized_projects = input.projects.map(Self::normalize_projects).transpose()?;
         let sources = input.sources.map(Self::normalize_sources).transpose()?;
         let transaction =
             self.db
@@ -900,9 +919,10 @@ impl NotificationRoutingService {
         if let Some(ref provider_ids) = provider_ids {
             Self::validate_providers(&transaction, provider_ids, Some(route_id)).await?;
         }
-        if let Some(ref projects) = projects {
-            Self::validate_projects(&transaction, projects, Some(route_id)).await?;
+        if let Some(ref normalized) = normalized_projects {
+            Self::validate_projects(&transaction, &normalized.requested(), Some(route_id)).await?;
         }
+        let projects = normalized_projects.map(|normalized| normalized.kept);
         let mut active: notification_routes::ActiveModel = route.into();
         if let Some(name) = name.clone() {
             active.name = Set(name);
@@ -1909,7 +1929,10 @@ pub(crate) mod tests {
                 row(2, Some(20)),
             ])
             .expect("rows should normalize"),
-            vec![row(1, None), row(2, Some(20))]
+            NormalizedProjects {
+                kept: vec![row(1, None), row(2, Some(20))],
+                redundant: vec![row(1, Some(10))],
+            }
         );
         let too_many = (0..=NotificationRoutingService::MAX_PROJECTS as i32)
             .map(|project_id| row(project_id, None))
@@ -2154,6 +2177,52 @@ pub(crate) mod tests {
             Err(NotificationRouteError::EnvironmentNotFound { project_id, environment_id })
                 if project_id == shop && environment_id == blog_production
         ));
+        // A whole-project row makes its environment rows redundant, but a foreign one is still refused.
+        assert!(matches!(
+            service
+                .create(CreateNotificationRoute {
+                    name: "Whole project with a foreign environment".to_string(),
+                    enabled: true,
+                    min_severity: "debug".to_string(),
+                    max_severity: "emergency".to_string(),
+                    provider_ids: vec![status.id],
+                    projects: vec![row(shop, None), row(shop, Some(blog_production))],
+                    ..Default::default()
+                })
+                .await,
+            Err(NotificationRouteError::EnvironmentNotFound { project_id, environment_id })
+                if project_id == shop && environment_id == blog_production
+        ));
+        assert!(matches!(
+            service
+                .update(
+                    status_route.id,
+                    UpdateNotificationRoute {
+                        projects: Some(vec![row(shop, None), row(shop, Some(i32::MAX))]),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(NotificationRouteError::EnvironmentNotFound { project_id, environment_id })
+                if project_id == shop && environment_id == i32::MAX
+        ));
+        let whole = service
+            .create(CreateNotificationRoute {
+                name: "Whole shop".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![status.id],
+                projects: vec![row(shop, None), row(shop, Some(shop_production))],
+                ..Default::default()
+            })
+            .await
+            .expect("an own redundant environment row should be accepted");
+        assert_eq!(whole.projects, vec![row(shop, None)]);
+        service
+            .delete(whole.id)
+            .await
+            .expect("the whole-project route should delete");
 
         // Clearing both filters makes the route forward everything again.
         let cleared = service
