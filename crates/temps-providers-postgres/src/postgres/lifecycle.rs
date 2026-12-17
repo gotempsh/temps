@@ -265,6 +265,7 @@ impl PostgresService {
                     &self.name,
                     &container_name,
                     Some(&drift),
+                    crate::externalsvc::service_was_stopped(),
                 )
                 .await;
             }

@@ -1228,6 +1228,7 @@ impl MariaDbService {
                     &self.name,
                     &container_name,
                     port_drift.as_deref(),
+                    super::service_was_stopped(),
                 )
                 .await
             } else {

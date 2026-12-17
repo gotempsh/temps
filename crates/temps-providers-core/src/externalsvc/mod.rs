@@ -136,6 +136,12 @@ pub const NOT_APPLIED_REFUSED: &str = "replacing the container was refused to ke
 /// See [`NOT_APPLIED_REFUSED`].
 pub const NOT_APPLIED_ROLLED_BACK: &str = "the replacement failed and the original was restored";
 
+/// Added to the `reason` of [`EngineError::HostPortNotApplied`] when the
+/// service was stopped before the edit ([`service_was_stopped`]): its
+/// original container was not started again.
+pub const NOT_APPLIED_LEFT_STOPPED: &str =
+    "the service was stopped, so its container was left stopped";
+
 /// The error returned after starting a service's original container when
 /// its environment overrides could not be applied: the guard refused to
 /// replace it (`guard` says why, and how to keep the data), or the
@@ -194,6 +200,36 @@ pub fn host_port_not_applied(
     }
 }
 
+tokio::task_local! {
+    /// Whether the `init`/`start` running in this task applies a
+    /// configuration edit to a service that was stopped before it
+    /// ([`with_service_was_stopped`]).
+    static SERVICE_WAS_STOPPED: bool;
+}
+
+/// Run `operation`, an engine's `init` or `start` applying a saved
+/// configuration edit, for a service whose status was `stopped` before the
+/// edit (`was_stopped`). An edited host port that cannot be applied then
+/// leaves the original container stopped instead of starting it again
+/// ([`finish_drift_recreate`]). The engine reads the flag where it decides,
+/// in this same task: work it spawns does not see it.
+pub async fn with_service_was_stopped<F: std::future::Future>(
+    was_stopped: bool,
+    operation: F,
+) -> F::Output {
+    SERVICE_WAS_STOPPED.scope(was_stopped, operation).await
+}
+
+/// Whether the current `init`/`start` applies an edit to a service that was
+/// stopped ([`with_service_was_stopped`]). False outside that scope (a start,
+/// a remote agent's `init`): a service that is meant to run gets its
+/// original container back.
+pub fn service_was_stopped() -> bool {
+    SERVICE_WAS_STOPPED
+        .try_with(|stopped| *stopped)
+        .unwrap_or(false)
+}
+
 /// What `init` returns after the recreate it ran to apply an existing
 /// container's drift. `port_drift` is the edited host port part of that drift
 /// ([`port_util::host_port_drift`]), if any.
@@ -202,11 +238,14 @@ pub fn host_port_not_applied(
 /// reports as not applied. An edited port has no such second check, and the
 /// service is stored with the new port while the container still answers on
 /// the old one, so a recreate that left the original in place (refused, or
-/// rolled back) must not read as success (#2454). The original is started
-/// again, so the service keeps answering where it did (the manager stops its
-/// container before `init`, so this is how a running service comes back; it
-/// stops a service that was stopped before the update again), and
-/// [`EngineError::HostPortNotApplied`] names the service and both ports.
+/// rolled back) must not read as success (#2454).
+/// [`EngineError::HostPortNotApplied`] names the service and both ports. The
+/// original is started again when the service was running before the update
+/// (`service_was_stopped` false, [`service_was_stopped`]): the manager stops
+/// its container before `init`, so this is how a running service keeps
+/// answering where it did. A service that was stopped stays stopped: its
+/// container is never started here, so it cannot serve while it is reported
+/// stopped and the health monitor skips it.
 /// Anything else, a rollback that did not complete included, is returned as
 /// is: that state needs an operator, not a blind start.
 pub async fn finish_drift_recreate(
@@ -215,6 +254,7 @@ pub async fn finish_drift_recreate(
     service_name: &str,
     container_name: &str,
     port_drift: Option<&str>,
+    service_was_stopped: bool,
 ) -> Result<()> {
     let Some(ports) = port_drift else {
         return keep_original_when_untouched(result, service_name, container_name);
@@ -231,6 +271,13 @@ pub async fn finish_drift_recreate(
         "The edited host port was not applied; keeping the existing container on its previous port"
     );
     let mut error = host_port_not_applied(service_name, container_name, ports, &guard);
+    if service_was_stopped {
+        if let EngineError::HostPortNotApplied { reason, .. } = &mut error {
+            reason.push_str("; ");
+            reason.push_str(NOT_APPLIED_LEFT_STOPPED);
+        }
+        return Err(error);
+    }
     match docker
         .start_container(
             container_name,
@@ -891,6 +938,7 @@ mod env_recreate_tests {
             "cache",
             "redis-cache",
             Some(PORT_DRIFT),
+            false,
         )
         .await
         .expect_err("a port change that was refused is not applied");
@@ -949,6 +997,7 @@ mod env_recreate_tests {
             "orders",
             "postgres-orders",
             Some(PORT_DRIFT),
+            false,
         )
         .await
         .expect_err("a port change that was rolled back is not applied");
@@ -974,6 +1023,42 @@ mod env_recreate_tests {
         assert!(!detail.contains("exited with code 1"), "{detail}");
     }
 
+    /// A service that was stopped before its port edit must not be started
+    /// by the edit that could not be applied: it would serve while reported
+    /// `stopped`, which the health monitor skips. The Docker client answers
+    /// nothing, so any start attempt would show up in the reason.
+    #[tokio::test]
+    async fn a_stopped_service_whose_port_was_not_applied_is_never_started() {
+        let error = finish_drift_recreate(
+            &unreachable_docker(),
+            Err(refused()),
+            "cache",
+            "redis-cache",
+            Some(PORT_DRIFT),
+            true,
+        )
+        .await
+        .expect_err("a port change that was refused is not applied");
+        let EngineError::HostPortNotApplied { reason, .. } = &error else {
+            panic!("expected HostPortNotApplied, got {error:?}");
+        };
+        assert!(
+            !reason.contains("starting the existing container again"),
+            "the original of a stopped service is not started: {reason}"
+        );
+        assert!(reason.contains(NOT_APPLIED_LEFT_STOPPED), "{reason}");
+    }
+
+    /// The flag reaches the engine through the scope the manager runs `init`
+    /// and `start` in, and nowhere else.
+    #[tokio::test]
+    async fn the_stopped_flag_holds_only_inside_its_scope() {
+        assert!(!service_was_stopped());
+        assert!(with_service_was_stopped(true, async { service_was_stopped() }).await);
+        assert!(!with_service_was_stopped(false, async { service_was_stopped() }).await);
+        assert!(!service_was_stopped());
+    }
+
     /// Without an edited port nothing changes: a refused override recreate
     /// keeps the original, and `start()` reports it.
     #[tokio::test]
@@ -984,6 +1069,7 @@ mod env_recreate_tests {
             "cache",
             "redis-cache",
             None,
+            false,
         )
         .await
         .is_ok());
@@ -999,6 +1085,7 @@ mod env_recreate_tests {
             "cache",
             "redis-cache",
             Some(PORT_DRIFT),
+            false,
         )
         .await
         .is_ok());
@@ -1009,6 +1096,7 @@ mod env_recreate_tests {
                 "cache",
                 "redis-cache",
                 Some(PORT_DRIFT),
+                false,
             )
             .await,
             Err(EngineError::RecreateGuard(_))

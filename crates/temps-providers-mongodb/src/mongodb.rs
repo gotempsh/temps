@@ -2951,16 +2951,21 @@ impl ExternalService for MongodbService {
                     // the overrides), or a verified rollback put it back.
                     // Run it, but report that the overrides did not apply.
                     Err(e) if e.original_in_place() => {
-                        self.start_existing_container(&container_name).await?;
                         // An edited port is named as such: the service is
                         // stored with it while the original still answers on
-                        // the previous one (#2454).
-                        return Err(drift_not_applied(
+                        // the previous one (#2454). A service that was
+                        // stopped before the edit stays stopped: it must not
+                        // serve while it is reported stopped.
+                        let mut error = drift_not_applied(
                             &self.name,
                             &container_name,
                             port_drift.as_deref(),
                             &e,
-                        ));
+                        );
+                        if !leaves_original_stopped(&mut error, super::service_was_stopped()) {
+                            self.start_existing_container(&container_name).await?;
+                        }
+                        return Err(error);
                     }
                     // The rollback did not complete: never start anything
                     // that may share the data with another server.
@@ -3986,6 +3991,22 @@ fn drift_not_applied(
     }
 }
 
+/// Whether the original container of a service whose drift was not
+/// applied (`error`, from [`drift_not_applied`]) stays stopped: the edited
+/// host port was not applied to a service that was stopped before the edit
+/// (`service_was_stopped`). The reason then says so. Environment overrides
+/// alone are applied by a start, which is meant to run the service.
+fn leaves_original_stopped(error: &mut EngineError, service_was_stopped: bool) -> bool {
+    match error {
+        EngineError::HostPortNotApplied { reason, .. } if service_was_stopped => {
+            reason.push_str("; ");
+            reason.push_str(super::NOT_APPLIED_LEFT_STOPPED);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod drift_not_applied_tests {
     use super::super::recreate_guard::{ManagedEngine, RecreateGuardError};
@@ -4019,6 +4040,29 @@ mod drift_not_applied_tests {
         assert_eq!(service, "orders");
         assert_eq!(container, "mongodb-orders");
         assert_eq!(reported, ports);
+    }
+
+    /// MongoDB applies drift on `start`, which the manager also calls while
+    /// updating a stopped service: an edited port that was not applied to it
+    /// leaves the original stopped and says so. A running service, or
+    /// overrides alone, get the original started again.
+    #[test]
+    fn a_stopped_service_whose_port_was_not_applied_is_left_stopped() {
+        let ports = "host port for 27017/tcp is 27018, not 27100";
+        let mut port = drift_not_applied("orders", "mongodb-orders", Some(ports), &refused());
+        assert!(leaves_original_stopped(&mut port, true));
+        let EngineError::HostPortNotApplied { reason, .. } = &port else {
+            panic!("expected HostPortNotApplied, got {port:?}");
+        };
+        assert!(
+            reason.contains(super::super::NOT_APPLIED_LEFT_STOPPED),
+            "{reason}"
+        );
+
+        let mut running = drift_not_applied("orders", "mongodb-orders", Some(ports), &refused());
+        assert!(!leaves_original_stopped(&mut running, false));
+        let mut overrides = drift_not_applied("orders", "mongodb-orders", None, &refused());
+        assert!(!leaves_original_stopped(&mut overrides, true));
     }
 
     /// Without an edited port, the overrides are what was not applied.
