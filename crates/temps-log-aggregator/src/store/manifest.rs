@@ -771,6 +771,39 @@ impl ManifestRepo {
         Ok(true)
     }
 
+    /// Tombstone `id`, but only if every row in `guard` is still live, checked
+    /// in the same statement. Returns whether `id` was tombstoned.
+    ///
+    /// Compaction withdraws a merged chunk this way after retiring its
+    /// sources failed with an error: a failed commit does not prove the
+    /// commit was not applied, and if the sources were retired the merged
+    /// chunk is the only live copy of their lines.
+    pub async fn tombstone_if_all_live(
+        &self,
+        id: Uuid,
+        guard: &[Uuid],
+    ) -> Result<bool, LogAggregatorError> {
+        let wanted = guard.iter().collect::<std::collections::HashSet<_>>().len() as i64;
+        let tombstoned = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET deleted_at = now() \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                   AND (SELECT COUNT(*) FROM log_chunks \
+                        WHERE id = ANY($2::uuid[]) AND deleted_at IS NULL) = $3",
+                [
+                    Value::from(id),
+                    Value::from(guard.to_vec()),
+                    Value::from(wanted),
+                ],
+            ))
+            .await
+            .map_err(LogAggregatorError::Database)?
+            .rows_affected();
+        Ok(tombstoned > 0)
+    }
+
     /// Tombstone: set `deleted_at = now()` for `ids`, returning how many rows
     /// were newly tombstoned.
     pub async fn mark_deleted(&self, ids: &[Uuid]) -> Result<u64, LogAggregatorError> {

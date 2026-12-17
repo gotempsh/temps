@@ -13,9 +13,12 @@
 //! manifest → index it → retire the originals in one transaction, and only
 //! if every one of them is still live. If a purge or retention tombstoned an
 //! original meanwhile, the merged chunk is withdrawn instead, so compaction
-//! never republishes deleted lines. A crash, or a database failure that also
-//! defeats the withdrawal, between inserting the manifest and retiring the
-//! originals leaves both readable: a duplicate, never a gap. A later pass
+//! never republishes deleted lines. If retiring the originals fails with an
+//! error, which does not say whether the commit was applied, the merged
+//! chunk is withdrawn only when the database confirms every original is
+//! still live. A crash, or a failure that leaves that unconfirmed, between
+//! inserting the manifest and retiring the originals leaves both readable:
+//! a duplicate, never a gap. A later pass
 //! over the same day re-tombstones the originals when they are merged alone
 //! again (the same content gets the same key), but when the merged chunk
 //! falls into their group the lines it holds are written twice.
@@ -275,6 +278,34 @@ impl CompactorService {
             return;
         }
         self.forget_in_index(&[seq], "withdrawn").await;
+    }
+
+    /// Retiring the sources failed with an error, which does not say whether
+    /// it was applied: the commit may have reached the database before the
+    /// connection dropped. Withdraw the replacement only if the database
+    /// confirms every source is still live, so it is a plain duplicate.
+    /// Otherwise it may be the only live copy of their lines, and it stays.
+    async fn withdraw_after_retire_error(
+        &self,
+        id: uuid::Uuid,
+        seq: i64,
+        storage_key: &str,
+        sources: &[uuid::Uuid],
+    ) {
+        match self.manifests.tombstone_if_all_live(id, sources).await {
+            Ok(true) => self.forget_in_index(&[seq], "withdrawn").await,
+            Ok(false) => warn!(
+                seq,
+                storage_key,
+                "retiring the sources of a merged log chunk failed and they are no longer all live; keeping the merged chunk"
+            ),
+            Err(e) => error!(
+                seq,
+                storage_key,
+                error = %e,
+                "could not withdraw a merged log chunk; it stays live next to its sources"
+            ),
+        }
     }
 
     async fn forget_in_index(&self, seqs: &[i64], why: &str) {
@@ -597,12 +628,9 @@ impl CompactorService {
         let all_retired = match self.manifests.retire_if_all_live(&ids).await {
             Ok(all_retired) => all_retired,
             Err(e) => {
-                // Without the retirement the replacement and its sources are
-                // both live; withdraw the replacement so lines are not shown
-                // twice. If the database is down this fails too, and the
-                // duplicate stays until the next pass.
                 if created {
-                    self.withdraw_replacement(meta.id, seq, &storage_key).await;
+                    self.withdraw_after_retire_error(meta.id, seq, &storage_key, &ids)
+                        .await;
                 }
                 return Err(e);
             }
@@ -1544,6 +1572,67 @@ mod tests {
         let mut expected: HashSet<uuid::Uuid> = fx.source_ids().into_iter().collect();
         expected.insert(merged.id);
         assert_eq!(live_ids, expected, "nothing was retired or removed");
+    }
+
+    /// Retiring the sources can fail after the commit reached the database
+    /// (the reply was lost). The sources are then gone, and withdrawing the
+    /// merged chunk too would leave no live copy of their lines, so it is
+    /// only withdrawn when every source is confirmed still live.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_retire_error_withdraws_the_merged_chunk_only_while_its_sources_are_live() {
+        let Some(fx) = SwapFixture::new("swap-retire-err-00000008").await else {
+            return;
+        };
+        let sink = Arc::new(RecordingSink::default());
+        let compactor = fx.compactor().with_line_index(sink.clone());
+
+        // The retirement was applied: the sources are tombstoned and the
+        // merged chunk is the only live copy. It must stay.
+        let report = compactor.merge_group(fx.group().await).await.unwrap();
+        assert_eq!(report.chunks_out, 1, "{report:?}");
+        let merged = fx.live().await.into_iter().next().unwrap();
+        sink.events.lock().unwrap().clear();
+        compactor
+            .withdraw_after_retire_error(
+                merged.id,
+                merged.seq,
+                &merged.storage_key,
+                &fx.source_ids(),
+            )
+            .await;
+        assert_eq!(
+            fx.live().await.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [merged.id],
+            "the merged chunk is kept when its sources were retired"
+        );
+        assert!(
+            sink.events.lock().unwrap().is_empty(),
+            "nothing is forgotten in the index"
+        );
+
+        // The retirement was not applied: every source is still live, so the
+        // merged chunk is a plain duplicate and is withdrawn.
+        fx.set_live(&fx.source_ids(), true).await;
+        compactor
+            .withdraw_after_retire_error(
+                merged.id,
+                merged.seq,
+                &merged.storage_key,
+                &fx.source_ids(),
+            )
+            .await;
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        assert_eq!(
+            live_ids,
+            fx.source_ids().into_iter().collect::<HashSet<_>>(),
+            "only the sources are live"
+        );
+        assert_eq!(
+            *sink.events.lock().unwrap(),
+            [format!("forget [{}]", merged.seq)],
+            "the withdrawn chunk's index rows are forgotten"
+        );
     }
 
     /// A merged chunk whose row was tombstoned can no longer stand in for
