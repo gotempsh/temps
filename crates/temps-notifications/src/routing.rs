@@ -2617,7 +2617,7 @@ pub(crate) mod tests {
         let migrations = Migrator::migrations();
         let migration_index = migrations
             .iter()
-            .position(|migration| migration.name() == "m20261216_000001_notification_route_filters")
+            .position(|migration| migration.name() == "m20261217_000001_notification_route_filters")
             .expect("notification route filters migration must be registered");
         let migrations_to_remove = (migrations.len() - migration_index) as u32;
         let now = Utc::now();
