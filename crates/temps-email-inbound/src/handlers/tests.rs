@@ -603,6 +603,59 @@ impl Live {
 }
 
 #[tokio::test]
+async fn setting_up_a_domain_again_needs_write_permission() {
+    let Some(live) = Live::new().await else {
+        return;
+    };
+    let creator = api_key(vec![
+        Permission::EmailDomainsRead,
+        Permission::EmailDomainsCreate,
+    ]);
+    let setup =
+        |days: i32| json!({"email_domain_id": live.fx.email_domain.id, "retention_days": days});
+
+    // Creating receiving for a new domain needs only create.
+    let (status, _, domain) = live
+        .send(
+            "POST",
+            "/email-inbound/domains",
+            Some(setup(30)),
+            creator.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{domain}");
+    assert_eq!(domain["retention_days"], 30);
+
+    // Running it again would shorten what is already stored: refused.
+    let (status, _, body) = live
+        .send("POST", "/email-inbound/domains", Some(setup(1)), creator)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.to_string().contains("email_domains:write"), "{body}");
+    let id = domain["id"].as_i64().unwrap();
+    let (_, _, after) = live
+        .send(
+            "GET",
+            &format!("/email-inbound/domains/{id}"),
+            None,
+            admin(),
+        )
+        .await;
+    assert_eq!(after["retention_days"], 30, "{after}");
+
+    // With write permission it goes through.
+    let editor = api_key(vec![
+        Permission::EmailDomainsCreate,
+        Permission::EmailDomainsWrite,
+    ]);
+    let (status, _, body) = live
+        .send("POST", "/email-inbound/domains", Some(setup(7)), editor)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retention_days"], 7);
+}
+
+#[tokio::test]
 async fn setup_is_planned_applied_and_audited() {
     let Some(live) = Live::new().await else {
         return;

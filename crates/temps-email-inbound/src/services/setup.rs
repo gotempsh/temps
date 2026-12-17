@@ -145,13 +145,9 @@ impl SetupService {
             .ok_or(InboundError::EmailDomainNotFound {
                 domain_id: email_domain_id,
             })?;
-        let provider = self
-            .provider_service
-            .get(email_domain.provider_id)
-            .await
-            .map_err(|_| InboundError::ProviderNotFound {
-                provider_id: email_domain.provider_id,
-            })?;
+        let provider =
+            crate::services::load_provider(&self.provider_service, email_domain.provider_id)
+                .await?;
         let domain = email_domain.domain.trim().to_ascii_lowercase();
         Ok(Context {
             email_domain,
@@ -713,6 +709,17 @@ impl SetupService {
             &spec,
             &domain.region,
         ))
+    }
+
+    /// The receiving domain set up for sending domain `email_domain_id`, if any.
+    pub async fn find_for_email_domain(
+        &self,
+        email_domain_id: i32,
+    ) -> Result<Option<email_inbound_domains::Model>, InboundError> {
+        Ok(email_inbound_domains::Entity::find()
+            .filter(email_inbound_domains::Column::DomainId.eq(email_domain_id))
+            .one(self.db.as_ref())
+            .await?)
     }
 
     pub async fn get(&self, id: i32) -> Result<email_inbound_domains::Model, InboundError> {

@@ -10,7 +10,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use temps_authz::{deny_deployment_token, permission_guard, RequireAuth};
+use temps_authz::{
+    deny_deployment_token, permission_check, permission_guard, Permission, RequireAuth,
+};
 use temps_core::problemdetails::Problem;
 use temps_core::RequestMetadata;
 use uuid::Uuid;
@@ -133,7 +135,8 @@ async fn audit_setup(
 /// Set up receiving for a domain
 ///
 /// Makes the changes the plan lists. Refused (400) while the plan has
-/// blockers. Each step is persisted before the next, so a failed run shows
+/// blockers. Running it again on a domain that already receives edits that
+/// domain, so it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
 /// the failing step (502, with `step` and `access_denied`) and can be
 /// retried. When the account's active rule set belongs to the user, the
 /// domain stays `awaiting_rule` and `manual_rule` holds the rule to add;
@@ -147,7 +150,7 @@ async fn audit_setup(
         (status = 200, description = "Setup ran; see status", body = InboundDomainResponse),
         (status = 400, description = "Blocked: the detail lists each blocker and its fix"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token"),
+        (status = 403, description = "Insufficient permissions or a deployment token; running setup again on a domain that already receives needs `email_domains:write`"),
         (status = 404, description = "Email domain or provider not found"),
         (status = 409, description = "Another receiving domain has this name"),
         (status = 502, description = "An AWS step failed; the detail names it")
@@ -162,6 +165,17 @@ pub async fn apply_inbound_setup(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EmailDomainsCreate);
     deny_deployment_token!(auth);
+    // Setup on a domain that already receives edits it: it can shorten the
+    // retention of mail already stored (deleting it early) and repoints its
+    // AWS resources, which `PATCH` and `recheck` gate on `EmailDomainsWrite`.
+    if state
+        .setup_service
+        .find_for_email_domain(request.email_domain_id)
+        .await?
+        .is_some()
+    {
+        permission_check!(auth, Permission::EmailDomainsWrite);
+    }
     let url = webhook_url(&state).await?;
     let outcome = state
         .setup_service

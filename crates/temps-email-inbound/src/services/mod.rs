@@ -99,6 +99,33 @@ impl AwsFactory for SdkAwsFactory {
     }
 }
 
+/// The email provider `provider_id`. Only a provider that does not exist is
+/// `ProviderNotFound`; a database failure stays `Database`, which ingest
+/// retries, instead of reading as a deleted provider and abandoning mail SES
+/// was already told was accepted.
+pub(crate) async fn load_provider(
+    provider_service: &temps_email::ProviderService,
+    provider_id: i32,
+) -> Result<email_providers::Model, InboundError> {
+    provider_service
+        .get(provider_id)
+        .await
+        .map_err(|error| provider_error(provider_id, error))
+}
+
+fn provider_error(provider_id: i32, error: temps_email::EmailError) -> InboundError {
+    match error {
+        temps_email::EmailError::ProviderNotFound(_) => {
+            InboundError::ProviderNotFound { provider_id }
+        }
+        temps_email::EmailError::Database(db) => InboundError::Database(db),
+        source => InboundError::Email {
+            provider_id,
+            source,
+        },
+    }
+}
+
 /// MX lookup, behind a trait so tests do not depend on public DNS.
 #[async_trait]
 pub trait MxResolver: Send + Sync {

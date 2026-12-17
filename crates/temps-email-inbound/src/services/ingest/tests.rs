@@ -597,6 +597,126 @@ async fn a_receipt_that_can_never_be_processed_is_not_retried() {
 }
 
 #[tokio::test]
+async fn a_delayed_receipt_never_reaches_an_address_recreated_for_another_project() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let original = h.address("support", false).await;
+    let body = h.deliver("ses-msg-delayed", &["support@in.example.com"]);
+    // Accepted for the original address; processing is delayed (S3 down).
+    let id = h
+        .ingest
+        .accept(&h.topic(), "sns-delayed", &body)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Meanwhile the address is removed and created again for another project.
+    h.mailbox.delete_address(original.id).await.unwrap();
+    let other_project: i32 = h
+        .db
+        .query_one(Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "INSERT INTO projects(name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at) \
+                 VALUES('Other','','','.','main','dockerfile','other-{}',now(),now()) RETURNING id",
+                uuid::Uuid::new_v4().simple()
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    let recreated = h
+        .mailbox
+        .create_address(AddressInput {
+            inbound_domain_id: h.domain.id,
+            project_id: other_project,
+            local_part: "support".into(),
+            name: None,
+            deliver_suspicious: false,
+        })
+        .await
+        .unwrap();
+
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 0);
+    assert!(h.jobs.received().is_empty(), "nothing announced");
+    assert!(outbox(&h).await.is_empty(), "no webhook queued");
+    let unrouted = email_inbound_unrouted::Entity::find()
+        .filter(email_inbound_unrouted::Column::SesMessageId.eq("ses-msg-delayed"))
+        .count(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(unrouted, 1, "logged as unrouted instead");
+
+    // Mail that arrives after the address was created again does reach it.
+    let later = h.deliver("ses-msg-later", &["support@in.example.com"]);
+    let id = h
+        .ingest
+        .accept(&h.topic(), "sns-later", &later)
+        .await
+        .unwrap()
+        .unwrap();
+    h.ingest.process_receipt(id).await.unwrap();
+    let stored = email_inbound_messages::Entity::find()
+        .filter(email_inbound_messages::Column::SesMessageId.eq("ses-msg-later"))
+        .all(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].address_id, Some(recreated.id));
+    assert_eq!(stored[0].project_id, other_project);
+}
+
+#[tokio::test]
+async fn a_database_error_loading_the_provider_is_retried_not_abandoned() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let body = h.deliver("ses-msg-db-blip", &["support@in.example.com"]);
+    let id = h
+        .ingest
+        .accept(&h.topic(), "sns-db-blip", &body)
+        .await
+        .unwrap()
+        .unwrap();
+    let sql = |q: &str| Statement::from_string(sea_orm::DbBackend::Postgres, q.to_string());
+
+    // The provider lookup fails with a database error, not "no such provider".
+    h.db.execute(sql(
+        "ALTER TABLE email_providers RENAME TO email_providers_away",
+    ))
+    .await
+    .unwrap();
+    let error = h.ingest.process_receipt(id).await.unwrap_err();
+    h.db.execute(sql(
+        "ALTER TABLE email_providers_away RENAME TO email_providers",
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(error, InboundError::Database(_)), "{error}");
+    let receipt = email_inbound_receipts::Entity::find_by_id(id)
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.failures, 1, "a transient failure uses one attempt");
+
+    // Once the database answers again, the sweep picks it up and stores it.
+    h.db.execute(sql(
+        "UPDATE email_inbound_receipts SET updated_at = now() - interval '10 minutes'",
+    ))
+    .await
+    .unwrap();
+    assert_eq!(h.ingest.unfinished_receipts().await.unwrap(), vec![id]);
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 1);
+}
+
+#[tokio::test]
 async fn a_final_pass_cut_short_by_a_restart_is_picked_up_again() {
     let Some(h) = Harness::new().await else {
         return;
