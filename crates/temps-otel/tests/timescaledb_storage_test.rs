@@ -1865,7 +1865,7 @@ async fn test_get_storage_quota_disabled_skips_database() {
 
 // ── Retention: Timescale's policies expire the hypertables, the sweep the summaries ─
 
-/// `apply_retention` deletes no hypertable row and sweeps trace summaries on the `otel_spans` retention window.
+/// `apply_retention` deletes no hypertable row and sweeps a trace summary once the `otel_spans` retention has dropped its spans.
 #[tokio::test]
 async fn apply_retention_sweeps_trace_summaries_on_the_span_retention_window() {
     use sea_orm::ConnectionTrait;
@@ -1899,8 +1899,6 @@ async fn apply_retention_sweeps_trace_summaries_on_the_span_retention_window() {
     .await
     .unwrap();
 
-    assert_eq!(storage.apply_retention(0).await.unwrap(), 1);
-
     let count = |sql: &'static str| async move {
         db.query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -1912,17 +1910,27 @@ async fn apply_retention_sweeps_trace_summaries_on_the_span_retention_window() {
         .try_get::<i64>("", "n")
         .unwrap()
     };
-    // The old summary is gone, the recent one stays.
-    assert_eq!(
-        count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'old-trace'").await,
-        0
-    );
-    assert_eq!(
-        count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'new-trace'").await,
-        1
-    );
+    let summaries = |trace: &'static str| match trace {
+        "old-trace" => {
+            count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'old-trace'")
+        }
+        _ => count("SELECT count(*) AS n FROM otel_trace_summaries WHERE trace_id = 'new-trace'"),
+    };
+
+    // Past the 30-day policy, but the old span's chunk is still stored: its summary stays.
+    assert_eq!(storage.apply_retention(0).await.unwrap(), 0);
+    assert_eq!(summaries("old-trace").await, 1);
     // Spans are left to the TimescaleDB policy, never deleted by the application.
     assert_eq!(count("SELECT count(*) AS n FROM otel_spans").await, 2);
+
+    // The policy job drops the old chunk; the next pass removes that summary and keeps the recent one.
+    db.execute_unprepared("SELECT drop_chunks('otel_spans', older_than => INTERVAL '30 days')")
+        .await
+        .unwrap();
+    assert_eq!(storage.apply_retention(0).await.unwrap(), 1);
+    assert_eq!(summaries("old-trace").await, 0);
+    assert_eq!(summaries("new-trace").await, 1);
+    assert_eq!(count("SELECT count(*) AS n FROM otel_spans").await, 1);
 }
 
 // ── Project isolation ───────────────────────────────────────────────

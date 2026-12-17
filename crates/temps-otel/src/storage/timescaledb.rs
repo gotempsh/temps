@@ -3021,7 +3021,7 @@ impl OtelStorage for TimescaleDbStorage {
         // hypertables it does nothing — Timescale's policy is the single
         // source of truth for their retention.
         //
-        // `otel_trace_summaries` is a plain table no policy covers: it is swept on the window of the `otel_spans` policy.
+        // `otel_trace_summaries` is a plain table no policy covers: it is swept on the window of the `otel_spans` policy, never ahead of the chunks that policy has actually dropped.
         let pass = super::trace_summary_retention::sweep_trace_summaries(
             &self.db,
             super::trace_summary_retention::TraceSummaryRetentionLimits::default(),
