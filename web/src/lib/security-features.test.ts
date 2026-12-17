@@ -351,6 +351,22 @@ describe('latestStored', () => {
     expect(latestStored(newer, saved)).toBe(newer)
   })
 
+  test('snapshots are ordered below the millisecond', () => {
+    const within = {
+      over: submitted,
+      updated: record('2026-01-01T00:00:02.123456Z'),
+    }
+    // Newer, in the same millisecond.
+    const newer = record('2026-01-01T00:00:02.123999Z')
+    expect(latestStored(newer, within)).toBe(newer)
+    expect(latestStored(record('2026-01-01T00:00:02.123456Z'), within)).toBe(
+      within.updated
+    )
+    expect(latestStored(record('2026-01-01T00:00:02.1234Z'), within)).toBe(
+      within.updated
+    )
+  })
+
   test('another record never takes the answer', () => {
     const other = record('2026-01-01T00:00:01Z', 2)
     expect(latestStored(other, saved)).toBe(other)

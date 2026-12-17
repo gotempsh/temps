@@ -181,10 +181,29 @@ export function rebaseSecurityDraft(
 }
 
 /**
+ * An ISO 8601 timestamp as [milliseconds since the epoch for its whole
+ * seconds, nanoseconds], so fractions finer than a millisecond still order it.
+ * NaN when it cannot be read.
+ */
+function instant(timestamp: string): [number, number] {
+  const match = /^(.*T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$/.exec(timestamp)
+  if (!match) return [NaN, 0]
+  const [, whole, fraction = '', zone] = match
+  return [Date.parse(whole + zone), Number(fraction.slice(0, 9).padEnd(9, '0'))]
+}
+
+/** Whether `a` is not after `b`; false when either cannot be read. */
+function notAfter(a: string, b: string): boolean {
+  const [aSeconds, aNanos] = instant(a)
+  const [bSeconds, bNanos] = instant(b)
+  return aSeconds < bSeconds || (aSeconds === bSeconds && aNanos <= bNanos)
+}
+
+/**
  * What the server holds: the last save's answer, until a newer snapshot of the
  * same record arrives. A refetch that started while the save was on its way
- * can bring an older one, so snapshots are ordered by `updated_at`, not by
- * being a new object.
+ * can bring an older one, so snapshots are ordered by `updated_at`, at its full
+ * precision, not by being a new object.
  */
 export function latestStored<T extends { id: number; updated_at: string }>(
   snapshot: T,
@@ -192,7 +211,7 @@ export function latestStored<T extends { id: number; updated_at: string }>(
 ): T {
   if (!saved || saved.updated.id !== snapshot.id) return snapshot
   if (saved.over === snapshot) return saved.updated
-  return Date.parse(snapshot.updated_at) <= Date.parse(saved.updated.updated_at)
+  return notAfter(snapshot.updated_at, saved.updated.updated_at)
     ? saved.updated
     : snapshot
 }
