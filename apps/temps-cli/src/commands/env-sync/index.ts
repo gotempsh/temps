@@ -6,6 +6,8 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { parseEnvFile as parseSharedEnvFile } from '../../lib/env-file.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   getProjectBySlug,
@@ -266,45 +268,24 @@ async function push(
     })
     environmentIds = selected
   }
-
-  let created = 0
-  let updated = 0
-  let skipped = 0
-  let failed = 0
-
-  for (const [key, value] of Object.entries(variables)) {
-    const existing = result.vars.find(v => v.key === key)
-
-    if (existing) {
-      if (options.overwrite) {
-        try {
-          await updateEnvironmentVariable({
-            client,
-            path: { project_id: result.projectId, var_id: existing.id },
-            body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-          })
-          updated++
-        } catch (e) {
-          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
-          failed++
-        }
-      } else {
-        skipped++
-      }
-    } else {
-      try {
-        await createEnvironmentVariable({
-          client,
-          path: { project_id: result.projectId },
-          body: { key, value, environment_ids: environmentIds, include_in_preview: true },
-        })
-        created++
-      } catch (e) {
-        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
-        failed++
-      }
-    }
+  if (environmentIds.length === 0) {
+    // Nothing selected would make every variable project-wide, inherited
+    // by every non-preview environment.
+    errorOutput('No environment selected. Select at least one environment to import into.')
+    return
   }
+
+  const { created, updated, skipped, failed } = await applyEnvVariables(
+    variables,
+    result.vars,
+    Boolean(options.overwrite),
+    result.envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(result.projectId, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
+    failure,
+  )
 
   newline()
   const summary = `${created} created, ${updated} updated, ${skipped} skipped`
@@ -315,32 +296,14 @@ async function push(
   }
 }
 
+/**
+ * Read a .env file for `env:push`, with the same parser `envs vars import`
+ * and project creation use: a quoted value spanning several lines is one
+ * value, single-quoted text is literal (`'{"k": "a\\nb"}'` keeps its JSON
+ * escape), and `export ` and inline comments are handled the same way.
+ */
 export function parseEnvFile(content: string): Record<string, string> {
-  const variables: Record<string, string> = {}
-
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-
-    const match = trimmed.match(/^([^=]+)=(.*)$/)
-    if (!match) continue
-
-    const [, key, rawValue] = match
-    if (!key || rawValue === undefined) continue
-
-    let value = rawValue.trim()
-    if ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1)
-        .replace(/\\n/g, '\n')
-        .replace(/\\"/g, '"')
-        .replace(/\\'/g, "'")
-    }
-
-    variables[key.trim()] = value
-  }
-
-  return variables
+  return parseSharedEnvFile(content)
 }
 
 export function registerEnvSyncCommands(program: Command): void {

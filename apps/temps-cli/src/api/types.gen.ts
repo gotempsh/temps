@@ -34357,11 +34357,22 @@ export type PublicIngressStatusResponse = {
      */
     effective_url: string;
     /**
+     * Set when the stored public ingress hostname sits inside the stored
+     * preview domain, with what to change: the hostname can collide with one
+     * Temps generates for an environment or a workspace preview. Settings
+     * saves are not blocked by it; changing either field so they no longer
+     * collide clears it. It does not change `configured`: reachability is
+     * checked separately, so an ingress host that is also unreachable sets
+     * `reason` and `configured: false` as well.
+     */
+    preview_domain_conflict?: string | null;
+    /**
      * Why callbacks will not arrive, when `configured` is false.
      */
     reason?: string | null;
     /**
-     * Console path that fixes it, when `configured` is false.
+     * Console path that fixes it, when `configured` is false or
+     * `preview_domain_conflict` is set.
      */
     setup_path?: string | null;
     /**
@@ -65457,6 +65468,10 @@ export type DeleteEmailDomainErrors = {
      */
     404: unknown;
     /**
+     * The domain still receives mail; remove receiving for it first
+     */
+    409: unknown;
+    /**
      * Internal server error (includes provider-side cleanup failure; the local record is still deleted)
      */
     500: unknown;
@@ -65944,7 +65959,7 @@ export type ApplyInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token
+     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
      */
     403: unknown;
     /**
@@ -66636,6 +66651,10 @@ export type DeleteEmailProviderErrors = {
      * Provider not found
      */
     404: unknown;
+    /**
+     * A domain of this provider still receives mail; remove receiving for it first
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -111288,6 +111307,10 @@ export type UpdateWebhookErrors = {
      * Webhook not found
      */
     404: unknown;
+    /**
+     * The webhook's subscription changed while this update was checked; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

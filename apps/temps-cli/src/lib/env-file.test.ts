@@ -2,7 +2,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { parseEnvFile } from './env-file.js'
+import { describeEnvValue, parseEnvFile } from './env-file.js'
+
+// A multi-line value (here: a JSON blob and a YAML block holding a Base64
+// key that ends in `=` padding) is one value: none of its lines may become a
+// variable name, since names are sent to the server and printed.
+const MULTILINE_JSON = [
+  "CONFIG='{",
+  '  "db": "postgres://user:example-password@db/db?sslmode=require"',
+  "}'",
+  'NODE_ENV=production',
+].join('\n')
+const MULTILINE_BASE64 = [
+  'SIGNING="signing_key: |-',
+  '  c2VjcmV0LXNpZ25pbmcta2V5LXRoYXQtbXVzdC1ub3QtbGVhaw==',
+  '"',
+  'NODE_ENV=production',
+].join('\n')
 
 test('strips the shell-style export prefix from names', () => {
   expect(parseEnvFile('export API_KEY=abc\nexport DB_URL="postgres://x"\nPLAIN=1\n')).toEqual({
@@ -70,4 +86,60 @@ test('quoting and inline comments (table)', () => {
       }
     }
   }
+})
+
+test('a quoted value spanning several lines is one value, never a name', () => {
+  expect(parseEnvFile(MULTILINE_JSON)).toEqual({
+    CONFIG: '{\n  "db": "postgres://user:example-password@db/db?sslmode=require"\n}',
+    NODE_ENV: 'production',
+  })
+  expect(parseEnvFile(MULTILINE_BASE64)).toEqual({
+    SIGNING: 'signing_key: |-\n  c2VjcmV0LXNpZ25pbmcta2V5LXRoYXQtbXVzdC1ub3QtbGVhaw==\n',
+    NODE_ENV: 'production',
+  })
+  // CRLF files join the same way, without stray carriage returns.
+  expect(parseEnvFile(MULTILINE_JSON.replaceAll('\n', '\r\n'))).toEqual({
+    CONFIG: '{\n  "db": "postgres://user:example-password@db/db?sslmode=require"\n}',
+    NODE_ENV: 'production',
+  })
+})
+
+test('a quote no later line closes keeps the following lines as they were', () => {
+  expect(parseEnvFile("Y='unterminated\nNODE_ENV=production\n")).toEqual({
+    Y: "'unterminated",
+    NODE_ENV: 'production',
+  })
+})
+
+test('a preview of an imported value never shows any of it', () => {
+  const parsed = parseEnvFile(MULTILINE_BASE64 + '\nAPI_KEY=sk-live-example-key-value\nEMPTY=')
+  const preview = Object.values(parsed).map(describeEnvValue).join('\n')
+  expect(preview).not.toContain('c2VjcmV0')
+  expect(preview).not.toContain('signing_key')
+  expect(preview).not.toContain('sk-live')
+  expect(describeEnvValue(parsed.SIGNING as string)).toBe('(set, 71 characters on 3 lines)')
+  expect(describeEnvValue('production')).toBe('(set, 10 characters)')
+  expect(describeEnvValue('')).toBe('(empty)')
+})
+
+test('Copy as .env text from the console is read back unchanged', () => {
+  // What the console's Copy as .env writes for values with backslashes
+  // (`serializeEnvText` in web/src/lib/raw-env-editor.ts, pinned by a test
+  // there): unquoted, or in single quotes, which every reader takes literally.
+  const copied = [
+    'REGEX=\\d+',
+    'MATCH=\\d+ items',
+    'WINDOWS=C:\\Program Files\\tools',
+    'TABBED_PATH=C:\\temp files\\release',
+    "HASHED='C:\\tools #1'",
+    'QUOTED=\'say "hi" \\d\'',
+  ].join('\n') + '\n'
+  expect(parseEnvFile(copied)).toEqual({
+    REGEX: '\\d+',
+    MATCH: '\\d+ items',
+    WINDOWS: 'C:\\Program Files\\tools',
+    TABBED_PATH: 'C:\\temp files\\release',
+    HASHED: 'C:\\tools #1',
+    QUOTED: 'say "hi" \\d',
+  })
 })

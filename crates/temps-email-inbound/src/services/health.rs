@@ -131,13 +131,8 @@ impl HealthService {
             .ok_or(InboundError::DomainNotFound {
                 id: inbound_domain_id,
             })?;
-        let provider = self
-            .provider_service
-            .get(domain.provider_id)
-            .await
-            .map_err(|_| InboundError::ProviderNotFound {
-                provider_id: domain.provider_id,
-            })?;
+        let provider =
+            crate::services::load_provider(&self.provider_service, domain.provider_id).await?;
         let email_domain = email_domains::Entity::find_by_id(domain.domain_id)
             .one(self.db.as_ref())
             .await?;

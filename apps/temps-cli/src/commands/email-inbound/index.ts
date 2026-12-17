@@ -220,16 +220,16 @@ export function registerEmailInboundCommands(program: Command): void {
     .requiredOption('--local-part <name>', 'The part before @, e.g. support')
     .requiredOption('--project-id <id>', 'Project that receives the mail')
     .option('--name <name>', 'A label for the address')
-    .option('--deliver-suspicious', 'Also deliver mail SES flags as spam or virus')
+    .option('--deliver-suspicious', 'Also send the email.received webhook for mail that fails the spam or DMARC check (all mail is stored; mail failing the virus scan never sends it)')
     .action(addAddressAction)
 
   addresses
     .command('update')
-    .description('Rename an address or change whether it accepts suspicious mail')
+    .description('Rename an address or change whether suspicious mail sends the email.received webhook')
     .requiredOption('--id <id>', 'Address ID')
     .option('--name <name>', 'A label for the address')
-    .option('--deliver-suspicious', 'Deliver mail SES flags as spam or virus')
-    .option('--no-deliver-suspicious', 'Drop mail SES flags as spam or virus')
+    .option('--deliver-suspicious', 'Send the email.received webhook for mail that fails the spam or DMARC check (never for mail failing the virus scan)')
+    .option('--no-deliver-suspicious', 'Store mail that fails the spam or DMARC check without sending the webhook')
     .action(updateAddressAction)
 
   addresses
@@ -636,7 +636,7 @@ async function listAddressesAction(options: {
     { header: 'Address', accessor: (a) => a.address ?? a.local_part },
     { header: 'Project', key: 'project_id' },
     { header: 'Name', accessor: (a) => a.name ?? '' },
-    { header: 'Suspicious', accessor: (a) => (a.deliver_suspicious ? 'delivered' : 'dropped') },
+    { header: 'Suspicious mail', accessor: (a) => (a.deliver_suspicious ? 'announced' : 'stored only') },
   ], { style: 'minimal' })
   info(`Page ${result.page} of ${Math.max(result.total_pages, 1)}`)
 }

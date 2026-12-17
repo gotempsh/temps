@@ -3023,13 +3023,11 @@ volumes:
             ComposeExecutor::parse_compose_byte_size(&yaml)
         }
 
-        /// Where the translation deliberately differs from the legacy path.
-        /// The legacy env override (`generate_env_override`) writes a project
-        /// variable for an inline key without escaping `$`, so Compose
-        /// interpolates it (`k$y` reaches the container as `k`), while the same
-        /// variable through `.env.temps` stays literal. The translation keeps
-        /// project values literal everywhere.
-        const KNOWN_LEGACY_DIVERGENCES: &[(&str, &str)] = &[("multi-service/api", "API_KEY")];
+        /// Where the translation deliberately differs from the legacy path, as
+        /// `("fixture/service", "KEY")`. Empty: the legacy env override now
+        /// escapes `$` for inline keys too, so `multi-service/api`'s `API_KEY`
+        /// (`k$y`) stays literal on both paths and is compared like the rest.
+        const KNOWN_LEGACY_DIVERGENCES: &[(&str, &str)] = &[];
 
         fn assert_parity(name: &str, translation: &ComposeTranslation, model: &Json) {
             let services = model["services"].as_object().unwrap();
