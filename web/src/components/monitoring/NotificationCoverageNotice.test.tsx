@@ -88,6 +88,31 @@ describe('coverageQuery', () => {
     ).toEqual({ severity: 'error', project_id: 7, source: 'error_tracking' })
   })
 
+  test('asks about notifications without an environment', () => {
+    expect(
+      coverageQuery({
+        severity: 'critical',
+        projectId: 7,
+        environment: 'none',
+        source: 'metric_alert',
+      })
+    ).toEqual({
+      severity: 'critical',
+      project_id: 7,
+      without_environment: true,
+      source: 'metric_alert',
+    })
+  })
+
+  test("asks about the rule's environment filter", () => {
+    expect(
+      coverageQuery({ severity: 'error', projectId: 7, environment: 3 })
+    ).toEqual({ severity: 'error', project_id: 7, environment_id: 3 })
+    expect(coverageQuery({ severity: 'error', environment: 3 })).toEqual({
+      severity: 'error',
+    })
+  })
+
   test('leaves out what the form does not know', () => {
     expect(coverageQuery({ severity: 'warning' })).toEqual({
       severity: 'warning',

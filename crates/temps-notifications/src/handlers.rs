@@ -2370,7 +2370,8 @@ fn notification_route_problem(error: NotificationRouteError) -> Problem {
         NotificationRouteError::InvalidSource { .. } => {
             (StatusCode::BAD_REQUEST, "Invalid notification source")
         }
-        NotificationRouteError::EnvironmentWithoutProject { .. } => {
+        NotificationRouteError::EnvironmentWithoutProject { .. }
+        | NotificationRouteError::EnvironmentAndNoEnvironment { .. } => {
             (StatusCode::BAD_REQUEST, "Invalid notification scope")
         }
         NotificationRouteError::InvalidSeverity { .. } => {
@@ -2594,8 +2595,15 @@ pub struct NotificationDeliveryCoverageQuery {
     /// Project the notification would be about. Absent: routes filtered by
     /// project count as covering it.
     pub project_id: Option<i32>,
-    /// Environment of `project_id` the notification would be about.
+    /// Environment of `project_id` the notification would be about. Absent:
+    /// routes narrowed to an environment count as covering it, unless
+    /// `without_environment` is set.
     pub environment_id: Option<i32>,
+    /// The notification is known to carry no environment (metric alerts
+    /// never do), so routes narrowed to an environment do not cover it.
+    /// Cannot be combined with `environment_id`.
+    #[serde(default)]
+    pub without_environment: bool,
     /// Kind of notification: uptime, http_check, cron_monitor,
     /// error_tracking, metric_alert, deployment or platform. Absent: routes
     /// filtered by source count as covering it.
@@ -2687,12 +2695,18 @@ async fn get_notification_delivery_coverage(
             NotificationRouteError::EnvironmentWithoutProject { environment_id },
         ));
     }
+    if let (true, Some(environment_id)) = (query.without_environment, query.environment_id) {
+        return Err(notification_route_problem(
+            NotificationRouteError::EnvironmentAndNoEnvironment { environment_id },
+        ));
+    }
+    let mut route_query = RouteQuery::partial(query.project_id, query.environment_id, source);
+    if query.without_environment {
+        route_query = route_query.without_environment();
+    }
     let coverage = app_state
         .notification_routing_service
-        .coverage(
-            severity,
-            &RouteQuery::partial(query.project_id, query.environment_id, source),
-        )
+        .coverage(severity, &route_query)
         .await
         .map_err(notification_route_problem)?;
     Ok(Json(delivery_coverage_response(
@@ -4090,9 +4104,33 @@ mod tests {
                 .is_some_and(|ids| !ids.contains(&route["id"])),
             "{uncovered}"
         );
+        let (status, without_environment) = route_coverage(
+            &state,
+            serde_json::json!({
+                "severity": "error",
+                "project_id": project_id,
+                "source": "uptime",
+                "without_environment": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{without_environment}");
+        // The route is narrowed to one environment, so a notification without one misses it
+        assert!(
+            without_environment["route_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.contains(&route["id"])),
+            "{without_environment}"
+        );
         for query in [
             serde_json::json!({"severity": "error", "source": "backup"}),
             serde_json::json!({"severity": "error", "environment_id": environment_id}),
+            serde_json::json!({
+                "severity": "error",
+                "project_id": project_id,
+                "environment_id": environment_id,
+                "without_environment": true,
+            }),
         ] {
             let (status, problem) = route_coverage(&state, query.clone()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {problem}");

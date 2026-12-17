@@ -186,15 +186,23 @@ export const routeCreateBody = <T extends RouteFilterDraft>(draft: T) => {
 export function coverageQuery({
   severity,
   projectId,
+  environment,
   source,
 }: {
   severity: string
   projectId?: number
+  /** An environment id, `'none'` when notifications carry none, or unknown. */
+  environment?: number | 'none'
   source?: NotificationSource
 }) {
   return {
     severity,
     ...(projectId != null ? { project_id: projectId } : {}),
+    ...(environment === 'none'
+      ? { without_environment: true }
+      : environment != null && projectId != null
+        ? { environment_id: environment }
+        : {}),
     ...(source ? { source } : {}),
   }
 }

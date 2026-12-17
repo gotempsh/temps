@@ -18,6 +18,11 @@ interface NotificationCoverageNoticeProps {
   severity: string
   /** Project the rule belongs to, so routes filtered on other projects don't count. */
   projectId?: number
+  /**
+   * Environment the rule's notifications carry: an id, `'none'` when they
+   * never carry one, or absent when it depends on the event.
+   */
+  environment?: number | 'none'
   /** Kind of notification the rule sends, so routes filtered on other kinds don't count. */
   source?: NotificationSource
   /** Runs before leaving for provider/route setup, e.g. to save a draft. */
@@ -34,13 +39,14 @@ const linkClass = 'font-medium underline underline-offset-4'
 export function NotificationCoverageNotice({
   severity,
   projectId,
+  environment,
   source,
   onLeave,
 }: NotificationCoverageNoticeProps) {
   const location = useLocation()
   const coverage = useQuery({
     ...getNotificationDeliveryCoverageOptions({
-      query: coverageQuery({ severity, projectId, source }),
+      query: coverageQuery({ severity, projectId, environment, source }),
     }),
   })
 

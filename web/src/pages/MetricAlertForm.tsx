@@ -897,9 +897,11 @@ function AlertFormBody({
         />
       )}
 
+      {/* Metric alert notifications never carry an environment */}
       <NotificationCoverageNotice
         severity={watchedSeverity}
         projectId={project.id}
+        environment="none"
         source="metric_alert"
         onLeave={() => {
           saveFormDraft(draftKey, form.getValues())

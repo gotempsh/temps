@@ -174,6 +174,15 @@ impl RouteQuery {
         }
     }
 
+    /// The notification is known to carry no environment, as metric alerts
+    /// never do: routes narrowed to an environment do not receive it.
+    pub fn without_environment(self) -> Self {
+        Self {
+            environment: Scope::Exactly(None),
+            ..self
+        }
+    }
+
     fn matches_sources(&self, sources: Option<&[String]>) -> bool {
         let Some(sources) = sources else {
             return true;
@@ -196,19 +205,20 @@ impl RouteQuery {
         if !project_filter {
             return true;
         }
+        let environment_matches =
+            |row: &NotificationRouteProject| match (row.environment_id, self.environment) {
+                (None, _) | (Some(_), Scope::Any) => true,
+                (Some(_), Scope::Exactly(None)) => false,
+                (Some(route_environment), Scope::Exactly(Some(environment))) => {
+                    route_environment == environment
+                }
+            };
         match self.project {
-            Scope::Any => !projects.is_empty(),
+            Scope::Any => projects.iter().any(environment_matches),
             Scope::Exactly(None) => false,
-            Scope::Exactly(Some(project_id)) => projects.iter().any(|row| {
-                row.project_id == project_id
-                    && match (row.environment_id, self.environment) {
-                        (None, _) | (Some(_), Scope::Any) => true,
-                        (Some(_), Scope::Exactly(None)) => false,
-                        (Some(route_environment), Scope::Exactly(Some(environment))) => {
-                            route_environment == environment
-                        }
-                    }
-            }),
+            Scope::Exactly(Some(project_id)) => projects
+                .iter()
+                .any(|row| row.project_id == project_id && environment_matches(row)),
         }
     }
 }
@@ -297,6 +307,10 @@ pub enum NotificationRouteError {
     },
     #[error("Environment {environment_id} was given without the project it belongs to")]
     EnvironmentWithoutProject { environment_id: i32 },
+    #[error(
+        "Environment {environment_id} was given for a notification marked as having no environment"
+    )]
+    EnvironmentAndNoEnvironment { environment_id: i32 },
     #[error("A notification route lists {count} projects; the maximum is {max}")]
     TooManyProjects { count: usize, max: usize },
     #[error(
@@ -1897,6 +1911,26 @@ pub(crate) mod tests {
             !notification_in(None, None, None).matches_projects(true, &rows),
             "a notification without a project skips project-filtered routes"
         );
+    }
+
+    #[test]
+    fn a_notification_known_to_have_no_environment_skips_environment_rows() {
+        let environment_rows = [row(2, Some(20))];
+        let whole_project = [row(2, None)];
+        let known = RouteQuery::partial(Some(2), None, Some(NotificationSource::MetricAlert));
+        assert!(
+            known.matches_projects(true, &environment_rows),
+            "an unknown environment may be the one the route forwards"
+        );
+        assert!(!known
+            .without_environment()
+            .matches_projects(true, &environment_rows));
+        assert!(known
+            .without_environment()
+            .matches_projects(true, &whole_project));
+        let any_project = RouteQuery::any().without_environment();
+        assert!(!any_project.matches_projects(true, &environment_rows));
+        assert!(any_project.matches_projects(true, &whole_project));
     }
 
     #[test]

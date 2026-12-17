@@ -80187,9 +80187,17 @@ export type GetNotificationDeliveryCoverageData = {
          */
         project_id?: number | null;
         /**
-         * Environment of `project_id` the notification would be about.
+         * Environment of `project_id` the notification would be about. Absent:
+         * routes narrowed to an environment count as covering it, unless
+         * `without_environment` is set.
          */
         environment_id?: number | null;
+        /**
+         * The notification is known to carry no environment (metric alerts
+         * never do), so routes narrowed to an environment do not cover it.
+         * Cannot be combined with `environment_id`.
+         */
+        without_environment?: boolean;
         /**
          * Kind of notification: uptime, http_check, cron_monitor,
          * error_tracking, metric_alert, deployment or platform. Absent: routes

@@ -154554,7 +154554,7 @@
             }
           },
           {
-            "description": "Environment of `project_id` the notification would be about.",
+            "description": "Environment of `project_id` the notification would be about. Absent:\nroutes narrowed to an environment count as covering it, unless\n`without_environment` is set.",
             "in": "query",
             "name": "environment_id",
             "required": false,
@@ -154564,6 +154564,15 @@
                 "integer",
                 "null"
               ]
+            }
+          },
+          {
+            "description": "The notification is known to carry no environment (metric alerts\nnever do), so routes narrowed to an environment do not cover it.\nCannot be combined with `environment_id`.",
+            "in": "query",
+            "name": "without_environment",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
