@@ -28,6 +28,8 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 mod open_outage;
+#[cfg(test)]
+mod threshold_tests;
 mod unverified;
 #[cfg(test)]
 mod upgrade_tests;
@@ -112,6 +114,49 @@ struct MonitorState {
     status: MonitorStatus,
     active_incident_id: Option<i32>,
     consecutive_failures: u32,
+}
+
+impl MonitorState {
+    /// A monitor with no outage and no failed check counted.
+    const OPERATIONAL: Self = Self {
+        status: MonitorStatus::Operational,
+        active_incident_id: None,
+        consecutive_failures: 0,
+    };
+}
+
+/// The state a check leaves, and the status it moved from when the change is one to report.
+fn advance(
+    previous: Option<&MonitorState>,
+    checked: MonitorStatus,
+    threshold: u32,
+) -> (MonitorState, Option<MonitorStatus>) {
+    let previous = previous.unwrap_or(&MonitorState::OPERATIONAL);
+    let consecutive_failures = if checked.is_outage() {
+        previous.consecutive_failures.saturating_add(1)
+    } else {
+        0
+    };
+    // A failed check opens an outage only once enough of them came in a row.
+    let status = if checked.is_outage()
+        && !previous.status.is_outage()
+        && consecutive_failures < threshold
+    {
+        previous.status
+    } else {
+        checked
+    };
+    let next = MonitorState {
+        status,
+        active_incident_id: if status.is_outage() {
+            previous.active_incident_id
+        } else {
+            None
+        },
+        consecutive_failures,
+    };
+    let transition_from = (previous.status != status).then_some(previous.status);
+    (next, transition_from)
 }
 
 /// Outage event for notification
@@ -199,10 +244,19 @@ impl OutageDetectionService {
         self
     }
 
-    /// Configure the failure threshold
+    /// Failed checks in a row that open an outage for a monitor that sets none.
     pub fn with_failure_threshold(mut self, threshold: u32) -> Self {
-        self.failure_threshold = threshold;
+        self.failure_threshold = threshold.max(1);
         self
+    }
+
+    /// Failed checks in a row that open an outage for this monitor.
+    fn failure_threshold_of(&self, monitor: &status_monitors::Model) -> u32 {
+        monitor
+            .failure_threshold
+            .and_then(|threshold| u32::try_from(threshold).ok())
+            .filter(|threshold| *threshold >= 1)
+            .unwrap_or(self.failure_threshold)
     }
 
     /// Configure the alert cooldown
@@ -381,99 +435,32 @@ impl OutageDetectionService {
         let mut states = self.monitor_states.write().await;
         let previous_state = states.get(&monitor_id).cloned().or(restored);
 
-        // Determine if this is a state transition
-        let (_should_alert, event) = match &previous_state {
-            Some(prev) => {
-                let is_transition = prev.status != status;
-                let consecutive_failures = if status.is_outage() {
-                    prev.consecutive_failures + 1
-                } else {
-                    0
-                };
-
-                // Check if we should alert
-                let should_alert = if is_transition {
-                    if status.is_outage() {
-                        // New outage: alert if we've hit threshold
-                        consecutive_failures >= self.failure_threshold
-                    } else {
-                        // Recovery: always alert (monitor came back up)
-                        prev.status.is_outage()
-                    }
-                } else {
-                    false
-                };
-
-                let event = if should_alert {
-                    Some(OutageEvent {
-                        monitor_id,
-                        monitor_name: monitor.name.clone(),
-                        project_id: monitor.project_id,
-                        // Filled in below, after the state lock is dropped —
-                        // resolving the slug requires an async DB lookup and
-                        // shouldn't happen while holding `monitor_states`.
-                        project_slug: String::new(),
-                        environment_id: monitor.environment_id,
-                        previous_status: prev.status,
-                        current_status: status,
-                        error_message: error_message.clone(),
-                        incident_id: prev.active_incident_id,
-                        occurred_at: now,
-                    })
-                } else {
-                    None
-                };
-
-                // Update state
-                states.insert(
-                    monitor_id,
-                    MonitorState {
-                        status,
-                        active_incident_id: if status.is_outage() {
-                            prev.active_incident_id
-                        } else {
-                            None
-                        },
-                        consecutive_failures,
-                    },
-                );
-
-                (should_alert, event)
-            }
-            None => {
-                // First check for this monitor - initialize state
-                let is_down = status.is_outage();
-                states.insert(
-                    monitor_id,
-                    MonitorState {
-                        status,
-                        active_incident_id: None,
-                        consecutive_failures: if is_down { 1 } else { 0 },
-                    },
-                );
-
-                // Alert immediately if monitor is down on first check
-                let event = if is_down {
-                    Some(OutageEvent {
-                        monitor_id,
-                        monitor_name: monitor.name.clone(),
-                        project_id: monitor.project_id,
-                        // Filled in below, after the state lock is dropped.
-                        project_slug: String::new(),
-                        environment_id: monitor.environment_id,
-                        previous_status: MonitorStatus::Operational,
-                        current_status: status,
-                        error_message: error_message.clone(),
-                        incident_id: None,
-                        occurred_at: now,
-                    })
-                } else {
-                    None
-                };
-
-                (is_down, event)
-            }
-        };
+        let threshold = self.failure_threshold_of(&monitor);
+        let (next, transition_from) = advance(previous_state.as_ref(), status, threshold);
+        let event = transition_from.map(|previous_status| OutageEvent {
+            monitor_id,
+            monitor_name: monitor.name.clone(),
+            project_id: monitor.project_id,
+            // Filled in below, after the state lock is dropped.
+            project_slug: String::new(),
+            environment_id: monitor.environment_id,
+            previous_status,
+            current_status: next.status,
+            error_message: error_message.clone(),
+            incident_id: previous_state
+                .as_ref()
+                .and_then(|prev| prev.active_incident_id),
+            occurred_at: now,
+        });
+        if transition_from.is_none() && status.is_outage() && !next.status.is_outage() {
+            debug!(
+                monitor_id,
+                consecutive_failures = next.consecutive_failures,
+                threshold,
+                "failed check below the monitor's failure threshold, no outage yet"
+            );
+        }
+        states.insert(monitor_id, next);
 
         drop(states);
 
@@ -1520,6 +1507,137 @@ pub(crate) mod tests {
         assert_eq!(state.consecutive_failures, 3);
     }
 
+    /// Feeds checks through `advance` and returns the transitions it reports.
+    fn transitions(
+        threshold: u32,
+        checks: &[MonitorStatus],
+    ) -> Vec<Option<(MonitorStatus, MonitorStatus)>> {
+        let mut state: Option<MonitorState> = None;
+        checks
+            .iter()
+            .map(|checked| {
+                let (next, from) = advance(state.as_ref(), *checked, threshold);
+                let reported = from.map(|from| (from, next.status));
+                state = Some(next);
+                reported
+            })
+            .collect()
+    }
+
+    #[test]
+    fn below_the_threshold_failed_checks_open_no_outage_and_the_nth_does() {
+        use MonitorStatus::{Down, Operational};
+        for threshold in 2..=5u32 {
+            let mut checks = vec![Operational];
+            checks.extend(std::iter::repeat_n(Down, threshold as usize));
+            let reported = transitions(threshold, &checks);
+            let (last, before) = reported.split_last().unwrap();
+            assert!(
+                before.iter().all(Option::is_none),
+                "{threshold}: {reported:?}"
+            );
+            assert_eq!(*last, Some((Operational, Down)), "threshold {threshold}");
+        }
+    }
+
+    #[test]
+    fn a_success_between_failed_checks_resets_the_count() {
+        use MonitorStatus::{Degraded, Down, Operational};
+        let reported = transitions(
+            3,
+            &[
+                Down,
+                Down,
+                Operational,
+                Down,
+                Degraded,
+                Operational,
+                Down,
+                Down,
+            ],
+        );
+        assert!(reported.iter().all(Option::is_none), "{reported:?}");
+        let reported = transitions(3, &[Down, Operational, Down, Down, Degraded]);
+        assert_eq!(reported[4], Some((Operational, Degraded)), "{reported:?}");
+    }
+
+    #[test]
+    fn a_recovery_is_reported_once_and_a_new_outage_counts_again() {
+        use MonitorStatus::{Down, Operational};
+        let reported = transitions(2, &[Down, Down, Down, Operational, Operational, Down, Down]);
+        assert_eq!(
+            reported,
+            vec![
+                None,
+                Some((Operational, Down)),
+                None,
+                Some((Down, Operational)),
+                None,
+                None,
+                Some((Operational, Down)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_threshold_of_one_reports_what_every_check_reported_before() {
+        use MonitorStatus::{Degraded, Down, Operational};
+        let reported = transitions(
+            1,
+            &[Down, Down, Degraded, Operational, Degraded, Operational],
+        );
+        assert_eq!(
+            reported,
+            vec![
+                Some((Operational, Down)),
+                None,
+                Some((Down, Degraded)),
+                Some((Degraded, Operational)),
+                Some((Operational, Degraded)),
+                Some((Degraded, Operational)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_open_outage_keeps_its_incident_until_it_recovers() {
+        let open = MonitorState {
+            status: MonitorStatus::Down,
+            active_incident_id: Some(42),
+            consecutive_failures: 3,
+        };
+        let (next, from) = advance(Some(&open), MonitorStatus::Degraded, 3);
+        assert_eq!(from, Some(MonitorStatus::Down));
+        assert_eq!(next.active_incident_id, Some(42));
+        let (next, from) = advance(Some(&next), MonitorStatus::Operational, 3);
+        assert_eq!(from, Some(MonitorStatus::Degraded));
+        assert_eq!(next.active_incident_id, None);
+        assert_eq!(next.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn the_monitor_threshold_overrides_the_service_default() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = OutageDetectionService::new(
+            db.clone(),
+            Arc::new(NoopNotificationService),
+            create_test_alarm_service(db),
+        );
+        let mut monitor = make_status_monitor_model(1, Some(1));
+        assert_eq!(service.failure_threshold_of(&monitor), 1, "today's default");
+        monitor.failure_threshold = Some(3);
+        assert_eq!(service.failure_threshold_of(&monitor), 3);
+        monitor.failure_threshold = Some(0);
+        assert_eq!(
+            service.failure_threshold_of(&monitor),
+            1,
+            "an invalid value is ignored"
+        );
+        let service = service.with_failure_threshold(0);
+        monitor.failure_threshold = None;
+        assert_eq!(service.failure_threshold_of(&monitor), 1, "never below one");
+    }
+
     #[test]
     fn test_outage_error_display() {
         let db_err =
@@ -1760,6 +1878,7 @@ pub(crate) mod tests {
             probe_from_nodes: false,
             location_results: None,
             accepted_statuses: None,
+            failure_threshold: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

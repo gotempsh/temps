@@ -67,7 +67,7 @@ impl OutageDetectionService {
                     MonitorStatus::Down
                 },
                 active_incident_id: Some(incident.id),
-                consecutive_failures: self.failure_threshold,
+                consecutive_failures: self.failure_threshold_of(monitor),
             }));
         }
         if checked.is_outage() {
@@ -90,7 +90,7 @@ impl OutageDetectionService {
                 MonitorStatus::Degraded
             },
             active_incident_id: None,
-            consecutive_failures: self.failure_threshold,
+            consecutive_failures: self.failure_threshold_of(monitor),
         }))
     }
 

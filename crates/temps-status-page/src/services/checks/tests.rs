@@ -205,6 +205,7 @@ fn http_request(target: &str) -> CreateTargetMonitorRequest {
         }),
         check_interval_seconds: Some(10),
         probe_from_nodes: false,
+        failure_threshold: None,
     }
 }
 
@@ -349,6 +350,7 @@ async fn invalid_and_non_public_targets_are_refused() {
         request: None,
         check_interval_seconds: None,
         probe_from_nodes: false,
+        failure_threshold: None,
     };
     assert!(matches!(
         checked.create(fx.project_id, tcp).await,
@@ -959,6 +961,7 @@ async fn checked_from_nodes_the_majority_decides_and_every_answer_is_kept() {
             fx.project_id,
             CreateTargetMonitorRequest {
                 probe_from_nodes: true,
+                failure_threshold: None,
                 ..http_request("https://api.example.test/")
             },
         )
@@ -1056,6 +1059,7 @@ async fn one_failing_location_is_not_an_outage_and_others_are_not_asked() {
             fx.project_id,
             CreateTargetMonitorRequest {
                 probe_from_nodes: true,
+                failure_threshold: None,
                 ..http_request("https://api.example.test/a")
             },
         )
@@ -1319,4 +1323,109 @@ async fn interval_changes_are_recorded_for_past_coverage() {
         .map(|change| change.previous_interval_seconds)
         .collect();
     assert_eq!(recorded, vec![first, 600]);
+}
+
+#[tokio::test]
+async fn a_target_monitor_stores_its_failure_threshold_and_audits_it() {
+    let Some(fx) = fixture().await else { return };
+    let audit = Arc::new(RecordingAudit::default());
+    let state = fx.routes(audit.clone());
+    let service = fx.service();
+
+    let refused = service
+        .create(
+            fx.project_id,
+            CreateTargetMonitorRequest {
+                failure_threshold: Some(11),
+                ..http_request("https://api.example.test/")
+            },
+        )
+        .await
+        .expect_err("more than ten failed checks");
+    assert!(
+        matches!(refused, TargetMonitorError::Config { .. }),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("got 11"), "{refused}");
+
+    let created = create_target_monitor(
+        auth(Role::Admin),
+        State(state.clone()),
+        metadata(),
+        Path(fx.project_id),
+        Json(CreateTargetMonitorRequest {
+            failure_threshold: Some(3),
+            ..http_request("https://api.example.test/")
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("admin creates"));
+    let response = axum::response::IntoResponse::into_response(created);
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let monitor: MonitorResponse = serde_json::from_slice(&body).expect("json");
+    assert_eq!(monitor.failure_threshold, 3);
+
+    let invalid = update_target_monitor(
+        auth(Role::Admin),
+        State(state.clone()),
+        metadata(),
+        Path((fx.project_id, monitor.id)),
+        Json(UpdateTargetMonitorRequest {
+            failure_threshold: Some(0),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let Err(problem) = invalid else {
+        panic!("a threshold of zero")
+    };
+    assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+
+    let reset = service
+        .update(
+            fx.project_id,
+            monitor.id,
+            UpdateTargetMonitorRequest {
+                failure_threshold: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("back to the default");
+    assert_eq!(reset.failure_threshold, None, "NULL, not 1");
+    let four = service
+        .update(
+            fx.project_id,
+            monitor.id,
+            UpdateTargetMonitorRequest {
+                failure_threshold: Some(4),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("four");
+    assert_eq!(four.failure_threshold, Some(4));
+    let kept = service
+        .update(
+            fx.project_id,
+            monitor.id,
+            UpdateTargetMonitorRequest {
+                name: Some("Payments".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("rename");
+    assert_eq!(
+        kept.failure_threshold,
+        Some(4),
+        "a field left out keeps its value"
+    );
+
+    let entries = audit.entries.lock().expect("audit").clone();
+    assert_eq!(entries.len(), 1, "only the successful write is audited");
+    assert_eq!(entries[0].1["failure_threshold"], 3);
 }

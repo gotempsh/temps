@@ -1310,6 +1310,7 @@ mod tests {
             check_interval_seconds: Some(60),
             check_path: Some("/healthz".to_string()),
             accepted_statuses: None,
+            failure_threshold: None,
         };
         let selected = monitors
             .create_monitor(project_a, create(SELECTED_INTERNAL_NAME, env_a))

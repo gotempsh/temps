@@ -308,6 +308,7 @@ where
             is_public: None,
             accepted_statuses: (!monitor.accepted_statuses.is_empty())
                 .then(|| monitor.accepted_statuses.clone()),
+            failure_threshold: Some(monitor.failure_threshold),
         },
     )
     .await;
@@ -446,6 +447,7 @@ where
     );
 
     let sets_accepted = request.accepted_statuses.is_some();
+    let sets_threshold = request.failure_threshold.is_some();
     let monitor = app_state
         .status_page_service()
         .monitor_service()
@@ -468,6 +470,7 @@ where
             status: None,
             is_public: None,
             accepted_statuses: sets_accepted.then(|| monitor.accepted_statuses.clone()),
+            failure_threshold: sets_threshold.then_some(monitor.failure_threshold),
         },
     )
     .await;
@@ -539,6 +542,7 @@ where
             status: None,
             is_public: None,
             accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -795,6 +799,7 @@ where
             status: Some(incident.status.clone()),
             is_public: Some(first_update_is_public),
             accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -964,6 +969,7 @@ where
             status: Some(incident.status.clone()),
             is_public: Some(update_is_public),
             accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -1039,6 +1045,7 @@ where
             status: Some(incident.status.clone()),
             is_public: None,
             accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -1172,6 +1179,7 @@ where
             ),
             is_public: Some(update.is_public),
             accepted_statuses: None,
+            failure_threshold: None,
         },
     )
     .await;
@@ -2076,6 +2084,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await
@@ -2199,6 +2208,7 @@ mod tests {
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             }),
         )
         .await
@@ -2287,6 +2297,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await
@@ -2304,6 +2315,7 @@ mod tests {
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             }),
         )
         .await;
@@ -2518,6 +2530,62 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    /// Setting a failure threshold: who may, which values, and what is recorded.
+    #[tokio::test]
+    async fn failure_threshold_is_authorized_validated_and_audited() {
+        let body = serde_json::json!({"failure_threshold": 3});
+        let user = || AuthContext::new_session(test_user(), Role::User);
+
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let fx = build_fixture_with_audit(status_page_admin_for_this_project, audit.clone()).await;
+        let (status, _) = patch_monitor(&fx, None, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for invalid in [0, 11, -3] {
+            let (status, problem) = patch_monitor(
+                &fx,
+                Some(user()),
+                serde_json::json!({"failure_threshold": invalid}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("failure_threshold")),
+                "{problem}"
+            );
+        }
+        assert!(audit.0.lock().expect("entries").is_empty());
+
+        let (status, monitor) = patch_monitor(&fx, Some(user()), body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(monitor["failure_threshold"], 3);
+        let (status, monitor) =
+            patch_monitor(&fx, Some(user()), serde_json::json!({"name": "API"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(monitor["failure_threshold"], 3, "kept when left out");
+        {
+            let entries = audit.0.lock().expect("entries");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0]["failure_threshold"], 3);
+            assert!(entries[1].get("failure_threshold").is_none());
+        }
+
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let fx = build_fixture_with_audit(viewer_for_this_project, audit.clone()).await;
+        let (status, _) = patch_monitor(&fx, Some(user()), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(audit.0.lock().expect("entries").is_empty());
+        let monitor = fx
+            .app_state
+            .status_page_service()
+            .monitor_service()
+            .get_monitor(fx.monitor_id)
+            .await
+            .expect("monitor");
+        assert_eq!(monitor.failure_threshold, 1);
+    }
+
     #[tokio::test]
     async fn status_page_mutations_succeed_when_audit_persistence_fails() {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -2539,6 +2607,7 @@ mod tests {
                     check_interval_seconds: Some(60),
                     check_path: None,
                     accepted_statuses: None,
+                    failure_threshold: None,
                 },
             )
             .await
@@ -2556,6 +2625,7 @@ mod tests {
                 check_interval_seconds: Some(60),
                 check_path: None,
                 accepted_statuses: None,
+                failure_threshold: None,
             }),
         )
         .await;

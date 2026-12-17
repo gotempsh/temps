@@ -272,6 +272,10 @@ pub struct CreateMonitorRequest {
     #[serde(default)]
     #[schema(example = json!(["2xx", "401"]))]
     pub accepted_statuses: Option<Vec<String>>,
+    /// Failed checks in a row that open an outage, 1 to 10; omitted means 1, the first failed check.
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 10, example = 3)]
+    pub failure_threshold: Option<i32>,
 }
 
 /// Fields to change on a monitor. Every field is optional, a field left out
@@ -301,6 +305,31 @@ pub struct UpdateMonitorRequest {
     #[serde(default)]
     #[schema(example = json!(["2xx", "401"]))]
     pub accepted_statuses: Option<Vec<String>>,
+    /// Failed checks in a row that open an outage, 1 to 10; 1 goes back to the default, the first failed check.
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 10, example = 3)]
+    pub failure_threshold: Option<i32>,
+}
+
+/// Most failed checks in a row a monitor may wait for before it opens an outage.
+pub const MAX_FAILURE_THRESHOLD: i32 = 10;
+
+/// Failed checks in a row that open an outage when a monitor sets none.
+pub const DEFAULT_FAILURE_THRESHOLD: i32 = 1;
+
+/// A failure threshold outside 1 to [`MAX_FAILURE_THRESHOLD`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("failure_threshold must be from 1 to {MAX_FAILURE_THRESHOLD} failed checks in a row, got {requested}")]
+pub struct FailureThresholdOutOfRange {
+    pub requested: i32,
+}
+
+/// What a requested failure threshold stores: `None` for the default, so a server without the setting reads the row the same way.
+pub fn stored_failure_threshold(requested: i32) -> Result<Option<i32>, FailureThresholdOutOfRange> {
+    if !(1..=MAX_FAILURE_THRESHOLD).contains(&requested) {
+        return Err(FailureThresholdOutOfRange { requested });
+    }
+    Ok((requested != DEFAULT_FAILURE_THRESHOLD).then_some(requested))
 }
 
 /// Parse the status codes a monitor accepts into what is stored: canonical
@@ -406,6 +435,8 @@ pub struct MonitorResponse {
     /// its last change.
     pub location_results: Option<crate::services::checks::MonitorLocationResults>,
     pub check_interval_seconds: i32,
+    /// Failed checks in a row that open an outage; 1, the default, opens it on the first failed check.
+    pub failure_threshold: i32,
     pub is_active: bool,
     /// When the scheduler will next probe this monitor. Read-only: it is
     /// maintained by the health-check scheduler, never accepted on write.
@@ -721,6 +752,7 @@ impl From<temps_entities::status_monitors::Model> for MonitorResponse {
                 .location_results
                 .and_then(|json| serde_json::from_value(json).ok()),
             check_interval_seconds: model.check_interval_seconds,
+            failure_threshold: model.failure_threshold.unwrap_or(DEFAULT_FAILURE_THRESHOLD),
             is_active: model.is_active,
             next_check_at: model.next_check_at,
             created_at: model.created_at,

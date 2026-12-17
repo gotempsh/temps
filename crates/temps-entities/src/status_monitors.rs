@@ -47,6 +47,8 @@ pub struct Model {
     /// list of codes, classes and ranges. `None` is the default, any
     /// response below 500. Target monitors use `check_spec` instead.
     pub accepted_statuses: Option<Json>,
+    /// Failed checks in a row that open an outage, 2 to 10; `None` is the default of 1 and is never stored as a number.
+    pub failure_threshold: Option<i32>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

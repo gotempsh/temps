@@ -3486,6 +3486,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             accepted_statuses: None,
+            failure_threshold: None,
         }
     }
 

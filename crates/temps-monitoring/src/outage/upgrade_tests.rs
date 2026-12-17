@@ -11,7 +11,7 @@ use temps_core::notifications::{EmailMessage, NotificationError};
 use temps_entities::{alarms, status_incident_updates};
 
 #[derive(Default)]
-struct Sent(Mutex<Vec<NotificationData>>);
+pub(super) struct Sent(Mutex<Vec<NotificationData>>);
 
 #[async_trait::async_trait]
 impl NotificationService for Sent {
@@ -27,16 +27,16 @@ impl NotificationService for Sent {
     }
 }
 
-struct Installation {
+pub(super) struct Installation {
     _database: temps_test_utils::TestDatabase,
-    db: Arc<DatabaseConnection>,
+    pub(super) db: Arc<DatabaseConnection>,
     sent: Arc<Sent>,
-    service: Arc<OutageDetectionService>,
+    pub(super) service: Arc<OutageDetectionService>,
     project_id: i32,
     environment_id: i32,
     deployment_id: i32,
     old_deployment_id: i32,
-    monitor_id: i32,
+    pub(super) monitor_id: i32,
 }
 
 const REFUSED: &str =
@@ -46,7 +46,7 @@ const HTTP_403: &str = "HTTP 403 Forbidden (after 1 attempts)";
 
 /// An environment with a replaced deployment, a current one and a monitor.
 /// `None` without a container runtime.
-async fn installation() -> Option<Installation> {
+pub(super) async fn installation() -> Option<Installation> {
     let database = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(database) => database,
         Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
@@ -214,7 +214,7 @@ impl Installation {
     }
 
     /// A check as the scheduler reports it, through the event loop.
-    async fn report(&self, status: &str, message: Option<&str>) {
+    pub(super) async fn report(&self, status: &str, message: Option<&str>) {
         struct OneJob(Option<Job>);
         #[async_trait::async_trait]
         impl JobReceiver for OneJob {
@@ -263,11 +263,11 @@ impl Installation {
             .unwrap()
     }
 
-    async fn open_incidents(&self) -> usize {
+    pub(super) async fn open_incidents(&self) -> usize {
         self.service.get_active_incidents().await.unwrap().len()
     }
 
-    fn sent(&self) -> Vec<NotificationData> {
+    pub(super) fn sent(&self) -> Vec<NotificationData> {
         self.sent.0.lock().unwrap().clone()
     }
 }
