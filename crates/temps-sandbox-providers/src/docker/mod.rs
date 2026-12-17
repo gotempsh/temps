@@ -421,19 +421,27 @@ impl DockerSandboxProvider {
     /// The Docker daemon must share this host's filesystem and Unix sockets.
     /// Audit batches are only summarised in a log line; use
     /// [`Self::with_service_access`] to store them.
-    pub fn with_service_access_root(self, root: PathBuf) -> Self {
-        self.with_service_access(root, Arc::new(temps_service_access_runtime::HostAudit))
+    pub fn with_service_access_root(mut self, root: PathBuf) -> Self {
+        self.service_access = Some(service_access::AccessMounts::new(
+            root,
+            Arc::new(temps_service_access_runtime::HostAudit),
+        ));
+        self
     }
 
     /// [`Self::with_service_access_root`], sending each proxy audit batch to
-    /// `audit` (the control plane's access log, attached through an
-    /// [`temps_service_access_runtime::AuditSlot`]).
+    /// `audit`, where the control plane's access log attaches itself. The
+    /// slot can also read how many events the proxy dropped before shipping
+    /// them, so the log records those gaps too.
     pub fn with_service_access(
         mut self,
         root: PathBuf,
-        audit: Arc<dyn temps_service_access_runtime::AuditShipper>,
+        audit: Arc<temps_service_access_runtime::AuditSlot>,
     ) -> Self {
-        self.service_access = Some(service_access::AccessMounts::new(root, audit));
+        self.service_access = Some(service_access::AccessMounts::with_control(
+            root,
+            temps_service_access_runtime::WorkerControl::with_audit_slot(audit),
+        ));
         self
     }
 }

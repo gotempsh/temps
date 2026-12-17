@@ -30,11 +30,13 @@ use std::time::Duration;
 use chrono::Utc;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use temps_entities::sandboxes;
-use temps_service_access_runtime::{AuditEvent, AuditShipper, DataPlaneError};
+use temps_service_access_runtime::{AuditEvent, AuditShipper, DataPlaneError, UpstreamDrops};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    alerts::{AlarmSink, AlertAction, AlertWindow, FireVaultAlarm, SandboxRef, VaultAlarm},
+    alerts::{
+        AlarmSink, AlertAction, AlertWindow, FireVaultAlarm, SandboxRef, VaultAlarm, MAX_ALERT_KEYS,
+    },
     event::AccessEvent,
     resolve::GrantCache,
     store::{gap_marker, insert_rows, StoredEvent},
@@ -47,6 +49,8 @@ pub const MAX_BUFFER_AGE: Duration = Duration::from_secs(1);
 pub const ALARM_QUEUE: usize = 64;
 const INSERT_ATTEMPTS: u32 = 3;
 const ALARM_DEADLINE: Duration = Duration::from_secs(15);
+/// Longest one database call of the writer may take.
+pub(super) const DB_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Events the log has lost and not yet reported with a gap row, and the
 /// running total for the process.
@@ -67,6 +71,12 @@ impl DropCounter {
         self.unreported.swap(0, Ordering::Relaxed)
     }
 
+    /// Puts back a gap that was taken but could not be written. Those events
+    /// were already counted in `total` when they were lost.
+    fn restore_unreported(&self, count: u64) {
+        self.unreported.fetch_add(count, Ordering::Relaxed);
+    }
+
     /// Events dropped since the process started.
     pub fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
@@ -77,6 +87,10 @@ impl DropCounter {
 impl DropCounter {
     pub(super) fn add_for_tests(&self, count: u64) {
         self.add(count);
+    }
+
+    pub(super) fn unreported(&self) -> u64 {
+        self.unreported.load(Ordering::Relaxed)
     }
 }
 
@@ -131,13 +145,15 @@ pub struct AccessLogRuntime {
 
 impl AccessLogRuntime {
     /// Starts the writer once and returns its shipper; later calls return
-    /// the same shipper.
+    /// the same shipper. `upstream` counts events the proxy lost before
+    /// shipping them, which the log records as gaps like its own drops.
     pub fn start(
         &self,
         db: Arc<DatabaseConnection>,
         alarms: Arc<dyn AlarmSink>,
+        upstream: UpstreamDrops,
     ) -> Arc<AccessLogShipper> {
-        let (shipper, _) = self.started.get_or_init(|| spawn(db, alarms));
+        let (shipper, _) = self.started.get_or_init(|| spawn(db, alarms, upstream));
         Arc::clone(shipper)
     }
 }
@@ -155,10 +171,11 @@ impl Drop for AccessLogRuntime {
 fn spawn(
     db: Arc<DatabaseConnection>,
     alarms: Arc<dyn AlarmSink>,
+    upstream: UpstreamDrops,
 ) -> (Arc<AccessLogShipper>, Vec<JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel(CHANNEL_BATCHES);
     let (alarm_tx, alarm_rx) = mpsc::channel(ALARM_QUEUE);
-    let (failed_tx, failed_rx) = mpsc::channel(ALARM_QUEUE);
+    let (feedback_tx, feedback_rx) = mpsc::channel(ALARM_QUEUE);
     let dropped = Arc::new(DropCounter::default());
     let writer = Writer {
         db: Arc::clone(&db),
@@ -166,13 +183,26 @@ fn spawn(
         grants: GrantCache::default(),
         window: AlertWindow::new(Utc::now()),
         alarm_tx,
-        failed_fires: failed_rx,
+        feedback: feedback_rx,
+        upstream_seen: upstream(),
+        upstream,
     };
     let tasks = vec![
-        tokio::spawn(writer.run(rx)),
-        tokio::spawn(run_alarms(alarm_rx, alarms, db, failed_tx)),
+        tokio::spawn(writer.run(rx, Arc::clone(&alarms))),
+        tokio::spawn(run_alarms(alarm_rx, alarms, db, feedback_tx)),
     ];
     (Arc::new(AccessLogShipper { tx, dropped }), tasks)
+}
+
+/// What the alarm task reports back about an alarm change that did not take
+/// effect, so the window can try it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlarmFeedback {
+    /// Never raised: forget it, so the next window over the threshold raises
+    /// it again.
+    FireFailed((VaultAlarm, Option<i32>)),
+    /// Not closed: keep it open, so the next quiet window closes it again.
+    ResolveFailed((VaultAlarm, Option<i32>)),
 }
 
 pub(super) struct Writer {
@@ -181,13 +211,17 @@ pub(super) struct Writer {
     pub(super) grants: GrantCache,
     pub(super) window: AlertWindow,
     pub(super) alarm_tx: mpsc::Sender<AlertAction>,
-    /// Alarms the alarm task could not raise; the window forgets them so a
-    /// later window over the threshold raises them again.
-    pub(super) failed_fires: mpsc::Receiver<(VaultAlarm, Option<i32>)>,
+    pub(super) feedback: mpsc::Receiver<AlarmFeedback>,
+    /// Events the proxy dropped before shipping, and how many of them the
+    /// log has already counted.
+    pub(super) upstream: UpstreamDrops,
+    pub(super) upstream_seen: u64,
 }
 
 impl Writer {
-    async fn run(mut self, mut rx: mpsc::Receiver<Vec<AccessEvent>>) {
+    async fn run(mut self, mut rx: mpsc::Receiver<Vec<AccessEvent>>, alarms: Arc<dyn AlarmSink>) {
+        self.track_open_alarms(alarms.as_ref()).await;
+        drop(alarms);
         let mut buffer: Vec<AccessEvent> = Vec::with_capacity(MAX_ROWS_PER_INSERT);
         let mut tick = tokio::time::interval(MAX_BUFFER_AGE);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -207,12 +241,57 @@ impl Writer {
                     }
                 },
                 _ = tick.tick() => {
+                    self.count_upstream_drops();
                     self.flush(&mut buffer).await;
-                    self.forget_failed_fires();
+                    self.apply_feedback();
                     let actions = self.window.rotate(Utc::now());
                     self.queue_alarms(actions);
                 }
             }
+        }
+    }
+
+    /// Alarms raised before a restart are still open in the database: track
+    /// them, so a quiet window closes them and a lasting problem does not
+    /// raise them a second time.
+    pub(super) async fn track_open_alarms(&mut self, alarms: &dyn AlarmSink) {
+        for alarm in [VaultAlarm::AccessDenied, VaultAlarm::CredentialRejected] {
+            let alarm_type = alarm.alarm_type();
+            match tokio::time::timeout(
+                ALARM_DEADLINE,
+                alarms.open_projects(alarm_type, MAX_ALERT_KEYS as u64),
+            )
+            .await
+            {
+                Ok(Ok(projects)) => {
+                    for project_id in projects {
+                        self.window.reopen((alarm, project_id));
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(
+                    %error,
+                    alarm_type = alarm_type.as_str(),
+                    "Cannot read open vault access alarms; ones raised before a restart close by hand"
+                ),
+                Err(_) => tracing::warn!(
+                    alarm_type = alarm_type.as_str(),
+                    "Reading open vault access alarms timed out; ones raised before a restart close by hand"
+                ),
+            }
+        }
+    }
+
+    /// Adds what the proxy dropped since the last tick to the next gap row.
+    pub(super) fn count_upstream_drops(&mut self) {
+        let now = (self.upstream)();
+        let new = now.saturating_sub(self.upstream_seen);
+        self.upstream_seen = now;
+        if new > 0 && self.dropped.add(new) {
+            tracing::warn!(
+                events = new,
+                "The credential proxy dropped audit events before shipping them; a gap row \
+                 will record how many"
+            );
         }
     }
 
@@ -225,11 +304,15 @@ impl Writer {
         }
         let events = std::mem::take(buffer);
         let grant_ids = events.iter().filter_map(|e| e.grant_id.clone());
-        let grants = match self.grants.resolve(self.db.as_ref(), grant_ids).await {
-            Ok(grants) => grants,
-            Err(error) => {
+        let grants = match with_deadline(self.grants.resolve(self.db.as_ref(), grant_ids)).await {
+            Ok(Ok(grants)) => grants,
+            Ok(Err(error)) => {
                 // Stored anyway, with what the event itself says.
                 tracing::warn!(%error, events = events.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
+                Default::default()
+            }
+            Err(TimedOut) => {
+                tracing::warn!(events = events.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
                 Default::default()
             }
         };
@@ -251,19 +334,21 @@ impl Writer {
         }
         let mut delay = Duration::from_millis(200);
         for attempt in 1..=INSERT_ATTEMPTS {
-            match insert_rows(self.db.as_ref(), rows.clone()).await {
-                Ok(()) => return,
-                Err(error) if attempt < INSERT_ATTEMPTS => {
-                    tracing::warn!(%error, attempt, retry_in_ms = delay.as_millis() as u64, "Vault access log write failed; retrying");
-                    tokio::time::sleep(delay).await;
-                    delay *= 2;
-                }
-                Err(error) => {
-                    tracing::error!(%error, attempts = INSERT_ATTEMPTS, "Vault access log could not store a batch; it is recorded as a gap");
-                }
+            let error = match with_deadline(insert_rows(self.db.as_ref(), rows.clone())).await {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => error.to_string(),
+                Err(TimedOut) => format!("no answer within {}s", DB_DEADLINE.as_secs()),
+            };
+            if attempt < INSERT_ATTEMPTS {
+                tracing::warn!(%error, attempt, retry_in_ms = delay.as_millis() as u64, "Vault access log write failed; retrying");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            } else {
+                tracing::error!(%error, attempts = INSERT_ATTEMPTS, "Vault access log could not store a batch; it is recorded as a gap");
             }
         }
-        self.dropped.add(lost.saturating_add(unreported));
+        self.dropped.add(lost);
+        self.dropped.restore_unreported(unreported);
     }
 
     pub(super) fn queue_alarms(&mut self, actions: Vec<AlertAction>) {
@@ -272,36 +357,73 @@ impl Writer {
                 let action = error.into_inner();
                 tracing::warn!(
                     ?action,
-                    "Vault access alarm queue is full or stopped; an alarm change is skipped"
+                    "Vault access alarm queue is full or stopped; the change is tried again later"
                 );
-                if let AlertAction::Fire(fire) = action {
-                    self.window.forget(fire.key());
+                match action {
+                    AlertAction::Fire(fire) => self.window.forget(fire.key()),
+                    AlertAction::Resolve { alarm, project_id } => {
+                        self.window.reopen((alarm, project_id))
+                    }
                 }
             }
         }
     }
 
-    pub(super) fn forget_failed_fires(&mut self) {
-        while let Ok(key) = self.failed_fires.try_recv() {
-            self.window.forget(key);
+    pub(super) fn apply_feedback(&mut self) {
+        while let Ok(feedback) = self.feedback.try_recv() {
+            match feedback {
+                AlarmFeedback::FireFailed(key) => self.window.forget(key),
+                AlarmFeedback::ResolveFailed(key) => self.window.reopen(key),
+            }
         }
     }
 }
 
+/// A database call that did not answer within [`DB_DEADLINE`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TimedOut;
+
+/// Bounds one database call, so a stuck query cannot stop the writer
+/// draining the proxy's batches and closing alert windows.
+pub(super) async fn with_deadline<T>(
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, TimedOut> {
+    tokio::time::timeout(DB_DEADLINE, operation)
+        .await
+        .map_err(|_| TimedOut)
+}
+
+/// Carries out alarm changes one after another. Each runs in its own task,
+/// so one that outlasts [`ALARM_DEADLINE`] (a slow notification channel) is
+/// not cancelled half done: it finishes on its own and reports back, while
+/// this loop moves on. Changes are rare (one per alarm and window at most),
+/// so the tasks left running stay few.
 async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
     db: Arc<DatabaseConnection>,
-    failed: mpsc::Sender<(VaultAlarm, Option<i32>)>,
+    feedback: mpsc::Sender<AlarmFeedback>,
 ) {
-    while let Some(mut action) = rx.recv().await {
-        if let AlertAction::Fire(fire) = &mut action {
-            name_sandbox(db.as_ref(), fire).await;
-        }
-        if let Some(key) = apply_alarm(alarms.as_ref(), action).await {
-            // Full only if the writer is not draining; the alarm then stays
-            // tracked until a quiet window, as before.
-            let _ = failed.try_send(key);
+    while let Some(action) = rx.recv().await {
+        let alarms = Arc::clone(&alarms);
+        let db = Arc::clone(&db);
+        let feedback = feedback.clone();
+        let change = tokio::spawn(async move {
+            let mut action = action;
+            if let AlertAction::Fire(fire) = &mut action {
+                name_sandbox(db.as_ref(), fire).await;
+            }
+            if let Some(failed) = apply_alarm(alarms.as_ref(), action).await {
+                if feedback.try_send(failed).is_err() {
+                    tracing::warn!(?failed, "Vault access alarm feedback queue is full; the alarm keeps its last known state");
+                }
+            }
+        });
+        if tokio::time::timeout(ALARM_DEADLINE, change).await.is_err() {
+            tracing::warn!(
+                deadline_secs = ALARM_DEADLINE.as_secs(),
+                "A vault access alarm change is slow; it finishes in the background"
+            );
         }
     }
 }
@@ -313,12 +435,7 @@ pub(super) async fn name_sandbox(db: &DatabaseConnection, fire: &mut FireVaultAl
     let Some(sandbox_id) = fire.sandbox_id else {
         return;
     };
-    match tokio::time::timeout(
-        ALARM_DEADLINE,
-        sandboxes::Entity::find_by_id(sandbox_id).one(db),
-    )
-    .await
-    {
+    match with_deadline(sandboxes::Entity::find_by_id(sandbox_id).one(db)).await {
         Ok(Ok(Some(sandbox))) => {
             fire.sandbox = Some(SandboxRef {
                 public_id: sandbox.public_id,
@@ -334,24 +451,24 @@ pub(super) async fn name_sandbox(db: &DatabaseConnection, fire: &mut FireVaultAl
         Ok(Err(error)) => {
             tracing::warn!(%error, sandbox_id, "Cannot look up the sandbox a vault access alarm is about")
         }
-        Err(_) => tracing::warn!(
+        Err(TimedOut) => tracing::warn!(
             sandbox_id,
             "Looking up the sandbox a vault access alarm is about timed out"
         ),
     }
 }
 
-/// Carries out one alarm change. Returns the alarm's key when a fire did not
-/// reach the alarm service, so the window stops treating it as open.
+/// Carries out one alarm change, to completion. Returns what did not take
+/// effect, so the window can try it again.
 pub(super) async fn apply_alarm(
     alarms: &dyn AlarmSink,
     action: AlertAction,
-) -> Option<(VaultAlarm, Option<i32>)> {
+) -> Option<AlarmFeedback> {
     match action {
         AlertAction::Fire(fire) => {
             let alarm_type = fire.alarm.alarm_type().as_str();
-            match tokio::time::timeout(ALARM_DEADLINE, alarms.fire(fire.request())).await {
-                Ok(Ok(Some(alarm_id))) => {
+            match alarms.fire(fire.request()).await {
+                Ok(Some(alarm_id)) => {
                     tracing::info!(
                         alarm_id,
                         alarm_type,
@@ -362,7 +479,7 @@ pub(super) async fn apply_alarm(
                     );
                     None
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     tracing::debug!(
                         alarm_type,
                         project_id = ?fire.project_id,
@@ -370,36 +487,29 @@ pub(super) async fn apply_alarm(
                     );
                     None
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, alarm_type, project_id = ?fire.project_id, "Cannot fire vault access alarm");
-                    Some(fire.key())
-                }
-                Err(_) => {
-                    tracing::warn!(alarm_type, project_id = ?fire.project_id, "Firing a vault access alarm timed out");
-                    Some(fire.key())
+                Err(error) => {
+                    tracing::warn!(%error, alarm_type, project_id = ?fire.project_id, "Cannot fire vault access alarm; the next window over the threshold tries again");
+                    Some(AlarmFeedback::FireFailed(fire.key()))
                 }
             }
         }
         AlertAction::Resolve { alarm, project_id } => {
             let alarm_type = alarm.alarm_type();
-            match tokio::time::timeout(ALARM_DEADLINE, alarms.resolve(project_id, alarm_type)).await
-            {
-                Ok(Ok(ids)) => tracing::info!(
-                    alarm_type = alarm_type.as_str(),
-                    ?project_id,
-                    resolved = ids.len(),
-                    "Vault access alarm resolved after a window below its threshold"
-                ),
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, alarm_type = alarm_type.as_str(), ?project_id, "Cannot resolve vault access alarm")
+            match alarms.resolve(project_id, alarm_type).await {
+                Ok(ids) => {
+                    tracing::info!(
+                        alarm_type = alarm_type.as_str(),
+                        ?project_id,
+                        resolved = ids.len(),
+                        "Vault access alarm resolved after a window below its threshold"
+                    );
+                    None
                 }
-                Err(_) => tracing::warn!(
-                    alarm_type = alarm_type.as_str(),
-                    ?project_id,
-                    "Resolving a vault access alarm timed out"
-                ),
+                Err(error) => {
+                    tracing::warn!(%error, alarm_type = alarm_type.as_str(), ?project_id, "Cannot resolve vault access alarm; the next quiet window tries again");
+                    Some(AlarmFeedback::ResolveFailed((alarm, project_id)))
+                }
             }
-            None
         }
     }
 }

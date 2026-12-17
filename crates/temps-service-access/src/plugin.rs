@@ -80,9 +80,11 @@ fn start_access_log(context: &PluginContext) {
         debug!("No local credential proxy on this host; the vault access log has nothing to record here");
         return;
     };
+    let upstream = Arc::clone(&slot);
     let shipper = context.require_service::<AccessLogRuntime>().start(
         context.require_service::<DatabaseConnection>(),
         context.require_service::<AlarmService>(),
+        Arc::new(move || upstream.upstream_dropped()),
     );
     if slot.attach(shipper) {
         info!("Vault access log records every request through this host's credential proxy");

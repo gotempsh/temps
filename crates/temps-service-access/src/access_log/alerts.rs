@@ -9,9 +9,12 @@
 //! the problem lasts: a window still over the threshold keeps the open alarm
 //! instead of raising another one (and another notification). An alarm this
 //! writer fired is resolved after a full window in which no key of its type
-//! and project reached the threshold. A fire that never reached the alarm
-//! service is forgotten ([`AlertWindow::forget`]), so the next window over
-//! the threshold tries again.
+//! and project reached the threshold, acknowledged or not. A fire that never
+//! reached the alarm service is forgotten ([`AlertWindow::forget`]), so the
+//! next window over the threshold tries again; a resolution that did not
+//! take effect is kept open ([`AlertWindow::reopen`]), so the next quiet
+//! window tries again. Alarms still open from before a restart are tracked
+//! the same way.
 
 use std::collections::{HashMap, HashSet};
 
@@ -301,6 +304,15 @@ impl AlertWindow {
         self.firing.remove(&key);
     }
 
+    /// Tracks an alarm as open: one raised before a restart, or one whose
+    /// resolution did not take effect, so the next quiet window closes it
+    /// (again) and a lasting problem does not raise a second one.
+    pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) {
+        if self.firing.len() < MAX_ALERT_KEYS || self.firing.contains(&key) {
+            self.firing.insert(key);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn firing(&self) -> usize {
         self.firing.len()
@@ -312,11 +324,18 @@ impl AlertWindow {
 #[async_trait::async_trait]
 pub trait AlarmSink: Send + Sync {
     async fn fire(&self, request: FireAlarmRequest) -> Result<Option<i32>, AlarmError>;
+    /// Closes the project's open alarms of this type, acknowledged ones too.
     async fn resolve(
         &self,
         project_id: Option<i32>,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError>;
+    /// The projects with an open alarm of this type, at most `limit`.
+    async fn open_projects(
+        &self,
+        alarm_type: AlarmType,
+        limit: u64,
+    ) -> Result<Vec<Option<i32>>, AlarmError>;
 }
 
 #[async_trait::async_trait]
@@ -330,7 +349,15 @@ impl AlarmSink for AlarmService {
         project_id: Option<i32>,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
-        self.resolve_alarms_by_scope(project_id, None, None, None, None, alarm_type)
+        self.resolve_open_project_alarms(project_id, alarm_type)
             .await
+    }
+
+    async fn open_projects(
+        &self,
+        alarm_type: AlarmType,
+        limit: u64,
+    ) -> Result<Vec<Option<i32>>, AlarmError> {
+        self.open_project_alarm_scopes(alarm_type, limit).await
     }
 }

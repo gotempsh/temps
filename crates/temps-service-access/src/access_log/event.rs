@@ -33,6 +33,11 @@ pub const DROPPED_ACTION: &str = "access_log.dropped";
 /// upstream's status.
 pub const RESPONSE_ACTION: &str = "proxy.response";
 
+/// The data plane closes an open tunnel or stream when its session is
+/// revoked or expires, or the lease runs out. It is recorded as denied, but
+/// it is not a request the session asked for being refused.
+pub const TUNNEL_CUT_ACTION: &str = "proxy.tunnel_cut";
+
 /// Longest text kept from any one field. The data plane already caps paths
 /// at 512 characters; this also bounds every other field.
 const MAX_TEXT: usize = 512;
@@ -95,7 +100,7 @@ impl AccessEvent {
 
     /// A refusal counts toward the denied-requests alarm.
     pub fn is_refusal(&self) -> bool {
-        self.outcome == AuditOutcome::Denied
+        self.outcome == AuditOutcome::Denied && self.action != TUNNEL_CUT_ACTION
     }
 
     /// An upstream answered a brokered request with 401 or 403: the

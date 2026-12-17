@@ -69,8 +69,12 @@ impl AccessMounts {
         root: PathBuf,
         audit: Arc<dyn temps_service_access_runtime::AuditShipper>,
     ) -> Self {
+        Self::with_control(root, WorkerControl::new(audit))
+    }
+
+    pub(super) fn with_control(root: PathBuf, control: WorkerControl) -> Self {
         Self {
-            control: WorkerControl::new(audit),
+            control,
             root,
             entries: Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_WORKER_BINDINGS)),

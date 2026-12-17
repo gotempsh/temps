@@ -15,7 +15,10 @@ use super::{
     event::AccessEvent,
     resolve::{GrantCache, GrantResolution},
     store::StoredEvent,
-    writer::{apply_alarm, name_sandbox, AccessLogShipper, DropCounter, Writer},
+    writer::{
+        apply_alarm, name_sandbox, with_deadline, AccessLogShipper, AlarmFeedback, DropCounter,
+        TimedOut, Writer,
+    },
     *,
 };
 
@@ -351,6 +354,8 @@ fn the_counters_are_capped() {
 struct RecordingAlarms {
     fired: Mutex<Vec<FireAlarmRequest>>,
     resolved: Mutex<Vec<(Option<i32>, AlarmType)>>,
+    /// Open alarms the sink reports for `open_projects`.
+    open: Vec<(AlarmType, Option<i32>)>,
 }
 
 #[async_trait::async_trait]
@@ -366,6 +371,18 @@ impl AlarmSink for RecordingAlarms {
     ) -> Result<Vec<i32>, AlarmError> {
         self.resolved.lock().unwrap().push((project_id, alarm_type));
         Ok(vec![1])
+    }
+    async fn open_projects(
+        &self,
+        alarm_type: AlarmType,
+        _limit: u64,
+    ) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(self
+            .open
+            .iter()
+            .filter(|(kind, _)| *kind == alarm_type)
+            .map(|(_, project)| *project)
+            .collect())
     }
 }
 
@@ -397,20 +414,28 @@ async fn alert_actions_fire_and_resolve_by_project_and_type() {
 
 struct FailingAlarms;
 
+fn unavailable() -> AlarmError {
+    AlarmError::Database {
+        operation: "storing an alarm".into(),
+        reason: "unavailable".into(),
+    }
+}
+
 #[async_trait::async_trait]
 impl AlarmSink for FailingAlarms {
     async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
-        Err(AlarmError::Database {
-            operation: "storing an alarm".into(),
-            reason: "unavailable".into(),
-        })
+        Err(unavailable())
     }
     async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
-        Err(AlarmError::Database {
-            operation: "storing an alarm".into(),
-            reason: "unavailable".into(),
-        })
+        Err(unavailable())
     }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Err(unavailable())
+    }
+}
+
+fn mock_db() -> Arc<DatabaseConnection> {
+    Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection())
 }
 
 #[tokio::test]
@@ -422,49 +447,160 @@ async fn a_fire_that_fails_is_handed_back_and_the_writer_forgets_it() {
         actions.extend(window.observe(&refused, Utc::now()));
     }
     let key = (VaultAlarm::AccessDenied, Some(7));
-    assert_eq!(
-        apply_alarm(&FailingAlarms, actions.remove(0)).await,
-        Some(key)
-    );
-    // A failed resolve is only logged: nothing is open on this side.
-    let resolve = AlertAction::Resolve {
-        alarm: VaultAlarm::AccessDenied,
-        project_id: Some(7),
-    };
-    assert_eq!(apply_alarm(&FailingAlarms, resolve).await, None);
+    let failed = apply_alarm(&FailingAlarms, actions.remove(0)).await;
+    assert_eq!(failed, Some(AlarmFeedback::FireFailed(key)));
 
-    let db =
-        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
-    let (mut writer, _, _alarms, failed) = writer_with_queue(db, 1);
+    let (mut writer, _, _alarms, feedback) = writer_with_queue(mock_db(), 1);
     writer.window = window;
     assert_eq!(writer.window.firing(), 1);
-    failed.try_send(key).unwrap();
-    writer.forget_failed_fires();
+    feedback.try_send(failed.unwrap()).unwrap();
+    writer.apply_feedback();
     assert_eq!(writer.window.firing(), 0);
 }
 
 #[tokio::test]
-async fn a_fire_the_alarm_queue_cannot_take_is_forgotten() {
-    let db =
-        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
-    let (mut writer, _, _alarms, _failed) = writer_with_queue(db, 1);
-    // Fill the one-slot queue.
+async fn a_resolve_that_fails_stays_open_and_the_next_quiet_window_tries_again() {
+    let start = Utc::now();
+    let key = (VaultAlarm::CredentialRejected, Some(7));
+    let resolve = AlertAction::Resolve {
+        alarm: key.0,
+        project_id: key.1,
+    };
+    let failed = apply_alarm(&FailingAlarms, resolve.clone()).await;
+    assert_eq!(failed, Some(AlarmFeedback::ResolveFailed(key)));
+
+    let (mut writer, _, _alarms, feedback) = writer_with_queue(mock_db(), 4);
+    writer.window = AlertWindow::new(start);
+    feedback.try_send(failed.unwrap()).unwrap();
+    writer.apply_feedback();
+    assert_eq!(writer.window.firing(), 1, "still open, so tracked");
+    let again = writer
+        .window
+        .rotate(start + Duration::seconds(ALERT_WINDOW_SECS));
+    assert_eq!(again, [resolve]);
+}
+
+#[tokio::test]
+async fn a_change_the_alarm_queue_cannot_take_is_tried_again_later() {
+    let (mut writer, _, _alarms, _feedback) = writer_with_queue(mock_db(), 1);
+    // Fill the one-slot queue with a resolution: it is kept open.
     writer.queue_alarms(vec![AlertAction::Resolve {
         alarm: VaultAlarm::CredentialRejected,
         project_id: Some(7),
     }]);
+    writer.queue_alarms(vec![AlertAction::Resolve {
+        alarm: VaultAlarm::CredentialRejected,
+        project_id: Some(8),
+    }]);
+    assert_eq!(
+        writer.window.firing(),
+        1,
+        "the dropped resolution is retried"
+    );
     let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
     let mut actions = Vec::new();
     for _ in 0..DENIED_THRESHOLD {
         actions.extend(writer.window.observe(&refused, Utc::now()));
     }
-    assert_eq!(writer.window.firing(), 1);
+    assert_eq!(writer.window.firing(), 2);
     writer.queue_alarms(actions);
     assert_eq!(
         writer.window.firing(),
-        0,
+        1,
         "the dropped fire can be raised again"
     );
+}
+
+#[tokio::test]
+async fn alarms_open_before_a_restart_are_tracked_closed_when_quiet_and_not_raised_twice() {
+    let start = Utc::now();
+    let alarms = RecordingAlarms {
+        open: vec![(AlarmType::VaultAccessDenied, Some(7))],
+        ..Default::default()
+    };
+    let (mut writer, _, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
+    writer.window = AlertWindow::new(start);
+    writer.track_open_alarms(&alarms).await;
+    assert_eq!(writer.window.firing(), 1);
+    // Still refusing after the restart: no second alarm.
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    for _ in 0..DENIED_THRESHOLD {
+        assert!(writer.window.observe(&refused, start).is_empty());
+    }
+    // Quiet for a whole window: closed.
+    let next = start + Duration::seconds(ALERT_WINDOW_SECS);
+    assert!(
+        writer.window.rotate(next).is_empty(),
+        "the first window was over"
+    );
+    let resolved = writer
+        .window
+        .rotate(next + Duration::seconds(ALERT_WINDOW_SECS));
+    assert_eq!(
+        resolved,
+        [AlertAction::Resolve {
+            alarm: VaultAlarm::AccessDenied,
+            project_id: Some(7)
+        }]
+    );
+    // An alarm service that cannot answer leaves nothing tracked.
+    let (mut blind, _, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
+    blind.track_open_alarms(&FailingAlarms).await;
+    assert_eq!(blind.window.firing(), 0);
+}
+
+#[test]
+fn tunnel_cuts_from_revocation_or_expiry_are_not_refusals() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let cut = stored(proxy_event("proxy.tunnel_cut", AuditOutcome::Denied));
+    assert!(!cut.event.is_refusal());
+    for _ in 0..DENIED_THRESHOLD * 3 {
+        assert!(window.observe(&cut, start).is_empty());
+    }
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    assert!(refused.event.is_refusal());
+}
+
+#[tokio::test]
+async fn a_failed_gap_write_keeps_the_gap_without_counting_its_events_twice() {
+    let (mut writer, dropped, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
+    dropped.add_for_tests(10);
+    // The mock database answers nothing, so every insert attempt fails.
+    writer.flush(&mut Vec::new()).await;
+    writer.flush(&mut Vec::new()).await;
+    assert_eq!(dropped.unreported(), 10, "the gap is still to be written");
+    assert_eq!(dropped.total(), 10, "and its events are counted once");
+    // A failed batch adds only its own events.
+    let mut batch = vec![AccessEvent::from_audit(&brokered("proxy.inject"))];
+    writer.flush(&mut batch).await;
+    assert_eq!((dropped.unreported(), dropped.total()), (11, 11));
+}
+
+#[tokio::test]
+async fn events_the_proxy_dropped_before_shipping_become_a_gap() {
+    let upstream = Arc::new(std::sync::atomic::AtomicU64::new(3));
+    let (mut writer, dropped, _alarms, _feedback) = writer_with_queue(mock_db(), 4);
+    let reader = Arc::clone(&upstream);
+    writer.upstream = Arc::new(move || reader.load(std::sync::atomic::Ordering::Relaxed));
+    writer.upstream_seen = 3;
+    writer.count_upstream_drops();
+    assert_eq!(
+        dropped.total(),
+        0,
+        "drops from before the log started are not its gap"
+    );
+    upstream.store(8, std::sync::atomic::Ordering::Relaxed);
+    writer.count_upstream_drops();
+    writer.count_upstream_drops();
+    assert_eq!((dropped.unreported(), dropped.total()), (5, 5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_database_call_that_never_answers_is_cut_off() {
+    let stuck = std::future::pending::<()>();
+    assert_eq!(with_deadline(stuck).await, Err(TimedOut));
+    assert_eq!(with_deadline(async { 4 }).await, Ok(4));
 }
 
 #[tokio::test]
@@ -529,7 +665,7 @@ fn writer(db: Arc<DatabaseConnection>) -> (Writer, Arc<DropCounter>, mpsc::Recei
     (writer, dropped, alarm_rx)
 }
 
-type FailedFires = mpsc::Sender<(VaultAlarm, Option<i32>)>;
+type Feedback = mpsc::Sender<AlarmFeedback>;
 
 fn writer_with_queue(
     db: Arc<DatabaseConnection>,
@@ -538,11 +674,11 @@ fn writer_with_queue(
     Writer,
     Arc<DropCounter>,
     mpsc::Receiver<AlertAction>,
-    FailedFires,
+    Feedback,
 ) {
     let dropped = Arc::new(DropCounter::default());
     let (alarm_tx, alarm_rx) = mpsc::channel(alarm_queue);
-    let (failed_tx, failed_rx) = mpsc::channel(alarm_queue);
+    let (feedback_tx, feedback_rx) = mpsc::channel(alarm_queue);
     (
         Writer {
             db,
@@ -550,11 +686,13 @@ fn writer_with_queue(
             grants: GrantCache::default(),
             window: AlertWindow::new(Utc::now()),
             alarm_tx,
-            failed_fires: failed_rx,
+            feedback: feedback_rx,
+            upstream: Arc::new(|| 0),
+            upstream_seen: 0,
         },
         dropped,
         alarm_rx,
-        failed_tx,
+        feedback_tx,
     )
 }
 
