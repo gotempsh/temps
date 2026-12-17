@@ -1587,8 +1587,17 @@ fn generate_lookup_paths(filename: &str) -> Vec<String> {
 
 /// The URL without its `?query` and `#fragment`, or `None` when `filename`
 /// is not a URL or has neither.
+///
+/// A URL starts with a scheme (`https://`, `app:///`); a `://` later on, as in
+/// `~/src/a.js?url=https://example.com/file.js`, does not make a file path a
+/// URL. A scheme holds no `?` or `#`, so the first one found ends the path.
 fn strip_url_query_and_fragment(filename: &str) -> Option<&str> {
-    if !filename.contains("://") {
+    let (scheme, _) = filename.split_once("://")?;
+    let mut chars = scheme.chars();
+    let starts_with_letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    if !starts_with_letter
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
         return None;
     }
     let end = filename.find(['?', '#'])?;
@@ -2449,6 +2458,46 @@ mod tests {
         assert!(
             paths.contains(&"~/_next/static/chunks/main.js".to_string()),
             "{paths:?}"
+        );
+    }
+
+    /// A `://` inside a file path's name does not make it a URL, so the
+    /// path is not cut back to a different file whose map would then apply.
+    #[test]
+    fn test_generate_lookup_paths_file_path_containing_a_url_is_not_truncated() {
+        for path in [
+            "~/src/a.js?url=https://example.com/file.js",
+            "src/a.js#https://example.com/file.js",
+        ] {
+            let paths = generate_lookup_paths(path);
+            assert!(
+                !paths.iter().any(|p| p == "~/src/a.js" || p == "src/a.js"),
+                "{path}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_url_query_and_fragment_requires_a_leading_scheme() {
+        assert_eq!(
+            strip_url_query_and_fragment("app:///src/main.js?v=1"),
+            Some("app:///src/main.js")
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("https://example.com/a.js#f"),
+            Some("https://example.com/a.js")
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("~/src/a.js?url=https://example.com/f.js"),
+            None
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("://example.com/a.js?v=1"),
+            None
+        );
+        assert_eq!(
+            strip_url_query_and_fragment("https://example.com/a.js"),
+            None
         );
     }
 
