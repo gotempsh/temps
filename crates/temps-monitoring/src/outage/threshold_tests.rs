@@ -139,3 +139,131 @@ async fn without_a_threshold_the_first_failed_check_opens_the_outage_as_before()
     assert!(i.checked(MonitorStatus::Operational).await.is_some());
     assert_eq!(i.recovery_notifications(), 1);
 }
+
+/// Pausing a deployment resolves its incident, not its alarm. After a restart,
+/// the first failed check opens the outage again whatever the threshold, so the
+/// recovery after it resolves that alarm instead of leaving it firing.
+#[tokio::test]
+async fn an_alarm_left_without_its_incident_is_resolved_whatever_the_threshold() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(3)).await;
+    let alarm = i.alarm(i.deployment_id, REFUSED, 5).await;
+
+    let opened = i
+        .checked(MonitorStatus::Down)
+        .await
+        .expect("the alarm already counts as the failures before this one");
+    assert_eq!(opened.previous_status, MonitorStatus::Operational);
+    assert_eq!(i.open_incidents().await, 1);
+
+    let recovered = i
+        .checked(MonitorStatus::Operational)
+        .await
+        .expect("the recovery");
+    assert_eq!(recovered.previous_status, MonitorStatus::Down);
+    assert_eq!(i.open_incidents().await, 0);
+    assert_eq!(i.alarm_row(alarm).await.status, "resolved");
+    assert_eq!(i.recovery_notifications(), 1);
+}
+
+/// The polling path reads the latest check on every scan; one failed check
+/// read twice is still one failure.
+#[tokio::test]
+async fn a_scan_counts_each_failed_check_once() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    i.check("down", Some(REFUSED), 2).await;
+    for _ in 0..3 {
+        assert!(i.service.scan_monitors().await.unwrap().is_empty());
+    }
+    assert_eq!(i.open_incidents().await, 0);
+    assert!(i.sent().is_empty(), "{:?}", i.sent());
+
+    i.check("down", Some(REFUSED), 1).await;
+    let events = i.service.scan_monitors().await.unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// A completion that was not received may have been a successful check, so the
+/// failures counted before it no longer prove the next one is consecutive.
+#[tokio::test]
+async fn a_failed_receive_starts_the_count_again() {
+    struct Jobs(std::collections::VecDeque<Result<Job, temps_core::QueueError>>);
+    #[async_trait::async_trait]
+    impl JobReceiver for Jobs {
+        async fn recv(&mut self) -> Result<Job, temps_core::QueueError> {
+            match self.0.pop_front() {
+                Some(next) => next,
+                None => std::future::pending().await,
+            }
+        }
+    }
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    let down = || {
+        Ok(Job::StatusCheckCompleted(
+            temps_core::StatusCheckCompletedJob {
+                monitor_id: i.monitor_id,
+                status: "down".into(),
+                error_message: Some(REFUSED.into()),
+            },
+        ))
+    };
+    let jobs = Jobs(
+        [
+            down(),
+            Err(temps_core::QueueError::ReceiveError("lagged by 1".into())),
+            down(),
+        ]
+        .into(),
+    );
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        i.service.clone().start_monitoring(Box::new(jobs)),
+    )
+    .await;
+    assert_eq!(i.open_incidents().await, 0);
+    assert!(i.sent().is_empty(), "{:?}", i.sent());
+
+    i.report("down", Some(REFUSED)).await;
+    assert_eq!(i.open_incidents().await, 1, "two in a row once received");
+}
+
+/// A failure of the old target does not count towards an outage of the new
+/// one; changing only the threshold keeps the count.
+#[tokio::test]
+async fn a_failure_of_a_replaced_target_does_not_count_for_the_new_one() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    assert!(i.checked(MonitorStatus::Down).await.is_none());
+    status_monitors::ActiveModel {
+        id: Set(i.monitor_id),
+        check_path: Set(Some("/healthz".into())),
+        ..Default::default()
+    }
+    .update(i.db.as_ref())
+    .await
+    .unwrap();
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_none(),
+        "the first failure of the new path"
+    );
+    assert_eq!(i.open_incidents().await, 0);
+
+    i.set_failure_threshold(Some(3)).await;
+    assert!(i.checked(MonitorStatus::Down).await.is_none());
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_some(),
+        "the third failure of the new path: the threshold change kept the count"
+    );
+    assert_eq!(i.open_incidents().await, 1);
+}

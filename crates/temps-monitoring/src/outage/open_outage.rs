@@ -33,7 +33,10 @@ impl OutageDetectionService {
     /// `checked` is the check being processed. An open alarm without an
     /// incident (pausing a deployment resolves only the incident) is enough
     /// for a check that finds the application up to be a recovery, but not for
-    /// one that finds it down to raise no incident.
+    /// one that finds it down to raise no incident: that one opens the outage
+    /// whatever the monitor's failure threshold, so the alarm is resolved by
+    /// the recovery that follows instead of being left behind by a state that
+    /// counts the failure as operational.
     pub(super) async fn restore_state(
         &self,
         monitor: &status_monitors::Model,
@@ -70,7 +73,8 @@ impl OutageDetectionService {
                 consecutive_failures: self.failure_threshold_of(monitor),
             }));
         }
-        if checked.is_outage() {
+        let threshold = self.failure_threshold_of(monitor);
+        if checked.is_outage() && threshold <= 1 {
             return Ok(None);
         }
         let alarm = OpenAlarm::find_by_statement(Statement::from_sql_and_values(
@@ -83,14 +87,23 @@ impl OutageDetectionService {
         ))
         .one(self.db.as_ref())
         .await?;
-        Ok(alarm.map(|alarm| MonitorState {
-            status: if alarm.severity == AlarmSeverity::Critical.as_str() {
-                MonitorStatus::Down
-            } else {
-                MonitorStatus::Degraded
-            },
-            active_incident_id: None,
-            consecutive_failures: self.failure_threshold_of(monitor),
+        Ok(alarm.map(|alarm| {
+            if checked.is_outage() {
+                // One failure short of the threshold: this check opens it.
+                return MonitorState {
+                    consecutive_failures: threshold - 1,
+                    ..MonitorState::OPERATIONAL
+                };
+            }
+            MonitorState {
+                status: if alarm.severity == AlarmSeverity::Critical.as_str() {
+                    MonitorStatus::Down
+                } else {
+                    MonitorStatus::Degraded
+                },
+                active_incident_id: None,
+                consecutive_failures: threshold,
+            }
         }))
     }
 

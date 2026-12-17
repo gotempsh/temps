@@ -34,7 +34,7 @@ pub(super) struct Installation {
     pub(super) service: Arc<OutageDetectionService>,
     project_id: i32,
     environment_id: i32,
-    deployment_id: i32,
+    pub(super) deployment_id: i32,
     old_deployment_id: i32,
     pub(super) monitor_id: i32,
 }
@@ -175,7 +175,7 @@ impl Installation {
         .id
     }
 
-    async fn alarm(&self, deployment_id: i32, message: &str, hours_ago: i64) -> i32 {
+    pub(super) async fn alarm(&self, deployment_id: i32, message: &str, hours_ago: i64) -> i32 {
         let fired = Utc::now() - Duration::hours(hours_ago);
         alarms::ActiveModel {
             project_id: Set(Some(self.project_id)),
@@ -200,7 +200,7 @@ impl Installation {
         .id
     }
 
-    async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) {
+    pub(super) async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) {
         status_checks::ActiveModel {
             monitor_id: Set(self.monitor_id),
             status: Set(status.into()),
@@ -247,7 +247,7 @@ impl Installation {
             .unwrap()
     }
 
-    async fn alarm_row(&self, id: i32) -> alarms::Model {
+    pub(super) async fn alarm_row(&self, id: i32) -> alarms::Model {
         alarms::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await

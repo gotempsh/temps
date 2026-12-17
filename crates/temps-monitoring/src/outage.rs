@@ -125,6 +125,32 @@ impl MonitorState {
     };
 }
 
+/// What a monitor's checks are evidence about: where and how they probe and
+/// what counts as up. Failed checks of another target or path do not count
+/// towards opening an outage of this one; the threshold and the name are left
+/// out, so changing them keeps the count.
+fn checked_subject(monitor: &status_monitors::Model) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    monitor.environment_id.hash(&mut hasher);
+    monitor.check_kind.hash(&mut hasher);
+    monitor.target.hash(&mut hasher);
+    monitor
+        .check_spec
+        .as_ref()
+        .map(ToString::to_string)
+        .hash(&mut hasher);
+    monitor.check_path.hash(&mut hasher);
+    monitor.check_path_revision.hash(&mut hasher);
+    monitor
+        .accepted_statuses
+        .as_ref()
+        .map(ToString::to_string)
+        .hash(&mut hasher);
+    monitor.probe_from_nodes.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The state a check leaves, and the status it moved from when the change is one to report.
 fn advance(
     previous: Option<&MonitorState>,
@@ -213,6 +239,11 @@ pub struct OutageDetectionService {
     /// What was left open when each unverified monitor was last judged, so
     /// its history is not read again on every check.
     reviewed_unverified: RwLock<HashMap<i32, unverified::Reviewed>>,
+    /// The last check `scan_monitors` judged for each monitor, so reading the
+    /// same check again on the next scan does not count it twice.
+    scanned_checks: RwLock<HashMap<i32, i32>>,
+    /// [`checked_subject`] of each monitor when its last check was judged.
+    checked_subjects: RwLock<HashMap<i32, u64>>,
     /// Number of consecutive failures before triggering alert
     failure_threshold: u32,
     /// Minimum time between alerts for same monitor (to avoid spam)
@@ -232,6 +263,8 @@ impl OutageDetectionService {
             job_queue: None,
             monitor_states: RwLock::new(HashMap::new()),
             reviewed_unverified: RwLock::new(HashMap::new()),
+            scanned_checks: RwLock::new(HashMap::new()),
+            checked_subjects: RwLock::new(HashMap::new()),
             failure_threshold: 1, // Alert on first failure
             alert_cooldown: Duration::minutes(5),
         }
@@ -433,7 +466,22 @@ impl OutageDetectionService {
         };
 
         let mut states = self.monitor_states.write().await;
-        let previous_state = states.get(&monitor_id).cloned().or(restored);
+        let mut previous_state = states.get(&monitor_id).cloned().or(restored);
+        // Failures counted against another target or path prove nothing
+        // about this one: the count starts again, an open outage stays.
+        let subject = checked_subject(&monitor);
+        let previous_subject = self
+            .checked_subjects
+            .write()
+            .await
+            .insert(monitor_id, subject);
+        if let Some(state) = previous_state.as_mut() {
+            if previous_subject.is_some_and(|previous| previous != subject)
+                && !state.status.is_outage()
+            {
+                state.consecutive_failures = 0;
+            }
+        }
 
         let threshold = self.failure_threshold_of(&monitor);
         let (next, transition_from) = advance(previous_state.as_ref(), status, threshold);
@@ -917,6 +965,14 @@ impl OutageDetectionService {
             .write()
             .await
             .retain(|id, _| active_ids.contains(id));
+        self.scanned_checks
+            .write()
+            .await
+            .retain(|id, _| active_ids.contains(id));
+        self.checked_subjects
+            .write()
+            .await
+            .retain(|id, _| active_ids.contains(id));
         {
             let mut states = self.monitor_states.write().await;
             let before = states.len();
@@ -950,11 +1006,21 @@ impl OutageDetectionService {
                         .await;
                     continue;
                 }
+                // A scan reads the latest check, which may be the one the
+                // previous scan judged: counting it again would open an
+                // outage from one failed check repeated.
+                if self.scanned_checks.read().await.get(&monitor.id) == Some(&check.id) {
+                    continue;
+                }
                 let status = MonitorStatus::from_str(&check.status);
-                if let Some(event) = self
+                let event = self
                     .process_check(monitor.id, status, check.error_message)
-                    .await?
-                {
+                    .await?;
+                self.scanned_checks
+                    .write()
+                    .await
+                    .insert(monitor.id, check.id);
+                if let Some(event) = event {
                     events.push(event);
                 }
             }
@@ -1004,10 +1070,25 @@ impl OutageDetectionService {
             .collect()
     }
 
+    /// Forget the failed checks counted towards opening an outage, for one
+    /// monitor or for all of them. A completion this service did not judge
+    /// may have been a successful check, so the failures before it no longer
+    /// prove that the next one is consecutive. An open outage is kept.
+    async fn forget_unconfirmed_failures(&self, monitor_id: Option<i32>) {
+        let mut states = self.monitor_states.write().await;
+        for (id, state) in states.iter_mut() {
+            if monitor_id.is_none_or(|monitor_id| monitor_id == *id) && !state.status.is_outage() {
+                state.consecutive_failures = 0;
+            }
+        }
+    }
+
     /// Clear cached state for a monitor (e.g., when monitor is deleted)
     pub async fn clear_monitor_state(&self, monitor_id: i32) {
         let mut states = self.monitor_states.write().await;
         states.remove(&monitor_id);
+        drop(states);
+        self.checked_subjects.write().await.remove(&monitor_id);
     }
 
     /// Retire HTTP state after an environment adopts a portless worker. No
@@ -1147,6 +1228,7 @@ WHERE NOT EXISTS (
                                 "Failed to process status check for monitor {}: {:?}",
                                 job.monitor_id, e
                             );
+                            self.forget_unconfirmed_failures(Some(job.monitor_id)).await;
                         }
                     }
                 }
@@ -1155,6 +1237,8 @@ WHERE NOT EXISTS (
                 }
                 Err(e) => {
                     error!("Error receiving job in outage detection service: {:?}", e);
+                    // A missed completion may have been a successful check.
+                    self.forget_unconfirmed_failures(None).await;
                     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
                 }
             }
