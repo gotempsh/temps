@@ -42,7 +42,12 @@ function renderWithBar(
     fetch: Object.assign(
       (input: RequestInfo | URL) => {
         const url = new URL(input instanceof Request ? input.url : input)
-        if (url.pathname.endsWith('/otel/logs')) requests.push(url)
+        if (!url.pathname.endsWith('/otel/logs')) {
+          // Other reads (the setup prompt's signal status) stay pending: a
+          // logs body would not have their shape.
+          return new Promise<Response>(() => {})
+        }
+        requests.push(url)
         if (respond) return Promise.resolve(respond(url))
         return new Promise<Response>(() => {})
       },
