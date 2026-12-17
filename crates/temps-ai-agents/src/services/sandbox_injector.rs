@@ -61,12 +61,17 @@ pub(crate) fn sanitize_secret_mount_path(requested: &str, secret_name: &str) -> 
     }
 }
 
-/// A secret name as a single file name: every byte outside `[A-Za-z0-9._-]`
-/// (path separators included) becomes `_`, and a result of `.` or `..` is
-/// replaced, so the name can never leave the directory it is joined onto.
+/// A secret name as a single file name: every character outside
+/// `[A-Za-z0-9._-]` (path separators included) becomes `_`, and a result of
+/// `.` or `..` is replaced, so the name can never leave the directory it is
+/// joined onto.
+///
+/// A name that is already a plain file name is returned unchanged. Any other
+/// name gets a suffix derived from the original name, so two secrets whose
+/// names differ only in replaced characters (`a b` and `a_b`) still get
+/// separate files instead of one overwriting the other.
 fn secret_file_name(secret_name: &str) -> String {
     let name: String = secret_name
-        .trim()
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -76,10 +81,24 @@ fn secret_file_name(secret_name: &str) -> String {
             }
         })
         .collect();
-    match name.as_str() {
-        "" | "." | ".." => "secret".to_string(),
-        _ => name,
+    let base = match name.as_str() {
+        "" | "." | ".." => "secret",
+        _ => name.as_str(),
+    };
+    if base == secret_name {
+        return name;
     }
+    format!("{base}-{:016x}", fnv1a_64(secret_name.as_bytes()))
+}
+
+/// FNV-1a, 64-bit. Fixed constants, so a secret's fallback file name stays
+/// the same across releases (unlike `std`'s `DefaultHasher`).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
 }
 
 /// Convert a merged `mcpServers` map (Claude Code JSON format) into Codex CLI
@@ -797,9 +816,38 @@ mod tests {
     fn secret_file_name_keeps_ordinary_names() {
         assert_eq!(secret_file_name("gcp-creds.json"), "gcp-creds.json");
         assert_eq!(secret_file_name("API_KEY_2"), "API_KEY_2");
-        assert_eq!(secret_file_name("a/b c"), "a_b_c");
-        assert_eq!(secret_file_name(".."), "secret");
-        assert_eq!(secret_file_name(""), "secret");
+        assert_eq!(secret_file_name("secret"), "secret");
+        // Renamed names keep the readable part and gain a 16-hex suffix.
+        let renamed = secret_file_name("a/b c");
+        assert!(renamed.starts_with("a_b_c-"), "{renamed}");
+        assert_eq!(renamed.len(), "a_b_c-".len() + 16, "{renamed}");
+        assert!(secret_file_name("..").starts_with("secret-"));
+        assert!(secret_file_name("").starts_with("secret-"));
+        // Stable across calls (and releases: fixed FNV-1a constants).
+        assert_eq!(secret_file_name("a/b c"), renamed);
+    }
+
+    #[test]
+    fn secret_file_name_keeps_distinct_names_in_distinct_files() {
+        // Names that differ only in characters the fallback replaces must not
+        // share a file, or one secret silently overwrites the other.
+        let names = [
+            "a_b", "a b", "a/b", "a\\b", " a_b", "a_b ", "a:b", "secret", "", ".", "..", "/",
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for name in names {
+            let file = sanitize_secret_mount_path("", name);
+            if let Some(other) = seen.insert(file.clone(), name) {
+                panic!("secrets {other:?} and {name:?} both map to {file}");
+            }
+        }
+    }
+
+    #[test]
+    fn fnv1a_64_matches_reference_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
     }
 
     #[test]
