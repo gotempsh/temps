@@ -861,10 +861,6 @@ mod engine_error_tests {
                 crate::externalsvc::NOT_APPLIED_ROLLED_BACK
             ),
         });
-        assert!(
-            port.to_string().contains(leaked),
-            "the response still explains"
-        );
         assert_eq!(
             port.saved_but_not_applied_summary().as_deref(),
             Some(

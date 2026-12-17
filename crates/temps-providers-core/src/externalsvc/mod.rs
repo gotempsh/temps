@@ -145,16 +145,35 @@ pub fn env_overrides_not_applied(
     container_name: &str,
     guard: &recreate_guard::RecreateGuardError,
 ) -> EngineError {
-    let what = if guard.is_refusal() {
-        NOT_APPLIED_REFUSED
-    } else {
-        NOT_APPLIED_ROLLED_BACK
-    };
     EngineError::EnvOverridesNotApplied {
         service: service_name.to_string(),
         container: container_name.to_string(),
-        reason: format!("{what}: {guard}"),
+        reason: not_applied_reason(service_name, container_name, guard),
     }
+}
+
+/// The `reason` of a change that was saved but not applied, which reaches
+/// the HTTP response of anyone who may edit the service. A refusal is said in
+/// full: the guard builds it from the container's mounts and paths before
+/// touching anything. A rolled-back replacement is not: its diagnostic quotes
+/// the replacement's output, which can print a write-only value the image was
+/// given and the caller may not read, so it goes to the server log only.
+fn not_applied_reason(
+    service_name: &str,
+    container_name: &str,
+    guard: &recreate_guard::RecreateGuardError,
+) -> String {
+    if guard.is_refusal() {
+        return format!("{NOT_APPLIED_REFUSED}: {guard}");
+    }
+    tracing::warn!(
+        service = %service_name,
+        container = %container_name,
+        error = %guard,
+        "The replacement container failed and the original was restored; its error is kept \
+         out of the response"
+    );
+    format!("{NOT_APPLIED_ROLLED_BACK} (the server log has the replacement's error)")
 }
 
 /// The error for a service whose edited host port could not be applied:
@@ -167,16 +186,11 @@ pub fn host_port_not_applied(
     ports: &str,
     guard: &recreate_guard::RecreateGuardError,
 ) -> EngineError {
-    let what = if guard.is_refusal() {
-        NOT_APPLIED_REFUSED
-    } else {
-        NOT_APPLIED_ROLLED_BACK
-    };
     EngineError::HostPortNotApplied {
         service: service_name.to_string(),
         container: container_name.to_string(),
         ports: ports.to_string(),
-        reason: format!("{what}: {guard}"),
+        reason: not_applied_reason(service_name, container_name, guard),
     }
 }
 
@@ -843,7 +857,11 @@ mod env_recreate_tests {
                 let message = error.to_string();
                 assert!(message.contains("redis-cache"), "{message}");
                 assert!(message.contains("not applied"), "{message}");
-                assert!(message.contains("exited with code 1"), "{message}");
+                assert!(message.contains(NOT_APPLIED_ROLLED_BACK), "{message}");
+                assert!(
+                    !message.contains("exited with code 1"),
+                    "the replacement's output stays in the server log: {message}"
+                );
             }
             other => panic!("expected start-then-fail, got {other:?}"),
         }
@@ -909,23 +927,51 @@ mod env_recreate_tests {
     }
 
     /// A rolled-back replacement leaves the original in place too: the port
-    /// was still not applied.
+    /// was still not applied. The 409 says so and names both ports, but never
+    /// quotes the replacement's output: an image can print a write-only value
+    /// there (unkeyed, so no redactor recognises it), and anyone who may edit
+    /// the service reads this response, not only those who may read secrets.
     #[tokio::test]
-    async fn a_rolled_back_port_change_is_an_error_naming_both_ports() {
+    async fn a_rolled_back_port_change_never_returns_the_replacement_output() {
+        let printed = "invalid exporter credential 'synthetic-token-4832'";
+        let replacement = RecreateGuardError::ReplacementFailed {
+            engine: ManagedEngine::Postgres,
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            operation: "applying its configuration".to_string(),
+            reason: format!("container exited with code 1: {printed}"),
+            rollback: String::new(),
+            original_in_place: true,
+        };
         let error = finish_drift_recreate(
             &unreachable_docker(),
-            Err(replacement_failed(true)),
-            "cache",
-            "redis-cache",
+            Err(replacement.into()),
+            "orders",
+            "postgres-orders",
             Some(PORT_DRIFT),
         )
         .await
         .expect_err("a port change that was rolled back is not applied");
         assert!(
             matches!(&error, EngineError::HostPortNotApplied { reason, .. }
-                if reason.contains("exited with code 1")),
+                if reason.starts_with(NOT_APPLIED_ROLLED_BACK)),
             "{error:?}"
         );
+        let problem = temps_core::problemdetails::Problem::from(&error);
+        assert_eq!(problem.status_code.as_u16(), 409);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            detail.contains("6460") && detail.contains("6390"),
+            "{detail}"
+        );
+        assert!(detail.contains(NOT_APPLIED_ROLLED_BACK), "{detail}");
+        assert!(!detail.contains("synthetic-token"), "{detail}");
+        assert!(!detail.contains("exited with code 1"), "{detail}");
     }
 
     /// Without an edited port nothing changes: a refused override recreate

@@ -149,22 +149,13 @@ impl ExternalServiceManager {
         let inferred_params = match service_instance.init(config).await {
             Ok(inferred) => inferred,
             Err(error) => {
-                if Self::stays_stopped_after_failed_init(was_stopped, &error) {
-                    warn!(
-                        service_id,
-                        error = %error,
-                        "The edited host port of stopped service {} was not applied; stopping its original container again",
-                        service_id
-                    );
-                    if let Err(stop_error) = service_instance.stop().await {
-                        error!(
-                            service_id,
-                            error = %stop_error,
-                            "Could not stop the original container of stopped service {} after its edited host port was not applied",
-                            service_id
-                        );
-                    }
-                }
+                Self::keep_stopped_after_unapplied_port(
+                    service_id,
+                    was_stopped,
+                    &error,
+                    service_instance.as_ref(),
+                )
+                .await;
                 return Err(Self::initialization_failure(
                     service_id,
                     &service.name,
@@ -178,15 +169,23 @@ impl ExternalServiceManager {
         self.store_inferred_parameters(service_id, service_instance.as_ref(), inferred_params)
             .await?;
 
-        // Start the service (create and start container)
-        service_instance.start().await.map_err(|error| {
-            Self::initialization_failure(
+        // Start the service (create and start container). An engine that
+        // applies drift on start (MongoDB) reports an unapplied port here.
+        if let Err(error) = service_instance.start().await {
+            Self::keep_stopped_after_unapplied_port(
+                service_id,
+                was_stopped,
+                &error,
+                service_instance.as_ref(),
+            )
+            .await;
+            return Err(Self::initialization_failure(
                 service_id,
                 &service.name,
                 error,
                 "Failed to start service: ",
-            )
-        })?;
+            ));
+        }
 
         // `running`, or `starting` until the engine's readiness gate
         // confirms the service can serve a real request. Built from the
@@ -788,6 +787,34 @@ impl ExternalServiceManager {
         was_stopped && matches!(error, EngineError::HostPortNotApplied { .. })
     }
 
+    /// Stop the original container again when `init` or `start` of a service
+    /// that was stopped before the update failed with an unapplied host port
+    /// ([`Self::stays_stopped_after_failed_init`]): the engine started it so
+    /// a running service keeps answering, and a stopped one must not.
+    async fn keep_stopped_after_unapplied_port(
+        service_id: i32,
+        was_stopped: bool,
+        error: &EngineError,
+        service_instance: &dyn ExternalService,
+    ) {
+        if !Self::stays_stopped_after_failed_init(was_stopped, error) {
+            return;
+        }
+        warn!(
+            service_id,
+            "The edited host port of stopped service {} was not applied; stopping its original container again",
+            service_id
+        );
+        if let Err(stop_error) = service_instance.stop().await {
+            error!(
+                service_id,
+                error = %stop_error,
+                "Could not stop the original container of stopped service {} after its edited host port was not applied",
+                service_id
+            );
+        }
+    }
+
     /// Whether `error` is the recreate guard's verdict on a replacement:
     /// re-initializing after it would stop whatever holds the container's
     /// name and recreate it again, over an original that may still be set
@@ -1005,6 +1032,106 @@ mod tests {
             true,
             &EngineError::failed("orders", "image pull failed")
         ));
+    }
+
+    /// A service whose engine applies drift on `start` (MongoDB) and only
+    /// counts how often it is stopped.
+    struct CountsStops(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl ExternalService for CountsStops {
+        async fn init(
+            &self,
+            _config: ServiceConfig,
+        ) -> crate::externalsvc::error::Result<HashMap<String, String>> {
+            Ok(HashMap::new())
+        }
+        async fn health_check(&self) -> crate::externalsvc::error::Result<bool> {
+            Ok(true)
+        }
+        fn get_type(&self) -> ServiceType {
+            ServiceType::Mongodb
+        }
+        fn get_name(&self) -> String {
+            "orders".to_string()
+        }
+        fn get_connection_info(&self) -> crate::externalsvc::error::Result<String> {
+            Ok(String::new())
+        }
+        async fn cleanup(&self) -> crate::externalsvc::error::Result<()> {
+            Ok(())
+        }
+        fn get_parameter_schema(&self) -> Option<serde_json::Value> {
+            None
+        }
+        async fn start(&self) -> crate::externalsvc::error::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> crate::externalsvc::error::Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn remove(&self) -> crate::externalsvc::error::Result<()> {
+            Ok(())
+        }
+        fn get_environment_variables(
+            &self,
+            _parameters: &HashMap<String, String>,
+        ) -> crate::externalsvc::error::Result<HashMap<String, String>> {
+            Ok(HashMap::new())
+        }
+        fn get_docker_environment_variables(
+            &self,
+            _parameters: &HashMap<String, String>,
+        ) -> crate::externalsvc::error::Result<HashMap<String, String>> {
+            Ok(HashMap::new())
+        }
+        fn get_local_address(
+            &self,
+            _service_config: ServiceConfig,
+        ) -> crate::externalsvc::error::Result<String> {
+            Ok(String::new())
+        }
+        fn get_effective_address(
+            &self,
+            _service_config: ServiceConfig,
+        ) -> crate::externalsvc::error::Result<(String, String)> {
+            Ok((String::new(), String::new()))
+        }
+        fn get_docker_container_name(&self) -> String {
+            "mongodb-orders".to_string()
+        }
+        fn get_docker_internal_port(&self) -> String {
+            "27017".to_string()
+        }
+    }
+
+    /// The same compensation runs whether `init` or `start` reported the
+    /// unapplied port: MongoDB applies drift on `start`, so a stopped
+    /// service it started again is stopped again too. A running service, or
+    /// any other failure, is left alone.
+    #[tokio::test]
+    async fn a_stopped_service_is_stopped_again_whichever_step_reports_the_port() {
+        let not_applied = EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "mongodb-orders".to_string(),
+            ports: "host port for 27017/tcp is 27018, not 27100".to_string(),
+            reason: crate::externalsvc::NOT_APPLIED_ROLLED_BACK.to_string(),
+        };
+        let service = CountsStops(std::sync::atomic::AtomicUsize::new(0));
+        ExternalServiceManager::keep_stopped_after_unapplied_port(7, true, &not_applied, &service)
+            .await;
+        assert_eq!(service.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        ExternalServiceManager::keep_stopped_after_unapplied_port(7, false, &not_applied, &service)
+            .await;
+        ExternalServiceManager::keep_stopped_after_unapplied_port(
+            7,
+            true,
+            &EngineError::failed("orders", "image pull failed"),
+            &service,
+        )
+        .await;
+        assert_eq!(service.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
     #[cfg(feature = "docker-tests")]
     use crate::externalsvc::ServiceType;

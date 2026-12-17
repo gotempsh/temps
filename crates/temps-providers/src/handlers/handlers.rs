@@ -1379,6 +1379,29 @@ async fn update_service(
     permission_guard!(auth, ExternalServicesWrite);
     super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
 
+    // The manager commits the new configuration, stops the container and
+    // replaces it, then the outcome is audited. A client that disconnects
+    // (or a proxy that times out) during an image pull or the replacement
+    // must not cut that short: the container would stay stopped while the
+    // row says running, and the write would go unaudited.
+    let service = run_to_completion(
+        "update a service",
+        id,
+        update_and_audit(app_state, auth, metadata, id, request),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(service)))
+}
+
+/// [`update_service`]'s work: update the service and audit the outcome, an
+/// update that was saved but not applied included.
+async fn update_and_audit(
+    app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    id: i32,
+    request: UpdateExternalServiceRequest,
+) -> Result<crate::services::ExternalServiceInfo, Problem> {
     let service_config = crate::services::UpdateExternalServiceRequest {
         parameters: request.parameters.clone(),
         name: None,
@@ -1408,9 +1431,11 @@ async fn update_service(
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok((StatusCode::OK, Json(service)))
+            Ok(service)
         }
         Err(e) => {
+            // Logged here: a client that left never sees the answer.
+            warn!(service_id = id, error = %e, "Updating service {} failed", id);
             audit_saved_but_not_applied(&app_state, &auth, &metadata, id, &request.parameters, &e)
                 .await;
             if let Some(problem) = upgrade_error_problem(&e) {
