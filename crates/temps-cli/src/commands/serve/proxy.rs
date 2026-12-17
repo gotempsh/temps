@@ -131,6 +131,21 @@ pub(crate) struct LocalRouting {
     pub public_addresses: Vec<String>,
 }
 
+/// Where this `temps serve` process stands in a self-update socket handoff
+/// (ADR-130), as the proxy half needs it.
+///
+/// One value rather than two parameters because the two halves are only ever
+/// correct together: a successor that received the sockets must also be the
+/// one that hands them on, and a predecessor must name the same socket the
+/// successor is waiting at.
+pub struct ProxyHandoff {
+    /// Firing it makes Pingora send its listening sockets to the successor
+    /// and drain. Stays pending on a process that cannot hand over.
+    pub hand_over_public_listeners: temps_core::ReleaseSignal,
+    /// Set in both halves of a handoff; `None` on every ordinary start.
+    pub graceful_upgrade: Option<temps_proxy::GracefulUpgrade>,
+}
+
 /// Reload the route table once, so the deployment DNS publisher runs and
 /// points the names at the gateway now served, or withdraws them (ADR-104
 /// D3). In the background: a reload reads the database and must not delay
@@ -420,6 +435,10 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
     });
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards its sibling's arguments unchanged; a struct would only rename them"
+)]
 pub(crate) fn spawn_control_plane_dns_bootstrap_with_docker_discovery(
     runtime: &tokio::runtime::Handle,
     db: Arc<DbConnection>,
@@ -594,6 +613,7 @@ pub fn start_proxy_server(
     tunnel_origin: Option<Arc<temps_core::tunnel_origin::ControlPlaneTunnelOrigin>>,
     private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
     listeners_bound: temps_proxy::fatal_service::ListenersBound,
+    handoff: ProxyHandoff,
 ) -> anyhow::Result<()> {
     let console_address = config.console_address.clone();
     let console_ingress_address = config.public_surface_address().map(str::to_string);
@@ -756,6 +776,9 @@ pub fn start_proxy_server(
         private_ingress,
         // Read by the self-updater (issue #2251).
         listeners_bound: Some(listeners_bound),
+        // ADR-130: set only in a successor, which takes these listeners from
+        // the process that still holds them instead of binding its own.
+        graceful_upgrade: handoff.graceful_upgrade,
     };
 
     info!(
@@ -771,6 +794,7 @@ pub fn start_proxy_server(
         Duration::from_secs(30),
         db.clone(),
         config.data_dir.clone(),
+        handoff.hand_over_public_listeners,
     )) as Box<dyn ProxyShutdownSignal>;
     let stateless_instance_id = rt.block_on(temps_config::stateless_instance_id(db.as_ref()))?;
     let stateless_storage = temps_file_store::s3_config::resolve_stateless_storage_for(

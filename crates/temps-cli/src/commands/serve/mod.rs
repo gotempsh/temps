@@ -35,6 +35,15 @@ const POST_MIGRATION_INDEX_MAX_RETRY: std::time::Duration = std::time::Duration:
 /// interval rather than delaying the proxy indefinitely or becoming open.
 const PROJECT_IP_GATE_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long the `READY=1` notification waits for this process to be serving
+/// before it is sent anyway.
+///
+/// Sent late rather than never: a `Type=notify` unit that never gets it is
+/// killed at `TimeoutStartSec`, so a listener that is slow to bind must not
+/// turn a working server into a failed start. Shorter than systemd's 90 s
+/// default so the notification still lands inside it.
+const READY_NOTIFY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 type ResolvedProxyGates = (
     Option<Arc<dyn temps_core::ProjectIpGate>>,
     Option<Arc<dyn temps_core::RequestPolicyGate>>,
@@ -432,6 +441,18 @@ pub struct ServeCommand {
     /// unless `--otel-export` is given; see docs/howto/export-server-traces.
     #[command(flatten)]
     pub otel: crate::otel_export::OtelArgs,
+
+    /// Internal: take over from the `temps serve` that is still running
+    /// (ADR-130). Not for operators — a self-update passes it, with the
+    /// directory holding that handoff's control socket.
+    ///
+    /// A process started with it loads its pools, plugins and routing tables
+    /// and then WAITS: it binds no listener of its own, runs no scheduler,
+    /// takes no leader election and writes nothing until the process it is
+    /// taking over from has released them. Starting one by hand would leave a
+    /// server that never finishes starting.
+    #[arg(long, hide = true, value_name = "DIR")]
+    pub successor: Option<PathBuf>,
 }
 
 /// Name the flag whose address the public-only listener would collide with,
@@ -598,6 +619,35 @@ impl ServeCommand {
             );
         }
 
+        // A successor exists to take ports 80/443 over from a process that
+        // holds them, which only `--role=all` does. Elsewhere it would wait
+        // for a release that can never come.
+        if self.successor.is_some() && self.role != ServeRole::All {
+            anyhow::bail!(
+                "`temps serve --successor` only makes sense with --role=all: a successor takes \
+                 the public listeners over from the process that holds them, and in \
+                 --role=console those belong to a separate `temps proxy`."
+            );
+        }
+        // ADR-130: a successor holds every listener and background task back
+        // until the process it is taking over from has released them. Every
+        // ordinary start has them already released, so nothing waits.
+        let handoff_attempt = self
+            .successor
+            .clone()
+            .map(self_update::handoff::HandoffPaths::at);
+        let handoff_gates = match &handoff_attempt {
+            Some(_) => temps_core::HandoffGates::successor(),
+            None => temps_core::HandoffGates::standalone(),
+        };
+        if handoff_gates.is_successor() {
+            warn!(
+                "Starting as a self-update successor: this process will take ports 80/443 over \
+                 from the Temps that is still serving them, and starts nothing of its own until \
+                 that process releases it"
+            );
+        }
+
         let (effective_proxy_address, effective_proxy_tls_address) = effective_proxy_listeners(
             self.role,
             &self.address,
@@ -701,6 +751,17 @@ impl ServeCommand {
                 db.as_ref(),
                 &serve_config.data_dir,
             ))?
+        } else if handoff_gates.is_successor() {
+            // ADR-130 step 3: the process this one is taking over from
+            // already applied this binary's migrations with this binary,
+            // before it started this process. Running them again would be the
+            // first write a successor makes, and a successor writes nothing
+            // until it is released.
+            info!(
+                "Successor start: the previous version already applied this release's \
+                 migrations, so none are run here"
+            );
+            None
         } else {
             // This guard must remain before every migration and startup write.
             // A local process pointed at a stateless-bound database must leave
@@ -911,7 +972,11 @@ impl ServeCommand {
             );
             // Which workers are silent is not in the zone: the watch tells
             // every resolver to fetch it again when that changes.
-            rt.spawn(publisher.clone().run_silence_watch());
+            rt.spawn(self_update::handoff::scoped(
+                &handoff_gates,
+                "deployment DNS silence watch",
+                publisher.clone().run_silence_watch(),
+            ));
             route_table.set_on_reload_callback(Arc::new(move || {
                 let publisher = publisher.clone();
                 Box::pin(async move {
@@ -961,80 +1026,93 @@ impl ServeCommand {
         // idempotent backfill remains best-effort and never gates proxy bind.
         {
             let index_db = db.clone();
-            rt.spawn(async move {
-                let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
-                loop {
-                    match temps_schema::run_post_migration_indexes(index_db.as_ref()).await {
-                        Ok(()) => break,
-                        // Retrying cannot fix this one on its own: the operator
-                        // has to raise a PostgreSQL setting and restart it. It is
-                        // still retried, so it completes once they have.
-                        Err(e @ temps_schema::SchemaError::LockSlotsExhausted(_)) => {
-                            tracing::error!(
-                                "Post-migration maintenance ran out of PostgreSQL lock slots; \
+            rt.spawn(self_update::handoff::scoped(
+                &handoff_gates,
+                "post-migration indexes",
+                async move {
+                    let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
+                    loop {
+                        match temps_schema::run_post_migration_indexes(index_db.as_ref()).await {
+                            Ok(()) => break,
+                            // Retrying cannot fix this one on its own: the operator
+                            // has to raise a PostgreSQL setting and restart it. It is
+                            // still retried, so it completes once they have.
+                            Err(e @ temps_schema::SchemaError::LockSlotsExhausted(_)) => {
+                                tracing::error!(
+                                    "Post-migration maintenance ran out of PostgreSQL lock slots; \
                                  retrying in {:?}: {}",
-                                retry_delay,
-                                e
-                            );
-                            tokio::time::sleep(retry_delay).await;
-                            retry_delay = next_post_migration_index_retry(retry_delay);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Post-migration index build failed; retrying in {:?}: {}",
-                                retry_delay,
-                                e
-                            );
-                            tokio::time::sleep(retry_delay).await;
-                            retry_delay = next_post_migration_index_retry(retry_delay);
+                                    retry_delay,
+                                    e
+                                );
+                                tokio::time::sleep(retry_delay).await;
+                                retry_delay = next_post_migration_index_retry(retry_delay);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Post-migration index build failed; retrying in {:?}: {}",
+                                    retry_delay,
+                                    e
+                                );
+                                tokio::time::sleep(retry_delay).await;
+                                retry_delay = next_post_migration_index_retry(retry_delay);
+                            }
                         }
                     }
-                }
-            });
+                },
+            ));
 
             // Pre-migration audit events are attributed to their vaults in
             // committed batches. Vault audit pages keep the slower read-time
             // enumeration until it completes, so it is retried until then.
             let attribution_db = db.clone();
-            rt.spawn(async move {
-                let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
-                loop {
-                    match temps_schema::run_vault_audit_backfill(attribution_db.as_ref()).await {
-                        Ok(summary) => {
-                            if summary.batches > 0 {
-                                tracing::info!(
+            rt.spawn(self_update::handoff::scoped(
+                &handoff_gates,
+                "vault audit attribution backfill",
+                async move {
+                    let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
+                    loop {
+                        match temps_schema::run_vault_audit_backfill(attribution_db.as_ref()).await
+                        {
+                            Ok(summary) => {
+                                if summary.batches > 0 {
+                                    tracing::info!(
                                     batches = summary.batches,
                                     attributed = summary.attributed,
                                     "Attributed pre-migration audit events to their access vaults"
                                 );
+                                }
+                                break;
                             }
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                retry_in = ?retry_delay,
-                                error = %e,
-                                "Vault audit attribution backfill failed; vault audit pages \
-                                 use the read-time enumeration until it completes"
-                            );
-                            tokio::time::sleep(retry_delay).await;
-                            retry_delay = next_post_migration_index_retry(retry_delay);
+                            Err(e) => {
+                                tracing::warn!(
+                                    retry_in = ?retry_delay,
+                                    error = %e,
+                                    "Vault audit attribution backfill failed; vault audit pages \
+                                     use the read-time enumeration until it completes"
+                                );
+                                tokio::time::sleep(retry_delay).await;
+                                retry_delay = next_post_migration_index_retry(retry_delay);
+                            }
                         }
                     }
-                }
-            });
+                },
+            ));
 
             let backfill_db = db.clone();
-            rt.spawn(async move {
-                if let Err(e) =
-                    temps_schema::run_post_migration_backfill(backfill_db.as_ref()).await
-                {
-                    tracing::warn!(
-                        "Post-migration backfill failed (refresh policy will catch up): {}",
-                        e
-                    );
-                }
-            });
+            rt.spawn(self_update::handoff::scoped(
+                &handoff_gates,
+                "post-migration backfill",
+                async move {
+                    if let Err(e) =
+                        temps_schema::run_post_migration_backfill(backfill_db.as_ref()).await
+                    {
+                        tracing::warn!(
+                            "Post-migration backfill failed (refresh policy will catch up): {}",
+                            e
+                        );
+                    }
+                },
+            ));
         }
 
         // Update notifier: shortly after startup, then at the configured
@@ -1050,13 +1128,17 @@ impl ServeCommand {
         // runs on this same runtime).
         let update_status = Arc::new(temps_core::UpdateStatusSlot::new());
         let update_check_interval = crate::commands::upgrade::configured_update_check_interval();
-        rt.spawn(crate::commands::upgrade::update_notifier_loop(
-            update_status.clone(),
-            update_check_interval,
-            Arc::new(temps_config::ConfigService::new(
-                serve_config.clone(),
-                db.clone(),
-            )),
+        rt.spawn(self_update::handoff::scoped(
+            &handoff_gates,
+            "release update notifier",
+            crate::commands::upgrade::update_notifier_loop(
+                update_status.clone(),
+                update_check_interval,
+                Arc::new(temps_config::ConfigService::new(
+                    serve_config.clone(),
+                    db.clone(),
+                )),
+            ),
         ));
 
         // Companion to the notifier above: the notifier says a release exists,
@@ -1077,6 +1159,41 @@ impl ServeCommand {
         // Turns true once this process's proxy holds its public listeners;
         // the self-updater waits for it (issue #2251).
         let listeners_bound = temps_proxy::fatal_service::ListenersBound::new();
+        // ADR-130: firing this makes this process's Pingora server send its
+        // listening sockets to a successor and drain, instead of closing
+        // them. Only the self-updater fires it.
+        let hand_over_public_listeners = temps_core::ReleaseSignal::pending();
+        // Both halves of a handoff bind inside it, so it exists before either
+        // needs it. A failure here only costs the zero-downtime path: the
+        // capability then reports the handoff as unavailable and updates
+        // restart as before.
+        let handoff_root = match self_update::handoff::ensure_handoff_root(&serve_config.data_dir) {
+            Ok(root) => Some(root),
+            Err(error) => {
+                warn!(
+                    data_dir = %serve_config.data_dir.display(),
+                    %error,
+                    "Could not create the self-update handoff directory; updates will restart \
+                     rather than hand their listeners over"
+                );
+                None
+            }
+        };
+        // Only a `--role=all` process holds the public sockets, so only it can
+        // hand them over.
+        // ADR-107 D3: only a proxy in this process can carry a tunnel the
+        // control plane runs, so the origin exists for `--role=all` only.
+        let tunnel_origin = (self.role == ServeRole::All)
+            .then(temps_core::tunnel_origin::ControlPlaneTunnelOrigin::new);
+        let handoff_support = (self.role == ServeRole::All)
+            .then_some(handoff_root.as_ref())
+            .flatten()
+            .map(|_| self_update::handoff::HandoffSupport {
+                hand_over_public_listeners: hand_over_public_listeners.clone(),
+                gates: handoff_gates.clone(),
+                data_dir: serve_config.data_dir.clone(),
+                tunnel_origin: tunnel_origin.clone(),
+            });
         let self_updater = Arc::new(self_update::BinarySelfUpdater::new(
             serve_config.data_dir.clone(),
             self.disable_self_update,
@@ -1095,7 +1212,12 @@ impl ServeCommand {
                 },
                 bound: listeners_bound.clone(),
             },
+            handoff_support,
         ));
+        // Kept for the handoff driver below, which reads the attempt record
+        // the previous process writes on its way out; `params` takes the
+        // updater itself.
+        let self_updater_after_handoff = self_updater.clone();
         // An update this boot finishes is decided once the public ports
         // answer. On this process's runtime rather than in console startup,
         // which can fail while the proxy keeps serving.
@@ -1258,7 +1380,11 @@ impl ServeCommand {
         // in every role: workers' proxies take their routes from this table
         // even when the console runs alone. The proxy starts the same watch
         // for its table; a table runs one, so in `all` mode that is a no-op.
-        rt.spawn(route_table.clone().run_node_liveness_watch());
+        rt.spawn(self_update::handoff::scoped(
+            &handoff_gates,
+            "node liveness watch",
+            route_table.clone().run_node_liveness_watch(),
+        ));
 
         // Kick off preview gateway reconciliation in the background. This pulls
         // the image (if needed), creates the shared sandbox network, and starts
@@ -1468,12 +1594,40 @@ impl ServeCommand {
         let console_startup_state =
             Arc::new(temps_core::console_startup::ConsoleStartupState::new());
 
-        // ADR-107 D2/D3: only a proxy in this process can carry a tunnel the
-        // control plane runs, so the origin exists for `--role=all` only.
-        // The connectors start here, not in the console: a console that
-        // fails to start must not take a tunnel-only install offline.
-        let tunnel_origin = (self.role == ServeRole::All)
-            .then(temps_core::tunnel_origin::ControlPlaneTunnelOrigin::new);
+        // `READY=1` for a `Type=notify` unit, once this process is actually
+        // serving: its public listeners under `--role=all`, its console
+        // otherwise. A unit that is not `Type=notify` has no NOTIFY_SOCKET and
+        // this is a no-op, so it is safe on every existing install (ADR-130
+        // phase 4). A successor deliberately sends nothing: the unit is
+        // already started, and the notification would come from a process that
+        // is not yet the main one.
+        if !handoff_gates.is_successor() {
+            let listeners_bound = listeners_bound.clone();
+            let startup_state = console_startup_state.clone();
+            let role = self.role;
+            rt.spawn(async move {
+                match role {
+                    ServeRole::All => {
+                        listeners_bound.wait(READY_NOTIFY_DEADLINE).await;
+                    }
+                    ServeRole::Console => {
+                        let deadline = tokio::time::Instant::now() + READY_NOTIFY_DEADLINE;
+                        while startup_state.phase()
+                            == temps_core::console_startup::ConsolePhase::Starting
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+                self_update::handoff::notify::notify_ready();
+            });
+        }
+
+        // ADR-107 D2: the connectors start here, not in the console — a
+        // console that fails to start must not take a tunnel-only install
+        // offline. The origin itself was built up with the handoff support,
+        // which hands its port to a successor.
         let control_plane_tunnels = tunnel_origin
             .clone()
             .map(temps_ingress::control_plane::ControlPlaneHandle::for_origin);
@@ -1621,34 +1775,44 @@ impl ServeCommand {
         // but that is far better than all proxied traffic being down.
         let failure_state = console_startup_state.clone();
         let console_url = serve_config.console_address.clone();
-        rt.spawn(async move {
-            match start_console_api(params).await {
-                Ok(()) => {
-                    info!("Console API server exited normally");
+        // ADR-130: in a successor this does not start until the process being
+        // taken over from has closed its own console listeners. Everything a
+        // successor must not do before then — binding the console, admin and
+        // public-only listeners, registering plugins' schedulers, taking a
+        // leader election, writing a row — happens inside `start_console_api`,
+        // so this one gate covers all of it.
+        rt.spawn(self_update::handoff::scoped(
+            &handoff_gates,
+            "console API and plugins",
+            async move {
+                match start_console_api(params).await {
+                    Ok(()) => {
+                        info!("Console API server exited normally");
+                    }
+                    Err(e) => {
+                        let failure = startup_failure::summarize(&e);
+                        tracing::error!("❌ Console API failed to start: {}", e);
+                        tracing::error!("Error details: {:?}", e);
+                        tracing::error!(
+                            check = failure.check.code(),
+                            summary = %failure.summary,
+                            console_address = %console_url,
+                            "The console management UI will not be available. \
+                             Proxied traffic to deployed applications is NOT affected. Requests \
+                             routed to the console get a status page with this cause (details \
+                             only for loopback and admin-allowed clients)."
+                        );
+                        failure_state.record_failure(failure);
+                    }
                 }
-                Err(e) => {
-                    let failure = startup_failure::summarize(&e);
-                    tracing::error!("❌ Console API failed to start: {}", e);
-                    tracing::error!("Error details: {:?}", e);
-                    tracing::error!(
-                        check = failure.check.code(),
-                        summary = %failure.summary,
-                        console_address = %console_url,
-                        "The console management UI will not be available. \
-                         Proxied traffic to deployed applications is NOT affected. Requests \
-                         routed to the console get a status page with this cause (details \
-                         only for loopback and admin-allowed clients)."
-                    );
-                    failure_state.record_failure(failure);
-                }
-            }
-        });
+            },
+        ));
 
         // Legacy extra-plugin callers without explicit builders still rely on
         // console plugin discovery to fill the slots. Keep that compatibility
         // wait bounded. Both slots remain fail-closed if discovery fails or
         // hangs, so the timeout cannot turn a protected application public.
-        if !use_independent_proxy_gates {
+        if !use_independent_proxy_gates && !handoff_gates.is_successor() {
             match rt.block_on(async {
                 tokio::time::timeout(PROJECT_IP_GATE_STARTUP_GRACE, ready_rx).await
             }) {
@@ -1677,8 +1841,69 @@ impl ServeCommand {
                     );
                 }
             }
+        } else if handoff_gates.is_successor() {
+            // A successor's console has not started yet by design, so waiting
+            // for its plugins would deadlock the boot: the release that starts
+            // them comes after this process is at the socket handoff. The
+            // slots stay fail-closed meanwhile, exactly as the timeout path
+            // leaves them.
+            debug!("Successor start: not waiting for console plugin initialization");
         } else {
             debug!("Proxy security gates initialized independently of console plugins");
+        }
+
+        // ADR-130 steps 3 to 6: tell the process being taken over from when
+        // this one is at the socket handoff, and hold everything else back
+        // until it has released its listeners. Started before the proxy, which
+        // blocks this thread from here on.
+        let at_the_socket = std::sync::Arc::new(tokio::sync::Notify::new());
+        // What the previous version holds that this process cannot work out
+        // from its own arguments. Empty on an ordinary start.
+        let inherited_listeners = handoff_attempt
+            .as_ref()
+            .map(self_update::handoff::InheritedListeners::read)
+            .unwrap_or_default();
+        if let Some(paths) = handoff_attempt.clone() {
+            let gates = handoff_gates.clone();
+            let at_the_socket = at_the_socket.clone();
+            let startup_state = console_startup_state.clone();
+            let self_updater_after_handoff = self_updater_after_handoff.clone();
+            rt.spawn(async move {
+                let serving = async move {
+                    // "Serving" means this process's own listeners are up, not
+                    // merely that the gate opened: the console binds them, and
+                    // a console that failed to start is as decided as one that
+                    // succeeded.
+                    loop {
+                        match startup_state.phase() {
+                            temps_core::console_startup::ConsolePhase::Starting => {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+                            }
+                            _ => return,
+                        }
+                    }
+                };
+                match self_update::handoff::run_successor(&paths, &gates, at_the_socket, serving)
+                    .await
+                {
+                    Ok(()) => {
+                        // The previous process wrote the attempt record on its
+                        // way out; read it so the console reports this update
+                        // instead of the one before it.
+                        self_updater_after_handoff.refresh_last_attempt();
+                        self_updater_after_handoff.confirm_public_listeners().await;
+                    }
+                    Err(reason) => {
+                        tracing::error!(
+                            reason = %reason,
+                            "The self-update handoff did not complete; this process holds the \
+                             public listeners but was never released, so it is exiting for the \
+                             supervisor to start a normal one"
+                        );
+                        std::process::exit(self_update::RESTART_EXIT_CODE);
+                    }
+                }
+            });
         }
 
         info!("Starting proxy server...");
@@ -1708,6 +1933,23 @@ impl ServeCommand {
             tunnel_origin,
             private_ingress,
             listeners_bound,
+            proxy::ProxyHandoff {
+                hand_over_public_listeners,
+                // Both halves name the same socket. The predecessor only
+                // sends to it when an update fires the signal above; a
+                // successor receives on it instead of binding (ADR-130).
+                graceful_upgrade: handoff_root.map(|_| temps_proxy::GracefulUpgrade {
+                    receive: handoff_gates.is_successor(),
+                    socket_path: self_update::handoff::upgrade_socket(&serve_config.data_dir)
+                        .display()
+                        .to_string(),
+                    before_receive: handoff_gates.is_successor().then(|| {
+                        std::sync::Arc::new(move || at_the_socket.notify_one())
+                            as std::sync::Arc<dyn Fn() + Send + Sync>
+                    }),
+                    inherited_tunnel_origin: inherited_listeners.tunnel_origin,
+                }),
+            },
         )
     }
 }

@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use temps_core::ReleaseSignal;
 use temps_database::DbConnection;
-use temps_proxy::ProxyShutdownSignal;
+use temps_proxy::{ProxyShutdownKind, ProxyShutdownSignal};
 use tracing::{debug, error, info, warn};
 
 /// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout
@@ -13,14 +14,24 @@ pub struct CtrlCShutdownSignal {
     cleanup_timeout: Duration,
     db: Arc<DbConnection>,
     data_dir: PathBuf,
+    /// Fired by a self-update that is handing the public listening sockets to
+    /// a successor instead of closing them (ADR-130). Never fired on a process
+    /// that cannot hand over, where this signal simply stays pending.
+    hand_over_public_listeners: ReleaseSignal,
 }
 
 impl CtrlCShutdownSignal {
-    pub fn new(cleanup_timeout: Duration, db: Arc<DbConnection>, data_dir: PathBuf) -> Self {
+    pub fn new(
+        cleanup_timeout: Duration,
+        db: Arc<DbConnection>,
+        data_dir: PathBuf,
+        hand_over_public_listeners: ReleaseSignal,
+    ) -> Self {
         Self {
             cleanup_timeout,
             db,
             data_dir,
+            hand_over_public_listeners,
         }
     }
 
@@ -139,25 +150,58 @@ impl CtrlCShutdownSignal {
 }
 
 impl ProxyShutdownSignal for CtrlCShutdownSignal {
-    fn wait_for_signal(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    fn wait_for_signal(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProxyShutdownKind> + Send>> {
         let cleanup_timeout = self.cleanup_timeout;
         let db = Arc::clone(&self.db);
         let data_dir = self.data_dir.clone();
+        let hand_over = self.hand_over_public_listeners.clone();
 
         Box::pin(async move {
-            if let Err(e) = tokio::signal::ctrl_c().await {
-                // Without a handler there is no Ctrl+C to wait for. Never
-                // resolve, so the proxy keeps serving instead of shutting
-                // down; SIGINT then falls back to the default disposition.
-                error!(
-                    "Failed to listen for ctrl-c signal, graceful Ctrl+C shutdown disabled: {e}"
-                );
-                std::future::pending::<()>().await;
+            // Two ways out, and they are opposites: Ctrl+C (or SIGINT) closes
+            // the listeners, while a self-update handoff passes them to a
+            // successor that is already waiting for them (ADR-130). Whichever
+            // comes first decides.
+            tokio::select! {
+                biased;
+                () = hand_over.wait() => {
+                    info!(
+                        "A self-update is handing this process's public listeners to the new \
+                         version; draining in-flight requests"
+                    );
+                    // Deliberately no `cleanup_resources` here: cancelling
+                    // running deployments and closing the pool is what a
+                    // shutdown does, and the successor is taking this work
+                    // over, not ending it. The handoff releases the rest in
+                    // its own order.
+                    return ProxyShutdownKind::GracefulUpgrade;
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    if let Err(e) = signal {
+                        // Without a handler there is no Ctrl+C to wait for.
+                        // Keep serving instead of shutting down; SIGINT then
+                        // falls back to the default disposition. The handoff
+                        // arm above still resolves, so an update is not
+                        // wedged by a missing signal handler.
+                        error!(
+                            "Failed to listen for ctrl-c signal, graceful Ctrl+C shutdown \
+                             disabled: {e}"
+                        );
+                        hand_over.wait().await;
+                        info!(
+                            "A self-update is handing this process's public listeners to the \
+                             new version; draining in-flight requests"
+                        );
+                        return ProxyShutdownKind::GracefulUpgrade;
+                    }
+                }
             }
             info!("Received Ctrl+C, initiating graceful shutdown...");
 
             // Create a new instance for cleanup since we moved into the async block
-            let cleanup_handler = CtrlCShutdownSignal::new(cleanup_timeout, db, data_dir);
+            let cleanup_handler =
+                CtrlCShutdownSignal::new(cleanup_timeout, db, data_dir, ReleaseSignal::pending());
             cleanup_handler.cleanup_resources().await;
 
             // The proxy exits right after this future resolves, so queued
@@ -166,6 +210,7 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
             crate::otel_export::shutdown().await;
 
             info!("Graceful shutdown completed");
+            ProxyShutdownKind::Fast
         })
     }
 }
