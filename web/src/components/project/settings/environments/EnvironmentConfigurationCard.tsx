@@ -249,6 +249,9 @@ export function EnvironmentConfigurationCard({
     password: '',
     // What the form changed, or null while it changed neither feature.
     security: null as SecurityFormValues | null,
+    // What `security` started from. Saving compares the two, so a change of
+    // the service's settings meanwhile is not taken for an edit made here.
+    securityBaseline: null as SecurityFormValues | null,
   })
 
   // What the server holds, which a save builds on: the last save's answer
@@ -272,6 +275,7 @@ export function EnvironmentConfigurationCard({
       return {
         ...prev,
         security: { ...current, headers: { ...current.headers, ...change } },
+        securityBaseline: prev.securityBaseline ?? storedSecurityForm,
       }
     })
   const setRateLimiting = (
@@ -285,6 +289,7 @@ export function EnvironmentConfigurationCard({
           ...current,
           rateLimiting: { ...current.rateLimiting, ...change },
         },
+        securityBaseline: prev.securityBaseline ?? storedSecurityForm,
       }
     })
 
@@ -375,6 +380,7 @@ export function EnvironmentConfigurationCard({
         false,
       password: '',
       security: null,
+      securityBaseline: null,
     }))
   }, [environment, healthForm])
 
@@ -408,11 +414,18 @@ export function EnvironmentConfigurationCard({
           }
         }
         setSaved({ over: environment, updated })
-        // Saved, so no longer a change, unless it was edited again meanwhile.
+        // Saved, so no longer a change, unless it was edited again meanwhile:
+        // then that edit is compared with what was just saved.
         setFormData((previous) =>
           previous.security === submitted.security
-            ? { ...previous, security: null }
-            : previous
+            ? { ...previous, security: null, securityBaseline: null }
+            : {
+                ...previous,
+                securityBaseline: securityToForm(
+                  updated.deployment_config?.security,
+                  project.deployment_config?.security
+                ),
+              }
         )
       }
       toast.success('Environment configuration updated successfully')
@@ -563,7 +576,7 @@ export function EnvironmentConfigurationCard({
           storedSecurity
             ? { ...storedSecurity, passwordProtection: undefined }
             : undefined,
-          storedSecurityForm,
+          formData.securityBaseline ?? storedSecurityForm,
           security,
           'environment'
         ),

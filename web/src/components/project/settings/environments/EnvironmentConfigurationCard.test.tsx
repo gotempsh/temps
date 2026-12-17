@@ -595,7 +595,10 @@ function renderSecurity(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
-  const card = (shown: EnvironmentResponse) => (
+  const card = (
+    shown: EnvironmentResponse,
+    serviceSecurity: StoredSecurity = projectSecurity
+  ) => (
     <QueryClientProvider client={client}>
       <MemoryRouter>
         <EnvironmentConfigurationCard
@@ -604,7 +607,7 @@ function renderSecurity(
               id: 1,
               slug: 'app',
               source_type: 'manual',
-              deployment_config: { security: projectSecurity },
+              deployment_config: { security: serviceSecurity },
             } as ProjectResponse
           }
           environment={shown}
@@ -631,6 +634,9 @@ function renderSecurity(
       ),
     show: (id: number, stored: StoredSecurity) =>
       view.rerender(card(environmentWith(id, stored))),
+    /** The same environment, after its service's settings changed. */
+    showService: (serviceSecurity: StoredSecurity) =>
+      view.rerender(card(environment, serviceSecurity)),
   }
 }
 
@@ -743,6 +749,23 @@ test('headers cannot go back to inheriting while rate limiting uses the older sw
   await waitFor(() => expect(sent).toHaveLength(1))
   expect(sent[0].security).toEqual({
     rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
+  })
+})
+
+test("a change of the service's settings during an edit is not saved as one made here", async () => {
+  const { sent, choose, save, showService } = renderSecurity({
+    enabled: false,
+  })
+  choose('Security headers', 'On')
+  // The service switches its limits off while the headers draft is open. The
+  // environment's older shared off now reads as keeping the instance limits,
+  // which the draft, opened before, never chose to change.
+  showService({ rateLimiting: { enabled: false } })
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({
+    enabled: false,
+    headers: { enabled: true },
   })
 })
 
