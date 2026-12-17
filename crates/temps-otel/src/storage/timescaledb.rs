@@ -53,15 +53,43 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
     )
 }
 
-/// [`environment_filter_sql`] for logs, plus platform records (recorded connections) of the environment, whose `deployment` workload id is the environment's id.
+/// The SQL predicate selecting one environment's logs, with the environment
+/// id bound at `$param_idx`. Columns are qualified with the table name, so
+/// the project checks inside the subqueries compare with the log row's
+/// project, not with the environment's own.
+///
+/// - A log Temps deployed matches through its deployment, and only a
+///   deployment of the log's own project.
+/// - A log sent with a Sentry DSN created for an environment carries that
+///   environment's id (`temps.sentry.environment_id`, which Sentry ingest
+///   writes from the DSN and refuses from the SDK). The DSN decides: such a
+///   log belongs to that environment whatever the SDK put in
+///   `deployment_environment`. The environment must be in the log's
+///   project, so the attribute can name no more than the label could.
+/// - Any other log with no deployment (an External project's OTLP export)
+///   matches when its `deployment_environment` equals the environment's
+///   name or slug, ignoring case, as [`environment_filter_sql`] does for
+///   spans.
+/// - A platform record (recorded connections) of the environment has no
+///   deployment and the environment's id as its `deployment` workload id.
 fn log_environment_filter_sql(param_idx: u32) -> String {
     format!(
-        "({} OR (otel_log_events.deployment_id IS NULL \
+        "(otel_log_events.deployment_id IN (SELECT id FROM deployments \
+         WHERE environment_id = ${param_idx} AND project_id = otel_log_events.project_id) \
+         OR (otel_log_events.deployment_id IS NULL AND EXISTS (\
+         SELECT 1 FROM environments e \
+         WHERE e.id = ${param_idx} AND e.project_id = otel_log_events.project_id \
+         AND COALESCE(otel_log_events.attributes ->> '{SENTRY_ENVIRONMENT_ATTRIBUTE}' = e.id::text, \
+         lower(otel_log_events.deployment_environment) IN (lower(e.name), lower(e.slug))))) \
+         OR (otel_log_events.deployment_id IS NULL \
          AND otel_log_events.workload_kind = 'deployment' \
-         AND otel_log_events.workload_id = ${param_idx}))",
-        environment_filter_sql("otel_log_events.", param_idx)
+         AND otel_log_events.workload_id = ${param_idx}))"
     )
 }
+
+/// The log attribute Sentry ingest sets to the id of the environment the
+/// DSN was created for.
+const SENTRY_ENVIRONMENT_ATTRIBUTE: &str = "temps.sentry.environment_id";
 
 // ── Interval / aggregation helpers ─────────────────────────────────────────
 //
@@ -4952,7 +4980,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            sql.contains("otel_log_events.deployment_id IN (SELECT id FROM deployments WHERE environment_id = $2)"),
+            sql.contains("otel_log_events.deployment_id IN (SELECT id FROM deployments WHERE environment_id = $2 AND project_id = otel_log_events.project_id)"),
             "{sql}"
         );
         assert!(

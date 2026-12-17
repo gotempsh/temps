@@ -566,6 +566,141 @@ async fn environment_filter_finds_logs_without_a_deployment_by_environment_name(
     );
 }
 
+/// A log sent through a Sentry DSN created for an environment belongs to
+/// that environment, whatever environment label the SDK sent, or none.
+#[tokio::test]
+async fn environment_filter_follows_the_environment_of_the_sentry_dsn() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "dsn-app").await;
+    let (_, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "dsn-other-app").await;
+
+    let through_dsn = |body: &str, dsn_environment: i32, label: Option<&str>| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.resource.deployment_environment = label.map(String::from);
+        log.attributes.insert(
+            "temps.sentry.environment_id".into(),
+            dsn_environment.to_string(),
+        );
+        log
+    };
+    storage
+        .store_logs(vec![
+            through_dsn("staging dsn, no label", staging_id, None),
+            // The SDK says production; the DSN was made for staging.
+            through_dsn(
+                "staging dsn, production label",
+                staging_id,
+                Some("production"),
+            ),
+            through_dsn("production dsn", production_id, Some("production")),
+            // A DSN environment of another project never moves a log here.
+            through_dsn("foreign dsn", other_staging_id, Some("staging")),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: i32| LogQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    assert_eq!(
+        bodies(storage.query_logs(query(staging_id)).await.unwrap()),
+        vec!["staging dsn, no label", "staging dsn, production label"]
+    );
+    assert_eq!(storage.count_logs(query(staging_id)).await.unwrap(), 2);
+    assert_eq!(
+        bodies(storage.query_logs(query(production_id)).await.unwrap()),
+        vec!["production dsn"]
+    );
+    assert_eq!(storage.count_logs(query(production_id)).await.unwrap(), 1);
+    assert!(storage
+        .query_logs(query(other_staging_id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// A log's deployment selects an environment only when the deployment is
+/// in the log's own project.
+#[tokio::test]
+async fn environment_filter_ignores_a_deployment_of_another_project() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, _, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "deployed-app").await;
+    let (other_project_id, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "deployed-other-app").await;
+    let insert_deployment = |project: i32, environment: i32, slug: &'static str| {
+        let db = test_db.db.clone();
+        async move {
+            let row = db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "INSERT INTO deployments (project_id, environment_id, created_at, updated_at, \
+                     slug, state, metadata) \
+                     VALUES ($1, $2, NOW(), NOW(), $3, 'completed', '{}'::json) RETURNING id",
+                    [project.into(), environment.into(), slug.into()],
+                ))
+                .await
+                .expect("insert deployment")
+                .expect("deployment row");
+            row.try_get::<i32>("", "id").expect("deployment id")
+        }
+    };
+    let own = insert_deployment(project_id, staging_id, "own-staging").await;
+    let foreign = insert_deployment(other_project_id, other_staging_id, "foreign-staging").await;
+
+    let deployed = |body: &str, deployment_id: i32| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.deployment_id = Some(deployment_id);
+        log.resource.deployment_environment = None;
+        log
+    };
+    storage
+        .store_logs(vec![
+            deployed("own deployment", own),
+            deployed("foreign deployment", foreign),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: i32| LogQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        ..Default::default()
+    };
+    let bodies: Vec<String> = storage
+        .query_logs(query(staging_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.body)
+        .collect();
+    assert_eq!(bodies, vec!["own deployment"]);
+    assert!(storage
+        .query_logs(query(other_staging_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage.count_logs(query(other_staging_id)).await.unwrap(),
+        0
+    );
+}
+
 /// The platform records an environment's connections as workload `deployment/<environment id>`; a sandbox's (service, function, job) belong to no environment, like a span without one.
 #[tokio::test]
 async fn environment_filter_finds_platform_records_of_the_environment() {
