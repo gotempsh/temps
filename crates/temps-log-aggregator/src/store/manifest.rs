@@ -31,7 +31,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, TransactionTrait,
+    Value,
 };
 use uuid::Uuid;
 
@@ -74,6 +75,16 @@ pub struct Manifest {
 pub struct ManifestCursor {
     pub ended_at: DateTime<Utc>,
     pub id: Uuid,
+}
+
+/// What [`ManifestRepo::insert_reporting`] did with a manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inserted {
+    /// This call created the row.
+    Created(i64),
+    /// A row was already stored under the storage key; `live` is false
+    /// when it has been tombstoned.
+    Existing { seq: i64, live: bool },
 }
 
 /// The `log_chunks` manifest repository.
@@ -650,6 +661,14 @@ impl ManifestRepo {
     /// to the same object. A crash-and-replay of a v2 key is absorbed and
     /// returns the existing v2 row's `seq` (ADR-046 §8a.2).
     pub async fn insert(&self, meta: &ChunkMeta) -> Result<i64, LogAggregatorError> {
+        Ok(match self.insert_reporting(meta).await? {
+            Inserted::Created(seq) | Inserted::Existing { seq, .. } => seq,
+        })
+    }
+
+    /// [`Self::insert`], saying whether this call created the row or found
+    /// one already under the storage key, and whether that one is live.
+    pub async fn insert_reporting(&self, meta: &ChunkMeta) -> Result<Inserted, LogAggregatorError> {
         let sql = "INSERT INTO log_chunks \
                     (id, project_id, external_service_id, env, service, container_id, \
                      deploy_id, node_id, node_name, started_at, ended_at, storage_key, \
@@ -693,7 +712,7 @@ impl ManifestRepo {
         self.advance_position(&meta.container_id, meta.ended_at)
             .await?;
         if let Some(row) = rows.first() {
-            return Ok(row.try_get::<i64>("", "seq")?);
+            return Ok(Inserted::Created(row.try_get::<i64>("", "seq")?));
         }
 
         // Conflict: another writer already inserted this v2 storage_key.
@@ -701,18 +720,55 @@ impl ManifestRepo {
         // to refer to the same object.
         let rows = self
             .query_all(
-                "SELECT seq FROM log_chunks \
+                "SELECT seq, deleted_at IS NULL AS live FROM log_chunks \
                  WHERE storage_key = $1 AND format_version >= 2"
                     .to_string(),
                 vec![meta.storage_key.clone().into()],
             )
             .await?;
-        rows.first()
-            .map(|row| row.try_get::<i64>("", "seq"))
-            .transpose()?
+        let row = rows
+            .first()
             .ok_or_else(|| LogAggregatorError::ManifestConflictUnresolved {
                 storage_key: meta.storage_key.clone(),
-            })
+            })?;
+        Ok(Inserted::Existing {
+            seq: row.try_get::<i64>("", "seq")?,
+            live: row.try_get::<bool>("", "live")?,
+        })
+    }
+
+    /// Tombstone every row in `ids` in one transaction, but only if all of
+    /// them are still live; otherwise change nothing and return `false`.
+    /// Compaction retires its sources this way, so a source that a purge or
+    /// retention tombstoned while the merge was running is never stood in
+    /// for by a replacement that still holds its lines.
+    pub async fn retire_if_all_live(&self, ids: &[Uuid]) -> Result<bool, LogAggregatorError> {
+        if ids.is_empty() {
+            return Ok(true);
+        }
+        let wanted: std::collections::HashSet<&Uuid> = ids.iter().collect();
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(LogAggregatorError::Database)?;
+        let retired = txn
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET deleted_at = now() \
+                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL",
+                [Value::from(ids.to_vec())],
+            ))
+            .await
+            .map_err(LogAggregatorError::Database)?
+            .rows_affected();
+        if retired != wanted.len() as u64 {
+            // Dropping the transaction would also roll back; say so.
+            txn.rollback().await.map_err(LogAggregatorError::Database)?;
+            return Ok(false);
+        }
+        txn.commit().await.map_err(LogAggregatorError::Database)?;
+        Ok(true)
     }
 
     /// Tombstone: set `deleted_at = now()` for `ids`, returning how many rows

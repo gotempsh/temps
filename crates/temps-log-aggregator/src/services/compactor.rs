@@ -9,10 +9,16 @@
 //! compactor merges one container's chunks for one completed UTC day into as
 //! few objects as fit under [`MAX_COMPACTED_BYTES`], so the query planner's
 //! fan-out stays proportional to containers, not to flush ticks. The swap is:
-//! write the merged object → insert its manifest → tombstone the originals.
-//! A crash between the last two steps leaves the originals readable alongside
-//! the merged chunk (a transient duplicate, never a gap); the next run
-//! re-tombstones them because the merged manifest's key is deterministic.
+//! write the merged object (named by a hash of its content) → insert its
+//! manifest → index it → retire the originals in one transaction, and only
+//! if every one of them is still live. If a purge or retention tombstoned an
+//! original meanwhile, the merged chunk is withdrawn instead, so compaction
+//! never republishes deleted lines. A crash, or a database failure that also
+//! defeats the withdrawal, between inserting the manifest and retiring the
+//! originals leaves both readable: a duplicate, never a gap. A later pass
+//! over the same day re-tombstones the originals when they are merged alone
+//! again (the same content gets the same key), but when the merged chunk
+//! falls into their group the lines it holds are written twice.
 //!
 //! **GC.** Nothing deletes an object while a reader might be mid-fetch.
 //! Retention and compaction only *tombstone* manifests (`deleted_at`); this
@@ -35,8 +41,8 @@ use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
+use crate::store::manifest::Inserted;
 use crate::store::manifest::{Manifest, ManifestRepo};
-use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
 use sha2::{Digest, Sha256};
 
@@ -259,6 +265,18 @@ impl CompactorService {
     /// to retry until the index actually confirms the rows are gone (ADR-047
     /// §8a; see the "Backend Switch Skips Reindexing" / "Failed Tombstones
     /// Preserve Deleted Rows" review findings this replaced).
+    /// Take back a merged chunk this pass published but could not swap in:
+    /// tombstone its row, so readers stop seeing it and GC removes the object
+    /// after the grace period, and forget its index rows. Best effort; each
+    /// failure is logged.
+    async fn withdraw_replacement(&self, id: uuid::Uuid, seq: i64, storage_key: &str) {
+        if let Err(e) = self.manifests.mark_deleted(&[id]).await {
+            error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; it stays live next to its sources");
+            return;
+        }
+        self.forget_in_index(&[seq], "withdrawn").await;
+    }
+
     async fn forget_in_index(&self, seqs: &[i64], why: &str) {
         if seqs.is_empty() {
             return;
@@ -500,15 +518,15 @@ impl CompactorService {
             footer_len: Some(trailer.footer_len() as u32),
             bloom_len: trailer.bloom_len,
         };
-        let seq = self.manifests.insert(&meta).await?;
-        // The insert absorbs a conflict on the storage key and returns the
+        // The insert absorbs a conflict on the storage key and reports the
         // row already there. That row holds this exact content (the key is
         // its hash), but the sources may only be retired for a live one: a
         // tombstoned row would hide the merged chunk, and its object is due
         // for deletion.
-        let created = match self.manifests.by_seq(&LogAccessScope::All, seq).await? {
-            Some(row) => row.id == meta.id,
-            None => {
+        let (seq, created) = match self.manifests.insert_reporting(&meta).await? {
+            Inserted::Created(seq) => (seq, true),
+            Inserted::Existing { seq, live: true } => (seq, false),
+            Inserted::Existing { seq, live: false } => {
                 warn!(
                     container_id = identity.container_id,
                     seq,
@@ -571,8 +589,36 @@ impl CompactorService {
                 .await;
         }
 
+        // Retire the sources in one transaction, and only if every one of
+        // them is still live. A purge or retention that tombstoned a source
+        // while this merge ran means the replacement holds lines that were
+        // deleted: withdraw it rather than publish them again.
         let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
-        self.manifests.mark_deleted(&ids).await?;
+        let all_retired = match self.manifests.retire_if_all_live(&ids).await {
+            Ok(all_retired) => all_retired,
+            Err(e) => {
+                // Without the retirement the replacement and its sources are
+                // both live; withdraw the replacement so lines are not shown
+                // twice. If the database is down this fails too, and the
+                // duplicate stays until the next pass.
+                if created {
+                    self.withdraw_replacement(meta.id, seq, &storage_key).await;
+                }
+                return Err(e);
+            }
+        };
+        if !all_retired {
+            warn!(
+                container_id = identity.container_id,
+                seq,
+                storage_key,
+                "a source chunk was deleted while it was being merged; withdrew the merged chunk"
+            );
+            if created {
+                self.withdraw_replacement(meta.id, seq, &storage_key).await;
+            }
+            return Ok(CompactionReport::default());
+        }
         let seqs: Vec<i64> = run.iter().map(|m| m.seq).collect();
         self.forget_in_index(&seqs, "compacted").await;
         debug!(
@@ -1253,6 +1299,271 @@ mod tests {
         assert_eq!(
             readable, 400,
             "every live manifest's object holds its lines"
+        );
+    }
+
+    /// Four sealed chunks of 50 lines for one container in yesterday's
+    /// window, with what a test needs to merge them by hand.
+    struct SwapFixture {
+        db: temps_test_utils::TestDatabase,
+        _tmp: tempfile::TempDir,
+        storage: Arc<dyn LogStorage>,
+        manifests: Arc<ManifestRepo>,
+        sources: Vec<Manifest>,
+    }
+
+    impl SwapFixture {
+        async fn new(container: &str) -> Option<Self> {
+            let db = match temps_test_utils::TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    eprintln!("Skipping compaction swap test: Docker unavailable: {error}");
+                    return None;
+                }
+                Err(error) => panic!("compaction swap test database setup failed: {error}"),
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let storage: Arc<dyn LogStorage> = Arc::new(
+                crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap(),
+            );
+            let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+            let writer = crate::services::ChunkWriterService::open_with_index(
+                storage.clone(),
+                manifests.clone(),
+                Some(tmp.path().join("wal")),
+                None,
+                Arc::new(NoLineIndex::default()),
+            )
+            .await
+            .unwrap();
+            let (start, end) = CompactorService::previous_day(Utc::now());
+            let mut ts = start + chrono::Duration::hours(4);
+            let mut n = 0usize;
+            for _ in 0..4 {
+                for _ in 0..50 {
+                    ts += chrono::Duration::milliseconds(3);
+                    n += 1;
+                    writer.write_line(line(container, ts, n)).await.unwrap();
+                }
+                writer.flush_all().await;
+            }
+            let sources = manifests
+                .for_container_window(container, start, end)
+                .await
+                .unwrap();
+            assert_eq!(sources.len(), 4);
+            Some(Self {
+                db,
+                _tmp: tmp,
+                storage,
+                manifests,
+                sources,
+            })
+        }
+
+        fn compactor(&self) -> CompactorService {
+            CompactorService::new(self.manifests.clone(), self.storage.clone(), None)
+        }
+
+        async fn group(&self) -> MergeGroup {
+            let compactor = self.compactor();
+            let mut lines = Vec::new();
+            for m in &self.sources {
+                lines.extend(compactor.read_all(m).await.unwrap());
+            }
+            MergeGroup {
+                identity: identity_of(&self.sources[0]),
+                sources: self.sources.clone(),
+                lines,
+                resident: 0,
+            }
+        }
+
+        /// Set `deleted_at` on `ids` (`live == false`) or clear it.
+        async fn set_live(&self, ids: &[uuid::Uuid], live: bool) {
+            let sql = if live {
+                "UPDATE log_chunks SET deleted_at = NULL WHERE id = ANY($1::uuid[])"
+            } else {
+                "UPDATE log_chunks SET deleted_at = now() WHERE id = ANY($1::uuid[])"
+            };
+            self.db
+                .connection_arc()
+                .execute(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    sql,
+                    [sea_orm::Value::from(ids.to_vec())],
+                ))
+                .await
+                .unwrap();
+        }
+
+        async fn live(&self) -> Vec<Manifest> {
+            let (start, end) = CompactorService::previous_day(Utc::now());
+            self.manifests
+                .for_container_window(&self.sources[0].labels.container_id, start, end)
+                .await
+                .unwrap()
+        }
+
+        fn source_ids(&self) -> Vec<uuid::Uuid> {
+            self.sources.iter().map(|m| m.id).collect()
+        }
+
+        /// Merge the sources once, then make them live again: the state a
+        /// pass leaves when it stops between inserting the merged chunk and
+        /// retiring its sources. Returns the merged chunk's manifest.
+        async fn interrupted_swap(&self) -> Manifest {
+            let report = self
+                .compactor()
+                .merge_group(self.group().await)
+                .await
+                .unwrap();
+            assert_eq!(report.chunks_out, 1, "{report:?}");
+            let merged = self.live().await;
+            assert_eq!(merged.len(), 1, "the sources were retired: {merged:?}");
+            self.set_live(&self.source_ids(), true).await;
+            merged.into_iter().next().unwrap()
+        }
+    }
+
+    /// Tombstones one chunk (as a purge would) when asked to index, which
+    /// is after the merged chunk is inserted and before the sources retire.
+    struct PurgingSink {
+        manifests: Arc<ManifestRepo>,
+        victim: uuid::Uuid,
+        forgotten: Mutex<Vec<i64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for PurgingSink {
+        async fn index_chunk(
+            &self,
+            _seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            self.manifests.mark_deleted(&[self.victim]).await?;
+            Ok(IndexOutcome::Indexed)
+        }
+
+        async fn forget_chunks(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            self.forgotten.lock().unwrap().extend_from_slice(seqs);
+            Ok(())
+        }
+    }
+
+    /// A purge that tombstones a source while it is being merged must stay
+    /// done: the merged chunk, which still holds the purged lines, is
+    /// withdrawn instead of replacing its sources.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_source_purged_during_the_merge_withdraws_the_merged_chunk() {
+        let Some(fx) = SwapFixture::new("swap-purged-00000000004").await else {
+            return;
+        };
+        let victim = fx.sources[0].id;
+        let sink = Arc::new(PurgingSink {
+            manifests: fx.manifests.clone(),
+            victim,
+            forgotten: Mutex::new(Vec::new()),
+        });
+        let report = fx
+            .compactor()
+            .with_line_index(sink.clone())
+            .merge_group(fx.group().await)
+            .await
+            .unwrap();
+        assert_eq!(report.chunks_out, 0, "{report:?}");
+
+        let live = fx.live().await;
+        let live_ids: HashSet<uuid::Uuid> = live.iter().map(|m| m.id).collect();
+        let expected: HashSet<uuid::Uuid> = fx.sources[1..].iter().map(|m| m.id).collect();
+        assert_eq!(
+            live_ids, expected,
+            "only the sources the purge left are live; the merged chunk is not: {live:?}"
+        );
+        assert_eq!(live.iter().map(|m| m.line_count).sum::<u32>(), 150);
+        let forgotten = sink.forgotten.lock().unwrap().clone();
+        assert_eq!(
+            forgotten.len(),
+            1,
+            "the merged chunk's index rows are forgotten"
+        );
+        assert!(
+            fx.sources.iter().all(|m| !forgotten.contains(&m.seq)),
+            "the surviving sources keep their index rows: {forgotten:?}"
+        );
+    }
+
+    /// A pass that stopped before retiring its sources leaves the merged
+    /// chunk live. Merging the same sources again lands on its key, and
+    /// completes the swap without a second copy.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn merging_again_completes_an_interrupted_swap() {
+        let Some(fx) = SwapFixture::new("swap-resume-00000000005").await else {
+            return;
+        };
+        let merged = fx.interrupted_swap().await;
+        let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
+        assert_eq!(report.chunks_out, 1, "{report:?}");
+        let live = fx.live().await;
+        assert_eq!(
+            live.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [merged.id],
+            "only the merged chunk from the first pass is live"
+        );
+    }
+
+    /// When the index rejects a merged chunk that an earlier pass already
+    /// stored, that chunk is not this pass's to remove: its row and object
+    /// stay, and so do the sources.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_index_rejection_leaves_an_earlier_merged_chunk_in_place() {
+        let Some(fx) = SwapFixture::new("swap-reject-00000000006").await else {
+            return;
+        };
+        let merged = fx.interrupted_swap().await;
+        let sink = Arc::new(RecordingSink::default());
+        *sink.reject.lock().unwrap() = true;
+        let result = fx
+            .compactor()
+            .with_line_index(sink)
+            .merge_group(fx.group().await)
+            .await;
+        assert!(result.is_err(), "the index rejection is reported");
+
+        assert!(
+            fx.storage.chunk_exists(&merged.storage_key).await.unwrap(),
+            "the earlier pass's object is kept"
+        );
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        let mut expected: HashSet<uuid::Uuid> = fx.source_ids().into_iter().collect();
+        expected.insert(merged.id);
+        assert_eq!(live_ids, expected, "nothing was retired or removed");
+    }
+
+    /// A merged chunk whose row was tombstoned can no longer stand in for
+    /// its sources: merging them again must keep them, not retire them in
+    /// favour of a row nobody reads.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_tombstoned_merged_chunk_does_not_retire_its_sources() {
+        let Some(fx) = SwapFixture::new("swap-tomb-0000000000007").await else {
+            return;
+        };
+        let merged = fx.interrupted_swap().await;
+        fx.set_live(&[merged.id], false).await;
+        let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
+        assert_eq!(report.chunks_out, 0, "{report:?}");
+        let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+        assert_eq!(
+            live_ids,
+            fx.source_ids().into_iter().collect::<HashSet<_>>(),
+            "every source is still live"
         );
     }
 
