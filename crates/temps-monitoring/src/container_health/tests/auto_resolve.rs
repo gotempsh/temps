@@ -9,6 +9,7 @@
 use super::*;
 use chrono::{Duration, Utc};
 use sea_orm::ActiveModelTrait;
+use temps_core::notifications::NotificationSource;
 use temps_entities::alarms;
 
 /// Records every notification, to count recovery messages per container.
@@ -323,7 +324,7 @@ async fn a_cpu_alarm_clears_after_as_many_healthy_checks_as_it_took_to_fire() {
 }
 
 #[tokio::test]
-async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification() {
+async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification_per_source() {
     let Some(fixture) = exit_fixture().await else {
         return;
     };
@@ -344,20 +345,29 @@ async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification() {
 
     assert_eq!(fixture.alarm_row(oom.id).await.status, "resolved");
     assert_eq!(fixture.alarm_row(memory.id).await.status, "resolved");
+    // Routes can filter by source, so the deployment and metric alert recoveries go apart.
     let sent = notifications.sent();
-    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    let lifecycle = sent
+        .iter()
+        .find(|n| n.source == Some(NotificationSource::Deployment))
+        .expect("the OOM recovery is a deployment notification");
     assert!(
-        sent[0].message.contains("without restarting or exiting"),
+        lifecycle.message.contains("without restarting or exiting"),
         "{}",
-        sent[0].message
+        lifecycle.message
     );
+    let resource = sent
+        .iter()
+        .find(|n| n.source == Some(NotificationSource::MetricAlert))
+        .expect("the memory recovery is a metric alert notification");
     assert!(
-        sent[0].message.contains("Memory back"),
+        resource.message.contains("Memory back"),
         "{}",
-        sent[0].message
+        resource.message
     );
 
     // Both stretches are marked cleared: the next poll resolves nothing.
     monitor.check_all_containers().await.unwrap();
-    assert_eq!(notifications.sent().len(), 1);
+    assert_eq!(notifications.sent().len(), 2);
 }
