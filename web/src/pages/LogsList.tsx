@@ -220,9 +220,18 @@ export default function LogsList({ project }: LogsListProps) {
   const hasFilters =
     severity !== ALL || !!service || !!search || !!attributeFilter || !!workload
 
+  // A later page that came back empty (the previous one ended the logs exactly) steps back one page.
+  const emptyLaterPage =
+    page > 1 && !isLoading && !isFetching && !isError && logs.length === 0
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (emptyLaterPage) setPage((p) => Math.max(1, p - 1))
+  }, [emptyLaterPage])
+
   // An empty environment shows setup only when the whole project has no logs in the range either.
   const probeOtherEnvironments =
     logsEnvironmentId !== undefined &&
+    page === 1 &&
     !isLoading &&
     !isError &&
     logs.length === 0 &&
@@ -428,15 +437,27 @@ export default function LogsList({ project }: LogsListProps) {
             title="No logs found"
             description="Try adjusting your filters or time range."
           />
-        ) : probeOtherEnvironments && projectProbe.isLoading ? (
+        ) : page > 1 || (probeOtherEnvironments && projectProbe.isLoading) ? (
           <div className="space-y-2">
             {Array.from({ length: 10 }).map((_, i) => (
               <Skeleton key={i} className="h-10 w-full" />
             ))}
           </div>
+        ) : probeOtherEnvironments && projectProbe.isError ? (
+          <Callout tone="error" title="Could not check other environments">
+            {readFailureServerDetail(projectProbe.error) ??
+              `${environmentName} has no logs in this time range.`}
+            <Button
+              variant="outline"
+              onClick={() => void projectProbe.refetch()}
+            >
+              Retry
+            </Button>
+          </Callout>
         ) : probeOtherEnvironments &&
           (projectProbe.data?.data.length ?? 0) > 0 ? (
           <EmptyState
+            size="compact"
             icon={ScrollText}
             title={`No logs in ${environmentName}`}
             description="Other environments have logs in this time range."

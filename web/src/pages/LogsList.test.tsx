@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import type { EnvironmentResponse, ProjectResponse } from '@/api/client'
@@ -174,4 +180,61 @@ test('an empty environment of a project with no logs at all shows the setup prom
 
   expect(await screen.findByText('No telemetry logs yet')).toBeTruthy()
   expect(screen.queryByText('No logs in Staging')).toBeNull()
+})
+
+/** A JSON response holding `lines` log records. */
+function logsResponse(lines: number, status = 200) {
+  const data = Array.from({ length: lines }, (_, i) => ({
+    body: `line ${i}`,
+    severity: 'INFO',
+    timestamp: '2026-01-01T00:00:00Z',
+  }))
+  return new Response(JSON.stringify({ count: data.length, data }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+test('an empty later page steps back instead of diagnosing the environment', async () => {
+  const requests = renderWithBar(stagingSelection, '/logs?env=staging', (url) =>
+    logsResponse(url.searchParams.get('offset') === '0' ? 50 : 0)
+  )
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+  await waitFor(() =>
+    expect(
+      requests.some((url) => url.searchParams.get('offset') === '50')
+    ).toBe(true)
+  )
+  // Back on the first page, with its logs.
+  expect(await screen.findByRole('button', { name: 'Next page' })).toBeTruthy()
+  expect(screen.queryByText('No logs in Staging')).toBeNull()
+  expect(screen.queryByText('No telemetry logs yet')).toBeNull()
+  expect(requests.some((url) => !url.searchParams.has('environment_id'))).toBe(
+    false
+  )
+})
+
+test('a failed check of the other environments offers a retry, not the setup prompt', async () => {
+  const requests = renderWithBar(
+    stagingSelection,
+    '/logs?env=staging',
+    (url) =>
+      url.searchParams.has('environment_id')
+        ? logsResponse(0)
+        : new Response(JSON.stringify({ title: 'unavailable' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          })
+  )
+
+  expect(
+    await screen.findByText('Could not check other environments')
+  ).toBeTruthy()
+  expect(screen.queryByText('No telemetry logs yet')).toBeNull()
+  const probes = () =>
+    requests.filter((url) => !url.searchParams.has('environment_id')).length
+  const before = probes()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(probes()).toBeGreaterThan(before))
 })
