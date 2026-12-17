@@ -34,9 +34,10 @@ impl OutageDetectionService {
     /// incident (pausing a deployment resolves only the incident) is enough
     /// for a check that finds the application up to be a recovery, but not for
     /// one that finds it down to raise no incident: that one opens the outage
-    /// whatever the monitor's failure threshold, so the alarm is resolved by
-    /// the recovery that follows instead of being left behind by a state that
-    /// counts the failure as operational.
+    /// as soon as the saved checks show enough failures in a row (a paused
+    /// deployment records none, so the failures before the pause count), and
+    /// the recovery that follows resolves the alarm instead of leaving it
+    /// behind a state that counts the failure as operational.
     pub(super) async fn restore_state(
         &self,
         monitor: &status_monitors::Model,

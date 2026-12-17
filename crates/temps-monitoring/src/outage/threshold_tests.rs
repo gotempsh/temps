@@ -23,8 +23,10 @@ impl Installation {
         .unwrap();
     }
 
+    /// A check as the scheduler runs it: saved first, then judged.
     async fn checked(&self, status: MonitorStatus) -> Option<OutageEvent> {
         let message = status.is_outage().then(|| REFUSED.to_string());
+        self.check(status.as_str(), message.as_deref(), 0).await;
         self.service
             .process_check(self.monitor_id, status, message)
             .await
@@ -103,12 +105,14 @@ async fn the_recovery_after_a_confirmed_outage_is_still_notified() {
         return;
     };
     i.set_failure_threshold(Some(2)).await;
+    i.check("down", Some(REFUSED), 0).await;
     i.report("down", Some(REFUSED)).await;
     assert_eq!(
         i.open_incidents().await,
         0,
         "one failure through the event loop"
     );
+    i.check("down", Some(REFUSED), 0).await;
     i.report("down", Some(REFUSED)).await;
     assert_eq!(i.open_incidents().await, 1);
 
@@ -149,6 +153,10 @@ async fn an_alarm_left_without_its_incident_is_resolved_whatever_the_threshold()
         return;
     };
     i.set_failure_threshold(Some(3)).await;
+    // The failures that opened the outage before the pause; a paused
+    // deployment saves no checks.
+    i.check("down", Some(REFUSED), 400).await;
+    i.check("down", Some(REFUSED), 390).await;
     let alarm = i.alarm(i.deployment_id, REFUSED, 5).await;
 
     let opened = i
@@ -207,6 +215,8 @@ async fn a_failed_receive_starts_the_count_again() {
         return;
     };
     i.set_failure_threshold(Some(2)).await;
+    i.check("down", Some(REFUSED), 2).await;
+    i.check("down", Some(REFUSED), 1).await;
     let down = || {
         Ok(Job::StatusCheckCompleted(
             temps_core::StatusCheckCompletedJob {
@@ -232,6 +242,7 @@ async fn a_failed_receive_starts_the_count_again() {
     assert_eq!(i.open_incidents().await, 0);
     assert!(i.sent().is_empty(), "{:?}", i.sent());
 
+    i.check("down", Some(REFUSED), 0).await;
     i.report("down", Some(REFUSED)).await;
     assert_eq!(i.open_incidents().await, 1, "two in a row once received");
 }
@@ -265,5 +276,27 @@ async fn a_failure_of_a_replaced_target_does_not_count_for_the_new_one() {
         i.checked(MonitorStatus::Down).await.is_some(),
         "the third failure of the new path: the threshold change kept the count"
     );
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// A success that was saved but never reached the detector still breaks the
+/// run: the saved history decides, not the completions received.
+#[tokio::test]
+async fn a_saved_success_the_detector_never_heard_of_starts_the_count_again() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    assert!(i.checked(MonitorStatus::Down).await.is_none());
+    // Saved, but its completion was lost.
+    i.check("operational", None, 0).await;
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_none(),
+        "one failure since the saved success"
+    );
+    assert_eq!(i.open_incidents().await, 0);
+    assert!(i.sent().is_empty(), "{:?}", i.sent());
+
+    assert!(i.checked(MonitorStatus::Down).await.is_some());
     assert_eq!(i.open_incidents().await, 1);
 }

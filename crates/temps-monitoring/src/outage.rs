@@ -390,6 +390,37 @@ impl OutageDetectionService {
         }
     }
 
+    /// How many of a monitor's latest saved checks failed in a row, counting
+    /// at most `limit`. Checks that say nothing about the application are
+    /// skipped, as the detector skips them.
+    async fn stored_failures_in_a_row(
+        &self,
+        monitor_id: i32,
+        limit: u32,
+    ) -> Result<u32, OutageError> {
+        use temps_core::environment_address::{NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS};
+        let statuses: Vec<String> = status_checks::Entity::find()
+            .select_only()
+            .column(status_checks::Column::Status)
+            .filter(status_checks::Column::MonitorId.eq(monitor_id))
+            .filter(status_checks::Column::Status.is_not_in([
+                NO_ADDRESS_CHECK_STATUS,
+                UNVERIFIED_CHECK_STATUS,
+                "not_applicable",
+            ]))
+            .order_by(status_checks::Column::CheckedAt, Order::Desc)
+            .order_by(status_checks::Column::Id, Order::Desc)
+            .limit(u64::from(limit))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
+        let failed = statuses
+            .iter()
+            .take_while(|status| MonitorStatus::from_str(status).is_outage())
+            .count();
+        Ok(u32::try_from(failed).unwrap_or(limit))
+    }
+
     /// Resolve a project's slug for display in human-facing notifications.
     /// Degrades gracefully to `project #{id}` if the lookup fails or the
     /// project no longer exists, rather than surfacing a raw numeric ID or
@@ -460,6 +491,16 @@ impl OutageDetectionService {
         // Read before the lock: the first check of a monitor in this process
         // is judged against what an earlier one left open. A failed read
         // stores no state, so the next check tries again.
+        let threshold = self.failure_threshold_of(&monitor);
+        // Completions can go missing (a send that failed after the check was
+        // saved, a lagging queue), and a missed one may have been a success.
+        // The saved history is what proves the failures came in a row, so a
+        // failed check of a monitor that waits for several reads it first.
+        let stored_failures = if status.is_outage() && threshold > 1 {
+            Some(self.stored_failures_in_a_row(monitor_id, threshold).await?)
+        } else {
+            None
+        };
         let seen = self.monitor_states.read().await.contains_key(&monitor_id);
         let restored = if seen {
             None
@@ -485,8 +526,25 @@ impl OutageDetectionService {
             }
         }
 
-        let threshold = self.failure_threshold_of(&monitor);
-        let (next, transition_from) = advance(previous_state.as_ref(), status, threshold);
+        let (mut next, mut transition_from) = advance(previous_state.as_ref(), status, threshold);
+        let previous_status = previous_state
+            .as_ref()
+            .map_or(MonitorStatus::Operational, |state| state.status);
+        if let Some(stored) = stored_failures {
+            let opens = next.status.is_outage() && !previous_status.is_outage();
+            if opens && stored < threshold {
+                debug!(
+                    monitor_id,
+                    stored, threshold, "the saved checks do not show enough failures in a row"
+                );
+                next = MonitorState {
+                    status: previous_status,
+                    active_incident_id: None,
+                    consecutive_failures: stored,
+                };
+                transition_from = None;
+            }
+        }
         let event = transition_from.map(|previous_status| OutageEvent {
             monitor_id,
             monitor_name: monitor.name.clone(),
