@@ -677,6 +677,7 @@ mod tests {
     /// Anthropic. Skipped when no container runtime is available.
     mod live {
         use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
         use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
@@ -690,8 +691,6 @@ mod tests {
         /// The project [`token`] belongs to.
         const PROJECT: i32 = 7;
         const MODEL: &str = "claude-opus-5-5";
-        /// What the upstream takes to answer, so requests overlap.
-        const SLOW: Duration = Duration::from_millis(500);
 
         const REPLY: &str = r#"{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":9}}"#;
 
@@ -724,6 +723,12 @@ mod tests {
 
         /// A gateway whose shared Anthropic key points at a mock.
         async fn live() -> Option<Live> {
+            live_at(None).await
+        }
+
+        /// A gateway whose shared Anthropic key points at `upstream`, or at
+        /// the mock when there is none.
+        async fn live_at(upstream: Option<&str>) -> Option<Live> {
             let db = match TestDatabase::with_migrations().await {
                 Ok(db) => db,
                 Err(error)
@@ -743,7 +748,7 @@ mod tests {
                 Arc::new(temps_core::NoopAuditLogger),
             );
             let anthropic = MockServer::start().await;
-            let base_url = anthropic.uri();
+            let base_url = upstream.map_or_else(|| anthropic.uri(), str::to_string);
             state
                 .provider_key_service
                 .create(NewProviderKey {
@@ -763,6 +768,64 @@ mod tests {
                 state,
                 anthropic,
             })
+        }
+
+        /// An Anthropic that holds every Messages request until the test
+        /// opens it, so the budget tests decide when replies settle instead of
+        /// racing a delay.
+        struct Gate {
+            url: String,
+            arrived: Arc<AtomicUsize>,
+            open: tokio::sync::watch::Sender<bool>,
+        }
+
+        impl Gate {
+            async fn start() -> Self {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let arrived = Arc::new(AtomicUsize::new(0));
+                let (open, opened) = tokio::sync::watch::channel(false);
+                let counter = arrived.clone();
+                let app = axum::Router::new().route(
+                    "/v1/messages",
+                    axum::routing::post(move || {
+                        let counter = counter.clone();
+                        let mut opened = opened.clone();
+                        async move {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let _ = opened.wait_for(|open| *open).await;
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                REPLY,
+                            )
+                        }
+                    }),
+                );
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                Self { url, arrived, open }
+            }
+
+            /// Requests that reached Anthropic, all still waiting.
+            fn arrived(&self) -> usize {
+                self.arrived.load(Ordering::SeqCst)
+            }
+
+            /// Wait until `done` holds, failing the test after ten seconds.
+            async fn until(&self, what: &str, mut done: impl FnMut(&Self) -> bool) {
+                for _ in 0..1_000 {
+                    if done(self) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("{what} never happened");
+            }
+
+            fn release(&self) {
+                self.open.send_replace(true);
+            }
         }
 
         impl Live {
@@ -945,14 +1008,11 @@ mod tests {
 
         #[tokio::test]
         async fn a_request_that_fits_the_budget_is_held_then_settled_at_its_cost() {
-            let Some(live) = live().await else { return };
+            let gate = Gate::start().await;
+            let Some(live) = live_at(Some(&gate.url)).await else {
+                return;
+            };
             live.budget(1_000_000_000).await;
-            live.answer(
-                ResponseTemplate::new(200)
-                    .set_body_raw(REPLY, "application/json")
-                    .set_delay(SLOW),
-            )
-            .await;
             let estimate = live.estimate().await;
             assert!(estimate > 0);
 
@@ -968,16 +1028,11 @@ mod tests {
                 .await
             });
             // While Anthropic is answering, the estimate is held.
-            let mut held = live.held();
-            for _ in 0..40 {
-                if held.0 != 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                held = live.held();
-            }
-            assert_eq!(held, (estimate, 0));
+            gate.until("the request reaching Anthropic", |gate| gate.arrived() == 1)
+                .await;
+            assert_eq!(live.held(), (estimate, 0));
 
+            gate.release();
             let (status, _, body) = request.await.unwrap();
             assert_eq!(status, StatusCode::OK, "{body:?}");
             let row = live.usage(1).await.remove(0);
@@ -1031,32 +1086,37 @@ mod tests {
 
         #[tokio::test]
         async fn concurrent_requests_cannot_spend_past_the_budget_together() {
-            let Some(live) = live().await else { return };
-            live.answer(
-                ResponseTemplate::new(200)
-                    .set_body_raw(REPLY, "application/json")
-                    .set_delay(SLOW),
-            )
-            .await;
+            let gate = Gate::start().await;
+            let Some(live) = live_at(Some(&gate.url)).await else {
+                return;
+            };
             // Room for two estimates and half of a third: admitting goes on
             // while anything is left, so three start and the rest are refused.
             let estimate = live.estimate().await;
             live.budget(estimate * 5 / 2).await;
 
-            let requests = (0..6).map(|_| {
-                call(
-                    live.state.clone(),
-                    Some(token(vec![DeploymentTokenPermission::AiGatewayExecute])),
-                    "/ai/v1/messages",
-                    &[],
-                    CLAUDE,
-                )
-            });
-            let statuses: Vec<StatusCode> = futures_util::future::join_all(requests)
-                .await
-                .into_iter()
-                .map(|(status, _, _)| status)
+            let requests: Vec<_> = (0..6)
+                .map(|_| {
+                    tokio::spawn(call(
+                        live.state.clone(),
+                        Some(token(vec![DeploymentTokenPermission::AiGatewayExecute])),
+                        "/ai/v1/messages",
+                        &[],
+                        CLAUDE,
+                    ))
+                })
                 .collect();
+            // Every request is decided while none has settled: the admitted
+            // wait at Anthropic, the refused have answered.
+            gate.until("every request being admitted or refused", |gate| {
+                gate.arrived() + requests.iter().filter(|r| r.is_finished()).count() == 6
+            })
+            .await;
+            gate.release();
+            let mut statuses = Vec::new();
+            for request in requests {
+                statuses.push(request.await.unwrap().0);
+            }
 
             let admitted = statuses.iter().filter(|s| **s == StatusCode::OK).count();
             let refused = statuses
@@ -1064,7 +1124,7 @@ mod tests {
                 .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
                 .count();
             assert_eq!((admitted, refused), (3, 3), "{statuses:?}");
-            assert_eq!(live.requests_sent().await, 3);
+            assert_eq!(gate.arrived(), 3);
             let rows = live.usage(3).await;
             let cost: i64 = rows.iter().map(|row| row.estimated_cost_microcents).sum();
             assert_eq!(live.released().await, (0, cost));
