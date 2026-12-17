@@ -2201,6 +2201,7 @@ impl AlarmService {
     pub async fn send_digest_notification(
         &self,
         project_id: i32,
+        environment_id: Option<i32>,
         severity: AlarmSeverity,
         title: String,
         message: String,
@@ -2232,7 +2233,7 @@ impl AlarmService {
             metadata: notification_metadata,
             bypass_throttling: severity == AlarmSeverity::Critical,
             project_id: Some(project_id),
-            environment_id: None,
+            environment_id,
             source: Some(NotificationSource::MetricAlert),
             extra_sources: Vec::new(),
         };
@@ -2982,6 +2983,7 @@ mod tests {
         service
             .send_digest_notification(
                 4,
+                Some(40),
                 AlarmSeverity::Warning,
                 "12 series of http.latency breached".to_string(),
                 "endpoint=/checkout (500)\nand 2 more".to_string(),
@@ -3007,6 +3009,11 @@ mod tests {
             .last_notification()
             .expect("a notification should be recorded");
         assert_eq!(notification.project_id, Some(4));
+        assert_eq!(
+            notification.environment_id,
+            Some(40),
+            "a digest for an environment-scoped rule reaches that environment's routes"
+        );
         assert_eq!(notification.source, Some(NotificationSource::MetricAlert));
     }
 
