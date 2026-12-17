@@ -205,6 +205,10 @@ pub(crate) struct FailoverSummary {
     /// Environments that kept serving from other nodes and whose lost
     /// replicas are being re-created on healthy nodes from their image.
     pub restored: Vec<String>,
+    /// Environments that kept serving from other nodes with fewer replicas
+    /// than configured, because their lost replicas have nothing to be
+    /// re-created from. They stay that way until deployed again.
+    pub under_replicated: Vec<String>,
 }
 
 fn listed(labels: &[String]) -> String {
@@ -245,6 +249,14 @@ pub(crate) fn failover_alarm_text(
             listed(&summary.restored)
         ));
     }
+    if !summary.under_replicated.is_empty() {
+        outcome.push(format!(
+            "Still serving from other nodes, but below their replica count: their lost replicas \
+             cannot be re-created automatically (nothing records an image or source to build \
+             them from). Deploy them again to restore the replica count: {}.",
+            listed(&summary.under_replicated)
+        ));
+    }
     if !summary.blocked.is_empty() {
         outcome.push(format!(
             "Could not redeploy, because their placement allows no node that is online (each has \
@@ -267,10 +279,17 @@ pub(crate) fn failover_alarm_text(
                 .to_string(),
         );
     }
-    let title = match (complete, summary.blocked.len()) {
-        (false, _) => format!("Failover from node '{node_name}' is incomplete"),
-        (true, 0) => format!("Failing over workloads from node '{node_name}'"),
-        (true, blocked) => format!(
+    let title = match (
+        complete,
+        summary.blocked.len(),
+        summary.under_replicated.len(),
+    ) {
+        (false, _, _) => format!("Failover from node '{node_name}' is incomplete"),
+        (true, 0, 0) => format!("Failing over workloads from node '{node_name}'"),
+        (true, 0, short) => format!(
+            "Node '{node_name}' failed over; {short} environment(s) are below their replica count"
+        ),
+        (true, blocked, _) => format!(
             "Node '{node_name}' failed over; {blocked} environment(s) could not be redeployed"
         ),
     };
@@ -455,6 +474,7 @@ mod tests {
             redeployed: vec!["shop/staging".to_string()],
             blocked: vec!["shop/production".to_string()],
             restored: Vec::new(),
+            under_replicated: Vec::new(),
         };
         let (title, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
         assert_eq!(
@@ -491,11 +511,35 @@ mod tests {
             redeployed: vec!["shop/staging".to_string()],
             blocked: Vec::new(),
             restored: Vec::new(),
+            under_replicated: Vec::new(),
         };
         let (title, message) = failover_alarm_text(2, "worker-2", 300, false, &summary);
         assert_eq!(title, "Failover from node 'worker-2' is incomplete");
         assert!(message.contains("shop/staging"), "{message}");
         assert!(message.contains("retries every minute"), "{message}");
+    }
+
+    /// An environment whose lost replicas cannot be re-created keeps
+    /// serving short of its replica count; the alarm says so and how to fix
+    /// it, instead of reporting that nothing depended on the node.
+    #[test]
+    fn the_failover_alarm_names_environments_left_below_their_replica_count() {
+        let summary = FailoverSummary {
+            under_replicated: vec!["project 3/environment 9".to_string()],
+            ..FailoverSummary::default()
+        };
+        let (title, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
+        assert_eq!(
+            title,
+            "Node 'worker-2' failed over; 1 environment(s) are below their replica count"
+        );
+        assert!(message.contains("below their replica count"), "{message}");
+        assert!(message.contains("Deploy them again"), "{message}");
+        assert!(message.contains("project 3/environment 9."), "{message}");
+        assert!(
+            !message.contains("No environment depended on it alone"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -504,6 +548,7 @@ mod tests {
             redeployed: (0..13).map(|i| format!("p/e{i}")).collect(),
             blocked: Vec::new(),
             restored: Vec::new(),
+            under_replicated: Vec::new(),
         };
         let (_, message) = failover_alarm_text(2, "worker-2", 300, true, &summary);
         assert!(message.contains("p/e9 and 3 more."), "{message}");

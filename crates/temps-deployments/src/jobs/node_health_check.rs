@@ -1267,6 +1267,10 @@ async fn restore_lost_capacity(
                 dep.deployment_id,
                 reason
             );
+            pass.summary.under_replicated.push(format!(
+                "project {}/environment {}",
+                dep.project_id, dep.environment_id
+            ));
             true
         }
         Err(e) => {

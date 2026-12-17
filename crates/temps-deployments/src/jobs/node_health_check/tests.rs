@@ -623,6 +623,7 @@ async fn a_pinned_environment_whose_node_is_offline_is_not_redeployed() {
             redeployed: vec!["shop/staging".to_string()],
             blocked: vec!["shop/production".to_string()],
             restored: vec!["project 3/environment 9".to_string()],
+            under_replicated: Vec::new(),
         }
     );
 }
@@ -796,6 +797,11 @@ async fn a_deployment_with_nothing_to_rebuild_from_keeps_serving_as_it_is() {
         "nothing to retry: there is nothing to rebuild from"
     );
     assert!(pass.summary.restored.is_empty());
+    assert_eq!(
+        pass.summary.under_replicated,
+        vec!["project 3/environment 9".to_string()],
+        "the failover alarm names it as below its replica count"
+    );
     assert_eq!(*targets.retired.lock().expect("lock"), vec![61]);
 }
 
