@@ -133,6 +133,14 @@ pub enum AlarmType {
     /// The app may well be answering: that is the uptime monitor's `Outage`.
     /// One per environment until every such address is reachable again.
     AddressUnreachable,
+    /// One sandbox's requests through the credential proxy were refused
+    /// often in a short window: it is probing for services it was not
+    /// granted, or its grants no longer cover what it does (ADR-130 §5).
+    VaultAccessDenied,
+    /// An upstream answered 401 or 403 to many requests carrying a vault
+    /// credential in a short window: the stored credential was most likely
+    /// revoked or rotated at the provider (ADR-130 §5).
+    VaultCredentialRejected,
 }
 
 impl AlarmType {
@@ -174,6 +182,8 @@ impl AlarmType {
             Self::ControlPlaneUnreachable => "control_plane_unreachable",
             Self::ServiceAddressDrift => "service_address_drift",
             Self::AddressUnreachable => "address_unreachable",
+            Self::VaultAccessDenied => "vault_access_denied",
+            Self::VaultCredentialRejected => "vault_credential_rejected",
         }
     }
 
@@ -230,6 +240,8 @@ impl AlarmType {
             "control_plane_unreachable" => Some(Self::ControlPlaneUnreachable),
             "service_address_drift" => Some(Self::ServiceAddressDrift),
             "address_unreachable" => Some(Self::AddressUnreachable),
+            "vault_access_denied" => Some(Self::VaultAccessDenied),
+            "vault_credential_rejected" => Some(Self::VaultCredentialRejected),
             _ => None,
         }
     }
@@ -2317,6 +2329,23 @@ mod tests {
     use temps_core::jobs::QueueError;
     use temps_core::notifications::{EmailMessage, NotificationError};
     use temps_entities::external_services;
+
+    /// The vault alarms are stored and filtered by these names; the alarms
+    /// list's type filter parses them back.
+    #[test]
+    fn vault_alarm_types_round_trip_through_their_stored_names() {
+        for (alarm_type, name) in [
+            (AlarmType::VaultAccessDenied, "vault_access_denied"),
+            (
+                AlarmType::VaultCredentialRejected,
+                "vault_credential_rejected",
+            ),
+        ] {
+            assert_eq!(alarm_type.as_str(), name);
+            assert_eq!(AlarmType::parse_alarm_type(name), Some(alarm_type));
+            assert!(!alarm_type.is_node_scoped());
+        }
+    }
 
     // ── Test helpers ──────────────────────────────────────────────────
 
