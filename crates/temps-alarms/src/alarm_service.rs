@@ -1016,6 +1016,35 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` about
+    /// one environment that a node's failure caused, the failed node carried
+    /// as `metadata.failed_node_id`: for a gap only that node's replicas
+    /// coming back closes. Alarms about the environment from other nodes stay
+    /// open. Returns the IDs this call closed.
+    pub async fn resolve_environment_alarms_of_failed_node(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        failed_node_id: i32,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open_alarms = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(project_id))
+            .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "metadata->>'failed_node_id' = $1",
+                [failed_node_id.to_string()],
+            ))
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open_alarms, alarm_type).await
+    }
+
     /// Whether a firing or acknowledged alarm of `alarm_type` is open about
     /// one environment, whichever deployment it names: so a condition that
     /// lasts is raised once, not again after a restart or a retry.
@@ -3234,6 +3263,50 @@ mod tests {
             !select.contains(r#""alarms"."project_id" ="#)
                 && !select.contains(r#""alarms"."project_id" IS"#),
             "whichever project: {select}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolving_a_failed_nodes_environment_alarms_leaves_other_nodes_alone() {
+        let alarm = sample_alarm(12, "node_failover", "critical", "firing");
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![alarm]])
+                .append_query_results([closed_ids(&[12])])
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+
+        let resolved = service
+            .resolve_environment_alarms_of_failed_node(1, 2, 7, AlarmType::NodeFailover)
+            .await
+            .expect("failed-node resolve succeeds");
+
+        assert_eq!(resolved, vec![12]);
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released its handle")
+            .into_transaction_log();
+        let select = &log[0].statements()[0];
+        for expected in [
+            r#""project_id" = "#,
+            r#""environment_id" = "#,
+            "metadata->>'failed_node_id' = $",
+        ] {
+            assert!(
+                select.sql.contains(expected),
+                "{expected} not in: {}",
+                select.sql
+            );
+        }
+        assert!(
+            format!("{:?}", select.values).contains(r#"String(Some("7"))"#),
+            "scoped to node 7: {:?}",
+            select.values
         );
     }
 

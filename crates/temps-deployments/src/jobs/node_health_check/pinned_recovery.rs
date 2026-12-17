@@ -234,7 +234,11 @@ pub(crate) fn under_replicated_alarm(
         deployment_id: Some(short.deployment_id),
         container_id: None,
         service_id: None,
-        // Node-scoped: closes when the node recovers and its replicas return.
+        // Not closed by the node's recovery heartbeat (the failed node is
+        // `failed_node_id`, not `node_id`): a node that comes back does not
+        // mean its replicas did. It closes when the environment deploys
+        // successfully, or when the node returns with every lost replica
+        // still running (`replica_return`). Its cooldown is per deployment.
         alarm_type: AlarmType::NodeFailover,
         severity: AlarmSeverity::Critical,
         title: format!("{label} is below its replica count after node '{node_name}' failed"),
@@ -242,13 +246,14 @@ pub(crate) fn under_replicated_alarm(
             "Node '{node_name}' (id {node_id}) went offline with {lost} replica(s) of deployment \
              {deployment_id} of {label}. It keeps serving from its replicas on other nodes, but \
              the lost ones cannot be re-created automatically: {reason}. Deploy {label} again to \
-             restore its replica count, or bring '{node_name}' back online.",
+             restore its replica count, or bring '{node_name}' back online with those replicas \
+             still running. This alarm stays open until one of them happens.",
             lost = short.lost,
             deployment_id = short.deployment_id,
             reason = short.reason,
         ),
         metadata: Some(serde_json::json!({
-            "node_id": node_id,
+            "failed_node_id": node_id,
             "node_name": node_name,
             "reason": "lost_replicas_not_recreatable",
             "lost_replicas": short.lost,
@@ -523,7 +528,7 @@ mod tests {
         assert_eq!(alarm.environment_id, Some(7));
         assert_eq!(alarm.deployment_id, Some(41));
         assert_eq!(alarm.alarm_type, AlarmType::NodeFailover);
-        let metadata = alarm.metadata.expect("metadata");
+        let metadata = alarm.metadata.clone().expect("metadata");
         assert_eq!(metadata["node_id"], 2, "closes when the node recovers");
         assert_eq!(metadata["pinned_node_ids"], serde_json::json!([2]));
     }
@@ -638,8 +643,11 @@ mod tests {
         assert_eq!(alarm.environment_id, Some(9));
         assert_eq!(alarm.deployment_id, Some(61));
         assert_eq!(alarm.alarm_type, AlarmType::NodeFailover);
-        let metadata = alarm.metadata.expect("metadata");
-        assert_eq!(metadata["node_id"], 2, "closes when the node recovers");
+        // The node's recovery closes alarms by `metadata.node_id`; this one
+        // stays open until the replica count is back.
+        let metadata = alarm.metadata.clone().expect("metadata");
+        assert_eq!(metadata["failed_node_id"], 2);
+        assert!(metadata.get("node_id").is_none(), "{metadata}");
     }
 
     #[test]

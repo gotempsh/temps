@@ -5,6 +5,9 @@
 //! sends heartbeats again, by reconciling instead of rebuilding.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+
+use temps_monitoring::alarm_service::{AlarmError, AlarmService, AlarmType};
 
 use super::{
     group_by_deployment, FailedOverReplica, NodeError, NodeService, MAX_REPLICA_RESTORES_PER_TICK,
@@ -52,11 +55,20 @@ pub(super) trait ReturnTargets: Send + Sync {
     async fn mark_recovery_queued(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn settle(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn defer(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
+    /// Close the alarm that the environment was left below its replica count
+    /// when `failed_node_id` failed, now that its replicas are back.
+    async fn close_capacity_alarm(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        failed_node_id: i32,
+    ) -> Result<usize, AlarmError>;
 }
 
 struct LiveReturnTargets<'a> {
     node_service: &'a NodeService,
     deployment_service: &'a DeploymentService,
+    alarm_service: Option<&'a Arc<AlarmService>>,
 }
 
 #[async_trait::async_trait]
@@ -121,6 +133,26 @@ impl ReturnTargets for LiveReturnTargets<'_> {
             .defer_failed_over_replicas(container_row_ids)
             .await
     }
+
+    async fn close_capacity_alarm(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        failed_node_id: i32,
+    ) -> Result<usize, AlarmError> {
+        let Some(alarm_service) = self.alarm_service else {
+            return Ok(0);
+        };
+        alarm_service
+            .resolve_environment_alarms_of_failed_node(
+                project_id,
+                environment_id,
+                failed_node_id,
+                AlarmType::NodeFailover,
+            )
+            .await
+            .map(|closed| closed.len())
+    }
 }
 
 /// Restore the replica count of deployments whose replicas a failover took
@@ -143,14 +175,22 @@ impl ReturnTargets for LiveReturnTargets<'_> {
 /// the pass and retried on the next tick, so an unreachable node costs one
 /// timeout per pass, not one per replica. At most
 /// [`MAX_REPLICA_RESTORES_PER_TICK`] rows per pass.
+///
+/// When every failed-over replica a node had of a deployment is back in
+/// routing, the alarm that the environment was left below its replica count
+/// by that node's failure is closed: the count is restored. A gap that stays
+/// (a replica dropped and not re-created) keeps it open until the
+/// environment deploys successfully.
 pub async fn restore_recovered_replicas(
     node_service: &NodeService,
     deployment_service: &DeploymentService,
+    alarm_service: Option<&Arc<AlarmService>>,
 ) -> ReplicaReturnSummary {
     restore_with(
         &LiveReturnTargets {
             node_service,
             deployment_service,
+            alarm_service,
         },
         chrono::Utc::now(),
     )
@@ -200,23 +240,40 @@ pub(super) async fn restore_with(
 
         let mut reinstated = 0;
         let mut dropped = Vec::new();
+        // Nodes whose replicas of this deployment are all back in routing,
+        // and nodes with one that is not (dropped, postponed or unchecked).
+        let mut nodes_back: Vec<i32> = Vec::new();
+        let mut nodes_short: HashSet<i32> = HashSet::new();
         for replica in &group {
             if unanswered_nodes.contains(&replica.node_id) {
                 untried.push(replica.container_row_id);
+                nodes_short.insert(replica.node_id);
                 continue;
             }
             match targets
                 .bring_back(replica.container_row_id, replica.project_id)
                 .await
             {
-                Ok(ReturnedReplica::Reinstated) => reinstated += 1,
-                Ok(ReturnedReplica::Dropped) => dropped.push(replica.container_row_id),
+                Ok(ReturnedReplica::Reinstated) => {
+                    reinstated += 1;
+                    if !nodes_back.contains(&replica.node_id) {
+                        nodes_back.push(replica.node_id);
+                    }
+                }
+                Ok(ReturnedReplica::Dropped) => {
+                    dropped.push(replica.container_row_id);
+                    nodes_short.insert(replica.node_id);
+                }
                 Ok(ReturnedReplica::AlreadyHandled) => {}
                 // Paused: left out of routing as it is, for a pass after the
                 // resume, and behind the rows that can be handled now.
-                Ok(ReturnedReplica::Postponed) => deferred.push(replica.container_row_id),
+                Ok(ReturnedReplica::Postponed) => {
+                    deferred.push(replica.container_row_id);
+                    nodes_short.insert(replica.node_id);
+                }
                 Err(e) => {
                     unanswered_nodes.insert(replica.node_id);
+                    nodes_short.insert(replica.node_id);
                     deferred.push(replica.container_row_id);
                     tracing::warn!(
                         node_id = replica.node_id,
@@ -246,6 +303,32 @@ pub(super) async fn restore_with(
                      requested; the route table's periodic reconcile serves them within a minute: {}",
                     e
                 );
+            }
+        }
+        for node_id in nodes_back.iter().filter(|node| !nodes_short.contains(node)) {
+            match targets
+                .close_capacity_alarm(deployment.project_id, deployment.environment_id, *node_id)
+                .await
+            {
+                Ok(0) => {}
+                Ok(closed) => tracing::info!(
+                    project_id = deployment.project_id,
+                    environment_id = deployment.environment_id,
+                    deployment_id = deployment.deployment_id,
+                    node_id,
+                    closed,
+                    "Node recovered with its replicas; closed the alarm that the environment \
+                     was below its replica count"
+                ),
+                Err(e) => tracing::warn!(
+                    project_id = deployment.project_id,
+                    environment_id = deployment.environment_id,
+                    deployment_id = deployment.deployment_id,
+                    node_id,
+                    "Node recovered with its replicas, but the alarm that the environment was \
+                     below its replica count could not be closed; close it by hand: {}",
+                    e
+                ),
             }
         }
         if dropped.is_empty() {
@@ -359,6 +442,7 @@ mod tests {
         queued: Vec<Vec<i32>>,
         settled: Vec<Vec<i32>>,
         deferred: Vec<i32>,
+        closed_alarms: Vec<(i32, i32, i32)>,
     }
 
     struct FakeTargets {
@@ -466,6 +550,18 @@ mod tests {
             self.recorded().deferred.extend_from_slice(rows);
             Ok(rows.len() as u64)
         }
+
+        async fn close_capacity_alarm(
+            &self,
+            project_id: i32,
+            environment_id: i32,
+            failed_node_id: i32,
+        ) -> Result<usize, AlarmError> {
+            self.recorded()
+                .closed_alarms
+                .push((project_id, environment_id, failed_node_id));
+            Ok(1)
+        }
     }
 
     #[tokio::test]
@@ -495,6 +591,45 @@ mod tests {
             "one route reload per deployment"
         );
         assert!(recorded.settled.is_empty() && recorded.queued.is_empty());
+        assert_eq!(
+            recorded.closed_alarms,
+            vec![(5, 9, 3)],
+            "the replica count is back: node 3's under-replication alarm closes"
+        );
+    }
+
+    /// The node is back but a replica is not: the environment is still below
+    /// its replica count, so the alarm about it stays open, on that node and
+    /// on another node whose replica could not be checked.
+    #[tokio::test]
+    async fn the_capacity_alarm_stays_open_while_a_replica_is_still_missing() {
+        let targets = FakeTargets::new(
+            vec![
+                replica(1, 3, 12, 12),
+                replica(2, 3, 12, 12),
+                replica(3, 4, 12, 12),
+                replica(4, 6, 12, 12),
+            ],
+            |row| match row {
+                2 => Ok(ReturnedReplica::Dropped),
+                3 => Err(DeploymentError::ContainerOperation {
+                    container_id: "replica-3".into(),
+                    operation: "inspect",
+                    location: "node 4".into(),
+                    reason: "the node did not answer within 10s".into(),
+                }),
+                _ => Ok(ReturnedReplica::Reinstated),
+            },
+            false,
+        );
+        restore_with(&targets, chrono::Utc::now()).await;
+        let recorded = targets.recorded();
+        assert_eq!(
+            recorded.closed_alarms,
+            vec![(5, 9, 6)],
+            "only node 6 brought back everything it had"
+        );
+        assert_eq!(recorded.settled, vec![vec![2]], "the gap stays");
     }
 
     #[tokio::test]
