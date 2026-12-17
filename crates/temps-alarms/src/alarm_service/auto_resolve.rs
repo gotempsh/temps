@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use chrono::Utc;
 use sea_orm::{DatabaseBackend, FromQueryResult, Statement, Value};
 use temps_core::jobs::AlarmResolvedJob;
-use temps_core::notifications::{NotificationData, NotificationPriority, NotificationType};
+use temps_core::notifications::{
+    NotificationData, NotificationPriority, NotificationSource, NotificationType,
+};
 use temps_core::Job;
 use temps_entities::alarms;
 use tracing::{error, info};
@@ -355,13 +357,23 @@ impl AlarmService {
         }
     }
 
-    /// One recovery notification for a container whose alarms cleared,
-    /// carrying the recorded `resolution_detail` of each.
+    /// One recovery notification per notification source for a container
+    /// whose alarms cleared, so a route that forwards only one source still
+    /// receives the recovery of its own alarms.
     async fn send_container_recovery_notification(
         &self,
         container_id: i32,
         resolved: &[alarms::Model],
     ) {
+        for group in recovery_groups(resolved) {
+            self.send_container_recovery_group(container_id, &group)
+                .await;
+        }
+    }
+
+    /// One recovery notification for alarms of one source, carrying the
+    /// recorded `resolution_detail` of each.
+    async fn send_container_recovery_group(&self, container_id: i32, resolved: &[alarms::Model]) {
         let [first, ..] = resolved else {
             return;
         };
@@ -428,6 +440,21 @@ impl AlarmService {
             );
         }
     }
+}
+
+/// Resolved alarms grouped by the notification source routes filter on, in
+/// the order of their first alarm.
+fn recovery_groups(resolved: &[alarms::Model]) -> Vec<Vec<alarms::Model>> {
+    let mut groups: Vec<(Option<NotificationSource>, Vec<alarms::Model>)> = Vec::new();
+    for alarm in resolved {
+        let source = AlarmType::parse_alarm_type(&alarm.alarm_type)
+            .map(|alarm_type| alarm_type.notification_source());
+        match groups.iter_mut().find(|(key, _)| *key == source) {
+            Some((_, group)) => group.push(alarm.clone()),
+            None => groups.push((source, vec![alarm.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
 }
 
 /// The `metadata.resolution_detail` an automatic resolve recorded.
@@ -604,6 +631,67 @@ mod tests {
             "{}",
             sent[0].message
         );
+    }
+
+    #[tokio::test]
+    async fn a_combined_recovery_reaches_the_routes_of_each_source() {
+        let Some(fx) = alarm_db("combined_recovery_per_source").await else {
+            return;
+        };
+        let container = fx.container("web").await;
+        let fired = Utc::now() - Duration::hours(1);
+        let restart = fx
+            .alarm(Some(container.id), "container_restart", "firing", fired)
+            .await;
+        let crash = fx
+            .alarm(Some(container.id), "container_crash", "firing", fired)
+            .await;
+        let cpu = fx
+            .alarm(Some(container.id), "high_cpu", "firing", fired)
+            .await;
+
+        let resolved = fx
+            .service
+            .resolve_cleared_container_alarms(
+                container.id,
+                &[
+                    ClearedCondition {
+                        alarm_types: &CONTAINER_LIFECYCLE_ALARM_TYPES,
+                        detail: "Stable for 10 minutes.",
+                    },
+                    ClearedCondition {
+                        alarm_types: &[AlarmType::HighCpu],
+                        detail: "CPU back at 10%.",
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resolved, vec![restart.id, crash.id, cpu.id]);
+        let sent = fx.notifications.sent();
+        assert_eq!(sent.len(), 2, "one recovery message per source: {sent:?}");
+        let deployment = sent
+            .iter()
+            .find(|notification| notification.source == Some(NotificationSource::Deployment))
+            .expect("the lifecycle alarms recover under their own source");
+        assert!(
+            deployment.title.contains("2 alarms"),
+            "{}",
+            deployment.title
+        );
+        assert!(deployment.message.contains("Stable for 10 minutes."));
+        assert!(!deployment.message.contains("CPU back at 10%."));
+        let metric = sent
+            .iter()
+            .find(|notification| notification.source == Some(NotificationSource::MetricAlert))
+            .expect("the CPU alarm recovers under the metric alert source");
+        assert!(
+            metric.message.contains("CPU back at 10%."),
+            "{}",
+            metric.message
+        );
+        assert_eq!(metric.project_id, Some(fx.project_id));
     }
 
     #[tokio::test]
