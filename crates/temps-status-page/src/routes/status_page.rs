@@ -447,7 +447,9 @@ where
     );
 
     let sets_accepted = request.accepted_statuses.is_some();
-    let sets_threshold = request.failure_threshold.is_some();
+    // What this request committed, validated by `update_monitor`; the monitor
+    // read back afterwards may already carry a later editor's value.
+    let requested_threshold = request.failure_threshold;
     let monitor = app_state
         .status_page_service()
         .monitor_service()
@@ -470,7 +472,7 @@ where
             status: None,
             is_public: None,
             accepted_statuses: sets_accepted.then(|| monitor.accepted_statuses.clone()),
-            failure_threshold: sets_threshold.then_some(monitor.failure_threshold),
+            failure_threshold: requested_threshold,
         },
     )
     .await;
