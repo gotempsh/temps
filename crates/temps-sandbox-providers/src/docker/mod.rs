@@ -419,8 +419,21 @@ impl DockerSandboxProvider {
     /// Enable host-owned service proxy mounts. The directory is private worker
     /// state derived from its bootstrap data root, never a guest-supplied path.
     /// The Docker daemon must share this host's filesystem and Unix sockets.
-    pub fn with_service_access_root(mut self, root: PathBuf) -> Self {
-        self.service_access = Some(service_access::AccessMounts::new(root));
+    /// Audit batches are only summarised in a log line; use
+    /// [`Self::with_service_access`] to store them.
+    pub fn with_service_access_root(self, root: PathBuf) -> Self {
+        self.with_service_access(root, Arc::new(temps_service_access_runtime::HostAudit))
+    }
+
+    /// [`Self::with_service_access_root`], sending each proxy audit batch to
+    /// `audit` (the control plane's access log, attached through an
+    /// [`temps_service_access_runtime::AuditSlot`]).
+    pub fn with_service_access(
+        mut self,
+        root: PathBuf,
+        audit: Arc<dyn temps_service_access_runtime::AuditShipper>,
+    ) -> Self {
+        self.service_access = Some(service_access::AccessMounts::new(root, audit));
         self
     }
 }

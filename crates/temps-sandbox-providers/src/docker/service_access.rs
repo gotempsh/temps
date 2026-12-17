@@ -6,7 +6,7 @@
 use super::*;
 use std::{os::unix::fs::DirBuilderExt, sync::Mutex, time::Duration};
 use temps_service_access_runtime::{
-    HostAudit, MountDirectory, SandboxBinding, UnixAttachment, WorkerControl, MAX_WORKER_BINDINGS,
+    MountDirectory, SandboxBinding, UnixAttachment, WorkerControl, MAX_WORKER_BINDINGS,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
@@ -65,9 +65,12 @@ fn failure(id: &str, operation: &str, error: impl std::fmt::Display) -> AgentErr
 }
 
 impl AccessMounts {
-    pub(super) fn new(root: PathBuf) -> Self {
+    pub(super) fn new(
+        root: PathBuf,
+        audit: Arc<dyn temps_service_access_runtime::AuditShipper>,
+    ) -> Self {
         Self {
-            control: WorkerControl::new(Arc::new(HostAudit)),
+            control: WorkerControl::new(audit),
             root,
             entries: Mutex::new(HashMap::new()),
             permits: Arc::new(Semaphore::new(MAX_WORKER_BINDINGS)),

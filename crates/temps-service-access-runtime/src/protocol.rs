@@ -142,9 +142,60 @@ impl AuditShipper for HostAudit {
     }
 }
 
+/// Where a worker proxy's audit batches go. The sandbox provider is built
+/// before the service that stores the access log, so the provider holds this
+/// slot and the access log attaches itself once it exists. Until then, and on
+/// hosts without one (worker nodes), batches are summarised by [`HostAudit`].
+#[derive(Default)]
+pub struct AuditSlot {
+    sink: std::sync::OnceLock<std::sync::Arc<dyn AuditShipper>>,
+}
+
+impl AuditSlot {
+    /// Sends every later batch to `sink`. Only the first call takes effect;
+    /// returns whether this one did.
+    pub fn attach(&self, sink: std::sync::Arc<dyn AuditShipper>) -> bool {
+        self.sink.set(sink).is_ok()
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditShipper for AuditSlot {
+    async fn ship(&self, events: &[AuditEvent]) -> Result<(), DataPlaneError> {
+        match self.sink.get() {
+            Some(sink) => sink.ship(events).await,
+            None => HostAudit.ship(events).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_audit_slot_forwards_to_the_first_attached_sink_only() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl AuditShipper for Counting {
+            async fn ship(&self, events: &[AuditEvent]) -> Result<(), DataPlaneError> {
+                self.0
+                    .fetch_add(events.len(), std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let event = || AuditEvent::new("node:x", "proxy.inject", AuditOutcome::Success);
+        let slot = AuditSlot::default();
+        // Nothing attached yet: summarised, not lost to an error.
+        slot.ship(&[event()]).await.unwrap();
+        let first = std::sync::Arc::new(Counting(Default::default()));
+        let second = std::sync::Arc::new(Counting(Default::default()));
+        assert!(slot.attach(first.clone()));
+        assert!(!slot.attach(second.clone()));
+        slot.ship(&[event(), event()]).await.unwrap();
+        assert_eq!(first.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(second.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     fn delivery() -> SessionDelivery {
         SessionDelivery {
             github_git: false,
