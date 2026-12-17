@@ -67,6 +67,7 @@ export function NotificationCoverageNotice({
       coverage={coverage.data}
       returnTo={locationPath(location)}
       onLeave={onLeave}
+      scoped={projectId !== undefined || source !== undefined}
     />
   )
 }
@@ -75,10 +76,13 @@ export function CoverageMessage({
   coverage,
   returnTo,
   onLeave,
+  scoped = false,
 }: {
   coverage: NotificationDeliveryCoverageResponse
   returnTo: string
   onLeave?: () => void
+  /** Coverage was asked for this rule's project or kind, not all of them. */
+  scoped?: boolean
 }) {
   if (!coverage.configured) {
     const setupPath = coverage.setup_path ?? '/settings/notifications/new'
@@ -86,7 +90,9 @@ export function CoverageMessage({
     return (
       <Callout tone="warning" title="This rule won't notify anyone yet">
         {coverage.reason ?? 'No notification destination is configured'}.
-        Providers and routes apply to all projects.{' '}
+        {scoped
+          ? 'No route forwards this project and kind of alert.'
+          : 'Providers and routes apply to all projects.'}{' '}
         <Link
           to={withReturnTo(setupPath, returnTo)}
           onClick={onLeave}
@@ -115,8 +121,8 @@ export function CoverageMessage({
         className={linkClass}
       >
         notification routes
-      </Link>{' '}
-      (all projects).
+      </Link>
+      {scoped ? ' for this project.' : ' (all projects).'}
     </p>
   )
 }

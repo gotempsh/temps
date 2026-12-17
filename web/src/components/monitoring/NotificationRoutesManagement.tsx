@@ -127,8 +127,8 @@ export function NotificationRoutesManagement({
         <div>
           <h2 className="text-base font-semibold">Routes</h2>
           <p className="text-sm text-muted-foreground">
-            Routes apply to all projects: every alert whose severity is in a
-            route&apos;s range goes to that route&apos;s providers.
+            Every alert whose severity is in a route&apos;s range, and that
+            matches its project and type filters, goes to its providers.
           </p>
         </div>
         {canManage &&

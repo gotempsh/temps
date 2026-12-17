@@ -8,12 +8,16 @@ import type { NotificationDeliveryCoverageResponse } from '@/api/client/types.ge
 import { CoverageMessage } from './NotificationCoverageNotice'
 import { coverageQuery } from './notificationRouteUtils'
 
-function render(coverage: NotificationDeliveryCoverageResponse) {
+function render(
+  coverage: NotificationDeliveryCoverageResponse,
+  scoped = false
+) {
   return renderToStaticMarkup(
     <MemoryRouter>
       <CoverageMessage
         coverage={coverage}
         returnTo="/projects/demo/errors/alert-rules/new"
+        scoped={scoped}
       />
     </MemoryRouter>
   )
@@ -74,6 +78,21 @@ describe('CoverageMessage', () => {
     expect(html).not.toContain('notify anyone yet')
     expect(html).toContain('Error notifications go to 2 providers')
     expect(html).toContain('(all projects)')
+  })
+
+  test('a rule scoped to its project says so instead of all projects', () => {
+    const configured = {
+      ...base,
+      configured: true,
+      route_ids: [1],
+      provider_ids: [2],
+      reason: null,
+      setup_path: null,
+    }
+    const html = render(configured, true)
+    expect(html).toContain('for this project')
+    expect(html).not.toContain('(all projects)')
+    expect(render(base, true)).not.toContain('apply to all projects')
   })
 })
 
