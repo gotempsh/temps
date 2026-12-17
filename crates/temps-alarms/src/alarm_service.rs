@@ -1028,6 +1028,64 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` raised
+    /// about a project as a whole (no environment, deployment, container or
+    /// service): an operator acknowledging such an alarm does not stop it
+    /// closing once its condition ends. Returns the IDs this call closed.
+    pub async fn resolve_open_project_alarms(
+        &self,
+        project_id: Option<i32>,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open_alarms = alarms::Entity::find()
+            .filter(project_id_filter(project_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(alarms::Column::EnvironmentId.is_null())
+            .filter(alarms::Column::DeploymentId.is_null())
+            .filter(alarms::Column::ContainerId.is_null())
+            .filter(alarms::Column::ServiceId.is_null())
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open_alarms, alarm_type).await
+    }
+
+    /// The projects with an open (firing or acknowledged) project-wide alarm
+    /// of `alarm_type`, at most `limit` of them, so an in-memory alerter
+    /// that restarted knows which alarms it raised are still open.
+    pub async fn open_project_alarm_scopes(
+        &self,
+        alarm_type: AlarmType,
+        limit: u64,
+    ) -> Result<Vec<Option<i32>>, AlarmError> {
+        use sea_orm::{QuerySelect, SelectColumns};
+        let projects: Vec<Option<i32>> = alarms::Entity::find()
+            .select_only()
+            .select_column(alarms::Column::ProjectId)
+            .distinct()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(alarms::Column::EnvironmentId.is_null())
+            .filter(alarms::Column::DeploymentId.is_null())
+            .filter(alarms::Column::ContainerId.is_null())
+            .filter(alarms::Column::ServiceId.is_null())
+            .limit(limit)
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await
+            .map_err(|e| AlarmError::Database {
+                operation: format!("list open {} alarm projects", alarm_type.as_str()),
+                reason: e.to_string(),
+            })?;
+        Ok(projects)
+    }
+
     /// Whether a firing or acknowledged alarm of `alarm_type` is open about
     /// one environment, whichever deployment it names: so a condition that
     /// lasts is raised once, not again after a restart or a retry.
@@ -4176,6 +4234,80 @@ mod tests {
             assert_eq!(f.status_of(id).await, "firing");
         }
         assert!(f.service.open_system_alarm(kind).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn open_project_alarms_include_acknowledged_ones_and_only_project_wide_alarms() {
+        let Some(f) = bulk_fixture().await else {
+            return;
+        };
+        let kind = AlarmType::VaultCredentialRejected;
+        let firing = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        let acknowledged = f
+            .alarm(Some(f.project_a), kind.as_str(), "acknowledged")
+            .await;
+        let other_project = f.alarm(Some(f.project_b), kind.as_str(), "firing").await;
+        let other_type = f
+            .alarm(Some(f.project_a), "vault_access_denied", "firing")
+            .await;
+        let closed = f.alarm(Some(f.project_b), kind.as_str(), "resolved").await;
+        // About one service, not the project as a whole.
+        let service: i32 = f
+            .db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO external_services (name, service_type, status, created_at, updated_at) \
+                 VALUES ('alarm-scope', 'postgres', 'running', now(), now()) RETURNING id",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "id")
+            .unwrap();
+        let scoped = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        alarms::Entity::update_many()
+            .col_expr(
+                alarms::Column::ServiceId,
+                sea_orm::sea_query::Expr::value(service),
+            )
+            .filter(alarms::Column::Id.eq(scoped))
+            .exec(f.db.as_ref())
+            .await
+            .unwrap();
+
+        let mut open = f.service.open_project_alarm_scopes(kind, 10).await.unwrap();
+        open.sort_unstable();
+        let mut expected = vec![Some(f.project_a), Some(f.project_b)];
+        expected.sort_unstable();
+        assert_eq!(
+            open, expected,
+            "one entry per project, resolved ones left out"
+        );
+        assert_eq!(
+            f.service
+                .open_project_alarm_scopes(kind, 1)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "bounded by the limit"
+        );
+
+        let mut ended = f
+            .service
+            .resolve_open_project_alarms(Some(f.project_a), kind)
+            .await
+            .unwrap();
+        ended.sort_unstable();
+        assert_eq!(ended, vec![firing, acknowledged]);
+        for id in [other_project, other_type, scoped] {
+            assert_eq!(f.status_of(id).await, "firing");
+        }
+        assert_eq!(f.status_of(closed).await, "resolved");
+        assert_eq!(
+            f.service.open_project_alarm_scopes(kind, 10).await.unwrap(),
+            vec![Some(f.project_b)]
+        );
     }
 
     #[tokio::test]
