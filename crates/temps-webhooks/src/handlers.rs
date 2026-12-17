@@ -886,9 +886,25 @@ async fn retry_delivery(
         .get_delivery(delivery_id)
         .await
         .map_err(|e| webhook_error_problem(e, "Failed to retry delivery"))?;
-    if let (Some(webhook), Some(delivery)) = (webhook, delivery) {
-        if webhook.project_id == project_id && delivery.webhook_id == webhook_id {
+    // The permission is checked on the delivery read here, so the retry goes
+    // ahead only for a delivery this read found in scope. Anything else gets
+    // the service's own non-enumerating 404 and never reaches the service,
+    // which would otherwise re-read the id and could find a protected
+    // delivery created since, without this check.
+    match (webhook, delivery) {
+        (Some(webhook), Some(delivery))
+            if webhook.project_id == project_id && delivery.webhook_id == webhook_id =>
+        {
             require_delivery_read_permission(&auth, &delivery.event_type)?;
+        }
+        _ => {
+            return Err(retry_delivery_problem(
+                crate::service::WebhookError::DeliveryNotInScope {
+                    project_id,
+                    webhook_id,
+                    delivery_id,
+                },
+            ))
         }
     }
 

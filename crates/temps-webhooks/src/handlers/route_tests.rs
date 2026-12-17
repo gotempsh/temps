@@ -377,3 +377,39 @@ async fn a_retry_whose_lookup_fails_is_refused_not_unchecked() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn a_retry_of_a_delivery_not_found_is_a_404_without_reaching_the_service() {
+    // The webhook is found, the delivery is not. The mock answers nothing
+    // more, so a service call would fail with a 500 instead of this 404.
+    let db = offline()
+        .append_query_results([vec![mail_webhook()]])
+        .append_query_results([Vec::<temps_entities::webhook_deliveries::Model>::new()]);
+    let (status, body) = send(
+        app(db),
+        "POST",
+        &format!("{}/retry", delivery_uri()),
+        None,
+        Some(key(&[Permission::WebhooksWrite])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // The same body as for a delivery in another webhook or project.
+    let mut elsewhere = delivery(DELIVERY, "email.received");
+    elsewhere.webhook_id = WEBHOOK + 1;
+    let db = offline()
+        .append_query_results([vec![mail_webhook()]])
+        .append_query_results([vec![elsewhere]]);
+    let (status, other) = send(
+        app(db),
+        "POST",
+        &format!("{}/retry", delivery_uri()),
+        None,
+        Some(key(&[Permission::WebhooksWrite])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{other}");
+    assert_eq!(body["title"], other["title"]);
+    assert_eq!(body["detail"], other["detail"]);
+}
