@@ -20,7 +20,10 @@ const states = (
   return [form.headers.state, form.rateLimiting.state]
 }
 
-/** What saving sends (as JSON) after `change` edits the form. */
+/**
+ * What saving sends (as JSON) after `change` edits the form: an
+ * environment's when a `parent` is given, a service's otherwise.
+ */
 function save(
   stored: SecurityConfig | undefined,
   change: (form: SecurityFormValues) => void,
@@ -29,7 +32,12 @@ function save(
   const baseline = securityToForm(stored, parent)
   const form = structuredClone(baseline)
   change(form)
-  const payload = securityToPayload(stored, baseline, form)
+  const payload = securityToPayload(
+    stored,
+    baseline,
+    form,
+    parent ? 'environment' : 'service'
+  )
   return payload && JSON.parse(JSON.stringify(payload))
 }
 
@@ -156,7 +164,7 @@ describe('securityToPayload', () => {
     ).toEqual({ ...stored, headers: { enabled: false, preset: 'strict' } })
   })
 
-  test('back to "not set" drops the shared switch but keeps the other feature', () => {
+  test('back to "not set" keeps a service\'s shared on and the other feature', () => {
     const stored = {
       enabled: true,
       headers: { preset: 'strict' },
@@ -166,7 +174,8 @@ describe('securityToPayload', () => {
       form.headers.state = 'inherit'
     }) as SecurityConfig
     expect(headersInherit).toEqual({
-      rateLimiting: { enabled: true, maxRequestsPerMinute: 5 },
+      enabled: true,
+      rateLimiting: { maxRequestsPerMinute: 5 },
     })
     expect(states(headersInherit)).toEqual(['inherit', 'on'])
 
@@ -174,9 +183,56 @@ describe('securityToPayload', () => {
       form.rateLimiting.state = 'inherit'
     }) as SecurityConfig
     expect(limitsInherit).toEqual({
-      headers: { enabled: true, preset: 'strict' },
+      enabled: true,
+      headers: { preset: 'strict' },
     })
     expect(states(limitsInherit)).toEqual(['on', 'inherit'])
+  })
+
+  test('a service\'s headers back to "not set" keep its environments\' older limits on', () => {
+    // Saved before the switches were split: the service's shared on is what
+    // switches on limits an environment stored, such as
+    // `{ rateLimiting: { maxRequestsPerMinute: 5 } }`. The proxy merges it into
+    // the environment's, so dropping it would lift those limits.
+    const service = {
+      enabled: true,
+      headers: { preset: 'strict' },
+    } satisfies SecurityConfig
+    const saved = save(service, (form) => {
+      form.headers.state = 'inherit'
+    }) as SecurityConfig
+    expect(saved).toEqual({ enabled: true })
+    expect(states(saved)).toEqual(['inherit', 'inherit'])
+  })
+
+  test('back to "not set" drops an environment\'s shared switch but keeps the other feature', () => {
+    const service = {
+      rateLimiting: { enabled: false },
+    } satisfies SecurityConfig
+    const stored = {
+      enabled: true,
+      headers: { preset: 'strict' },
+      rateLimiting: { maxRequestsPerMinute: 5 },
+    } satisfies SecurityConfig
+    // Its shared on would otherwise switch the service's limits back on.
+    expect(
+      save(
+        stored,
+        (form) => {
+          form.headers.state = 'inherit'
+        },
+        service
+      )
+    ).toEqual({ rateLimiting: { enabled: true, maxRequestsPerMinute: 5 } })
+    expect(
+      save(
+        stored,
+        (form) => {
+          form.rateLimiting.state = 'inherit'
+        },
+        service
+      )
+    ).toEqual({ headers: { enabled: true, preset: 'strict' } })
   })
 
   test("an environment's shared off stays until rate limiting gets a choice", () => {
@@ -190,16 +246,28 @@ describe('securityToPayload', () => {
     })
     // Another choice for the headers leaves the limits as they are.
     expect(
-      securityToPayload(stored, baseline, changed('on', 'instance'))
+      securityToPayload(
+        stored,
+        baseline,
+        changed('on', 'instance'),
+        'environment'
+      )
     ).toEqual({ enabled: false, headers: { enabled: true } })
     expect(needsRateLimitChoice(changed('on', 'instance'))).toBe(false)
     // Inheriting them needs the shared switch gone, which the limits still use.
     expect(needsRateLimitChoice(changed('inherit', 'instance'))).toBe(true)
     expect(needsRateLimitChoice(changed('inherit', 'inherit'))).toBe(false)
     expect(
-      securityToPayload(stored, baseline, changed('off', 'inherit'))
+      securityToPayload(
+        stored,
+        baseline,
+        changed('off', 'inherit'),
+        'environment'
+      )
     ).toEqual({ headers: { enabled: false } })
-    expect(securityToPayload(stored, baseline, changed('off', 'off'))).toEqual({
+    expect(
+      securityToPayload(stored, baseline, changed('off', 'off'), 'environment')
+    ).toEqual({
       enabled: false,
       rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
     })

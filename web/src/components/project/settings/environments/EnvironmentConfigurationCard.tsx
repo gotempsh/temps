@@ -564,7 +564,8 @@ export function EnvironmentConfigurationCard({
             ? { ...storedSecurity, passwordProtection: undefined }
             : undefined,
           storedSecurityForm,
-          security
+          security,
+          'environment'
         ),
         password: formData.password_enabled
           ? formData.password || null

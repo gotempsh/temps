@@ -199,7 +199,8 @@ export function ProjectSecuritySettings({
       const security = securityToPayload(
         storedSecurity,
         (defaultValues as FormData).security,
-        data.security
+        data.security,
+        'service'
       )
       if (security) {
         await toast

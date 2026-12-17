@@ -165,6 +165,23 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export const needsRateLimitChoice = (form: SecurityFormValues) =>
   form.headers.state === 'inherit' && form.rateLimiting.state === 'instance'
 
+/** Which level a `security` is saved for. */
+export type SecurityLevel = 'service' | 'environment'
+
+/**
+ * Whether going back to "not set" drops the older shared switch at `level`.
+ *
+ * A shared `false` has to go: it turns a level's headers off even with none
+ * stored. A service's shared `true` stays. Nothing of the service's needs it
+ * gone, since a feature it does not store inherits either way, but its
+ * environments may: the proxy merges it into theirs, and it is what still
+ * switches on limits an environment stored before the switches were split.
+ * An environment's `true` goes, because it would switch the service's limits
+ * back on where the environment now inherits the service's choice.
+ */
+const dropsSharedSwitch = (shared: boolean, level: SecurityLevel) =>
+  !shared || level === 'environment'
+
 /**
  * The `security` to save, or undefined when the form changed neither feature,
  * so saving another setting leaves both alone. `baseline` is what the form
@@ -174,7 +191,8 @@ export const needsRateLimitChoice = (form: SecurityFormValues) =>
 export function securityToPayload(
   stored: SecurityConfig | null | undefined,
   baseline: SecurityFormValues,
-  form: SecurityFormValues
+  form: SecurityFormValues,
+  level: SecurityLevel
 ): SecurityConfig | undefined {
   const headers = headersConfig(form.headers)
   const rateLimiting = rateLimitConfig(form.rateLimiting)
@@ -192,7 +210,12 @@ export function securityToPayload(
   // The other feature may still be reading it, so write down what it said.
   const inherits =
     (headersChanged && !headers) || (rateLimitChanged && !rateLimiting)
-  if (inherits && next.enabled != null && !needsRateLimitChoice(form)) {
+  if (
+    inherits &&
+    next.enabled != null &&
+    dropsSharedSwitch(next.enabled, level) &&
+    !needsRateLimitChoice(form)
+  ) {
     delete next.enabled
     if (
       !headersChanged &&
