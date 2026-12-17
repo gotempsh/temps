@@ -2380,22 +2380,27 @@ impl NotificationService {
     }
 
     /// Notifications that differ in project or source can go to different
-    /// routes, so one must never be throttled as a repeat of the other.
+    /// routes, so one must never be throttled as a repeat of the other. A
+    /// scoped key starts with its scope, before the type: an unscoped key
+    /// starts with the type, so no free-form title can spell another scope.
     fn get_batch_key(notification: &Notification) -> String {
-        let mut key = format!(
+        let base = format!(
             "{}:{}:{}",
             notification.notification_type, notification.priority, notification.title
         );
-        if let Some(project_id) = notification.project_id {
-            key.push_str(&format!(":project={project_id}"));
+        if notification.project_id.is_none()
+            && notification.environment_id.is_none()
+            && notification.source.is_none()
+        {
+            return base;
         }
-        if let Some(environment_id) = notification.environment_id {
-            key.push_str(&format!(":environment={environment_id}"));
-        }
-        if let Some(source) = notification.source {
-            key.push_str(&format!(":source={source}"));
-        }
-        key
+        let part = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
+        format!(
+            "scope[project={},environment={},source={}]:{base}",
+            part(notification.project_id.map(|id| id.to_string())),
+            part(notification.environment_id.map(|id| id.to_string())),
+            part(notification.source.map(|source| source.to_string())),
+        )
     }
 
     async fn get_enabled_providers(
@@ -5047,6 +5052,27 @@ mod tests {
             keys.len(),
             4,
             "a notification routed elsewhere must not be throttled as a repeat: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn a_title_cannot_spell_another_notifications_scope() {
+        let scoped = create_test_notification()
+            .with_project(1, None)
+            .with_source(crate::types::NotificationSource::Uptime);
+        let mut forged = create_test_notification();
+        forged.title = format!("{}:project=1:source=uptime", forged.title);
+        let mut forged_prefix = create_test_notification();
+        forged_prefix.title =
+            "scope[project=1,environment=-,source=uptime]:Test Notification".into();
+        let keys: std::collections::HashSet<String> = [&scoped, &forged, &forged_prefix]
+            .into_iter()
+            .map(NotificationService::get_batch_key)
+            .collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert_eq!(
+            NotificationService::get_batch_key(&scoped),
+            "scope[project=1,environment=-,source=uptime]:Info:Normal:Test Notification"
         );
     }
 
