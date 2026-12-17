@@ -14,8 +14,15 @@
 //! or environment, and a route whose last project is deleted must then match
 //! nothing rather than widen to every project: the flag keeps it narrowed.
 //!
-//! `down` drops the table and the columns: routes go back to matching on
-//! severity alone, which widens a filtered route, never silences one.
+//! `down` first disables every route that had a project or source filter,
+//! then drops the table and the columns. Without the filters such a route
+//! would match on severity alone and send other projects' notifications to
+//! its destinations; disabled, it waits for an operator to re-enable it.
+//!
+//! A binary-only rollback (an older binary on this schema) cannot be made
+//! safe here: the older binary ignores the filters and treats a filtered,
+//! enabled route as one for every project. Roll back the schema with the
+//! binary, so `down` disables those routes.
 
 use sea_orm_migration::prelude::*;
 
@@ -57,6 +64,9 @@ CREATE INDEX IF NOT EXISTS idx_notification_route_projects_environment_id
 "#;
 
 pub const DOWN_SQL: &str = r#"
+UPDATE notification_routes
+    SET enabled = FALSE, updated_at = NOW()
+    WHERE enabled AND (project_filter OR sources IS NOT NULL);
 DROP TABLE IF EXISTS notification_route_projects;
 ALTER TABLE notification_routes
     DROP CONSTRAINT IF EXISTS notification_routes_sources_valid,
@@ -107,6 +117,18 @@ mod tests {
                 "the sources CHECK is missing `{source}`"
             );
         }
+    }
+
+    #[test]
+    fn down_disables_filtered_routes_before_dropping_their_filters() {
+        let disable = DOWN_SQL
+            .find("SET enabled = FALSE")
+            .expect("down must disable filtered routes");
+        assert!(DOWN_SQL.contains("WHERE enabled AND (project_filter OR sources IS NOT NULL)"));
+        let drop = DOWN_SQL
+            .find("DROP COLUMN IF EXISTS sources")
+            .expect("down drops the source filter");
+        assert!(disable < drop, "routes are disabled while the filters still say which");
     }
 
     #[test]
