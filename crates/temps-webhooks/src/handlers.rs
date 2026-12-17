@@ -1097,14 +1097,14 @@ pub fn configure_routes() -> Router<Arc<WebhookState>> {
         )
 }
 
+#[cfg(test)]
+mod route_tests;
+
 /// Tests for `event_read_permission` and the gate built on it, which
 /// `create_webhook`, `update_webhook` and the delivery handlers call.
 ///
-/// Handler-level integration tests (calling the full handler function with a
-/// constructed `WebhookState` + `AuditLogger` + `RequestMetadata`) are not
-/// included here because this crate has no existing harness for that pattern.
-/// The handlers call `require_event_read_permissions` and `may_read_delivery`
-/// directly, so these tests exercise the same code.
+/// The handlers themselves are exercised through the router in
+/// `handlers/route_tests.rs`.
 #[cfg(test)]
 mod backup_permission_tests {
     use super::{event_read_permission, may_read_delivery, require_event_read_permissions};

@@ -340,6 +340,12 @@ impl WebhookService {
         webhook_id: i32,
         request: UpdateWebhookRequest,
     ) -> Result<Option<temps_entities::webhooks::Model>, WebhookError> {
+        // SECURITY: Validate URL to prevent SSRF attacks. Before the
+        // transaction: it resolves DNS, which must not hold the row lock.
+        if let Some(url) = request.url.as_deref() {
+            self.validate_webhook_url(url).await?;
+        }
+
         use sea_orm::{QuerySelect, TransactionTrait};
         // Locked for the whole update, so the subscription the caller was
         // authorized against is the one this update changes.
@@ -363,8 +369,6 @@ impl WebhookService {
         let mut active_model: temps_entities::webhooks::ActiveModel = webhook.into();
 
         if let Some(url) = request.url {
-            // SECURITY: Validate URL to prevent SSRF attacks
-            self.validate_webhook_url(&url).await?;
             active_model.url = Set(url);
         }
 
@@ -1181,10 +1185,10 @@ mod tests {
             .update_webhook(
                 5,
                 UpdateWebhookRequest {
-                    url: Some("https://hooks.example.net/elsewhere".to_string()),
+                    url: None,
                     secret: None,
                     events: None,
-                    enabled: None,
+                    enabled: Some(true),
                     authorized_events: Some(r#"["deployment.succeeded"]"#.to_string()),
                 },
             )
@@ -1227,6 +1231,35 @@ mod tests {
             .await
             .unwrap();
         assert!(updated.is_some());
+    }
+
+    /// URL validation resolves DNS, so it runs before the transaction that
+    /// locks the webhook row: a slow lookup never holds the lock, and a
+    /// refused URL touches nothing.
+    #[tokio::test]
+    async fn a_refused_url_is_rejected_before_the_row_is_locked() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let error = service_with_db(db.clone())
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: Some("http://127.0.0.1/hook".to_string()),
+                    secret: None,
+                    events: None,
+                    enabled: None,
+                    authorized_events: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WebhookError::InvalidUrl { .. }),
+            "{error:?}"
+        );
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped")
+            .into_transaction_log();
+        assert!(log.is_empty(), "no query ran: {log:?}");
     }
 
     #[tokio::test]
