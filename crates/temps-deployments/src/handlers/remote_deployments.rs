@@ -43,7 +43,9 @@ use tracing::{debug, error, info, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::jobs::image_source::{is_reserved_local_image_ref, RESERVED_LOCAL_IMAGE_PREFIX};
-use crate::services::{ExternalImageInfo, RegisterExternalImageRequest, StaticBundleInfo};
+use crate::services::{
+    ExternalImageInfo, RegisterExternalImageRequest, SourceUploadRequestMatch, StaticBundleInfo,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -53,6 +55,7 @@ use crate::services::{ExternalImageInfo, RegisterExternalImageRequest, StaticBun
         get_deployment_by_upload_request_id,
         deploy_from_static,
         deploy_from_uploaded_source,
+        get_source_deployment_by_upload_request_id,
         upload_static_bundle,
         register_external_image,
         list_remote_external_images,
@@ -65,6 +68,7 @@ use crate::services::{ExternalImageInfo, RegisterExternalImageRequest, StaticBun
     components(schemas(
         DeployFromImageRequest,
         DeployFromImageUploadQuery,
+        DeployFromUploadedSourceQuery,
         DeployFromStaticRequest,
         RemoteDeploymentResponse,
         ExternalImageResponse,
@@ -347,11 +351,12 @@ async fn load_deployment_environment(
     post,
     tag = "Deployments",
     path = "/projects/{project_id}/environments/{environment_id}/deploy/source",
+    params(DeployFromUploadedSourceQuery),
     request_body(content = SourceArchiveUpload, content_type = "multipart/form-data"),
     responses(
-        (status = 202, description = "Source deployment started", body = RemoteDeploymentResponse),
-        (status = 400, description = "Invalid source archive"),
-        (status = 409, description = "Deployment method unavailable in stateless mode"),
+        (status = 202, description = "Source deployment started, or the deployment an earlier request with the same upload_request_id started", body = RemoteDeploymentResponse),
+        (status = 400, description = "Invalid source archive or upload_request_id"),
+        (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"),
         (status = 404, description = "Project or environment not found")
     ),
     security(("bearer_auth" = []))
@@ -361,6 +366,7 @@ pub async fn deploy_from_uploaded_source(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
+    Query(query): Query<DeployFromUploadedSourceQuery>,
     mut multipart: Multipart,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
@@ -371,6 +377,9 @@ pub async fn deploy_from_uploaded_source(
     );
     project_scope_guard!(auth, project_id);
     ensure_local_archive_deployments_supported(&state).await?;
+    if let Some(upload_request_id) = query.upload_request_id.as_deref() {
+        validate_upload_request_id(upload_request_id)?;
+    }
     let upload_permit = ArchiveUploadPermit::acquire()?;
 
     let project = load_deployment_project(&state, project_id).await?;
@@ -404,6 +413,29 @@ pub async fn deploy_from_uploaded_source(
             }
             other => deployment_target_problem(other),
         })?;
+
+    // A retry of an upload whose response was lost gets the deployment the
+    // first attempt started, before the archive is read again. Two requests
+    // with the same ID can both get past this check; the unique index on
+    // (project_id, environment_id, upload_request_id) settles that race at
+    // the insert below.
+    if let Some(upload_request_id) = query.upload_request_id.as_deref() {
+        if let Some(existing) =
+            existing_source_upload(&state, project_id, environment_id, upload_request_id).await?
+        {
+            info!(
+                project_id,
+                environment_id,
+                upload_request_id,
+                deployment_id = existing.id,
+                "Source upload retried with a known upload_request_id; returning its deployment"
+            );
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(uploaded_source_response(existing)),
+            ));
+        }
+    }
 
     const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
     let relative_path = format!("source-bundles/{}.zip", uuid::Uuid::new_v4());
@@ -570,6 +602,7 @@ pub async fn deploy_from_uploaded_source(
         context_vars: Set(Some(
             serde_json::json!({"trigger":"drop","source":"uploaded_source","bundle_id":bundle.id}),
         )),
+        upload_request_id: Set(query.upload_request_id.clone()),
         created_at: Set(now),
         updated_at: Set(now),
         ..Default::default()
@@ -581,6 +614,40 @@ pub async fn deploy_from_uploaded_source(
         Err(error) => {
             let _ = transaction.rollback().await;
             rollback_uploaded_source(&state, None, None, &absolute_path).await;
+            // A concurrent request with the same upload_request_id inserted
+            // first: this upload's bundle and archive are gone, and the
+            // caller gets the deployment that request started.
+            if let Some(upload_request_id) = query
+                .upload_request_id
+                .as_deref()
+                .filter(|_| crate::services::is_unique_violation(&error))
+            {
+                let winner =
+                    existing_source_upload(&state, project_id, environment_id, upload_request_id)
+                        .await?
+                        .ok_or_else(|| {
+                            error!(
+                                project_id,
+                                environment_id,
+                                upload_request_id,
+                                %error,
+                                "Source upload hit the upload_request_id unique index, but no deployment holds the ID"
+                            );
+                            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                                .with_title("Deployment Creation Failed")
+                                .with_detail(format!(
+                                    "Upload request {upload_request_id} conflicted with another deployment of environment {environment_id} that could not be found"
+                                ))
+                        })?;
+                info!(
+                    project_id,
+                    environment_id,
+                    upload_request_id,
+                    deployment_id = winner.id,
+                    "Source upload lost the insert race for its upload_request_id; returning the winner"
+                );
+                return Ok((StatusCode::ACCEPTED, Json(uploaded_source_response(winner))));
+            }
             return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Deployment Creation Failed")
                 .with_detail(error.to_string()));
@@ -656,16 +723,150 @@ pub async fn deploy_from_uploaded_source(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(RemoteDeploymentResponse {
-            id: deployment.id,
-            project_id,
-            environment_id,
-            slug: deployment.slug,
-            state: deployment.state,
-            source_type: "uploaded_source".to_string(),
-            created_at: deployment.created_at,
-        }),
+        Json(uploaded_source_response(deployment)),
     ))
+}
+
+/// The answer for a deployment started from an uploaded source archive.
+fn uploaded_source_response(deployment: deployments::Model) -> RemoteDeploymentResponse {
+    RemoteDeploymentResponse {
+        id: deployment.id,
+        project_id: deployment.project_id,
+        environment_id: deployment.environment_id,
+        slug: deployment.slug,
+        state: deployment.state,
+        source_type: "uploaded_source".to_string(),
+        created_at: deployment.created_at,
+    }
+}
+
+/// The source deployment `upload_request_id` already started in this
+/// environment, `None` when it has started none, or a 409 when the ID
+/// belongs to a deployment of another kind.
+async fn existing_source_upload(
+    state: &AppState,
+    project_id: i32,
+    environment_id: i32,
+    upload_request_id: &str,
+) -> Result<Option<deployments::Model>, Problem> {
+    let found = state
+        .deployment_service
+        .find_source_deployment_by_upload_request_id(project_id, environment_id, upload_request_id)
+        .await
+        .map_err(|error| {
+            error!(
+                project_id,
+                environment_id,
+                upload_request_id,
+                %error,
+                "Could not look up a source upload by its upload_request_id"
+            );
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Database Error")
+                .with_detail(format!(
+                    "Could not look up upload request {upload_request_id} in environment {environment_id}: {error}"
+                ))
+        })?;
+    source_upload_match_outcome(found, upload_request_id)
+}
+
+/// Map a lookup onto the handler's answer. Kept apart from the database
+/// call so the mapping is unit-tested.
+fn source_upload_match_outcome(
+    found: SourceUploadRequestMatch,
+    upload_request_id: &str,
+) -> Result<Option<deployments::Model>, Problem> {
+    match found {
+        SourceUploadRequestMatch::None => Ok(None),
+        SourceUploadRequestMatch::Found(deployment) => Ok(Some(*deployment)),
+        SourceUploadRequestMatch::OtherKind { deployment_id } => {
+            Err(problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Upload Request ID Already Used")
+                .with_detail(format!(
+                    "upload_request_id {upload_request_id} already belongs to deployment {deployment_id}, which is not a source upload. Generate a new ID for each upload."
+                )))
+        }
+    }
+}
+
+/// The longest `upload_request_id` accepted. A UUID is 36 characters.
+const MAX_UPLOAD_REQUEST_ID_LEN: usize = 128;
+
+/// An `upload_request_id` is a client-chosen token (the CLI sends a UUID):
+/// 1 to 128 ASCII letters, digits, `-`, `_` or `.`, so it is safe in a URL
+/// path, a log line and the unique index.
+fn validate_upload_request_id(upload_request_id: &str) -> Result<(), Problem> {
+    let valid = !upload_request_id.is_empty()
+        && upload_request_id.len() <= MAX_UPLOAD_REQUEST_ID_LEN
+        && upload_request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if valid {
+        return Ok(());
+    }
+    Err(problemdetails::new(StatusCode::BAD_REQUEST)
+        .with_title("Invalid Upload Request ID")
+        .with_detail(format!(
+            "upload_request_id must be 1 to {MAX_UPLOAD_REQUEST_ID_LEN} ASCII letters, digits, '-', '_' or '.' (a UUID works); got {} characters",
+            upload_request_id.chars().count()
+        )))
+}
+
+/// Look up the deployment a source upload started, by its `upload_request_id`
+///
+/// A client that lost the response to `POST …/deploy/source` (a timeout, a
+/// dropped connection, a proxy error) can ask with the same
+/// `upload_request_id` it sent whether that upload started a deployment,
+/// without uploading again. Returns 404 until a source upload with this ID
+/// has created one; an ID used by another kind of upload is also a 404 here.
+#[utoipa::path(
+    get,
+    tag = "Deployments",
+    path = "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("environment_id" = i32, Path, description = "Environment ID"),
+        ("upload_request_id" = String, Path, description = "The upload_request_id sent with the original source upload")
+    ),
+    responses(
+        (status = 200, description = "Deployment started by this source upload", body = RemoteDeploymentResponse),
+        (status = 400, description = "Invalid upload_request_id"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "No source deployment for this upload request"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_source_deployment_by_upload_request_id(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Path((project_id, environment_id, upload_request_id)): Path<(i32, i32, String)>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, DeploymentsRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    validate_upload_request_id(&upload_request_id)?;
+
+    let not_found = || {
+        problemdetails::new(StatusCode::NOT_FOUND)
+            .with_title("Deployment Not Found")
+            .with_detail(format!(
+                "No source deployment found in environment {environment_id} of project {project_id} for upload request {upload_request_id}"
+            ))
+    };
+    let deployment = existing_source_upload(&state, project_id, environment_id, &upload_request_id)
+        .await
+        .map_err(|problem| {
+            if problem.status_code == StatusCode::CONFLICT {
+                not_found()
+            } else {
+                problem
+            }
+        })?
+        .ok_or_else(not_found)?;
+
+    Ok(Json(uploaded_source_response(deployment)))
 }
 
 // Request Types
@@ -837,6 +1038,19 @@ pub struct DeployFromImageUploadQuery {
     /// image again — this makes a client retry after a lost response safe.
     /// Callers that omit it get no such protection (each call always creates
     /// a new deployment), so the CLI always sends one.
+    #[schema(example = "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21")]
+    pub upload_request_id: Option<String>,
+}
+
+/// Query parameters for deploying an uploaded source archive
+#[derive(Debug, Clone, Deserialize, ToSchema, IntoParams)]
+pub struct DeployFromUploadedSourceQuery {
+    /// Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+    /// letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+    /// unique per project and environment. A retry with the same ID gets the
+    /// deployment the first attempt started instead of deploying again, and
+    /// `GET …/deploy/source/{upload_request_id}` finds it after a lost
+    /// response. Without it every call starts a new deployment.
     #[schema(example = "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21")]
     pub upload_request_id: Option<String>,
 }
@@ -2093,6 +2307,7 @@ pub async fn get_deployment_by_upload_request_id(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsRead);
     project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
 
     let deployment = state
         .deployment_service
@@ -2863,6 +3078,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/projects/{project_id}/environments/{environment_id}/deploy/source",
             post(deploy_from_uploaded_source).layer(DefaultBodyLimit::max(501 * 1024 * 1024)),
         )
+        .route(
+            "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}",
+            get(get_source_deployment_by_upload_request_id),
+        )
         // Upload endpoints with increased body limit
         .route(
             "/projects/{project_id}/environments/{environment_id}/deploy/image-upload",
@@ -3185,6 +3404,127 @@ mod tests {
             .get("detail")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|detail| detail.contains("prebuilt image")));
+    }
+
+    #[test]
+    fn an_upload_request_id_is_a_short_url_safe_token() {
+        for valid in [
+            "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21",
+            "attempt_1.retry",
+            &"a".repeat(MAX_UPLOAD_REQUEST_ID_LEN),
+        ] {
+            assert!(validate_upload_request_id(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            String::new(),
+            "a".repeat(MAX_UPLOAD_REQUEST_ID_LEN + 1),
+            "has space".to_string(),
+            "a/b".to_string(),
+            "line\nbreak".to_string(),
+            "caf\u{e9}".to_string(),
+        ] {
+            let (status, body) =
+                problem_parts(validate_upload_request_id(&invalid).expect_err("rejected"));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid:?}");
+            assert_eq!(body["title"], "Invalid Upload Request ID");
+        }
+    }
+
+    fn deployment_row(id: i32) -> deployments::Model {
+        deployments::Model {
+            id,
+            project_id: 3,
+            environment_id: 5,
+            slug: "app-abc".to_string(),
+            state: "pending".to_string(),
+            metadata: None,
+            deploying_at: None,
+            ready_at: None,
+            started_at: None,
+            finished_at: None,
+            context_vars: None,
+            branch_ref: None,
+            tag_ref: None,
+            commit_sha: None,
+            commit_message: None,
+            commit_author: None,
+            commit_json: None,
+            cancelled_reason: None,
+            static_dir_location: None,
+            screenshot_location: None,
+            image_name: None,
+            deployment_config: None,
+            promoted_from_deployment_id: None,
+            upload_request_id: Some("attempt-1".to_string()),
+            docker_socket_mounted: false,
+            runs_as_root: false,
+            image_user: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// A retried source upload gets back the deployment its ID started,
+    /// answered as a source deployment; an ID an image upload holds is a
+    /// 409 naming that deployment; an unknown ID lets the upload proceed.
+    #[test]
+    fn a_known_upload_request_id_returns_its_deployment_or_refuses_another_kind() {
+        let found = source_upload_match_outcome(
+            SourceUploadRequestMatch::Found(Box::new(deployment_row(42))),
+            "attempt-1",
+        )
+        .expect("found")
+        .expect("a deployment");
+        let response = uploaded_source_response(found);
+        assert_eq!(response.id, 42);
+        assert_eq!(response.project_id, 3);
+        assert_eq!(response.environment_id, 5);
+        assert_eq!(response.source_type, "uploaded_source");
+
+        assert!(
+            source_upload_match_outcome(SourceUploadRequestMatch::None, "attempt-1")
+                .expect("none")
+                .is_none()
+        );
+
+        let (status, body) = problem_parts(
+            source_upload_match_outcome(
+                SourceUploadRequestMatch::OtherKind { deployment_id: 77 },
+                "attempt-1",
+            )
+            .expect_err("another kind of upload holds the ID"),
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("77") && detail.contains("attempt-1"),
+            "{detail}"
+        );
+    }
+
+    /// The source upload stores its ID, checks a retry before reading the
+    /// archive, and settles a concurrent retry through the unique index.
+    #[test]
+    fn the_source_upload_records_and_checks_its_upload_request_id() {
+        let source = include_str!("remote_deployments.rs");
+        let start = source
+            .find("pub async fn deploy_from_uploaded_source")
+            .expect("handler exists");
+        let body = &source[start..];
+        let body = &body[..body[1..].find("\npub async fn ").unwrap_or(body.len())];
+        let retry_check = body
+            .find("existing_source_upload(&state")
+            .expect("checks a retry");
+        let archive_read = body
+            .find("multipart.next_field")
+            .expect("reads the archive");
+        assert!(
+            retry_check < archive_read,
+            "a retry is answered before the upload is read"
+        );
+        assert!(body.contains("upload_request_id: Set(query.upload_request_id.clone())"));
+        assert!(body.contains("is_unique_violation(&error)"));
+        assert!(body.contains("validate_upload_request_id(upload_request_id)?"));
     }
 
     #[test]

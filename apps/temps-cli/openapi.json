@@ -26265,6 +26265,20 @@
         ],
         "type": "object"
       },
+      "DeployFromUploadedSourceQuery": {
+        "description": "Query parameters for deploying an uploaded source archive",
+        "properties": {
+          "upload_request_id": {
+            "description": "Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII\nletters, digits, `-`, `_` or `.`. It is stored on the deployment,\nunique per project and environment. A retry with the same ID gets the\ndeployment the first attempt started instead of deploying again, and\n`GET …/deploy/source/{upload_request_id}` finds it after a lost\nresponse. Without it every call starts a new deployment.",
+            "example": "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "DeploymentConfig": {
         "description": "Deployment configuration shared between projects and environments\n\nThis configuration can be set at the project level (as defaults) and\noverridden at the environment level for specific deployments.\n\nNote: Environment variables are managed separately and are not part of this config.",
         "properties": {
@@ -184758,6 +184772,18 @@
         "operationId": "deploy_from_uploaded_source",
         "parameters": [
           {
+            "description": "Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII\nletters, digits, `-`, `_` or `.`. It is stored on the deployment,\nunique per project and environment. A retry with the same ID gets the\ndeployment the first attempt started instead of deploying again, and\n`GET …/deploy/source/{upload_request_id}` finds it after a lost\nresponse. Without it every call starts a new deployment.",
+            "in": "query",
+            "name": "upload_request_id",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "in": "path",
             "name": "project_id",
             "required": true,
@@ -184795,16 +184821,16 @@
                 }
               }
             },
-            "description": "Source deployment started"
+            "description": "Source deployment started, or the deployment an earlier request with the same upload_request_id started"
           },
           "400": {
-            "description": "Invalid source archive"
+            "description": "Invalid source archive or upload_request_id"
           },
           "404": {
             "description": "Project or environment not found"
           },
           "409": {
-            "description": "Deployment method unavailable in stateless mode"
+            "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"
           }
         },
         "security": [
@@ -184813,6 +184839,79 @@
           }
         ],
         "summary": "Upload source code and immediately start a preset-based deployment.",
+        "tags": [
+          "Deployments"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}": {
+      "get": {
+        "description": "A client that lost the response to `POST …/deploy/source` (a timeout, a\ndropped connection, a proxy error) can ask with the same\n`upload_request_id` it sent whether that upload started a deployment,\nwithout uploading again. Returns 404 until a source upload with this ID\nhas created one; an ID used by another kind of upload is also a 404 here.",
+        "operationId": "get_source_deployment_by_upload_request_id",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The upload_request_id sent with the original source upload",
+            "in": "path",
+            "name": "upload_request_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteDeploymentResponse"
+                }
+              }
+            },
+            "description": "Deployment started by this source upload"
+          },
+          "400": {
+            "description": "Invalid upload_request_id"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No source deployment for this upload request"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Look up the deployment a source upload started, by its `upload_request_id`",
         "tags": [
           "Deployments"
         ]

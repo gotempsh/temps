@@ -15,6 +15,7 @@ import {
   zipDirectory,
   collectDropFiles,
   describeSkipped,
+  deployUploadedSource,
 } from './drop'
 import { spawnSync } from 'node:child_process'
 
@@ -274,5 +275,87 @@ describe('drop target selection', () => {
       /no environment named "preview" \(available: staging, production\)/
     )
     expect(() => selectEnvironment([], undefined, 'app')).toThrow('has no environments')
+  })
+})
+
+// #2412: the server commits a source deployment before it answers, so a lost
+// answer must be resolved by the upload's ID, never by guessing or by
+// reporting a failure for a deployment that is running.
+describe('source upload request id', () => {
+  const archive = new Blob([new Uint8Array([80, 75, 5, 6])], { type: 'application/zip' })
+  const base = { projectId: 4, environmentId: 7, archive, uploadRequestId: 'attempt-1', delayMs: 0 }
+
+  test('the upload carries the request id and a successful answer is used as is', async () => {
+    const sent: string[] = []
+    const deployment = await deployUploadedSource({
+      ...base,
+      upload: async ({ uploadRequestId }) => {
+        sent.push(uploadRequestId)
+        return { data: { id: 31, slug: 'app-31' } }
+      },
+      lookup: async () => {
+        throw new Error('no lookup after a successful answer')
+      },
+    })
+    expect(deployment).toEqual({ id: 31, slug: 'app-31' })
+    expect(sent).toEqual(['attempt-1'])
+  })
+
+  test('a lost answer is resolved by looking the deployment up by its id', async () => {
+    const looked: unknown[] = []
+    const deployment = await deployUploadedSource({
+      ...base,
+      upload: async () => {
+        throw new TypeError('fetch failed: socket hang up')
+      },
+      lookup: async (path) => {
+        looked.push(path)
+        return looked.length < 2 ? {} : { data: { id: 32, slug: 'app-32' } }
+      },
+    })
+    expect(deployment).toEqual({ id: 32, slug: 'app-32' })
+    expect(looked[0]).toEqual({ project_id: 4, environment_id: 7, upload_request_id: 'attempt-1' })
+  })
+
+  test('a proxy error is checked against the server before it is reported', async () => {
+    const deployment = await deployUploadedSource({
+      ...base,
+      upload: async () => ({ error: { title: 'Bad Gateway' }, response: { status: 524 } }),
+      lookup: async () => ({ data: { id: 33, slug: 'app-33' } }),
+    })
+    expect(deployment.id).toBe(33)
+  })
+
+  test('nothing found after a lost answer reports the original failure', async () => {
+    let lookups = 0
+    await expect(
+      deployUploadedSource({
+        ...base,
+        attempts: 3,
+        upload: async () => {
+          throw new TypeError('fetch failed: socket hang up')
+        },
+        lookup: async () => {
+          lookups++
+          return {}
+        },
+      })
+    ).rejects.toThrow('socket hang up')
+    expect(lookups).toBe(3)
+  })
+
+  test('a refusal from the server is final and not looked up', async () => {
+    let lookups = 0
+    await expect(
+      deployUploadedSource({
+        ...base,
+        upload: async () => ({ error: { title: 'Invalid ZIP Archive' }, response: { status: 400 } }),
+        lookup: async () => {
+          lookups++
+          return {}
+        },
+      })
+    ).rejects.toThrow('Invalid ZIP Archive')
+    expect(lookups).toBe(0)
   })
 })

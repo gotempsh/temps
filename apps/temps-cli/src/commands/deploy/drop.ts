@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,7 @@ import {
   deleteProject,
   deployFromUploadedSource,
   getEnvironments,
+  getSourceDeploymentByUploadRequestId,
   getProject,
   getProjectBySlug,
   inspectDropArchive,
@@ -462,15 +464,12 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
       if (!response.ok) throw new Error(await response.text())
       deployment = (await response.json()) as { id: number; slug: string }
     } else {
-      const sourceDeployment = await deployFromUploadedSource({
-        client,
-        path: { project_id: target.id, environment_id: environment.id },
-        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+      deployment = await deployUploadedSource({
+        projectId: target.id,
+        environmentId: environment.id,
+        archive,
+        uploadRequestId: randomUUID(),
       })
-      if (sourceDeployment.error || !sourceDeployment.data) {
-        throw new Error(JSON.stringify(sourceDeployment.error || 'Deployment returned no data'))
-      }
-      deployment = sourceDeployment.data
     }
     succeedSpinner(`Deployment started: ${deployment.slug}`)
     info(`Dashboard: ${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`)
@@ -497,4 +496,89 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
   } finally {
     await cleanup()
   }
+}
+
+type SourceUploadResult = {
+  data?: { id: number; slug: string }
+  error?: unknown
+  response?: { status: number }
+}
+
+export interface DeployUploadedSourceOptions {
+  projectId: number
+  environmentId: number
+  archive: Blob
+  /** Sent with the upload and stored on the deployment it starts. */
+  uploadRequestId: string
+  attempts?: number
+  delayMs?: number
+  upload?: (options: {
+    projectId: number
+    environmentId: number
+    archive: Blob
+    uploadRequestId: string
+  }) => Promise<SourceUploadResult>
+  lookup?: (path: {
+    project_id: number
+    environment_id: number
+    upload_request_id: string
+  }) => Promise<{ data?: { id: number; slug: string } }>
+}
+
+/**
+ * Upload a source archive and start its deployment.
+ *
+ * The upload carries a client-generated `upload_request_id`. The server
+ * stores the bundle and commits the deployment before it answers, so a lost
+ * answer (a dropped connection, a timeout, a proxy's 5xx) does not mean
+ * nothing started. Before reporting a failure, ask the server for the
+ * deployment this exact upload started, by ID; only a definite refusal (a
+ * 4xx) is final without asking.
+ */
+export async function deployUploadedSource(
+  options: DeployUploadedSourceOptions
+): Promise<{ id: number; slug: string }> {
+  const upload =
+    options.upload ??
+    (async ({ projectId, environmentId, archive, uploadRequestId }) =>
+      deployFromUploadedSource({
+        client,
+        path: { project_id: projectId, environment_id: environmentId },
+        query: { upload_request_id: uploadRequestId },
+        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+      }))
+  const lookup =
+    options.lookup ??
+    (async (path) => {
+      const { data } = await getSourceDeploymentByUploadRequestId({ client, path })
+      return { data }
+    })
+
+  let result: SourceUploadResult | undefined
+  let failure: unknown
+  try {
+    result = await upload(options)
+  } catch (error) {
+    failure = error
+  }
+  if (result?.data) return result.data
+  const status = result?.response?.status
+  if (status !== undefined && status >= 400 && status < 500) {
+    // The server answered and refused: nothing was started.
+    throw new Error(JSON.stringify(result?.error ?? `Deployment failed with HTTP ${status}`))
+  }
+  failure ??= new Error(JSON.stringify(result?.error ?? 'Deployment returned no data'))
+
+  const attempts = options.attempts ?? 4
+  const delayMs = options.delayMs ?? 3_000
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
+    const { data } = await lookup({
+      project_id: options.projectId,
+      environment_id: options.environmentId,
+      upload_request_id: options.uploadRequestId,
+    }).catch(() => ({ data: undefined }))
+    if (data) return data
+  }
+  throw failure instanceof Error ? failure : new Error(String(failure))
 }

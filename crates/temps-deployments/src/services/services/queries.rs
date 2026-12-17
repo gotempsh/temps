@@ -16,7 +16,44 @@ pub struct RepoReference {
     pub branch: String,
 }
 
+/// What a client's `upload_request_id` already produced for one project and
+/// environment, as a source upload sees it.
+#[derive(Debug)]
+pub enum SourceUploadRequestMatch {
+    /// Nothing yet: the upload is new.
+    None,
+    /// A source upload with this ID already created this deployment; a retry
+    /// gets it back instead of deploying again.
+    Found(Box<deployments::Model>),
+    /// The ID is taken by a deployment of another kind (an image upload). The
+    /// IDs share one unique index, so the source upload cannot use it.
+    OtherKind { deployment_id: i32 },
+}
+
 impl DeploymentService {
+    /// The deployment a source upload (`POST …/deploy/source`) created with
+    /// `upload_request_id` in this project and environment, so a retry after
+    /// a lost response, or a lookup, finds it by exact ID.
+    pub async fn find_source_deployment_by_upload_request_id(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        upload_request_id: &str,
+    ) -> Result<SourceUploadRequestMatch, DeploymentError> {
+        let found = self
+            .find_deployment_by_upload_request_id(project_id, environment_id, upload_request_id)
+            .await?;
+        Ok(match found {
+            None => SourceUploadRequestMatch::None,
+            Some(deployment) if is_uploaded_source(&deployment) => {
+                SourceUploadRequestMatch::Found(Box::new(deployment))
+            }
+            Some(deployment) => SourceUploadRequestMatch::OtherKind {
+                deployment_id: deployment.id,
+            },
+        })
+    }
+
     /// Return the currently served deployment media for each requested project.
     ///
     /// Media rows are selected in one ranked `DISTINCT ON` query. A
@@ -738,5 +775,165 @@ impl DeploymentService {
             start_date: start_date.to_string(),
             end_date: end_date.to_string(),
         })
+    }
+}
+
+/// Whether a deployment was created from an uploaded source archive.
+fn is_uploaded_source(deployment: &deployments::Model) -> bool {
+    deployment
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.deployment_source_type.as_ref())
+        == Some(&temps_entities::source_type::SourceType::UploadedSource)
+}
+
+#[cfg(test)]
+mod source_upload_request_tests {
+    use super::super::tests::{create_deployment_service_for_test, setup_test_data};
+    use super::*;
+    use sea_orm::{ActiveModelTrait, Set};
+    use temps_entities::deployments::DeploymentMetadata;
+    use temps_entities::source_type::SourceType;
+    use temps_test_utils::TestDatabase;
+
+    async fn test_database() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping: {error}");
+                None
+            }
+            Err(error) => panic!("failed to prepare test database: {error}"),
+        }
+    }
+
+    async fn insert_upload(
+        db: &sea_orm::DatabaseConnection,
+        project_id: i32,
+        environment_id: i32,
+        slug: &str,
+        source_type: SourceType,
+        upload_request_id: &str,
+    ) -> Result<deployments::Model, sea_orm::DbErr> {
+        deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            slug: Set(slug.to_string()),
+            state: Set("pending".to_string()),
+            metadata: Set(Some(DeploymentMetadata {
+                deployment_source_type: Some(source_type),
+                ..Default::default()
+            })),
+            upload_request_id: Set(Some(upload_request_id.to_string())),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+    }
+
+    /// A source upload's ID finds its deployment; an unknown ID, the same
+    /// ID in another environment, and an ID an image upload holds do not.
+    #[tokio::test]
+    async fn a_source_upload_is_found_by_its_request_id_and_only_in_its_environment() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, _) = setup_test_data(&db).await.expect("fixtures");
+        let other_environment = temps_entities::environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("Staging".to_string()),
+            slug: Set("staging".to_string()),
+            host: Set("staging.example.com".to_string()),
+            upstreams: Set(Default::default()),
+            subdomain: Set("staging.example.com".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("second environment");
+
+        let source = insert_upload(
+            db.as_ref(),
+            project.id,
+            environment.id,
+            "app-source",
+            SourceType::UploadedSource,
+            "attempt-1",
+        )
+        .await
+        .expect("source deployment");
+        let image = insert_upload(
+            db.as_ref(),
+            project.id,
+            environment.id,
+            "app-image",
+            SourceType::DockerImage,
+            "attempt-2",
+        )
+        .await
+        .expect("image deployment");
+
+        let service = create_deployment_service_for_test(db.clone());
+        let lookup = |environment_id: i32, id: &'static str| {
+            let service = &service;
+            async move {
+                service
+                    .find_source_deployment_by_upload_request_id(project.id, environment_id, id)
+                    .await
+                    .expect("lookup")
+            }
+        };
+
+        match lookup(environment.id, "attempt-1").await {
+            SourceUploadRequestMatch::Found(found) => assert_eq!(found.id, source.id),
+            other => panic!("expected the source deployment, got {other:?}"),
+        }
+        assert!(matches!(
+            lookup(environment.id, "attempt-2").await,
+            SourceUploadRequestMatch::OtherKind { deployment_id } if deployment_id == image.id
+        ));
+        assert!(matches!(
+            lookup(environment.id, "attempt-unknown").await,
+            SourceUploadRequestMatch::None
+        ));
+        assert!(matches!(
+            lookup(other_environment.id, "attempt-1").await,
+            SourceUploadRequestMatch::None
+        ));
+
+        // A second deployment with the same ID in the same environment is
+        // refused by the unique index, as the handler's race path expects;
+        // the same ID in another environment is allowed.
+        let duplicate = insert_upload(
+            db.as_ref(),
+            project.id,
+            environment.id,
+            "app-source-retry",
+            SourceType::UploadedSource,
+            "attempt-1",
+        )
+        .await
+        .expect_err("the unique index refuses a second deployment for one ID");
+        assert!(
+            crate::services::is_unique_violation(&duplicate),
+            "{duplicate}"
+        );
+        insert_upload(
+            db.as_ref(),
+            project.id,
+            other_environment.id,
+            "app-source-staging",
+            SourceType::UploadedSource,
+            "attempt-1",
+        )
+        .await
+        .expect("the same ID in another environment is a different upload");
     }
 }
