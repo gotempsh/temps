@@ -16,6 +16,7 @@ import type {
 } from '@/api/client/types.gen'
 import {
   configuredSlackChannel,
+  routeCreateBody,
   routeUpdateBody,
   severities,
   severityLabels,
@@ -70,6 +71,7 @@ type RouteDraft = {
   min_severity: string
   max_severity: string
   provider_ids: number[]
+  project_filter: boolean
   projects: NotificationRouteProject[]
   sources: string[]
 }
@@ -93,6 +95,7 @@ const emptyDraft = (): RouteDraft => ({
   min_severity: 'debug',
   max_severity: 'emergency',
   provider_ids: [],
+  project_filter: false,
   projects: [],
   sources: [],
 })
@@ -145,6 +148,7 @@ export function NotificationRouteForm() {
             min_severity: route.min_severity,
             max_severity: route.max_severity,
             provider_ids: route.provider_ids,
+            project_filter: route.project_filter,
             projects: route.projects,
             sources: route.sources,
           }
@@ -251,7 +255,7 @@ export function NotificationRouteForm() {
         body: routeUpdateBody(baseDraft, draft),
       })
     } else {
-      createMutation.mutate({ body: draft })
+      createMutation.mutate({ body: routeCreateBody(draft) })
     }
   }
 
@@ -437,12 +441,16 @@ export function NotificationRouteForm() {
                 <RouteFilterFields
                   projects={draft.projects}
                   sources={draft.sources}
-                  projectsDeleted={Boolean(
-                    route?.project_filter && route.projects.length === 0
-                  )}
+                  projectsDeleted={
+                    draft.project_filter && draft.projects.length === 0
+                  }
                   disabled={isLoading}
                   onProjectsChange={(projects) =>
-                    setDraft((current) => ({ ...current, projects }))
+                    setDraft((current) => ({
+                      ...current,
+                      projects,
+                      project_filter: projects.length > 0,
+                    }))
                   }
                   onSourcesChange={(sources) =>
                     setDraft((current) => ({ ...current, sources }))

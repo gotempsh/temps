@@ -110,5 +110,9 @@ test('a route whose projects were all deleted says it forwards nothing', () => {
   expect(html).toContain(
     'The projects of this route were deleted, so it forwards nothing.'
   )
+  expect(html).toContain('All projects')
+  expect(html).not.toContain(
+    'All projects, and notifications that belong to none.'
+  )
   client.clear()
 })

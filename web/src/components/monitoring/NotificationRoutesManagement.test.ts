@@ -6,6 +6,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   configuredSlackChannel,
   routeProjectsLabel,
+  routeCreateBody,
   routeUpdateBody,
   routeSourcesLabel,
   severityRangeLabel,
@@ -115,6 +116,7 @@ describe('notification route presentation', () => {
       min_severity: 'debug',
       max_severity: 'emergency',
       provider_ids: [1],
+      project_filter: true,
       projects: [],
       sources: ['uptime'],
     }
@@ -130,6 +132,7 @@ describe('notification route presentation', () => {
       ...saved,
       projects: [{ project_id: 2, environment_id: 20 }, { project_id: 1 }],
       sources: ['uptime', 'platform'],
+      project_filter: true,
     }
     expect(
       routeUpdateBody(narrowed, {
@@ -140,7 +143,48 @@ describe('notification route presentation', () => {
       })
     ).not.toHaveProperty('projects')
     expect(
-      routeUpdateBody(narrowed, { ...narrowed, projects: [], sources: [] })
+      routeUpdateBody(narrowed, {
+        ...narrowed,
+        projects: [],
+        project_filter: false,
+        sources: [],
+      })
     ).toMatchObject({ projects: [], sources: [] })
+  })
+
+  it('lifts the filter of a route whose projects were deleted when every project is chosen', () => {
+    const deleted = {
+      name: 'Shop alerts',
+      provider_ids: [1],
+      project_filter: true,
+      projects: [],
+      sources: [],
+    }
+    // Selecting a project and deselecting it again ends on the same empty list, but not the same filter.
+    const reselected = { ...deleted, projects: [], project_filter: false }
+    expect(routeUpdateBody(deleted, reselected)).toEqual({
+      name: 'Shop alerts',
+      provider_ids: [1],
+      projects: [],
+    })
+    expect(routeUpdateBody(deleted, { ...deleted, name: 'Renamed' })).toEqual({
+      name: 'Renamed',
+      provider_ids: [1],
+    })
+  })
+
+  it('creates a route without the draft-only filter state', () => {
+    expect(
+      routeCreateBody({
+        name: 'Shop alerts',
+        project_filter: true,
+        projects: [{ project_id: 1 }],
+        sources: [],
+      })
+    ).toEqual({
+      name: 'Shop alerts',
+      projects: [{ project_id: 1 }],
+      sources: [],
+    })
   })
 })

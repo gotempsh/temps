@@ -151,20 +151,35 @@ export const sameRouteProjects = (
 export const sameRouteSources = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((source) => b.includes(source))
 
+type RouteFilterDraft = {
+  // Whether the route forwards only `projects`; still true when they were all deleted.
+  project_filter: boolean
+  projects: NotificationRouteProject[]
+  sources: string[]
+}
+
 // An update carries the filters only when they differ from the saved route, so editing the name
-// or destinations never lifts or rewrites a project or source filter.
-export const routeUpdateBody = <
-  T extends { projects: NotificationRouteProject[]; sources: string[] },
->(
+// or destinations never lifts or rewrites a project or source filter. Choosing every project on a
+// route whose projects were deleted changes `project_filter` and sends the empty list that lifts it.
+export const routeUpdateBody = <T extends RouteFilterDraft>(
   saved: T,
   draft: T
 ) => {
-  const { projects, sources, ...rest } = draft
+  const { projects, sources, project_filter, ...rest } = draft
+  const projectsChanged =
+    saved.project_filter !== project_filter ||
+    !sameRouteProjects(saved.projects, projects)
   return {
     ...rest,
-    ...(sameRouteProjects(saved.projects, projects) ? {} : { projects }),
+    ...(projectsChanged ? { projects } : {}),
     ...(sameRouteSources(saved.sources, sources) ? {} : { sources }),
   }
+}
+
+// A new route has no stored filter state: the project list alone decides it.
+export const routeCreateBody = <T extends RouteFilterDraft>(draft: T) => {
+  const { project_filter: _projectFilter, ...body } = draft
+  return body
 }
 
 // What the rule's notifications carry, so coverage matches the routes they really reach.

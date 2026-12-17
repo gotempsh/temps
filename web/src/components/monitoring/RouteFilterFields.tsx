@@ -18,6 +18,7 @@ import {
   toggleRouteProject,
   toggleSource,
 } from '@/components/monitoring/notificationRouteUtils'
+import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -70,16 +71,30 @@ export function RouteFilterFields({
         <div>
           <Label>Projects</Label>
           <p className="mt-1 text-sm text-muted-foreground">
-            {projects.length === 0
-              ? 'All projects, and notifications that belong to none.'
-              : 'Only the selected projects. Platform notifications skip this route.'}
+            {projectsDeleted
+              ? 'No projects: this route forwards nothing.'
+              : projects.length === 0
+                ? 'All projects, and notifications that belong to none.'
+                : 'Only the selected projects. Platform notifications skip this route.'}
           </p>
         </div>
-        {projectsDeleted && projects.length === 0 && (
-          <p className="text-sm font-medium text-destructive">
-            The projects of this route were deleted, so it forwards nothing.
-            Select projects, or save with none to forward every project.
-          </p>
+        {projectsDeleted && (
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <p className="text-sm font-medium text-destructive">
+              The projects of this route were deleted, so it forwards nothing.
+              Select projects, or forward every project.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={disabled}
+              title="Forward notifications of every project"
+              onClick={() => onProjectsChange([])}
+            >
+              All projects
+            </Button>
+          </div>
         )}
         {searchable && (
           <Input
@@ -154,7 +169,9 @@ export function RouteFilterFields({
                 checked={sources.includes(source)}
                 disabled={disabled}
                 onCheckedChange={(checked) =>
-                  onSourcesChange(toggleSource(sources, source, checked === true))
+                  onSourcesChange(
+                    toggleSource(sources, source, checked === true)
+                  )
                 }
               />
               <span className="min-w-0 flex-1">
@@ -195,7 +212,9 @@ function ProjectFilterOption({
   })
   const selectedEnvironments = new Set(
     rows
-      .filter((row) => row.project_id === projectId && row.environment_id != null)
+      .filter(
+        (row) => row.project_id === projectId && row.environment_id != null
+      )
       .map((row) => row.environment_id as number)
   )
 
