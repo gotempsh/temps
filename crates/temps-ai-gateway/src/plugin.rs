@@ -754,6 +754,7 @@ impl TempsPlugin for AiGatewayPlugin {
             .merge(handlers::configure_pricing_routes())
             .merge(handlers::configure_gateway_routes())
             .merge(handlers::configure_native_routes())
+            .merge(handlers::configure_anthropic_routes())
             .merge(handlers::configure_provider_status_routes())
             .merge(handlers::configure_structured_output_routes())
             .with_state(app_state);
@@ -765,6 +766,9 @@ impl TempsPlugin for AiGatewayPlugin {
         let mut schema = <handlers::gateway::AiGatewayApiDoc as OpenApiTrait>::openapi();
         let native_schema = <handlers::native::AiGatewayNativeApiDoc as OpenApiTrait>::openapi();
         schema.merge(native_schema);
+        let anthropic_schema =
+            <handlers::anthropic_messages::AiGatewayAnthropicApiDoc as OpenApiTrait>::openapi();
+        schema.merge(anthropic_schema);
         let admin_schema = <handlers::providers::AiGatewayAdminApiDoc as OpenApiTrait>::openapi();
         schema.merge(admin_schema);
         let usage_schema = <handlers::usage::AiGatewayUsageApiDoc as OpenApiTrait>::openapi();

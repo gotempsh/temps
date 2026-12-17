@@ -80,6 +80,13 @@ fn text_tokens(value: &Value, depth: usize) -> i64 {
         Value::Array(items) => items.iter().fold(0_i64, |total, item| {
             total.saturating_add(text_tokens(item, depth + 1))
         }),
+        // An Anthropic base64 image or document source.
+        Value::Object(fields)
+            if fields.get("type").and_then(Value::as_str) == Some("base64")
+                && fields.contains_key("data") =>
+        {
+            INLINE_FILE_TOKENS
+        }
         Value::Object(fields) => fields.iter().fold(0_i64, |total, (name, item)| {
             // Raw base64 parts: Responses files and chat audio.
             let tokens = match name.as_str() {
@@ -327,6 +334,21 @@ mod tests {
             true,
         );
         assert!((6_000..6_100).contains(&expected.input), "{expected:?}");
+    }
+
+    #[test]
+    fn anthropic_base64_sources_are_sized_as_inline_files() {
+        let data = "A".repeat(4_000_000);
+        let expected = ExpectedTokens::of_request(
+            &json!({"model": "claude-opus-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data.clone()}},
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}},
+                {"type": "text", "text": "describe"}
+            ]}]}),
+            true,
+        );
+        assert!((4_000..4_100).contains(&expected.input), "{expected:?}");
+        assert_eq!(expected.output, 100);
     }
 
     #[test]

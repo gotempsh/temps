@@ -845,7 +845,7 @@ struct AnthropicResponse {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct AnthropicUsage {
+pub(crate) struct AnthropicUsage {
     /// A stream already told the caller this total.
     #[serde(skip)]
     reported: bool,
@@ -864,7 +864,7 @@ struct AnthropicUsage {
 impl AnthropicUsage {
     /// OpenAI semantics: `prompt_tokens` is the whole prompt, so the cached
     /// parts Anthropic reports on their own are added back in.
-    fn to_usage_info(&self) -> UsageInfo {
+    pub(crate) fn to_usage_info(&self) -> UsageInfo {
         let prompt_tokens =
             self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens;
         UsageInfo {

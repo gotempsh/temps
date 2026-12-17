@@ -126,7 +126,12 @@ impl AuthMiddleware {
         // unavailable: a credential the database could not be asked about is
         // not a wrong credential, and must not be answered with a 401 the
         // client reads as "your key is revoked" (a 401 is not retryable).
-        let auth_context = if let Some(auth_header) = req.headers().get("authorization") {
+        let auth_header = req
+            .headers()
+            .get("authorization")
+            .cloned()
+            .or_else(|| anthropic_api_key_as_bearer(&req));
+        let auth_context = if let Some(auth_header) = auth_header {
             if let Ok(auth_str) = auth_header.to_str() {
                 if auth_str.starts_with("Bearer ") {
                     let token = auth_str.trim_start_matches("Bearer ");
@@ -418,6 +423,28 @@ enum CredentialLookup<T> {
 /// A lookup that timed out, as distinct from one that returned an error.
 #[derive(Debug)]
 struct LookupTimedOut;
+
+/// The AI gateway's Anthropic-native routes, with or without the `/api`
+/// prefix the outer router adds.
+const ANTHROPIC_KEY_ROUTES: [&str; 2] = ["/ai/v1/messages", "/ai/v1/messages/count_tokens"];
+
+/// Anthropic's SDKs and Claude Code send their API key as `x-api-key`, not
+/// as a bearer token. On the AI gateway's Anthropic-native routes only, and
+/// only when no `Authorization` header came, a Temps API key or deployment
+/// token sent that way is read as `Bearer <key>`. A browser never attaches
+/// this header on its own, so it adds no ambient credential.
+fn anthropic_api_key_as_bearer(req: &Request) -> Option<axum::http::HeaderValue> {
+    let path = req.uri().path();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    if !ANTHROPIC_KEY_ROUTES.contains(&path) {
+        return None;
+    }
+    let key = req.headers().get("x-api-key")?.to_str().ok()?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    axum::http::HeaderValue::from_str(&format!("Bearer {key}")).ok()
+}
 
 async fn bounded_lookup<T, E>(
     lookup: impl Future<Output = Result<T, E>>,
@@ -1130,6 +1157,185 @@ mod tests {
                 ))),
                 CredentialLookup::Unavailable(_)
             ));
+        }
+    }
+
+    /// Anthropic's SDKs send their key as `x-api-key`; on the AI gateway's
+    /// Anthropic-native routes, and nowhere else, a Temps credential sent that
+    /// way authenticates.
+    mod anthropic_x_api_key {
+        use crate::apikey_service::CreateApiKeyRequest;
+        use crate::http_test_support::{
+            auth_state, behind_middleware, insert_user, router, send_with_headers,
+        };
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use sea_orm::{DatabaseBackend, DbErr, MockDatabase, RuntimeErr};
+        use std::sync::Arc;
+        use temps_test_utils::TestDatabase;
+
+        const API_KEY: &str = "tk_0123456789abcdef0123456789abcdef";
+
+        fn unreachable_db() -> Arc<sea_orm::DatabaseConnection> {
+            let error = || DbErr::Conn(RuntimeErr::Internal("connection refused".to_string()));
+            Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_errors(vec![error(), error(), error(), error()])
+                    .into_connection(),
+            )
+        }
+
+        /// The two gateway routes, each answering 200 only when the request
+        /// was authenticated.
+        fn gateway(db: Arc<sea_orm::DatabaseConnection>) -> axum::Router {
+            async fn authenticated(
+                auth: Option<axum::Extension<crate::context::AuthContext>>,
+            ) -> StatusCode {
+                if auth.is_some() {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }
+            let routes = axum::Router::new()
+                .route("/ai/v1/messages", post(authenticated))
+                .route("/ai/v1/messages/count_tokens", post(authenticated))
+                .route("/ai/v1/chat/completions", post(authenticated));
+            behind_middleware(routes, auth_state(db.clone()), db, false)
+        }
+
+        #[tokio::test]
+        async fn an_x_api_key_on_the_messages_routes_is_looked_up() {
+            for (path, key, credential) in [
+                ("/ai/v1/messages", API_KEY, "API key"),
+                ("/ai/v1/messages/count_tokens", API_KEY, "API key"),
+                (
+                    "/ai/v1/messages",
+                    "dt_0123456789abcdef0123456789abcdef",
+                    "deployment token",
+                ),
+            ] {
+                // The database cannot be asked, so a 503 naming the
+                // credential proves the header was read as one.
+                let (status, body) = send_with_headers(
+                    &gateway(unreachable_db()),
+                    "POST",
+                    path,
+                    &[("x-api-key", key)],
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+                let detail = body["detail"].as_str().unwrap_or_default();
+                assert!(detail.contains(credential), "{path}: {detail}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_x_api_key_elsewhere_is_not_a_credential() {
+            let (status, _) = send_with_headers(
+                &gateway(unreachable_db()),
+                "POST",
+                "/ai/v1/chat/completions",
+                &[("x-api-key", API_KEY)],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+            let db = unreachable_db();
+            let (status, _) = send_with_headers(
+                &router(auth_state(db.clone()), db),
+                "GET",
+                "/user/me",
+                &[("x-api-key", API_KEY)],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        #[test]
+        fn only_the_messages_routes_read_x_api_key_with_or_without_the_api_prefix() {
+            let read = |path: &str, key: &str| {
+                let request = axum::extract::Request::builder()
+                    .uri(path)
+                    .header("x-api-key", key)
+                    .body(axum::body::Body::empty())
+                    .expect("request");
+                super::super::anthropic_api_key_as_bearer(&request)
+                    .map(|value| value.to_str().expect("ascii").to_string())
+            };
+            let bearer = Some(format!("Bearer {API_KEY}"));
+            assert_eq!(read("/ai/v1/messages", API_KEY), bearer);
+            assert_eq!(read("/api/ai/v1/messages", API_KEY), bearer);
+            assert_eq!(read("/api/ai/v1/messages/count_tokens", API_KEY), bearer);
+            assert_eq!(read("/api/ai/v1/messages?beta=true", API_KEY), bearer);
+            for path in [
+                "/api/ai/v1/chat/completions",
+                "/api/ai/v1/messages/",
+                "/api/ai/v1/messages/batches",
+                "/api/user/me",
+                "/x/ai/v1/messages",
+            ] {
+                assert_eq!(read(path, API_KEY), None, "{path}");
+            }
+            assert_eq!(read("/api/ai/v1/messages", "  "), None);
+        }
+
+        #[tokio::test]
+        async fn a_real_key_sent_as_x_api_key_authenticates_and_a_wrong_one_does_not() {
+            let db = match TestDatabase::with_migrations().await {
+                Ok(db) => db,
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+                {
+                    println!("Docker not available, skipping test: {error}");
+                    return;
+                }
+                Err(error) => panic!("test database setup failed: {error}"),
+            };
+            let connection = db.connection_arc();
+            let user = insert_user(
+                connection.as_ref(),
+                &format!("x-api-key-{}@example.com", uuid::Uuid::new_v4()),
+            )
+            .await;
+            let created = auth_state(connection.clone())
+                .api_key_service
+                .create_api_key(
+                    user.id,
+                    CreateApiKeyRequest {
+                        project_id: None,
+                        environment_id: None,
+                        name: "claude code".to_string(),
+                        role_type: "admin".to_string(),
+                        permissions: None,
+                        expires_at: None,
+                    },
+                )
+                .await
+                .expect("create api key");
+            let gateway = gateway(connection);
+
+            let (status, _) = send_with_headers(
+                &gateway,
+                "POST",
+                "/ai/v1/messages",
+                &[("x-api-key", &created.api_key)],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = send_with_headers(
+                &gateway,
+                "POST",
+                "/ai/v1/messages",
+                &[("x-api-key", API_KEY)],
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
     }
 

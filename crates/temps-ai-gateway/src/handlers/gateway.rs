@@ -377,6 +377,13 @@ pub fn configure_gateway_routes() -> Router<Arc<AiGatewayAppState>> {
 // ============================================================================
 
 pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
+    let (status, headers, body) = error_parts(error);
+    (status, headers, Json(body))
+}
+
+/// The status, headers and OpenAI-shaped body a gateway error is answered
+/// with. Endpoints that speak another provider's API reshape the body.
+pub(crate) fn error_parts(error: AiGatewayError) -> (StatusCode, HeaderMap, OpenAiErrorResponse) {
     let retry_after = match &error {
         AiGatewayError::RateLimited {
             retry_after_secs, ..
@@ -518,7 +525,7 @@ pub(crate) fn error_to_response(error: AiGatewayError) -> impl IntoResponse {
     if let Some(secs) = retry_after {
         headers.insert(axum::http::header::RETRY_AFTER, secs.into());
     }
-    (status, headers, Json(body))
+    (status, headers, body)
 }
 
 /// The response for a failed provider call. A key the caller sent is theirs to fix,

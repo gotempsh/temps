@@ -2569,6 +2569,130 @@ export type AnswerCount = {
 export type AnswerValue = string | number | Array<string>;
 
 /**
+ * Request body of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicCountTokensRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Claude model whose tokenizer counts the request.
+     */
+    model: string;
+};
+
+export type AnthropicError = {
+    message: string;
+    /**
+     * `invalid_request_error`, `authentication_error`, `permission_error`,
+     * `not_found_error`, `request_too_large`, `rate_limit_error`,
+     * `api_error`, `timeout_error` or `overloaded_error`.
+     */
+    type: string;
+};
+
+/**
+ * An error in Anthropic's shape, which Anthropic's SDKs read. Errors from
+ * Anthropic are forwarded as they came; the gateway's own (limits, routing,
+ * validation) use the same shape.
+ */
+export type AnthropicErrorResponse = {
+    error: AnthropicError;
+    /**
+     * Always `error`
+     */
+    type: string;
+};
+
+/**
+ * A message as returned by Anthropic.
+ */
+export type AnthropicMessage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Text, `thinking`, `redacted_thinking`, `tool_use` and server tool
+     * result blocks, exactly as Anthropic returned them.
+     */
+    content: Array<{
+        [key: string]: unknown;
+    }>;
+    id: string;
+    model: string;
+    /**
+     * Always `assistant`
+     */
+    role: string;
+    /**
+     * `end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …
+     */
+    stop_reason?: string | null;
+    /**
+     * Always `message`
+     */
+    type: string;
+    usage: AnthropicMessageUsage;
+};
+
+/**
+ * Token usage of a message, as Anthropic reports it.
+ */
+export type AnthropicMessageUsage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Input tokens written to the prompt cache.
+     */
+    cache_creation_input_tokens?: number | null;
+    /**
+     * Input tokens read from the prompt cache.
+     */
+    cache_read_input_tokens?: number | null;
+    /**
+     * Input tokens neither read from nor written to the prompt cache.
+     */
+    input_tokens?: number;
+    output_tokens?: number;
+};
+
+/**
+ * Request body of `POST /ai/v1/messages`, Anthropic's Messages API.
+ */
+export type AnthropicMessagesRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Most tokens to generate.
+     */
+    max_tokens: number;
+    /**
+     * Claude model to run, e.g. `claude-opus-5-5`. Must be served by an
+     * Anthropic provider key.
+     */
+    model: string;
+    /**
+     * Stream the reply as Anthropic's server-sent events.
+     */
+    stream?: boolean | null;
+};
+
+/**
+ * One JSON payload of the Messages SSE stream (`message_start`,
+ * `content_block_delta`, `message_delta`, `ping`, `error`, …).
+ */
+export type AnthropicStreamEvent = {
+    [key: string]: unknown;
+} & {
+    type: string;
+};
+
+/**
+ * Reply of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicTokenCount = {
+    input_tokens: number;
+};
+
+/**
  * A single caller entry in the top-callers breakdown.
  */
 export type ApiCallerEntry = {
@@ -57618,6 +57742,69 @@ export type FileContentResponses = {
 };
 
 export type FileContentResponse = FileContentResponses[keyof FileContentResponses];
+
+export type CountTokensData = {
+    body: AnthropicCountTokensRequest;
+    headers?: {
+        /**
+         * Anthropic API version, forwarded. Defaults to 2023-06-01.
+         */
+        'anthropic-version'?: string | null;
+        /**
+         * Comma-separated Anthropic betas, forwarded.
+         */
+        'anthropic-beta'?: string | null;
+        /**
+         * A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.
+         */
+        'x-api-key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/ai/v1/messages/count_tokens';
+};
+
+export type CountTokensErrors = {
+    /**
+     * Invalid request, or the model is not served by Anthropic
+     */
+    400: AnthropicErrorResponse;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Missing ai_gateway:execute, or model not allowed
+     */
+    403: AnthropicErrorResponse;
+    /**
+     * Model or provider not configured
+     */
+    404: AnthropicErrorResponse;
+    /**
+     * Request body larger than 32 MiB
+     */
+    413: unknown;
+    /**
+     * Project rate limit reached
+     */
+    429: AnthropicErrorResponse;
+    /**
+     * Internal error
+     */
+    500: AnthropicErrorResponse;
+};
+
+export type CountTokensError = CountTokensErrors[keyof CountTokensErrors];
+
+export type CountTokensResponses = {
+    /**
+     * Input tokens the request would use
+     */
+    200: AnthropicTokenCount;
+};
+
+export type CountTokensResponse = CountTokensResponses[keyof CountTokensResponses];
 
 export type ListModelsData = {
     body?: never;

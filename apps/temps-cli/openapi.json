@@ -5725,6 +5725,218 @@
           }
         ]
       },
+      "AnthropicCountTokensRequest": {
+        "allOf": [
+          {
+            "description": "`messages`, `system`, `tools`, `thinking` and the other fields of the\nMessages request being counted, forwarded unchanged.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "model": {
+                "description": "Claude model whose tokenizer counts the request.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "model"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Request body of `POST /ai/v1/messages/count_tokens`."
+      },
+      "AnthropicError": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "type": {
+            "description": "`invalid_request_error`, `authentication_error`, `permission_error`,\n`not_found_error`, `request_too_large`, `rate_limit_error`,\n`api_error`, `timeout_error` or `overloaded_error`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AnthropicErrorResponse": {
+        "description": "An error in Anthropic's shape, which Anthropic's SDKs read. Errors from\nAnthropic are forwarded as they came; the gateway's own (limits, routing,\nvalidation) use the same shape.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/AnthropicError"
+          },
+          "type": {
+            "description": "Always `error`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "error"
+        ],
+        "type": "object"
+      },
+      "AnthropicMessage": {
+        "allOf": [
+          {
+            "description": "`stop_sequence`, `stop_details`, `container` and every other field.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "content": {
+                "description": "Text, `thinking`, `redacted_thinking`, `tool_use` and server tool\nresult blocks, exactly as Anthropic returned them.",
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "role": {
+                "description": "Always `assistant`",
+                "type": "string"
+              },
+              "stop_reason": {
+                "description": "`end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "description": "Always `message`",
+                "type": "string"
+              },
+              "usage": {
+                "$ref": "#/components/schemas/AnthropicMessageUsage"
+              }
+            },
+            "required": [
+              "id",
+              "type",
+              "role",
+              "model",
+              "content",
+              "usage"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A message as returned by Anthropic."
+      },
+      "AnthropicMessageUsage": {
+        "allOf": [
+          {
+            "description": "`server_tool_use`, `service_tier` and any other usage field.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cache_creation_input_tokens": {
+                "description": "Input tokens written to the prompt cache.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "cache_read_input_tokens": {
+                "description": "Input tokens read from the prompt cache.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "input_tokens": {
+                "description": "Input tokens neither read from nor written to the prompt cache.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "output_tokens": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "Token usage of a message, as Anthropic reports it."
+      },
+      "AnthropicMessagesRequest": {
+        "allOf": [
+          {
+            "description": "`messages`, `system`, `tools`, `thinking`, `output_config`,\n`metadata` and every other Messages API field, forwarded unchanged.\nWith the gateway's shared key, `file_id`, `container` and `thread`\nare refused: they name objects in the provider account. Send your own\nkey in `X-Provider-Api-Key` to use them.",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "max_tokens": {
+                "description": "Most tokens to generate.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "model": {
+                "description": "Claude model to run, e.g. `claude-opus-5-5`. Must be served by an\nAnthropic provider key.",
+                "type": "string"
+              },
+              "stream": {
+                "description": "Stream the reply as Anthropic's server-sent events.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "model",
+              "max_tokens"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Request body of `POST /ai/v1/messages`, Anthropic's Messages API."
+      },
+      "AnthropicStreamEvent": {
+        "allOf": [
+          {
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One JSON payload of the Messages SSE stream (`message_start`,\n`content_block_delta`, `message_delta`, `ping`, `error`, …)."
+      },
+      "AnthropicTokenCount": {
+        "description": "Reply of `POST /ai/v1/messages/count_tokens`.",
+        "properties": {
+          "input_tokens": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "input_tokens"
+        ],
+        "type": "object"
+      },
       "ApiCallerEntry": {
         "description": "A single caller entry in the top-callers breakdown.",
         "properties": {
@@ -120634,6 +120846,281 @@
               }
             },
             "description": "No such file created by the caller"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/ai/v1/messages": {
+      "post": {
+        "operationId": "create_message",
+        "parameters": [
+          {
+            "description": "Anthropic API version, forwarded. Defaults to 2023-06-01.",
+            "in": "header",
+            "name": "anthropic-version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Comma-separated Anthropic betas, forwarded.",
+            "in": "header",
+            "name": "anthropic-beta",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.",
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnthropicMessagesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicMessage"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicStreamEvent"
+                }
+              }
+            },
+            "description": "A message when stream is false; Anthropic's server-sent events when stream is true"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request, or the model is not served by Anthropic"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Missing ai_gateway:execute, or model not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Model or provider not configured"
+          },
+          "413": {
+            "description": "Request body larger than 32 MiB"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Project rate limit or budget reached, or Anthropic rate limited the request"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          },
+          "529": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Anthropic is overloaded"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/ai/v1/messages/count_tokens": {
+      "post": {
+        "operationId": "count_tokens",
+        "parameters": [
+          {
+            "description": "Anthropic API version, forwarded. Defaults to 2023-06-01.",
+            "in": "header",
+            "name": "anthropic-version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Comma-separated Anthropic betas, forwarded.",
+            "in": "header",
+            "name": "anthropic-beta",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.",
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnthropicCountTokensRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicTokenCount"
+                }
+              }
+            },
+            "description": "Input tokens the request would use"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request, or the model is not served by Anthropic"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Missing ai_gateway:execute, or model not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Model or provider not configured"
+          },
+          "413": {
+            "description": "Request body larger than 32 MiB"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Project rate limit reached"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
           }
         },
         "security": [

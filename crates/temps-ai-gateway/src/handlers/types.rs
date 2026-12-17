@@ -6,9 +6,9 @@ use temps_core::AuditLogger;
 
 use super::provider_status::AiProviderStatusCache;
 use crate::services::{
-    AiLimitsService, CodingAgentService, GatewayService, ModelCatalogService, NativeApiService,
-    ProviderKeyService, ProviderModelService, ProviderPreferenceService, StructuredOutputService,
-    UsageService,
+    AiLimitsService, AnthropicMessagesService, CodingAgentService, GatewayService,
+    ModelCatalogService, NativeApiService, ProviderKeyService, ProviderModelService,
+    ProviderPreferenceService, StructuredOutputService, UsageService,
 };
 
 pub struct AiGatewayAppState {
@@ -26,6 +26,7 @@ pub struct AiGatewayAppState {
     pub provider_status_cache: Arc<AiProviderStatusCache>,
     pub structured_output_service: Arc<StructuredOutputService>,
     pub native_api_service: Arc<NativeApiService>,
+    pub anthropic_messages_service: Arc<AnthropicMessagesService>,
     pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 }
 
@@ -52,6 +53,8 @@ pub async fn create_ai_gateway_app_state(
         usage_service.clone(),
     ));
     NativeApiService::start_reconciler(&native_api_service);
+    let anthropic_messages_service =
+        Arc::new(AnthropicMessagesService::new(gateway_service.clone()));
     let limits_service = Arc::new(AiLimitsService::new(db.clone(), usage_service.clone()));
     Arc::new(AiGatewayAppState {
         db,
@@ -68,6 +71,7 @@ pub async fn create_ai_gateway_app_state(
         provider_status_cache: Arc::new(AiProviderStatusCache::default()),
         structured_output_service,
         native_api_service,
+        anthropic_messages_service,
         project_access_checker,
     })
 }
@@ -124,7 +128,12 @@ pub(crate) fn test_app_state(
             ai,
             usage_service.clone(),
         )),
-        native_api_service: Arc::new(NativeApiService::new(db, gateway_service, usage_service)),
+        native_api_service: Arc::new(NativeApiService::new(
+            db,
+            gateway_service.clone(),
+            usage_service,
+        )),
+        anthropic_messages_service: Arc::new(AnthropicMessagesService::for_test(gateway_service)),
         project_access_checker: None,
     })
 }

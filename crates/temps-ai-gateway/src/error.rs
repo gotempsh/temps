@@ -70,11 +70,13 @@ pub enum AiGatewayError {
     InvalidProviderUrl { reason: String },
 
     #[error(
-        "{endpoint} is only available for OpenAI models; model '{model}' is served by provider \
+        "{endpoint} is only available for {family} models; model '{model}' is served by provider \
          '{provider}'. Use /api/ai/v1/chat/completions for this model instead."
     )]
     UnsupportedEndpoint {
         endpoint: String,
+        /// Who makes the models the endpoint serves, e.g. "OpenAI".
+        family: &'static str,
         model: String,
         provider: String,
     },

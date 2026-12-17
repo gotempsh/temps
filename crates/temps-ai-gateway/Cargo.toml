@@ -24,7 +24,7 @@ temps-cloud-client = { path = "../temps-cloud-client" }
 temps-cloud-protocol = { path = "../temps-cloud-protocol" }
 
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 jsonschema = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

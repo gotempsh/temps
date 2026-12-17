@@ -532,6 +532,7 @@ impl NativeApiService {
         } else {
             Err(AiGatewayError::UnsupportedEndpoint {
                 endpoint: endpoint.to_string(),
+                family: "OpenAI",
                 model: model.to_string(),
                 provider: credentials.provider_id.to_string(),
             })
