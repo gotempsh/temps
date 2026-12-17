@@ -65,19 +65,35 @@ fn resident_bytes(line: &DecodedLine, identity: &ChunkIdentity) -> usize {
         + identity.node_name.as_ref().map_or(0, String::len)
 }
 
-/// Approximate heap size of a parsed JSON value.
+/// Size of a parsed JSON value, at least both its heap size and the length
+/// the chunk encoder writes for it (`serde_json::to_vec`). Strings and keys
+/// count at their escaped length, since a control character takes six bytes
+/// once serialized; the per-value `Value` size covers the quotes, colons,
+/// commas and any number's digits.
 fn value_bytes(value: &serde_json::Value) -> usize {
     use serde_json::Value;
     std::mem::size_of::<Value>()
         + match value {
             Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-            Value::String(s) => s.len(),
+            Value::String(s) => json_escaped_len(s),
             Value::Array(items) => items.iter().map(value_bytes).sum(),
             Value::Object(map) => map
                 .iter()
-                .map(|(key, item)| key.len() + value_bytes(item))
+                .map(|(key, item)| json_escaped_len(key) + value_bytes(item))
                 .sum(),
         }
+}
+
+/// Length of `s` inside a serialized JSON string, without its quotes, as
+/// `serde_json` escapes it.
+fn json_escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// The identity a merged chunk is written under: its first source's labels.
@@ -966,6 +982,32 @@ mod tests {
         );
     }
 
+    /// The cap also bounds the merged chunk's uncompressed size, so a line's
+    /// fields must count at least what the encoder writes for them. Control
+    /// characters serialize to six bytes each; counting their decoded length
+    /// let fields that expand on serialization exceed the cap.
+    #[test]
+    fn value_bytes_covers_the_serialized_length_of_fields() {
+        let control = "\u{1}".repeat(256);
+        let cases = [
+            serde_json::json!({ "attr": control }),
+            serde_json::json!({ "quote\"key": "back\\slash \"quoted\"\n\t\r" }),
+            serde_json::json!({ "n": -1.797_693_134_862_315_7e308, "i": i64::MIN, "b": true }),
+            serde_json::json!([null, "\u{0}\u{8}\u{c}\u{1f}", ["nested", { "k": "ü✓" }]]),
+            serde_json::json!(""),
+        ];
+        for value in cases {
+            let serialized = serde_json::to_vec(&value).unwrap().len();
+            assert!(
+                value_bytes(&value) >= serialized,
+                "value_bytes {} < serialized {serialized} for {value}",
+                value_bytes(&value)
+            );
+        }
+        assert_eq!(json_escaped_len(&control), 256 * 6);
+        assert_eq!(json_escaped_len("plain ü"), "plain ü".len());
+    }
+
     /// A day of repetitive container logs compresses far better than the
     /// old fixed ratio assumed, so grouping by compressed size merged far
     /// more decoded lines at once than the cap allows. Groups are measured
@@ -976,10 +1018,13 @@ mod tests {
     async fn compaction_caps_each_merge_by_decoded_size_not_compressed_size() {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(_) => {
-                println!("Docker/DB not available, skipping test");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping compaction cap test: Docker unavailable: {error}");
                 return;
             }
+            Err(error) => panic!("compaction cap test database setup failed: {error}"),
         };
         let tmp = tempfile::tempdir().unwrap();
         let storage: Arc<dyn LogStorage> =
