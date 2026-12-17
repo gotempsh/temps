@@ -37,9 +37,7 @@ use temps_service_access_runtime::{AuditEvent, AuditShipper, DataPlaneError, Ups
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    alerts::{
-        AlarmSink, AlertAction, AlertWindow, FireVaultAlarm, SandboxRef, VaultAlarm, MAX_ALERT_KEYS,
-    },
+    alerts::{AlarmSink, AlertAction, AlertWindow, FireVaultAlarm, SandboxRef, VaultAlarm},
     event::AccessEvent,
     resolve::GrantCache,
     store::{gap_marker, insert_rows, StoredEvent},
@@ -58,6 +56,10 @@ pub(super) const DB_DEADLINE: Duration = Duration::from_secs(10);
 /// read waits this long, doubling up to [`OPEN_ALARMS_MAX_RETRY`].
 pub(super) const OPEN_ALARMS_FIRST_RETRY: Duration = Duration::from_secs(30);
 pub(super) const OPEN_ALARMS_MAX_RETRY: Duration = Duration::from_secs(300);
+/// Most projects read per alarm type when looking for alarms left open
+/// before a restart (8 bytes each). Far above the projects one instance
+/// runs; a read that reaches it is logged.
+pub(super) const MAX_OPEN_ALARMS_READ: u64 = 32_768;
 
 /// Events the log has lost and not yet reported with a gap row, and the
 /// running total for the process.
@@ -259,20 +261,29 @@ pub(super) struct OpenAlarms {
 }
 
 /// Reads the projects with an open alarm of each type, at most
-/// [`MAX_ALERT_KEYS`] per type.
+/// [`MAX_OPEN_ALARMS_READ`] per type.
 pub(super) async fn read_open_alarms(alarms: &dyn AlarmSink, types: &[VaultAlarm]) -> OpenAlarms {
     let mut read = OpenAlarms::default();
     for &alarm in types {
         let alarm_type = alarm.alarm_type();
         match tokio::time::timeout(
             ALARM_DEADLINE,
-            alarms.open_projects(alarm_type, MAX_ALERT_KEYS as u64),
+            alarms.open_projects(alarm_type, MAX_OPEN_ALARMS_READ),
         )
         .await
         {
-            Ok(Ok(projects)) => read
-                .open
-                .extend(projects.into_iter().map(|project_id| (alarm, project_id))),
+            Ok(Ok(projects)) => {
+                if projects.len() as u64 >= MAX_OPEN_ALARMS_READ {
+                    tracing::warn!(
+                        alarm_type = alarm_type.as_str(),
+                        limit = MAX_OPEN_ALARMS_READ,
+                        "More open vault access alarms than one read takes; the ones beyond it \
+                         stay open until closed by hand"
+                    );
+                }
+                read.open
+                    .extend(projects.into_iter().map(|project_id| (alarm, project_id)));
+            }
             Ok(Err(error)) => {
                 tracing::warn!(%error, alarm_type = alarm_type.as_str(), "Cannot read open vault access alarms; trying again later");
                 read.unread.push(alarm);
@@ -289,7 +300,7 @@ pub(super) async fn read_open_alarms(alarms: &dyn AlarmSink, types: &[VaultAlarm
     read
 }
 
-/// The retry of a failed read of the alarms left open before a restart: in
+/// The read of the alarms left open before a restart, and its retries: in
 /// its own task, so a slow alarm service never holds up writing.
 #[derive(Default)]
 pub(super) struct OpenAlarmsRead {
@@ -297,6 +308,10 @@ pub(super) struct OpenAlarmsRead {
     pub(super) next_at: Option<tokio::time::Instant>,
     pub(super) delay: Duration,
     pub(super) running: Option<JoinHandle<OpenAlarms>>,
+    /// Alarms raised before the first read finished, held so one already
+    /// open is not raised a second time. `None` once that read is done. At
+    /// most one per alarm type and project.
+    pub(super) held: Option<Vec<FireVaultAlarm>>,
 }
 
 pub(super) struct Writer {
@@ -317,7 +332,7 @@ pub(super) struct Writer {
 
 impl Writer {
     async fn run(mut self, mut rx: mpsc::Receiver<Vec<AccessEvent>>) {
-        self.track_open_alarms().await;
+        self.start_open_alarms_read();
         let mut buffer: Vec<AccessEvent> = Vec::with_capacity(MAX_ROWS_PER_INSERT);
         let mut tick = tokio::time::interval(MAX_BUFFER_AGE);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -350,32 +365,44 @@ impl Writer {
 
     /// Alarms raised before a restart are still open in the database: track
     /// them, so a quiet window closes them and a lasting problem does not
-    /// raise them a second time. Read before the first event is counted; a
-    /// read that fails is retried in the background with backoff.
-    pub(super) async fn track_open_alarms(&mut self) {
-        let read = read_open_alarms(
-            self.alarms.as_ref(),
-            &[VaultAlarm::AccessDenied, VaultAlarm::CredentialRejected],
-        )
-        .await;
-        self.apply_open_alarms(read);
+    /// raise them a second time. The read runs in the background while the
+    /// writer drains the proxy's batches; alarms raised meanwhile wait for
+    /// it. A read that fails is retried with backoff.
+    pub(super) fn start_open_alarms_read(&mut self) {
+        self.open_alarms.unread = vec![VaultAlarm::AccessDenied, VaultAlarm::CredentialRejected];
+        self.open_alarms.held = Some(Vec::new());
+        self.spawn_open_alarms_read();
+    }
+
+    fn spawn_open_alarms_read(&mut self) {
+        let alarms = Arc::clone(&self.alarms);
+        let types = self.open_alarms.unread.clone();
+        self.open_alarms.running = Some(tokio::spawn(async move {
+            read_open_alarms(alarms.as_ref(), &types).await
+        }));
     }
 
     pub(super) fn apply_open_alarms(&mut self, read: OpenAlarms) {
-        let found = read.open.len();
-        let untracked = read
-            .open
-            .into_iter()
-            .filter(|&key| !self.window.reopen(key))
-            .count();
-        if untracked > 0 || found >= MAX_ALERT_KEYS {
-            tracing::warn!(
-                found,
-                untracked,
-                cap = MAX_ALERT_KEYS,
-                "More vault access alarms are open than the access log tracks; the ones beyond \
-                 the cap stay open until closed by hand"
-            );
+        for &key in &read.open {
+            self.window.reopen(key);
+        }
+        if let Some(held) = self.open_alarms.held.take() {
+            let raise: Vec<_> = held
+                .into_iter()
+                .filter(|fire| {
+                    let open = read.open.contains(&fire.key());
+                    if open {
+                        tracing::debug!(
+                            alarm = ?fire.alarm,
+                            project_id = ?fire.project_id,
+                            "Vault access alarm already open from before a restart; not raised again"
+                        );
+                    }
+                    !open
+                })
+                .map(AlertAction::Fire)
+                .collect();
+            self.queue_alarms(raise);
         }
         let retry = &mut self.open_alarms;
         retry.unread = read.unread;
@@ -417,11 +444,7 @@ impl Writer {
             .next_at
             .is_some_and(|at| tokio::time::Instant::now() >= at);
         if due && !self.open_alarms.unread.is_empty() {
-            let alarms = Arc::clone(&self.alarms);
-            let types = self.open_alarms.unread.clone();
-            self.open_alarms.running = Some(tokio::spawn(async move {
-                read_open_alarms(alarms.as_ref(), &types).await
-            }));
+            self.spawn_open_alarms_read();
         }
     }
 
@@ -497,6 +520,13 @@ impl Writer {
 
     pub(super) fn queue_alarms(&mut self, actions: Vec<AlertAction>) {
         for action in actions {
+            let action = match (action, self.open_alarms.held.as_mut()) {
+                (AlertAction::Fire(fire), Some(held)) => {
+                    held.push(fire);
+                    continue;
+                }
+                (action, _) => action,
+            };
             if let Err(error) = self.alarm_tx.try_send(action) {
                 let action = error.into_inner();
                 tracing::warn!(

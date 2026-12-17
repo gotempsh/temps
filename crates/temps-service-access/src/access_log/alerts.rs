@@ -177,7 +177,10 @@ pub struct AlertWindow {
     counts: HashMap<(VaultAlarm, AlertKey), u32>,
     /// (alarm, project) that reached a threshold in the current window.
     over: HashSet<(VaultAlarm, Option<i32>)>,
-    /// Alarms this writer fired and has not resolved.
+    /// Alarms this writer fired, or found open, and has not resolved. Not
+    /// capped: it holds at most one entry per alarm type and project (12
+    /// bytes each), and a cap here would leave an open alarm that nothing
+    /// closes.
     firing: HashSet<(VaultAlarm, Option<i32>)>,
     /// Events not counted this window because the key cap was reached.
     uncounted: u64,
@@ -306,15 +309,14 @@ impl AlertWindow {
 
     /// Tracks an alarm as open: one raised before a restart, or one whose
     /// resolution did not take effect, so the next quiet window closes it
-    /// (again) and a lasting problem does not raise a second one. Returns
-    /// whether it is tracked: not when [`MAX_ALERT_KEYS`] alarms already are.
-    pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) -> bool {
-        if self.firing.len() < MAX_ALERT_KEYS || self.firing.contains(&key) {
-            self.firing.insert(key);
-            true
-        } else {
-            false
-        }
+    /// (again) and a lasting problem does not raise a second one.
+    pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) {
+        self.firing.insert(key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_firing(&self, key: (VaultAlarm, Option<i32>)) -> bool {
+        self.firing.contains(&key)
     }
 
     #[cfg(test)]
