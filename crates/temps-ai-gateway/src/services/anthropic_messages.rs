@@ -339,7 +339,12 @@ fn check_credentials(
         });
     }
     if credentials.credential_type == CredentialType::System {
-        reject_unpriced_features(&request.body)?;
+        // Counting runs no model and bills nothing, so only creating a
+        // message is held to what the gateway can price. What it may name is
+        // checked on both.
+        if endpoint == MESSAGES_ENDPOINT {
+            reject_unpriced_features(&request.body)?;
+        }
         reject_shared_state(&request.body)?;
     }
     Ok(())
@@ -942,6 +947,23 @@ mod tests {
             )
             .expect("a caller's own key pays for these features itself");
         }
+    }
+
+    #[test]
+    fn counting_tokens_takes_what_only_creating_a_message_would_bill() {
+        // Anthropic counts a request with on-demand compaction or fast mode
+        // without running either; account state stays refused.
+        let credentials = credentials(CredentialType::System, "https://api.anthropic.com");
+        for body in [
+            r#"{"model":"claude-opus-5-5","compaction":{"type":"summarize"},"messages":[]}"#,
+            r#"{"model":"claude-opus-5-5","speed":"fast","inference_geo":"us","messages":[]}"#,
+        ] {
+            check_credentials(&credentials, &request(body), COUNT_TOKENS_ENDPOINT).expect(body);
+            check_credentials(&credentials, &request(body), MESSAGES_ENDPOINT).expect_err(body);
+        }
+        let state =
+            request(r#"{"model":"claude-opus-5-5","container":"container_x","messages":[]}"#);
+        check_credentials(&credentials, &state, COUNT_TOKENS_ENDPOINT).expect_err("account state");
     }
 
     #[test]
