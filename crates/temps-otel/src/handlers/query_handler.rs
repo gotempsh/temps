@@ -1228,7 +1228,7 @@ pub async fn get_trace(
     path = "/otel/logs",
     params(
         ("project_id" = i32, Query, description = "Project ID"),
-        ("environment_id" = Option<i32>, Query, description = "Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case"),
+        ("environment_id" = Option<i32>, Query, description = "Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment"),
         ("severity" = Option<String>, Query, description = "Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)"),
         ("service_name" = Option<String>, Query, description = "Filter by service name"),
         ("search" = Option<String>, Query, description = "Full-text search in log body (ILIKE)"),

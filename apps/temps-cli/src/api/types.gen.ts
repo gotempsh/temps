@@ -81114,7 +81114,7 @@ export type QueryLogsData = {
          */
         project_id: number;
         /**
-         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case
+         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment
          */
         environment_id?: number;
         /**
