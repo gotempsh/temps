@@ -20,6 +20,7 @@ import {
 } from '@/components/project-frame/project-environment-context'
 import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import { AiAssistantProvider } from '@/components/ai/AiAssistantContext'
+import { useAiAssistant } from '@/components/ai/AiAssistantContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import LogsList from './LogsList'
 
@@ -30,11 +31,18 @@ afterEach(() => {
   restoreApiClient(originalConfig)
 })
 
+/** Shows what the page tells the assistant. */
+function PageContextProbe() {
+  const { pageContext } = useAiAssistant()
+  return <pre data-testid="page-context">{pageContext?.value ?? ''}</pre>
+}
+
 /** Renders the logs page under a project bar and records every log query. */
 function renderWithBar(
   selection: ProjectEnvironmentContextValue['selection'],
   path = '/logs?env=staging',
-  respond?: (url: URL) => Response
+  respond?: (url: URL) => Response,
+  barState: Partial<ProjectEnvironmentContextValue> = {}
 ) {
   const requests: URL[] = []
   client.setConfig({
@@ -58,6 +66,10 @@ function renderWithBar(
     environments: selection.environment ? [selection.environment] : [],
     selection,
     select: () => {},
+    isPending: false,
+    isError: false,
+    retry: () => {},
+    ...barState,
   } as unknown as ProjectEnvironmentContextValue
   render(
     <QueryClientProvider
@@ -78,6 +90,7 @@ function renderWithBar(
                   } as ProjectResponse
                 }
               />
+              <PageContextProbe />
             </ProjectEnvironmentContext.Provider>
           </BreadcrumbProvider>
         </AiAssistantProvider>
@@ -242,4 +255,97 @@ test('a failed check of the other environments offers a retry, not the setup pro
   const before = probes()
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   await waitFor(() => expect(probes()).toBeGreaterThan(before))
+})
+
+test('a trace link lifts the environment the bar remembered', async () => {
+  // "Open in Logs explorer" on a staging trace carries only `?trace=`; the
+  // bar may still remember production.
+  const production = {
+    id: 1,
+    name: 'Production',
+    slug: 'production',
+  } as EnvironmentResponse
+  const requests = renderWithBar(
+    {
+      environment: production,
+      all: false,
+      source: 'remembered',
+    } as ProjectEnvironmentContextValue['selection'],
+    '/logs?trace=0123456789abcdef0123456789abcdef'
+  )
+
+  await waitFor(() => expect(requests.length).toBeGreaterThan(0))
+  expect(
+    requests.every(
+      (url) =>
+        !url.searchParams.has('environment_id') &&
+        url.searchParams.get('trace_id') === '0123456789abcdef0123456789abcdef'
+    )
+  ).toBe(true)
+})
+
+test('the logs wait for the environment list before asking for any logs', async () => {
+  // Before the list loads the bar cannot resolve `?env=staging`, so its
+  // selection is empty; querying now would list every environment.
+  const requests = renderWithBar(
+    {
+      environment: undefined,
+      all: false,
+      source: 'fallback',
+    } as unknown as ProjectEnvironmentContextValue['selection'],
+    '/logs?env=staging',
+    () => logsResponse(1),
+    { isPending: true }
+  )
+
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(requests.length).toBe(0)
+  expect(screen.queryByText('line 0')).toBeNull()
+})
+
+test('a failed environment list shows a retry instead of unfiltered logs', async () => {
+  let retried = 0
+  const requests = renderWithBar(
+    {
+      environment: undefined,
+      all: false,
+      source: 'fallback',
+    } as unknown as ProjectEnvironmentContextValue['selection'],
+    '/logs?env=staging',
+    () => logsResponse(1),
+    { isError: true, retry: () => void retried++ }
+  )
+
+  expect(await screen.findByText('Could not load environments')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(retried).toBe(1)
+  expect(requests.length).toBe(0)
+})
+
+test('the assistant is told which environment the logs show', async () => {
+  renderWithBar(stagingSelection, '/logs?env=staging', () => logsResponse(1))
+
+  await waitFor(() =>
+    expect(screen.getByTestId('page-context').textContent).toContain(
+      'Environment: "Staging" (environment id: 5).'
+    )
+  )
+})
+
+test('the assistant is told when the logs show every environment', async () => {
+  renderWithBar(
+    {
+      environment: undefined,
+      all: true,
+      source: 'url',
+    } as unknown as ProjectEnvironmentContextValue['selection'],
+    '/logs?env=all',
+    () => logsResponse(1)
+  )
+
+  await waitFor(() =>
+    expect(screen.getByTestId('page-context').textContent).toContain(
+      'Environment: all environments.'
+    )
+  )
 })

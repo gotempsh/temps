@@ -128,8 +128,18 @@ export default function LogsList({ project }: LogsListProps) {
     () => workloadFilter(state.workload_kind, state.workload_id),
     [state.workload_kind, state.workload_id]
   )
-  // A pinned workload is narrower than an environment (a sandbox has none), so it lifts the environment filter.
-  const logsEnvironmentId = workload ? undefined : environmentId
+  // A pinned workload or trace is narrower than an environment (a sandbox
+  // has none, and a trace link names no environment), so it lifts the
+  // environment filter.
+  const pinned = !!workload || !!traceId
+  const logsEnvironmentId = pinned ? undefined : environmentId
+  // The bar resolves `?env=` only once the environment list has loaded;
+  // querying before then would list every environment under a URL that
+  // names one, so the list waits (and says so if the list cannot load).
+  const environmentPending = !pinned && !!environmentBar?.isPending
+  const environmentFailed =
+    !pinned && !environmentPending && !!environmentBar?.isError
+  const environmentReady = !environmentPending && !environmentFailed
   const attributeFilter = useMemo<LogAttributePredicate | undefined>(() => {
     return state.attribute_key
       ? {
@@ -213,6 +223,7 @@ export default function LogsList({ project }: LogsListProps) {
         offset: (page - 1) * PAGE_SIZE,
       },
     }),
+    enabled: environmentReady,
   })
 
   const logs: LogRecord[] = data?.data ?? []
@@ -230,6 +241,7 @@ export default function LogsList({ project }: LogsListProps) {
 
   // An empty environment shows setup only when the whole project has no logs in the range either.
   const probeOtherEnvironments =
+    environmentReady &&
     logsEnvironmentId !== undefined &&
     page === 1 &&
     !isLoading &&
@@ -249,9 +261,9 @@ export default function LogsList({ project }: LogsListProps) {
     }),
     enabled: probeOtherEnvironments,
   })
-  const environmentName =
-    environmentBar?.environments.find((env) => env.id === logsEnvironmentId)
-      ?.name ?? 'this environment'
+  const environmentName = environmentBar?.environments.find(
+    (env) => env.id === logsEnvironmentId
+  )?.name
 
   // Tell the assistant the user is exploring logs (+ active filters).
   const assistantContext = useMemo(() => {
@@ -263,13 +275,28 @@ export default function LogsList({ project }: LogsListProps) {
       service && `service "${service}"`,
       search && `search "${search}"`,
     ].filter(Boolean)
+    const environment =
+      logsEnvironmentId === undefined
+        ? 'Environment: all environments.'
+        : `Environment: "${environmentName ?? 'unknown'}" (environment id: ${logsEnvironmentId}).`
     return [
       'The user is in the OpenTelemetry Logs explorer in the Temps console.',
       `Service: "${project.name}" (project slug: ${project.slug}, project id: ${project.id}).`,
+      environment,
       `Time range: ${timeRange}.${filters.length ? ` Active filters: ${filters.join(', ')}.` : ''}`,
-      'Fetch logs with the temps CLI: `telemetry-logs query_logs --severity/--service_name/--search/--trace_id`.',
+      'Fetch logs with the temps CLI: `telemetry-logs query_logs --environment_id/--severity/--service_name/--search/--trace_id`.',
     ].join('\n')
-  }, [project, timeRange, severity, service, search, traceId, workload])
+  }, [
+    project,
+    timeRange,
+    severity,
+    service,
+    search,
+    traceId,
+    workload,
+    logsEnvironmentId,
+    environmentName,
+  ])
   useAssistantPageContext(assistantContext, 'these logs')
 
   const toggleExpand = (i: number) => {
@@ -416,7 +443,14 @@ export default function LogsList({ project }: LogsListProps) {
       </Card>
 
       {/* List */}
-      {isError ? (
+      {environmentFailed ? (
+        <Callout tone="error" title="Could not load environments">
+          The logs are filtered by the environment picked above.
+          <Button variant="outline" onClick={() => environmentBar?.retry()}>
+            Retry
+          </Button>
+        </Callout>
+      ) : isError ? (
         <Callout tone="error" title="Could not load logs">
           {readFailureServerDetail(error) ??
             'Retry the request or adjust the attribute filter.'}
@@ -424,7 +458,7 @@ export default function LogsList({ project }: LogsListProps) {
             Retry
           </Button>
         </Callout>
-      ) : isLoading ? (
+      ) : environmentPending || isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 10 }).map((_, i) => (
             <Skeleton key={i} className="h-10 w-full" />
@@ -446,7 +480,7 @@ export default function LogsList({ project }: LogsListProps) {
         ) : probeOtherEnvironments && projectProbe.isError ? (
           <Callout tone="error" title="Could not check other environments">
             {readFailureServerDetail(projectProbe.error) ??
-              `${environmentName} has no logs in this time range.`}
+              `No logs in ${environmentName ?? 'this environment'} for this time range.`}
             <Button
               variant="outline"
               onClick={() => void projectProbe.refetch()}
@@ -459,8 +493,8 @@ export default function LogsList({ project }: LogsListProps) {
           <EmptyState
             size="compact"
             icon={ScrollText}
-            title={`No logs in ${environmentName}`}
-            description="Other environments have logs in this time range."
+            title={`No logs in ${environmentName ?? 'this environment'}`}
+            description="Other environments of this project have logs in this time range."
             action={
               <Button
                 size="sm"
