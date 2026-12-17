@@ -125,6 +125,116 @@ test('cron limits validate before transport; a native API error preserves inputs
   query.clear()
 })
 
+/** Serves one existing monitor and records every create or update body. */
+function serveMonitorWrites(bodies: Record<string, unknown>[]) {
+  const monitor = {
+    id: 4,
+    slug: 'nightly-export',
+    status: 'ok',
+    environment_id: null,
+    last_check_in_at: null,
+    next_expected_at: null,
+    config: {
+      schedule: { type: 'crontab', value: '0 * * * *' },
+      timezone: 'UTC',
+      checkin_margin: 1,
+      max_runtime: 30,
+      failure_issue_threshold: 1,
+      recovery_threshold: 1,
+      severity: 'critical',
+    },
+  }
+  apiClient.setConfig({
+    baseUrl: 'https://console.example.test/api',
+    fetch: Object.assign(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        const path = new URL(request.url).pathname.replace(/^\/api/, '')
+        if (request.method === 'POST' || request.method === 'PATCH') {
+          const body = (await request.json()) as Record<string, unknown>
+          bodies.push(body)
+          return Response.json({ ...monitor, ...body })
+        }
+        if (path === '/projects/17/cron-monitors/4')
+          return Response.json(monitor)
+        return Response.json([])
+      },
+      { preconnect: fetch.preconnect }
+    ),
+  })
+}
+
+function renderCronForm(url: string) {
+  const query = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, staleTime: Infinity },
+      mutations: { retry: false },
+    },
+  })
+  query.setQueryData(
+    getEnvironmentsOptions({ path: { project_id: 17 } }).queryKey,
+    []
+  )
+  const project = {
+    id: 17,
+    slug: 'synthetic',
+    name: 'Synthetic',
+  } as ProjectResponse
+  return render(
+    <QueryClientProvider client={query}>
+      <MemoryRouter initialEntries={[url]}>
+        <Routes>
+          <Route
+            path="/check-ins/*"
+            element={<CronMonitors project={project} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+test('a severity chosen in the form is sent on create', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/new')
+  fireEvent.change(view.getByLabelText('Monitor slug'), {
+    target: { value: 'synthetic-job' },
+  })
+  fireEvent.keyDown(view.getByLabelText('Alarm severity'), {
+    key: 'ArrowDown',
+  })
+  fireEvent.click(await view.findByRole('option', { name: 'Critical' }))
+  expect(view.getByLabelText('Alarm severity').textContent).toBe('Critical')
+  await act(async () => {
+    fireEvent.submit(view.getByLabelText('Monitor slug').closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect((bodies[0].config as Record<string, unknown>).severity).toBe(
+    'critical'
+  )
+})
+
+test('editing a critical monitor keeps its severity instead of resetting it to warning', async () => {
+  const bodies: Record<string, unknown>[] = []
+  serveMonitorWrites(bodies)
+  const view = renderCronForm('/check-ins/4/edit')
+  const severity = await view.findByLabelText('Alarm severity')
+  expect(severity.textContent).toBe('Critical')
+  fireEvent.change(view.getByLabelText('Failures before alert'), {
+    target: { value: '3' },
+  })
+  await act(async () => {
+    fireEvent.submit(severity.closest('form')!)
+  })
+  await waitFor(() => expect(bodies.length).toBe(1))
+  expect(bodies[0].config).toMatchObject({
+    failure_issue_threshold: 3,
+    severity: 'critical',
+  })
+})
+
 /** Serves the cron pages' reads; records every path requested. */
 function serveCronList(
   paths: string[],
