@@ -28,6 +28,10 @@ use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
 const MARIADB_INTERNAL_PORT: &str = "3306";
+
+/// The port MariaDB listens on inside its container; the host port the
+/// service is configured with is published to it.
+const MARIADB_CONTAINER_PORT: &str = "3306/tcp";
 const MARIADB_IMAGE_REFERENCE_EXAMPLE: &str =
     "ghcr.io/gotempsh/mariadb-walg@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -1164,14 +1168,20 @@ impl MariaDbService {
                 // new container. Never for an imported, operator-owned one.
                 let drift = match config.container_name {
                     Some(_) => None,
-                    None => {
+                    None => super::drift_reasons([
                         crate::env_overrides::container_drift(
                             docker,
                             &container_name,
                             &config.env_overrides,
                         )
-                        .await
-                    }
+                        .await,
+                        super::port_util::container_host_port_drift(
+                            docker,
+                            &container_name,
+                            &[(MARIADB_CONTAINER_PORT, &config.port)],
+                        )
+                        .await,
+                    ]),
                 };
                 let Some(drift) = drift else {
                     info!(
@@ -1181,7 +1191,7 @@ impl MariaDbService {
                     return Ok(());
                 };
                 info!(
-                    "Container {} has environment drift ({}), recreating it",
+                    "Container {} has configuration drift ({}), recreating it",
                     container_name, drift
                 );
             } else {
@@ -1198,7 +1208,7 @@ impl MariaDbService {
                     container_name: &container_name,
                     replacement: self.replacement_storage(),
                     operation: if same_image {
-                        "applying its environment overrides"
+                        "applying its current configuration"
                     } else {
                         "changing its image"
                     },
@@ -1268,7 +1278,10 @@ impl MariaDbService {
             })?;
 
         let mut host_config = bollard::models::HostConfig {
-            port_bindings: Some(crate::utils::local_port_binding("3306/tcp", &config.port)),
+            port_bindings: Some(crate::utils::local_port_binding(
+                MARIADB_CONTAINER_PORT,
+                &config.port,
+            )),
             mounts: Some(vec![bollard::models::Mount {
                 target: Some("/var/lib/mysql".to_string()),
                 source: Some(volume_name),
@@ -5003,6 +5016,188 @@ pub fn sandbox_user_count_query(user_literal: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake daemon reporting one existing container for `container_name`,
+    /// created from `image`, running, bound to `host_port`, with `volume`
+    /// mounted at `/var/lib/mysql`. Every create request is recorded; the
+    /// first is refused so the test ends without a real container.
+    async fn daemon_with_container(
+        container_name: &'static str,
+        image: &'static str,
+        host_port: &'static str,
+        volume: &'static str,
+    ) -> (Docker, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::http::{Method, StatusCode, Uri};
+
+        let creates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = creates.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let recorded = recorded.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let summary = serde_json::json!([{
+                        "Id": "oldcontainerid",
+                        "Names": [format!("/{container_name}")],
+                        "Image": image,
+                        "State": "running",
+                    }]);
+                    let inspect = serde_json::json!({
+                        "Id": "oldcontainerid",
+                        "Name": format!("/{container_name}"),
+                        "Config": { "Image": image, "Env": [], "Cmd": [] },
+                        "State": { "Status": "running", "Running": true },
+                        "HostConfig": {
+                            "PortBindings": {
+                                "3306/tcp": [{ "HostIp": "127.0.0.1", "HostPort": host_port }],
+                            },
+                        },
+                        "Mounts": [{
+                            "Type": "volume",
+                            "Name": volume,
+                            "Source": format!("/var/lib/docker/volumes/{volume}/_data"),
+                            "Destination": "/var/lib/mysql",
+                        }],
+                    });
+                    if path.ends_with("/containers/create") {
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                            recorded
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(value);
+                        }
+                        return (StatusCode::CONFLICT, r#"{"message":"refused"}"#.to_string());
+                    }
+                    if path.ends_with("/containers/json") {
+                        return (StatusCode::OK, summary.to_string());
+                    }
+                    if path.ends_with("/json") && path.contains("/containers/") {
+                        return (StatusCode::OK, inspect.to_string());
+                    }
+                    if path.ends_with("/volumes/create") {
+                        return (
+                            StatusCode::CREATED,
+                            r#"{"Name":"v","Driver":"local","Mountpoint":"/v","Labels":{},"Scope":"local","Options":{}}"#
+                                .to_string(),
+                        );
+                    }
+                    if method == Method::GET && path.ends_with("/networks") {
+                        return (
+                            StatusCode::OK,
+                            serde_json::json!([{ "Name": temps_core::NETWORK_NAME.as_str() }])
+                                .to_string(),
+                        );
+                    }
+                    (StatusCode::OK, "{}".to_string())
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake daemon");
+        let address = listener.local_addr().expect("the fake daemon's address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("connect to the fake daemon");
+        (docker, creates)
+    }
+
+    fn port_test_config(port: &str) -> MariaDbConfig {
+        MariaDbConfig {
+            host: "localhost".to_string(),
+            port: port.to_string(),
+            database: "appdb".to_string(),
+            username: "app".to_string(),
+            password: "a-password".to_string(),
+            root_password: "a-root-password".to_string(),
+            docker_image: MARIADB_DEFAULT_IMAGE.to_string(),
+            container_name: None,
+            size_profile: MariaDbSizeProfile::default(),
+            binlog_archive_interval: BinlogArchiveInterval::default(),
+            env_overrides: BTreeMap::new(),
+        }
+    }
+
+    /// The reported bug (#2454) on MariaDB: an edited `port` was stored but
+    /// never applied, because only an image change made the engine replace
+    /// the container. The replacement keeps the service's data volume, which
+    /// is what the shared recreate guard requires before it touches anything.
+    #[tokio::test]
+    async fn an_edited_port_recreates_the_container_and_keeps_its_data_volume() {
+        let (docker, creates) = daemon_with_container(
+            "mariadb-orders",
+            MARIADB_DEFAULT_IMAGE,
+            "3307",
+            "mariadb_data_orders",
+        )
+        .await;
+        let service = MariaDbService::new("orders".to_string(), Arc::new(docker.clone()));
+
+        // The fake daemon refuses the replacement's create, so the call ends
+        // in an error either way; what matters is that a replacement was
+        // attempted, and what it would have been created with.
+        let _ = service
+            .create_container(
+                &docker,
+                &port_test_config("3399"),
+                &ServiceResourceLimits::default(),
+            )
+            .await;
+
+        let creates = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let replacement = creates
+            .first()
+            .expect("the container bound to 3307 is replaced when the service now says 3399");
+        assert_eq!(
+            replacement["HostConfig"]["PortBindings"]["3306/tcp"][0]["HostPort"],
+            serde_json::json!("3399"),
+            "the replacement is bound to the edited port: {replacement:#}"
+        );
+        let mounts = replacement["HostConfig"]["Mounts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            mounts.iter().any(|mount| {
+                mount["Source"] == serde_json::json!("mariadb_data_orders")
+                    && mount["Target"] == serde_json::json!("/var/lib/mysql")
+            }),
+            "the replacement mounts the service's existing data volume: {replacement:#}"
+        );
+    }
+
+    /// The port that is already applied must not replace anything: an
+    /// unchanged service would otherwise lose its container on every
+    /// initialization.
+    #[tokio::test]
+    async fn the_applied_port_leaves_the_container_alone() {
+        let (docker, creates) = daemon_with_container(
+            "mariadb-orders",
+            MARIADB_DEFAULT_IMAGE,
+            "3307",
+            "mariadb_data_orders",
+        )
+        .await;
+        let service = MariaDbService::new("orders".to_string(), Arc::new(docker.clone()));
+
+        service
+            .create_container(
+                &docker,
+                &port_test_config("3307"),
+                &ServiceResourceLimits::default(),
+            )
+            .await
+            .expect("the existing container is reused");
+
+        assert!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "nothing is recreated when the stored port is the one the container is bound to"
+        );
+    }
 
     /// A manifest read back from S3 drives both an S3 key and a host file
     /// write during PITR restore, so anything that is not a bare filename has

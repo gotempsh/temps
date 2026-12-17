@@ -24,8 +24,6 @@ use utoipa::ToSchema;
 use crate::error::ProjectGroupError;
 use crate::service::ProjectGroupService;
 
-const MAX_KEY_LEN: usize = 255;
-
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateGroupEnvVarRequest {
     #[schema(example = "SENTRY_ENVIRONMENT")]
@@ -55,24 +53,13 @@ pub struct UpdateGroupEnvVarRequest {
 }
 
 fn validate_key(key: &str) -> Result<String, ProjectGroupError> {
-    let key = key.trim();
-    let mut chars = key.chars();
-    let valid = match chars.next() {
-        Some(first) => {
-            (first.is_ascii_alphabetic() || first == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    // The shell-identifier rule group variables have always used; the error
+    // quotes the key escaped, so a control character is never echoed.
+    temps_core::names::identifier_env_var_key("key", key).map_err(|error| {
+        ProjectGroupError::Validation {
+            message: error.to_string(),
         }
-        None => false,
-    };
-    if !valid || key.len() > MAX_KEY_LEN {
-        return Err(ProjectGroupError::Validation {
-            message: format!(
-                "Variable name '{key}' must start with a letter or underscore, contain only \
-                 letters, digits and underscores, and be at most {MAX_KEY_LEN} characters"
-            ),
-        });
-    }
-    Ok(key.to_string())
+    })
 }
 
 fn normalize_scope(slug: Option<String>) -> Result<Option<String>, ProjectGroupError> {

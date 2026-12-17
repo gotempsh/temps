@@ -26,6 +26,67 @@ impl ProvidersPlugin {
     }
 }
 
+/// Mark the managed services a previous run left `pending`, from a creation
+/// it never finished (#2503), as failed with what the operator can do; never
+/// deleted. Before routes serve, so no creation of this process is among
+/// them. Database only, so it runs on every profile: a control plane creates
+/// services on workers too.
+async fn fail_interrupted_creations(external_service_manager: &ExternalServiceManager) {
+    if let Err(error) = external_service_manager.fail_interrupted_creations().await {
+        tracing::error!(
+            error = %error,
+            "Could not mark services whose creation was interrupted as failed; they \
+             stay pending until the next start"
+        );
+    }
+}
+
+/// Settle the data imports a previous run of this process left `running`,
+/// before routes serve so nothing this process starts is mistaken for one:
+/// stopped and marked interrupted in the background.
+async fn settle_imports_interrupted_by_a_restart(
+    db: &Arc<sea_orm::DatabaseConnection>,
+    data_import_service: &Arc<crate::data_import::DataImportService>,
+) {
+    // Imports left `running` by a previous process have no owner any
+    // more. Snapshot them now, before this process can start one, so
+    // a fresh import is never mistaken for an orphan; then stop their
+    // helpers and mark them interrupted in the background.
+    // The snapshot must be taken here, before routes serve, so a
+    // failed read is retried a few times in place rather than later.
+    let mut snapshot = crate::data_import::active_import_run_ids(db.as_ref()).await;
+    for delay_secs in [1, 2, 4] {
+        if snapshot.is_ok() {
+            break;
+        }
+        tracing::warn!(
+            retry_in_secs = delay_secs,
+            "Could not list data imports interrupted by a restart; retrying"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        snapshot = crate::data_import::active_import_run_ids(db.as_ref()).await;
+    }
+    match snapshot {
+        Ok(run_ids) if run_ids.is_empty() => {}
+        Ok(run_ids) => {
+            let data_import_service = data_import_service.clone();
+            tokio::spawn(async move {
+                let settled = data_import_service.reconcile_interrupted(&run_ids).await;
+                tracing::info!(
+                    found = run_ids.len(),
+                    settled,
+                    "Reconciled data imports interrupted by a restart"
+                );
+            });
+        }
+        Err(error) => tracing::error!(
+            error = %error,
+            "Could not list data imports interrupted by a restart; they stay running \
+             until the next start"
+        ),
+    }
+}
+
 impl Default for ProvidersPlugin {
     fn default() -> Self {
         Self::new()
@@ -162,6 +223,8 @@ impl TempsPlugin for ProvidersPlugin {
             healthcheck_defaults.spawn_registry_sync();
             context.register_service(healthcheck_defaults);
 
+            fail_interrupted_creations(&external_service_manager).await;
+
             if !local_workloads.local_workloads_enabled() {
                 tracing::info!(
                     profile = local_workloads.profile(),
@@ -172,43 +235,9 @@ impl TempsPlugin for ProvidersPlugin {
                 return Ok(());
             }
 
-            // Imports left `running` by a previous process have no owner any
-            // more. Snapshot them now, before this process can start one, so
-            // a fresh import is never mistaken for an orphan; then stop their
-            // helpers and mark them interrupted in the background.
-            // The snapshot must be taken here, before routes serve, so a
-            // failed read is retried a few times in place rather than later.
-            let mut snapshot = crate::data_import::active_import_run_ids(db.as_ref()).await;
-            for delay_secs in [1, 2, 4] {
-                if snapshot.is_ok() {
-                    break;
-                }
-                tracing::warn!(
-                    retry_in_secs = delay_secs,
-                    "Could not list data imports interrupted by a restart; retrying"
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                snapshot = crate::data_import::active_import_run_ids(db.as_ref()).await;
-            }
-            match snapshot {
-                Ok(run_ids) if run_ids.is_empty() => {}
-                Ok(run_ids) => {
-                    let data_import_service = data_import_service.clone();
-                    tokio::spawn(async move {
-                        let settled = data_import_service.reconcile_interrupted(&run_ids).await;
-                        tracing::info!(
-                            found = run_ids.len(),
-                            settled,
-                            "Reconciled data imports interrupted by a restart"
-                        );
-                    });
-                }
-                Err(error) => tracing::error!(
-                    error = %error,
-                    "Could not list data imports interrupted by a restart; they stay running \
-                     until the next start"
-                ),
-            }
+            // Imports a previous process left unfinished, settled before
+            // routes serve (see the function).
+            settle_imports_interrupted_by_a_restart(&db, &data_import_service).await;
 
             // ADR-055 Phase 4: which control-plane databases are created
             // from their workload spec (`enforce`), then the bounded shadow

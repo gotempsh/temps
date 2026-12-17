@@ -67,10 +67,13 @@ fn normalized_recipients(email: &emails::Model) -> HashSet<String> {
     .flatten()
     {
         if let Ok(addresses) = serde_json::from_value::<Vec<String>>(value.clone()) {
+            // A stored recipient may carry a display name
+            // (`Some One <someone@example.net>`); SES reports the bare
+            // address, so both sides compare by the bare address.
             recipients.extend(
                 addresses
-                    .into_iter()
-                    .map(|address| address.trim().to_lowercase()),
+                    .iter()
+                    .map(|address| temps_email::SuppressionService::normalize(address)),
             );
         }
     }
@@ -160,7 +163,7 @@ impl EmailEventService {
         let allowed_recipients = normalized_recipients(email);
         let mut unique_recipients = HashMap::new();
         for recipient in recipients {
-            let normalized = recipient.trim().to_lowercase();
+            let normalized = temps_email::SuppressionService::normalize(recipient);
             if !allowed_recipients.contains(&normalized) {
                 transaction.rollback().await?;
                 return Err(EmailTrackingError::RecipientMismatch {
@@ -766,6 +769,50 @@ mod tests {
         );
         assert_eq!(
             suppressed_recipients::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delivery_to_a_recipient_stored_with_a_display_name_is_recorded() {
+        let Some(db) = setup_database().await else {
+            return;
+        };
+        let event_service = EmailEventService::new(db.db.clone());
+        let suppression_service = temps_email::SuppressionService::new(db.db.clone());
+        let domain_id = create_domain(db.db.as_ref(), "named-recipient").await;
+        create_email_with_recipients(
+            db.db.as_ref(),
+            "provider-message-named",
+            Some(domain_id),
+            &["Some One <someone@example.net>", "plain@example.net"],
+        )
+        .await;
+
+        // SES reports recipients by bare address, whatever the To header said.
+        let result = event_service
+            .process_sns_event(
+                &suppression_service,
+                TEST_TOPIC_ARN,
+                "sns-message-named",
+                "provider-message-named",
+                "delivered",
+                &[
+                    "someone@example.net".to_string(),
+                    "plain@example.net".to_string(),
+                ],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, SnsProcessingOutcome::Processed);
+        assert_eq!(
+            email_events::Entity::find()
                 .count(db.db.as_ref())
                 .await
                 .unwrap(),

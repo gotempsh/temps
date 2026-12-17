@@ -82,6 +82,11 @@ impl From<EmailError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            EmailError::ReceivingStillConfigured { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Receiving Still Configured")
+                    .with_detail(error.to_string())
+            }
             EmailError::IdempotencyConflict { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Idempotency Key Conflict")
                 .with_detail(error.to_string()),
@@ -956,6 +961,7 @@ pub async fn verify_domain(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Domain not found"),
+        (status = 409, description = "The domain still receives mail; remove receiving for it first"),
         (status = 500, description = "Internal server error (includes provider-side cleanup failure; the local record is still deleted)")
     ),
     security(("bearer_auth" = []))
@@ -979,6 +985,11 @@ pub async fn delete_email_domain(
         .domain_service
         .delete(id, query.delete_from_provider)
         .await;
+    // Only a deletion that happened is audited.
+    let delete_result = match delete_result {
+        Err(error) if !local_record_deleted(&error) => return Err(error.into()),
+        other => other,
+    };
 
     // The domain's Temps-side row is gone in both the success case and the
     // ProviderCleanupFailed case (see DomainService::delete) -- audit the
@@ -1001,6 +1012,15 @@ pub async fn delete_email_domain(
     delete_result?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether `DomainService::delete` removed the Temps-side record before
+/// failing with `error`. Only `ProviderCleanupFailed` comes after the row is
+/// gone; every other error (receiving still set up, a database error, a
+/// provider failure before the row was touched) changed nothing, so nothing
+/// is audited for it.
+fn local_record_deleted(error: &EmailError) -> bool {
+    matches!(error, EmailError::ProviderCleanupFailed { .. })
 }
 
 /// Setup DNS records for an email domain using a configured DNS provider
@@ -1268,6 +1288,28 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use temps_authz::{AuthContext, Role};
     use temps_core::RequestMetadata;
+
+    #[test]
+    fn only_a_deletion_that_happened_is_audited() {
+        assert!(super::local_record_deleted(
+            &crate::errors::EmailError::ProviderCleanupFailed {
+                domain: "example.com".into(),
+                reason: "timeout".into(),
+            }
+        ));
+        for error in [
+            crate::errors::EmailError::ReceivingStillConfigured {
+                resource: "email domain",
+                id: 1,
+                receiving_domains: "in.example.com".into(),
+            },
+            crate::errors::EmailError::Database(sea_orm::DbErr::Custom("connection reset".into())),
+            crate::errors::EmailError::Decryption("bad key".into()),
+            crate::errors::EmailError::DomainNotFound(1),
+        ] {
+            assert!(!super::local_record_deleted(&error), "{error}");
+        }
+    }
 
     #[test]
     fn domain_change_audit_failure_problem_is_stable() {

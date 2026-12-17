@@ -289,12 +289,30 @@ impl ProviderService {
     }
 
     /// Delete a provider
+    /// Refused (`ReceivingStillConfigured`) while a receiving domain uses the
+    /// provider, since the database would delete its stored mail with it.
     pub async fn delete(&self, id: i32) -> Result<(), EmailError> {
         let provider = self.get(id).await?;
 
-        email_providers::Entity::delete_by_id(provider.id)
-            .exec(self.db.as_ref())
+        // Lock, check and delete in one transaction: see
+        // `refuse_while_receiving`.
+        use sea_orm::QuerySelect;
+        let txn = self.db.begin().await?;
+        email_providers::Entity::find_by_id(provider.id)
+            .lock_exclusive()
+            .one(&txn)
             .await?;
+        crate::services::refuse_while_receiving(
+            &txn,
+            "email provider",
+            id,
+            temps_entities::email_inbound_domains::Column::ProviderId,
+        )
+        .await?;
+        email_providers::Entity::delete_by_id(provider.id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
 
         debug!("Deleted email provider with id: {}", id);
 

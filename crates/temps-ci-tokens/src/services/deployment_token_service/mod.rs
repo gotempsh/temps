@@ -201,10 +201,7 @@ pub enum DeploymentTokenServiceError {
     },
 
     #[error("Deployment token name for project {project_id} is invalid: {reason}")]
-    InvalidName {
-        project_id: i32,
-        reason: &'static str,
-    },
+    InvalidName { project_id: i32, reason: String },
 
     #[error(
         "expires_at {expires_at} is in the past; use a future time, or leave expires_at out \
@@ -335,15 +332,22 @@ fn normalize_token_name(
     if name.is_empty() {
         return Err(DeploymentTokenServiceError::InvalidName {
             project_id,
-            reason: "the name is blank",
+            reason: "the name is blank".to_string(),
         });
     }
     if name.chars().count() > TOKEN_NAME_MAX_CHARS {
         return Err(DeploymentTokenServiceError::InvalidName {
             project_id,
-            reason: "the name is longer than 255 characters",
+            reason: "the name is longer than 255 characters".to_string(),
         });
     }
+    // Named by position and code point, never echoed raw.
+    temps_core::names::check_printable("name", name).map_err(|error| {
+        DeploymentTokenServiceError::InvalidName {
+            project_id,
+            reason: error.to_string(),
+        }
+    })?;
     Ok(name.to_string())
 }
 
@@ -637,7 +641,15 @@ impl DeploymentTokenService {
         let name = request
             .name
             .as_deref()
-            .map(|name| normalize_token_name(project_id, name))
+            .map(|name| {
+                // A name saved before the character check is kept when the
+                // whole token is sent back; only a new name is checked.
+                if name.trim() == token.name {
+                    Ok(token.name.clone())
+                } else {
+                    normalize_token_name(project_id, name)
+                }
+            })
             .transpose()?;
         // A client that sends the whole token back resends its stored expiry,
         // even one that has passed; only a new expiry must be in the future.

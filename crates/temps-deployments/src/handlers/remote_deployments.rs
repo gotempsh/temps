@@ -237,6 +237,24 @@ fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
     }
 }
 
+/// A refused or failed external-image registration. A reference the service
+/// refuses (too long for its column, or holding a control character) is the
+/// caller's to fix, so it is a 400 naming the field; anything else is a 500.
+fn register_image_problem(error: RemoteDeploymentError) -> Problem {
+    match error {
+        RemoteDeploymentError::InvalidImageRef(_) => problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Image Reference")
+            .with_detail(error.to_string())
+            .with_value("field", "image_ref"),
+        other => {
+            error!(error = %other, "Failed to register external image");
+            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Registration Failed")
+                .with_detail(other.to_string())
+        }
+    }
+}
+
 async fn load_deployment_project(
     state: &AppState,
     project_id: i32,
@@ -2488,12 +2506,7 @@ pub async fn register_external_image(
         .remote_deployment_service
         .register_external_image(project_id, request)
         .await
-        .map_err(|e| {
-            error!("Failed to register external image: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Registration Failed")
-                .with_detail(e.to_string())
-        })?;
+        .map_err(register_image_problem)?;
 
     info!(
         "External image registered for project {}: id={}",
@@ -2969,6 +2982,29 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["title"], "Database Error");
         assert_eq!(body["detail"], "Custom Error: connection lost");
+    }
+
+    /// An image reference the service refuses is the caller's to fix: a 400
+    /// naming the field, not a 500.
+    #[test]
+    fn a_refused_image_reference_is_a_400_naming_the_field() {
+        let (status, body) = problem_parts(register_image_problem(
+            RemoteDeploymentError::InvalidImageRef(
+                "image_ref is 501 characters long; the maximum is 500".to_string(),
+            ),
+        ));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["title"], "Invalid Image Reference");
+        assert_eq!(body["field"], "image_ref");
+        assert_eq!(
+            body["detail"],
+            "Invalid image reference: image_ref is 501 characters long; the maximum is 500"
+        );
+
+        let (status, _) = problem_parts(register_image_problem(RemoteDeploymentError::Database(
+            sea_orm::DbErr::Custom("connection lost".to_string()),
+        )));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// An `uploaded_source` project is what `drop` creates; it must keep

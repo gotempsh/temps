@@ -32,8 +32,9 @@ pub const SELF_UPDATE_JOURNAL_FILE: &str = "self-update.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorKind {
-    /// Started by systemd (detected via `INVOCATION_ID`). The unit installed by
-    /// `deploy.sh` carries `Restart=always`, so exiting restarts on the new binary.
+    /// Started by systemd (detected via `INVOCATION_ID`). The update exits with a
+    /// non-zero status, which `Restart=always` and `Restart=on-failure` both
+    /// relaunch; a unit whose `Restart=` would not gets a manual restart instead.
     Systemd,
     /// Started by launchd (detected via `XPC_SERVICE_NAME`), the macOS install path.
     Launchd,
