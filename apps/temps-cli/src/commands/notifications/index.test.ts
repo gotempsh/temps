@@ -417,3 +417,70 @@ describe('notifications add credential sources', () => {
     expect(JSON.stringify(credentialBody(run, 'POST /notification-providers/telegram'))).toContain(`"bot_token":"${CREDENTIAL_SENTINEL}"`)
   })
 })
+
+describe('notification routes against a server without route filters', () => {
+  // What a server older than route filters returns: no `projects`,
+  // `project_filter` or `sources`, because it dropped them from the request.
+  const legacyRoute = {
+    id: 5,
+    name: 'ops',
+    enabled: false,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [2],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
+  const filteredRoute = { ...legacyRoute, projects: [{ project_id: 3, environment_id: null }], project_filter: true, sources: [] }
+
+  test('show prints a legacy route instead of crashing on the missing filters', async () => {
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'show', '--id', '5'], {
+      'GET /notification-routes/5': legacyRoute,
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('Sources')
+    expect(run.stdout).toContain('Status')
+  })
+
+  test('create with --projects never leaves an unfiltered route enabled', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '--projects', '3', '-y'],
+      {
+        'POST /notification-routes': legacyRoute,
+        'DELETE /notification-routes/5': new Response(null, { status: 204 }),
+      }
+    )
+    const created = run.bodies.find((entry) => entry.request === 'POST /notification-routes')?.body as { enabled?: boolean }
+    expect(created.enabled).toBe(false)
+    expect(run.requests).toContain('DELETE /notification-routes/5')
+    expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+    expect(`${run.error?.message ?? ''}${run.stderr}${run.stdout}`).toContain('does not support filtering')
+    expect(run.stdout).not.toContain('created successfully')
+  })
+
+  test('create with --projects enables the route once the server kept the filter', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '--projects', '3', '-y'],
+      {
+        'POST /notification-routes': filteredRoute,
+        'PUT /notification-routes/5': { ...filteredRoute, enabled: true },
+      }
+    )
+    expect(run.error).toBeUndefined()
+    const enabled = run.bodies.find((entry) => entry.request === 'PUT /notification-routes/5')?.body
+    expect(enabled).toEqual({ enabled: true })
+    expect(run.stdout).toContain('created successfully')
+  })
+
+  test('update with --sources is refused before anything is sent', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime'],
+      { 'GET /notification-routes/5': legacyRoute }
+    )
+    expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+    expect(`${run.error?.message ?? ''}${run.stderr}${run.stdout}`).toContain('does not support filtering')
+  })
+})

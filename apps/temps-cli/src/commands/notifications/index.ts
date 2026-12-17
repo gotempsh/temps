@@ -243,6 +243,21 @@ interface TelegramProviderConfig {
  * What the server treats as "keep the stored bot token" on update. The token is
  * masked as this value in normal API responses, so the CLI never has to know it.
  */
+/**
+ * Whether a route returned by the server carries the project and source
+ * filters. A server older than them answers without both fields, having
+ * dropped the filters from the request and saved a route for every project
+ * and every source.
+ */
+export function routeHasFilters(route: unknown): boolean {
+  if (route === null || typeof route !== 'object') return false
+  const candidate = route as { project_filter?: unknown; sources?: unknown; projects?: unknown }
+  return typeof candidate.project_filter === 'boolean' && Array.isArray(candidate.sources) && Array.isArray(candidate.projects)
+}
+
+export const ROUTE_FILTERS_UNSUPPORTED =
+  'This Temps server does not support filtering notification routes by project or source. Upgrade the server, or leave out --projects and --sources.'
+
 export const KEEP_STORED_SECRET = '***'
 
 /** Parses --enabled; returns 'invalid' rather than throwing so the caller keeps its warn-and-exit UX. */
@@ -1434,20 +1449,24 @@ async function showRoute(options: RouteShowOptions): Promise<void> {
     return
   }
 
+  // A server older than route filters returns neither `projects` nor
+  // `sources`: its routes forward every project and every source.
+  const projects = route.projects ?? []
+  const sources = route.sources ?? []
   newline()
   header(`${icons.info} ${route.name}`)
   keyValue('ID', route.id)
   keyValue('Severity range', `${route.min_severity} → ${route.max_severity}`)
-  keyValue('Providers', route.provider_ids.join(', ') || '(none)')
+  keyValue('Providers', (route.provider_ids ?? []).join(', ') || '(none)')
   keyValue(
     'Projects',
     !route.project_filter
       ? 'all'
-      : route.projects
+      : projects
           .map((row) => (row.environment_id == null ? `${row.project_id}` : `${row.project_id}:${row.environment_id}`))
           .join(', ') || '(deleted: forwards nothing)'
   )
-  keyValue('Sources', route.sources.join(', ') || 'all')
+  keyValue('Sources', sources.join(', ') || 'all')
   keyValue('Status', route.enabled ? colors.success('enabled') : colors.muted('disabled'))
   keyValue('Created', new Date(route.created_at).toLocaleString())
   keyValue('Updated', new Date(route.updated_at).toLocaleString())
@@ -1521,7 +1540,15 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
     return
   }
 
+  const projects = options.projects ? parseRouteProjects(options.projects) : undefined
+  const sources = options.sources ? parseRouteSources(options.sources) : undefined
+  const filtered = (projects?.length ?? 0) > 0 || (sources?.length ?? 0) > 0
+  const enabled = parsedEnabled ?? true
+
   const created = await withSpinner('Creating notification route...', async () => {
+    // A filtered route is created disabled and enabled only once the server
+    // has shown it kept the filters: an older server would drop them and
+    // forward every project's notifications to these providers.
     const { data, error } = await createNotificationRoute({
       client,
       body: {
@@ -1529,15 +1556,39 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
         min_severity: minSeverity,
         max_severity: maxSeverity,
         provider_ids: providerIds,
-        projects: options.projects ? parseRouteProjects(options.projects) : undefined,
-        sources: options.sources ? parseRouteSources(options.sources) : undefined,
-        enabled: parsedEnabled ?? true,
+        projects,
+        sources,
+        enabled: filtered ? false : enabled,
       },
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    return data
+    if (!filtered || !data) {
+      return data
+    }
+    if (!routeHasFilters(data)) {
+      const { error: deleteError } = await deleteNotificationRoute({ client, path: { id: data.id } })
+      throw new Error(
+        deleteError
+          ? `${ROUTE_FILTERS_UNSUPPORTED} The unfiltered route ${data.id} was left disabled; remove it with: temps notifications routes remove --id ${data.id}`
+          : ROUTE_FILTERS_UNSUPPORTED
+      )
+    }
+    if (!enabled) {
+      return data
+    }
+    const { data: activated, error: enableError } = await updateNotificationRoute({
+      client,
+      path: { id: data.id },
+      body: { enabled: true },
+    })
+    if (enableError || !activated) {
+      throw new Error(
+        `Route ${data.id} was created disabled but could not be enabled: ${getErrorMessage(enableError) ?? 'no response'}. Enable it with: temps notifications routes update --id ${data.id} --enabled true`
+      )
+    }
+    return activated
   })
 
   if (options.json && created) {
@@ -1565,6 +1616,17 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
   }
 
   const updated = await withSpinner('Updating notification route...', async () => {
+    if (options.projects !== undefined || options.sources !== undefined) {
+      // An older server would drop the filters and save the rest, leaving
+      // the route forwarding every project: check before changing anything.
+      const { data: current, error: getError } = await getNotificationRoute({ client, path: { id } })
+      if (getError || !current) {
+        throw new Error(getErrorMessage(getError) ?? `Route ${options.id} not found`)
+      }
+      if (!routeHasFilters(current)) {
+        throw new Error(ROUTE_FILTERS_UNSUPPORTED)
+      }
+    }
     const { data, error } = await updateNotificationRoute({
       client,
       path: { id },
