@@ -36,7 +36,9 @@ use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
 use crate::store::manifest::{Manifest, ManifestRepo};
+use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
+use sha2::{Digest, Sha256};
 
 /// A tombstoned manifest must be at least this old before its object is
 /// deleted. Longer than any search budget by a wide margin.
@@ -51,10 +53,72 @@ const CONTAINERS_PER_RUN: u32 = 200;
 /// Tombstones processed per GC run.
 const GC_BATCH: u32 = 500;
 
-/// Rough uncompressed-bytes estimate for a manifest whose object we have not
-/// read yet: the writer stores compressed size; logs compress ~10×.
-fn estimated_raw_bytes(m: &Manifest) -> usize {
-    (m.compressed_size_bytes as usize).saturating_mul(10)
+/// Memory a decoded line occupies while a merge holds it: the line itself,
+/// the [`LogLine`] it becomes (both exist while it is converted), its text,
+/// its parsed fields and the per-line copies of the chunk's identity.
+fn resident_bytes(line: &DecodedLine, identity: &ChunkIdentity) -> usize {
+    std::mem::size_of::<DecodedLine>()
+        + std::mem::size_of::<LogLine>()
+        + line.message.len()
+        + line.fields.as_ref().map_or(0, value_bytes)
+        + identity.container_id.len()
+        + identity.service.len()
+        + identity.env.len()
+        + identity.node_name.as_ref().map_or(0, String::len)
+}
+
+/// Size of a parsed JSON value, at least both its heap size and the length
+/// the chunk encoder writes for it (`serde_json::to_vec`). Strings and keys
+/// count at their escaped length, since a control character takes six bytes
+/// once serialized; the per-value `Value` size covers the quotes, colons,
+/// commas and any number's digits.
+fn value_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    std::mem::size_of::<Value>()
+        + match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+            Value::String(s) => json_escaped_len(s),
+            Value::Array(items) => items.iter().map(value_bytes).sum(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, item)| json_escaped_len(key) + value_bytes(item))
+                .sum(),
+        }
+}
+
+/// Length of `s` inside a serialized JSON string, without its quotes, as
+/// `serde_json` escapes it.
+fn json_escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// The identity a merged chunk is written under: its first source's labels.
+fn identity_of(m: &Manifest) -> ChunkIdentity {
+    ChunkIdentity {
+        project_id: m.labels.project_id,
+        external_service_id: m.labels.external_service_id,
+        env: m.labels.env.clone(),
+        service: m.labels.service.clone(),
+        container_id: m.labels.container_id.clone(),
+        deploy_id: m.labels.deploy_id,
+        node_id: m.labels.node_id,
+        node_name: m.labels.node_name.clone(),
+    }
+}
+
+/// Consecutive chunks of one container being gathered into one merge, with
+/// their decoded lines.
+struct MergeGroup {
+    identity: ChunkIdentity,
+    sources: Vec<Manifest>,
+    lines: Vec<DecodedLine>,
+    resident: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -65,6 +129,16 @@ pub struct CompactionReport {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub failed: u64,
+}
+
+impl CompactionReport {
+    /// Add one merge's chunk and byte counts to a container's totals.
+    fn add(&mut self, merged: &CompactionReport) {
+        self.chunks_in += merged.chunks_in;
+        self.chunks_out += merged.chunks_out;
+        self.bytes_in += merged.bytes_in;
+        self.bytes_out += merged.bytes_out;
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -89,6 +163,8 @@ pub struct CompactorService {
     /// line index; merged chunks are indexed by the reindexer (they are
     /// inserted with `indexed_at IS NULL`).
     line_index: Arc<dyn LineIndexSink>,
+    /// Most decoded-line memory one merge may hold ([`MAX_COMPACTED_BYTES`]).
+    max_merge_bytes: usize,
 }
 
 /// Read every line of a chunk from `storage`, oldest first, bypassing the
@@ -160,7 +236,15 @@ impl CompactorService {
             storage,
             cache,
             line_index: Arc::new(NoLineIndex::default()),
+            max_merge_bytes: MAX_COMPACTED_BYTES,
         }
+    }
+
+    /// A smaller merge cap, so tests can split groups with a few lines.
+    #[cfg(test)]
+    fn with_max_merge_bytes(mut self, bytes: usize) -> Self {
+        self.max_merge_bytes = bytes;
+        self
     }
 
     pub fn with_line_index(mut self, line_index: Arc<dyn LineIndexSink>) -> Self {
@@ -279,29 +363,30 @@ impl CompactorService {
             return Ok(report);
         }
 
-        // Group consecutive chunks into runs that fit the compaction cap.
-        let mut runs: Vec<Vec<Manifest>> = Vec::new();
-        let mut current: Vec<Manifest> = Vec::new();
-        let mut current_bytes = 0usize;
+        // Group consecutive chunks by the memory their decoded lines take,
+        // measured as each chunk is read, and merge a group as soon as the
+        // next chunk would take it over the cap. Only one group's lines (and
+        // the chunk being read) are ever held.
+        let mut group: Option<MergeGroup> = None;
         for m in chunks {
-            let est = estimated_raw_bytes(&m);
-            if !current.is_empty() && current_bytes + est > MAX_COMPACTED_BYTES {
-                runs.push(std::mem::take(&mut current));
-                current_bytes = 0;
+            let lines = self.read_all(&m).await?;
+            let identity = identity_of(&m);
+            let resident: usize = lines.iter().map(|l| resident_bytes(l, &identity)).sum();
+            if let Some(g) = group.take_if(|g| g.resident + resident > self.max_merge_bytes) {
+                report.add(&self.merge_group(g).await?);
             }
-            current_bytes += est;
-            current.push(m);
+            let g = group.get_or_insert_with(|| MergeGroup {
+                identity,
+                sources: Vec::new(),
+                lines: Vec::new(),
+                resident: 0,
+            });
+            g.resident += resident;
+            g.lines.extend(lines);
+            g.sources.push(m);
         }
-        if !current.is_empty() {
-            runs.push(current);
-        }
-
-        for run in runs.into_iter().filter(|r| r.len() >= 2) {
-            let r = self.merge_run(run).await?;
-            report.chunks_in += r.chunks_in;
-            report.chunks_out += r.chunks_out;
-            report.bytes_in += r.bytes_in;
-            report.bytes_out += r.bytes_out;
+        if let Some(g) = group {
+            report.add(&self.merge_group(g).await?);
         }
         Ok(report)
     }
@@ -311,28 +396,19 @@ impl CompactorService {
         read_all_lines(self.storage.as_ref(), m).await
     }
 
-    async fn merge_run(&self, run: Vec<Manifest>) -> Result<CompactionReport, LogAggregatorError> {
-        let first = &run[0];
-        let identity = ChunkIdentity {
-            project_id: first.labels.project_id,
-            external_service_id: first.labels.external_service_id,
-            env: first.labels.env.clone(),
-            service: first.labels.service.clone(),
-            container_id: first.labels.container_id.clone(),
-            deploy_id: first.labels.deploy_id,
-            node_id: first.labels.node_id,
-            node_name: first.labels.node_name.clone(),
-        };
-
-        let mut lines: Vec<DecodedLine> = Vec::new();
-        let mut bytes_in = 0u64;
-        for m in &run {
-            lines.extend(self.read_all(m).await?);
-            bytes_in += u64::from(m.compressed_size_bytes);
-        }
-        if lines.is_empty() {
+    /// Merge one group into a single chunk. A group of one chunk is left as
+    /// it is: there is nothing to merge it with.
+    async fn merge_group(&self, group: MergeGroup) -> Result<CompactionReport, LogAggregatorError> {
+        let MergeGroup {
+            identity,
+            sources: run,
+            mut lines,
+            ..
+        } = group;
+        if run.len() < 2 || lines.is_empty() {
             return Ok(CompactionReport::default());
         }
+        let bytes_in: u64 = run.iter().map(|m| u64::from(m.compressed_size_bytes)).sum();
         // Chunks of one container are already ordered; a stable sort only
         // repairs boundary overlap from out-of-order event times.
         lines.sort_by_key(|l| l.ts);
@@ -362,6 +438,14 @@ impl CompactorService {
         let encoded = encoder.finish(true)?;
         let labels = &encoded.footer.labels;
 
+        // Name the merged object by its content, as the writer names its
+        // chunks. Two different merges can start at the same instant (a
+        // second pass over a day already compacted starts its first merge
+        // where an existing compacted chunk starts), and a key built from the
+        // first timestamp alone would overwrite that chunk's object and then
+        // retire its manifest as a source. A retry of the same merge still
+        // lands on the same key.
+        let content_hash = hex::encode(Sha256::digest(&encoded.bytes));
         let storage_key = build_storage_key_v2(
             identity.project_id,
             identity.external_service_id,
@@ -369,8 +453,20 @@ impl CompactorService {
             &identity.service,
             labels.started_at,
             &identity.container_id,
-            Some("c"),
+            Some(&format!("c-{content_hash}")),
         );
+        if let Some(source) = run.iter().find(|m| m.storage_key == storage_key) {
+            // The merge reproduced one of its own sources byte for byte, so
+            // the others added nothing. Writing it and retiring the sources
+            // would retire the only manifest of that object.
+            warn!(
+                container_id = identity.container_id,
+                seq = source.seq,
+                storage_key,
+                "compacted chunk equals one of its sources; leaving the group as it is"
+            );
+            return Ok(CompactionReport::default());
+        }
         let size = self
             .storage
             .write_chunk(&storage_key, &encoded.bytes)
@@ -405,6 +501,23 @@ impl CompactorService {
             bloom_len: trailer.bloom_len,
         };
         let seq = self.manifests.insert(&meta).await?;
+        // The insert absorbs a conflict on the storage key and returns the
+        // row already there. That row holds this exact content (the key is
+        // its hash), but the sources may only be retired for a live one: a
+        // tombstoned row would hide the merged chunk, and its object is due
+        // for deletion.
+        let created = match self.manifests.by_seq(&LogAccessScope::All, seq).await? {
+            Some(row) => row.id == meta.id,
+            None => {
+                warn!(
+                    container_id = identity.container_id,
+                    seq,
+                    storage_key,
+                    "compacted chunk's key belongs to a tombstoned manifest; keeping sources"
+                );
+                return Ok(CompactionReport::default());
+            }
+        };
 
         // The index must cover the replacement before the sources leave it,
         // or every line of this window vanishes from facets, histograms and
@@ -415,12 +528,17 @@ impl CompactorService {
         // object), not tombstoned: its storage key is deterministic, and a
         // tombstoned row under that key would absorb the retry's insert
         // via `ON CONFLICT DO NOTHING` and hide the merged chunk forever.
+        // Only a replacement this pass created is removed: a row that was
+        // already there, and its object, belong to an earlier pass.
         let segments = [Arc::new(log_lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
             Ok(IndexOutcome::Indexed) => self.manifests.mark_indexed(seq).await?,
             Ok(IndexOutcome::Skipped) => {}
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
+                if !created {
+                    return Err(e);
+                }
                 self.manifests.mark_deleted(&[meta.id]).await?;
                 self.manifests.hard_delete(&[meta.id]).await?;
                 if let Err(del) = self.storage.delete_chunk(&storage_key).await {
@@ -905,6 +1023,236 @@ mod tests {
         assert!(
             ctx[2].key().chunk_position().map(|(s, _)| s) == Some(merged[0].seq),
             "relocated into the merged chunk"
+        );
+    }
+
+    /// The cap also bounds the merged chunk's uncompressed size, so a line's
+    /// fields must count at least what the encoder writes for them. Control
+    /// characters serialize to six bytes each; counting their decoded length
+    /// let fields that expand on serialization exceed the cap.
+    #[test]
+    fn value_bytes_covers_the_serialized_length_of_fields() {
+        let control = "\u{1}".repeat(256);
+        let cases = [
+            serde_json::json!({ "attr": control }),
+            serde_json::json!({ "quote\"key": "back\\slash \"quoted\"\n\t\r" }),
+            serde_json::json!({ "n": -1.797_693_134_862_315_7e308, "i": i64::MIN, "b": true }),
+            serde_json::json!([null, "\u{0}\u{8}\u{c}\u{1f}", ["nested", { "k": "ü✓" }]]),
+            serde_json::json!(""),
+        ];
+        for value in cases {
+            let serialized = serde_json::to_vec(&value).unwrap().len();
+            assert!(
+                value_bytes(&value) >= serialized,
+                "value_bytes {} < serialized {serialized} for {value}",
+                value_bytes(&value)
+            );
+        }
+        assert_eq!(json_escaped_len(&control), 256 * 6);
+        assert_eq!(json_escaped_len("plain ü"), "plain ü".len());
+    }
+
+    /// A day of repetitive container logs compresses far better than the
+    /// old fixed ratio assumed, so grouping by compressed size merged far
+    /// more decoded lines at once than the cap allows. Groups are measured
+    /// on the decoded lines: no merge holds more than the cap, and every
+    /// line survives the split.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn compaction_caps_each_merge_by_decoded_size_not_compressed_size() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping compaction cap test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("compaction cap test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        let writer = crate::services::ChunkWriterService::open_with_index(
+            storage.clone(),
+            manifests.clone(),
+            Some(tmp.path().join("wal")),
+            None,
+            Arc::new(NoLineIndex::default()),
+        )
+        .await
+        .unwrap();
+
+        // Six sealed chunks of one container, 50 long and nearly identical
+        // lines each: tiny once compressed, large once decoded.
+        let container = "compact-big-000000000002";
+        let (start, end) = CompactorService::previous_day(Utc::now());
+        let mut ts = start + chrono::Duration::hours(2);
+        let mut n = 0usize;
+        for _ in 0..6 {
+            for _ in 0..50 {
+                ts += chrono::Duration::milliseconds(3);
+                n += 1;
+                let mut l = line(container, ts, n);
+                l.msg = format!("{} request {n} done", "GET /api/items ".repeat(120));
+                writer.write_line(l).await.unwrap();
+            }
+            writer.flush_all().await;
+        }
+        let sources = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 6);
+
+        // The cap fits two chunks' decoded lines but not three.
+        let compactor = CompactorService::new(manifests.clone(), storage.clone(), None);
+        let mut per_chunk = Vec::new();
+        for m in &sources {
+            let identity = identity_of(m);
+            let lines = compactor.read_all(m).await.unwrap();
+            per_chunk.push(
+                lines
+                    .iter()
+                    .map(|l| resident_bytes(l, &identity))
+                    .sum::<usize>(),
+            );
+        }
+        let largest = *per_chunk.iter().max().unwrap();
+        let cap = 2 * largest + largest / 2;
+        let compressed: usize = sources
+            .iter()
+            .map(|m| m.compressed_size_bytes as usize)
+            .sum();
+        assert!(
+            compressed * 10 < cap,
+            "the old estimate ({} bytes) would have merged all six chunks under a cap of {cap}",
+            compressed * 10
+        );
+
+        let report = compactor
+            .with_max_merge_bytes(cap)
+            .compact_window(start, end)
+            .await;
+        assert_eq!(
+            (report.chunks_in, report.chunks_out, report.failed),
+            (6, 3, 0),
+            "{report:?}"
+        );
+        let merged = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.iter().map(|m| m.line_count).collect::<Vec<_>>(),
+            [100, 100, 100],
+            "three merges of two chunks each, no line lost"
+        );
+    }
+
+    /// A second pass over a day already compacted (a restart the same UTC
+    /// day runs the daily pass again) can merge the first pass's chunks. The
+    /// new merge starts where the first of them starts, so a key built from
+    /// the first timestamp alone overwrote that chunk's object, the insert
+    /// returned its existing row, and retiring the sources retired the only
+    /// manifest left: every line of the day disappeared.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn compacting_an_already_compacted_day_again_keeps_every_line() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping second compaction pass test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("second compaction pass test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        let writer = crate::services::ChunkWriterService::open_with_index(
+            storage.clone(),
+            manifests.clone(),
+            Some(tmp.path().join("wal")),
+            None,
+            Arc::new(NoLineIndex::default()),
+        )
+        .await
+        .unwrap();
+
+        let container = "compact-twice-0000000003";
+        let (start, end) = CompactorService::previous_day(Utc::now());
+        let mut ts = start + chrono::Duration::hours(3);
+        let mut n = 0usize;
+        for _ in 0..8 {
+            for _ in 0..50 {
+                ts += chrono::Duration::milliseconds(3);
+                n += 1;
+                writer.write_line(line(container, ts, n)).await.unwrap();
+            }
+            writer.flush_all().await;
+        }
+        let sources = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 8);
+
+        // First pass: a cap that fits two chunks, so four merged chunks.
+        let compactor = CompactorService::new(manifests.clone(), storage.clone(), None);
+        let mut largest = 0;
+        for m in &sources {
+            let identity = identity_of(m);
+            let resident: usize = compactor
+                .read_all(m)
+                .await
+                .unwrap()
+                .iter()
+                .map(|l| resident_bytes(l, &identity))
+                .sum();
+            largest = largest.max(resident);
+        }
+        let first = CompactorService::new(manifests.clone(), storage.clone(), None)
+            .with_max_merge_bytes(2 * largest + largest / 2)
+            .compact_window(start, end)
+            .await;
+        assert_eq!(
+            (first.chunks_in, first.chunks_out, first.failed),
+            (8, 4, 0),
+            "{first:?}"
+        );
+
+        // Second pass over the same day with room for all of them.
+        let second = CompactorService::new(manifests.clone(), storage.clone(), None)
+            .with_max_merge_bytes(usize::MAX / 2)
+            .compact_window(start, end)
+            .await;
+        assert_eq!(
+            (second.chunks_in, second.chunks_out, second.failed),
+            (4, 1, 0),
+            "{second:?}"
+        );
+
+        let live = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(
+            live.iter().map(|m| m.line_count).sum::<u32>(),
+            400,
+            "every line still has a live manifest: {live:?}"
+        );
+        let mut readable = 0;
+        for m in &live {
+            readable += compactor.read_all(m).await.unwrap().len();
+        }
+        assert_eq!(
+            readable, 400,
+            "every live manifest's object holds its lines"
         );
     }
 
