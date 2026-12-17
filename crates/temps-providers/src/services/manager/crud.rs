@@ -1081,6 +1081,10 @@ impl ExternalServiceManager {
         request: UpdateExternalServiceRequest,
         held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        // Refused before anything is saved: applying the change waits for no
+        // upgrade, so checking only then would store a port or image the
+        // running upgrade then overwrites, and report the edit as not applied.
+        self.ensure_no_active_upgrade(service_id).await?;
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
 

@@ -1520,6 +1520,10 @@ mod tests {
         let row = encrypted_service_model(7, serde_json::json!({}));
         let db = std::sync::Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // No upgrade is running.
+                .append_query_results(
+                    [Vec::<temps_entities::postgres_major_upgrades::Model>::new()],
+                )
                 .append_query_results([vec![row.clone()], vec![]])
                 .append_query_results(vec![vec![row]; 6])
                 .into_connection(),
@@ -1568,6 +1572,68 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+
+    /// A port edit sent while a major upgrade runs is refused before it is
+    /// saved: it used to be stored, then refused when applied, and the
+    /// upgrade's own write put the old port back.
+    #[tokio::test]
+    async fn an_update_during_a_major_upgrade_saves_nothing() {
+        let now = chrono::Utc::now();
+        let running = temps_entities::postgres_major_upgrades::Model {
+            id: 3,
+            service_id: 7,
+            from_version: "17".to_string(),
+            to_version: "18".to_string(),
+            from_image: "postgres:17".to_string(),
+            to_image: "postgres:18".to_string(),
+            status: "running".to_string(),
+            phase: "dump".to_string(),
+            pre_upgrade_backup_id: None,
+            log_id: "upgrade-log".to_string(),
+            rollback_volume_name: None,
+            rollback_volume_expires_at: None,
+            error_message: None,
+            attempt: 1,
+            started_at: Some(now),
+            finished_at: None,
+            created_by: 1,
+            created_at: now,
+        };
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![running]])
+                .into_connection(),
+        );
+        let manager = control_plane_manager_with_db(db.clone());
+
+        let refused = manager
+            .update_service(
+                7,
+                crate::services::UpdateExternalServiceRequest {
+                    parameters: HashMap::from([("port".to_string(), serde_json::json!("5599"))]),
+                    name: None,
+                    docker_image: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::UpgradeInProgress {
+                    id: 7,
+                    upgrade_id: 3,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        drop(manager);
+        let Ok(db) = std::sync::Arc::try_unwrap(db) else {
+            panic!("the manager no longer holds the connection");
+        };
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "only the upgrade lookup ran: {log:?}");
     }
 
     /// An image upgrade stores its snapshot of every parameter, so it reads

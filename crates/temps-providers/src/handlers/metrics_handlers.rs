@@ -820,7 +820,13 @@ async fn create_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(
+        id,
+        &auth,
+        &state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     validate_comparator(&request.comparator)?;
     validate_severity(&request.severity)?;
@@ -926,7 +932,13 @@ async fn update_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(
+        id,
+        &auth,
+        &state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     if let Some(ref comp) = request.comparator {
         validate_comparator(comp)?;
@@ -1018,7 +1030,13 @@ async fn delete_service_alert_rule(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
     // SECURITY(metrics-security-6): verify the service belongs to the caller.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(
+        id,
+        &auth,
+        &state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     let result = monitoring_alert_rules::Entity::delete_many()
         .filter(monitoring_alert_rules::Column::Id.eq(rule_id))
@@ -1077,7 +1095,13 @@ pub(super) async fn toggle_service_metrics(
     // before mutating it. Without this, any ExternalServicesWrite holder could
     // toggle monitoring on another tenant's service — and enabling it
     // provisions a new `si_` ingest key and restarts that service's container.
-    assert_service_owned_by_caller(id, &auth, &state).await?;
+    assert_service_permission_for_caller(
+        id,
+        &auth,
+        &state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     if request.enabled {
         // Look up the service engine so we can seed the right default rules.

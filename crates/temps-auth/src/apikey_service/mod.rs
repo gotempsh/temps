@@ -1128,6 +1128,33 @@ impl ApiKeyService {
         ))
     }
 
+    /// Whether key `api_key_id`, which authenticated a request earlier, would
+    /// still be accepted now: enabled, not expired and owned by a user who
+    /// was not deleted. For work that waits (behind a lock, say) after the
+    /// request was authenticated, so a key revoked in the meantime does not
+    /// carry it out. A rotated key keeps its id, so this does not tell its
+    /// old secret from the new one.
+    pub async fn api_key_is_usable(&self, api_key_id: i32) -> Result<bool, ApiKeyServiceError> {
+        let Some(key) = ApiKeyEntity::find_by_id(api_key_id)
+            .filter(temps_entities::api_keys::Column::IsActive.eq(true))
+            .one(self.db.as_ref())
+            .await?
+        else {
+            return Ok(false);
+        };
+        if key
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= Utc::now())
+        {
+            return Ok(false);
+        }
+        let owner = users::Entity::find_by_id(key.user_id)
+            .filter(users::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?;
+        Ok(owner.is_some())
+    }
+
     pub async fn deactivate_api_key(
         &self,
         user_id: i32,
