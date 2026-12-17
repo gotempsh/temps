@@ -13671,6 +13671,15 @@ export type DeploymentTokenListResponse = {
 };
 
 export type DeploymentTokenResponse = {
+    /**
+     * Whether this is the token Temps minted and injects into this
+     * project's deployments as `TEMPS_API_TOKEN` (also `CRON_SECRET` and the
+     * OTLP exporter's credential). Its state is respected on every deploy:
+     * narrowed permissions are kept, and while it is deactivated or expired
+     * deployments get no token. Delete it to have a new full-access one
+     * minted on the next deploy.
+     */
+    auto_injected: boolean;
     created_at: string;
     created_by?: number | null;
     deployment_id?: number | null;
