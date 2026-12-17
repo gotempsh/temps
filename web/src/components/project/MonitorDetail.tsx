@@ -8,6 +8,7 @@ import {
 } from './MonitorAcceptedStatuses'
 import { MonitorIpAccessWarning } from './MonitorIpAccessWarning'
 import { MonitorLocations } from './MonitorLocations'
+import { MonitorFailureThresholdForm } from './MonitorFailureThreshold'
 import { MonitorPathForm } from './MonitorPathForm'
 
 import { ProjectResponse, StatusBucket } from '@/api/client'
@@ -704,6 +705,9 @@ export function MonitorDetail({ project }: MonitorDetailProps) {
                 />
               </div>
             ) : null}
+            <div className="md:col-span-2">
+              <MonitorFailureThresholdForm key={monitor.id} monitor={monitor} />
+            </div>
             <div className="space-y-2">
               <p className="text-sm font-medium text-muted-foreground">
                 Monitor type
