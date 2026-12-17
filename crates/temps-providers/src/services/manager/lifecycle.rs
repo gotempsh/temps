@@ -9,7 +9,7 @@ use chrono::Utc;
 use sea_orm::{ActiveModelTrait, Set};
 use std::collections::HashMap;
 use temps_entities::external_services;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Secrets a local engine's `init` generates when the request has none, and
 /// a worker cannot: its agent creates the container from the request alone.
@@ -133,6 +133,11 @@ impl ExternalServiceManager {
             })?,
         };
 
+        // Read before the container is stopped below: an edited host port that
+        // is not applied starts the original again (so a running service
+        // keeps answering), which a stopped service must not end up as.
+        let was_stopped = service.status == "stopped";
+
         // Stop existing container if running (important for upgrades)
         info!("Stopping existing container for service {}", service_id);
         if let Err(e) = service_instance.stop().await {
@@ -141,10 +146,33 @@ impl ExternalServiceManager {
         }
 
         // Initialize the service
-        let inferred_params = service_instance
-            .init(config)
-            .await
-            .map_err(|e| Self::initialization_failure(service_id, &service.name, e, ""))?;
+        let inferred_params = match service_instance.init(config).await {
+            Ok(inferred) => inferred,
+            Err(error) => {
+                if Self::stays_stopped_after_failed_init(was_stopped, &error) {
+                    warn!(
+                        service_id,
+                        error = %error,
+                        "The edited host port of stopped service {} was not applied; stopping its original container again",
+                        service_id
+                    );
+                    if let Err(stop_error) = service_instance.stop().await {
+                        error!(
+                            service_id,
+                            error = %stop_error,
+                            "Could not stop the original container of stopped service {} after its edited host port was not applied",
+                            service_id
+                        );
+                    }
+                }
+                return Err(Self::initialization_failure(
+                    service_id,
+                    &service.name,
+                    error,
+                    "",
+                ));
+            }
+        };
 
         // Store inferred parameters
         self.store_inferred_parameters(service_id, service_instance.as_ref(), inferred_params)
@@ -751,6 +779,15 @@ impl ExternalServiceManager {
         }
     }
 
+    /// Whether a service whose `init` failed with `error` must be stopped
+    /// again: it was stopped before the update (`was_stopped`), and the
+    /// edited host port was not applied. The engine then starts the original
+    /// container so a running service keeps answering on its old port; a
+    /// stopped one would be serving while it is reported stopped.
+    fn stays_stopped_after_failed_init(was_stopped: bool, error: &EngineError) -> bool {
+        was_stopped && matches!(error, EngineError::HostPortNotApplied { .. })
+    }
+
     /// Whether `error` is the recreate guard's verdict on a replacement:
     /// re-initializing after it would stop whatever holds the container's
     /// name and recreate it again, over an original that may still be set
@@ -944,6 +981,31 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edited host port that is not applied leaves a stopped service
+    /// stopped, while a running one keeps its restarted original; any other
+    /// failure changes nothing.
+    #[test]
+    fn only_a_stopped_service_is_stopped_again_after_its_port_was_not_applied() {
+        let not_applied = EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+            reason: crate::externalsvc::NOT_APPLIED_ROLLED_BACK.to_string(),
+        };
+        assert!(ExternalServiceManager::stays_stopped_after_failed_init(
+            true,
+            &not_applied
+        ));
+        assert!(!ExternalServiceManager::stays_stopped_after_failed_init(
+            false,
+            &not_applied
+        ));
+        assert!(!ExternalServiceManager::stays_stopped_after_failed_init(
+            true,
+            &EngineError::failed("orders", "image pull failed")
+        ));
+    }
     #[cfg(feature = "docker-tests")]
     use crate::externalsvc::ServiceType;
     use crate::services::test_support::*;
