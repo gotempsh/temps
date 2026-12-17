@@ -262,17 +262,16 @@ export function EditServiceForm({
   // What a save the server stored but could not apply sent (a 409 "Host Port
   // Not Applied"): until the service is refetched it is the stored value, so
   // an edit back to the previous value is sent instead of an empty change.
-  const [savedNotApplied, setSavedNotApplied] = useState<Record<
-    string,
-    string
-  > | null>(null)
-  useEffect(() => {
-    setSavedNotApplied(null)
-  }, [loadedParameters])
+  // Kept with the loaded values it was saved against, and used only while
+  // they are current: a refetch brings the stored value itself.
+  const [savedNotApplied, setSavedNotApplied] = useState<{
+    against: Record<string, string>
+    values: Record<string, string>
+  } | null>(null)
   const baselineParameters = useMemo(
     () =>
-      savedNotApplied
-        ? { ...loadedParameters, ...savedNotApplied }
+      savedNotApplied && savedNotApplied.against === loadedParameters
+        ? { ...loadedParameters, ...savedNotApplied.values }
         : loadedParameters,
     [loadedParameters, savedNotApplied]
   )
@@ -319,13 +318,16 @@ export function EditServiceForm({
       // the parameters and the env overrides alike, and the page refetches.
       const submitted = form.getValues()
       setSavedNotApplied({
-        ...baselineParameters,
-        ...Object.fromEntries(
-          Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
-            name,
-            value ?? '',
-          ])
-        ),
+        against: loadedParameters,
+        values: {
+          ...baselineParameters,
+          ...Object.fromEntries(
+            Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
+              name,
+              value ?? '',
+            ])
+          ),
+        },
       })
       form.reset(submitted)
       onSavedNotApplied?.()
