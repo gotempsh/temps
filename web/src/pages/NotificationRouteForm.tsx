@@ -16,6 +16,7 @@ import type {
 } from '@/api/client/types.gen'
 import {
   configuredSlackChannel,
+  routeUpdateBody,
   severities,
   severityLabels,
   severityRangeLabel,
@@ -245,16 +246,9 @@ export function NotificationRouteForm() {
     }
 
     if (isEditing) {
-      // Filters go only when edited: an unchanged empty project list must
-      // not lift the filter of a route whose projects were all deleted.
-      const { projects, sources, ...rest } = draft
       updateMutation.mutate({
         path: { id: routeId },
-        body: {
-          ...rest,
-          ...('projects' in draftChanges ? { projects } : {}),
-          ...('sources' in draftChanges ? { sources } : {}),
-        },
+        body: routeUpdateBody(baseDraft, draft),
       })
     } else {
       createMutation.mutate({ body: draft })

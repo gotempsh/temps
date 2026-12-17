@@ -135,3 +135,34 @@ export const toggleRouteEnvironment = (
         })),
       ]
 }
+
+const routeProjectKey = (row: NotificationRouteProject) =>
+  `${row.project_id}:${row.environment_id ?? '*'}`
+
+export const sameRouteProjects = (
+  a: readonly NotificationRouteProject[],
+  b: readonly NotificationRouteProject[]
+) => {
+  const left = new Set(a.map(routeProjectKey))
+  const right = new Set(b.map(routeProjectKey))
+  return left.size === right.size && [...left].every((key) => right.has(key))
+}
+
+export const sameRouteSources = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((source) => b.includes(source))
+
+// An update carries the filters only when they differ from the saved route, so editing the name
+// or destinations never lifts or rewrites a project or source filter.
+export const routeUpdateBody = <
+  T extends { projects: NotificationRouteProject[]; sources: string[] },
+>(
+  saved: T,
+  draft: T
+) => {
+  const { projects, sources, ...rest } = draft
+  return {
+    ...rest,
+    ...(sameRouteProjects(saved.projects, projects) ? {} : { projects }),
+    ...(sameRouteSources(saved.sources, sources) ? {} : { sources }),
+  }
+}

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'bun:test'
 import {
   configuredSlackChannel,
   routeProjectsLabel,
+  routeUpdateBody,
   routeSourcesLabel,
   severityRangeLabel,
   toggleRouteEnvironment,
@@ -105,5 +106,41 @@ describe('notification route presentation', () => {
       { project_id: 1 },
     ])
     expect(toggleRouteProject(two, 1, false)).toEqual([])
+  })
+
+  it('updates a route without its filters unless they changed', () => {
+    const saved = {
+      name: 'Shop alerts',
+      enabled: true,
+      min_severity: 'debug',
+      max_severity: 'emergency',
+      provider_ids: [1],
+      projects: [],
+      sources: ['uptime'],
+    }
+    // A route whose projects were all deleted keeps its filter when only the name changes.
+    expect(routeUpdateBody(saved, { ...saved, name: 'Renamed' })).toEqual({
+      name: 'Renamed',
+      enabled: true,
+      min_severity: 'debug',
+      max_severity: 'emergency',
+      provider_ids: [1],
+    })
+    const narrowed = {
+      ...saved,
+      projects: [{ project_id: 2, environment_id: 20 }, { project_id: 1 }],
+      sources: ['uptime', 'platform'],
+    }
+    expect(
+      routeUpdateBody(narrowed, {
+        ...narrowed,
+        projects: [{ project_id: 1 }, { project_id: 2, environment_id: 20 }],
+        sources: ['platform', 'uptime'],
+        enabled: false,
+      })
+    ).not.toHaveProperty('projects')
+    expect(
+      routeUpdateBody(narrowed, { ...narrowed, projects: [], sources: [] })
+    ).toMatchObject({ projects: [], sources: [] })
   })
 })
