@@ -618,15 +618,18 @@ describe('vars list --show-values', () => {
     expect(run.stderr).toContain('secrets:read')
   })
 
-  test('against a server without the bulk reveal, each value is revealed by key', async () => {
+  // A server without the route sends `/env-vars/values` to the
+  // `/env-vars/{var_id}` handler, which refuses `values` as an ID with a 400;
+  // a 404 is handled the same way.
+  for (const [status, body] of [
+    [400, 'Invalid URL: Cannot parse `values` to a `i32`'],
+    [404, JSON.stringify({ title: 'Not Found', status: 404 })],
+  ] as const) test(`against a server without the bulk reveal (${status}), each value is revealed by key`, async () => {
     const run = await runWithApi(registerEnvironmentsCommands,
       ['environments', 'vars', '-p', 'app', 'list', '--show-values'],
       {
         ...routes,
-        'GET /projects/4/env-vars/values': new Response(
-          JSON.stringify({ title: 'Not Found', status: 404 }),
-          { status: 404, headers: { 'content-type': 'application/problem+json' } }
-        ),
+        'GET /projects/4/env-vars/values': new Response(body, { status }),
         'GET /projects/4/env-vars/LOG_LEVEL/value': { value: 'debug' },
         'GET /projects/4/env-vars/API_URL/value': forbidden(),
       })
@@ -658,6 +661,29 @@ describe('vars list --show-values', () => {
       ['API_URL', null],
       ['DB_PASSWORD', null],
     ])
+  })
+
+  test('a variable renamed between the listing and the reveal is not written under its old name', async () => {
+    const run = await runWithApi(registerEnvironmentsCommands,
+      ['environments', 'vars', '-p', 'app', 'list', '--show-values', '--json'],
+      {
+        ...routes,
+        'GET /projects/4/env-vars/values': {
+          variables: [
+            revealed(11, 'LOG_LEVEL', 'debug'),
+            revealed(12, 'API_BASE_URL', 'https://renamed.example.com'),
+          ],
+          omitted_secret_keys: ['DB_PASSWORD'],
+        },
+      })
+    expect(run.exitCode).not.toBe(0)
+    const rows = JSON.parse(run.stdout) as Array<{ key: string; value: string | null }>
+    expect(rows.map(r => [r.key, r.value])).toEqual([
+      ['LOG_LEVEL', 'debug'],
+      ['API_URL', null],
+      ['DB_PASSWORD', null],
+    ])
+    expect(run.stderr).toContain('API_URL')
   })
 
   test('vars get reveals only the requested key', async () => {
