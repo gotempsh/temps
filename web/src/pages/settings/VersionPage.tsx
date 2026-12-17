@@ -191,10 +191,20 @@ export function VersionPage() {
                         {capability?.supervisor}
                       </span>{' '}
                       ·{' '}
-                      {capability?.restart_mode === 'manual'
-                        ? 'updates install but do not restart temps'
-                        : 'updates restart temps automatically'}
+                      {capability?.update_path === 'socket_handoff'
+                        ? 'updates keep ports 80/443 serving'
+                        : capability?.update_path === 'install'
+                          ? 'updates install but do not restart temps'
+                          : 'updates restart temps automatically'}
                     </p>
+                    {capability?.update_path_reason && (
+                      <p
+                        className="text-xs text-muted-foreground"
+                        title={capability.update_path_reason}
+                      >
+                        {capability.update_path_reason}
+                      </p>
+                    )}
                   </div>
                   <Button
                     variant="outline"
