@@ -60,6 +60,14 @@ impl From<InboundError> for Problem {
                     .with_detail(error.to_string())
                     .with_value("existing_id", existing_id)
             }
+            InboundError::EditNotPermitted {
+                inbound_domain_id, ..
+            } => problemdetails::new(StatusCode::FORBIDDEN)
+                .with_type("https://temps.sh/probs/insufficient-permissions")
+                .with_title("Insufficient Permissions")
+                .with_detail(error.to_string())
+                .with_value("required_permission", "email_domains:write")
+                .with_value("inbound_domain_id", inbound_domain_id),
             InboundError::Validation { field, .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Request")
                 .with_detail(error.to_string())

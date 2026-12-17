@@ -100,6 +100,13 @@ impl From<SurveyError> for Problem {
             SurveyError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Survey")
                 .with_detail(error.to_string()),
+            SurveyError::InvalidName { ref source, .. } => {
+                let field = source.field();
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Survey Name")
+                    .with_detail(error.to_string())
+                    .with_value("field", field)
+            }
             SurveyError::InvalidQuery { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Results Query")
                 .with_detail(error.to_string()),
@@ -718,6 +725,13 @@ mod tests {
                 SurveyError::Validation {
                     name: "x".into(),
                     message: "bad".into(),
+                },
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                SurveyError::InvalidName {
+                    project_id: 1,
+                    source: temps_core::names::NameError::Empty { field: "name" },
                 },
                 StatusCode::BAD_REQUEST,
             ),

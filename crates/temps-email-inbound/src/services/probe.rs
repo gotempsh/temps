@@ -87,13 +87,8 @@ impl ProbeService {
                 ),
             });
         }
-        let provider = self
-            .provider_service
-            .get(domain.provider_id)
-            .await
-            .map_err(|_| InboundError::ProviderNotFound {
-                provider_id: domain.provider_id,
-            })?;
+        let provider =
+            crate::services::load_provider(&self.provider_service, domain.provider_id).await?;
         let id = Uuid::new_v4();
         let recipient = format!("{PROBE_PREFIX}{}@{}", id.simple(), domain.domain);
         let row = email_inbound_probes::ActiveModel {

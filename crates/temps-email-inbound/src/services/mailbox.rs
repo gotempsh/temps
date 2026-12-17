@@ -440,13 +440,8 @@ impl MailboxService {
                 attachment_id,
             })?;
         let domain = self.domain(message.inbound_domain_id).await?;
-        let provider = self
-            .provider_service
-            .get(domain.provider_id)
-            .await
-            .map_err(|_| InboundError::ProviderNotFound {
-                provider_id: domain.provider_id,
-            })?;
+        let provider =
+            crate::services::load_provider(&self.provider_service, domain.provider_id).await?;
         let aws = self.aws.for_provider(&provider, &domain.region).await?;
         let raw = aws
             .get_object(&message.s3_bucket, &message.s3_key, MAX_MESSAGE_BYTES)
