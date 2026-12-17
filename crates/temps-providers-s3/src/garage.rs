@@ -1038,15 +1038,28 @@ impl GarageService {
             }
             let is_running =
                 container.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
-            let env_drift = crate::env_overrides::container_drift(
-                docker,
-                &container_name,
-                &config.env_overrides,
-            )
-            .await;
+            // An edited host port is applied like changed overrides, so the
+            // service answers on the ports it reports (#2454).
+            let drift = super::drift_reasons([
+                crate::env_overrides::container_drift(
+                    docker,
+                    &container_name,
+                    &config.env_overrides,
+                )
+                .await,
+                super::port_util::container_host_port_drift(
+                    docker,
+                    &container_name,
+                    &[
+                        (&format!("{GARAGE_S3_PORT}/tcp"), &s3_port.to_string()),
+                        (&format!("{GARAGE_ADMIN_PORT}/tcp"), &admin_port.to_string()),
+                    ],
+                )
+                .await,
+            ]);
             if is_running
                 && container.image.as_deref() == Some(config.docker_image.as_str())
-                && env_drift.is_none()
+                && drift.is_none()
             {
                 debug!(service = %self.name, "Garage container already running on the requested image");
                 return Ok(());
@@ -1054,7 +1067,7 @@ impl GarageService {
             info!(
                 service = %self.name,
                 running = is_running,
-                environment_drift = env_drift.as_deref().unwrap_or("none"),
+                configuration_drift = drift.as_deref().unwrap_or("none"),
                 "Recreating Garage container (volume is kept)"
             );
             let _ = docker

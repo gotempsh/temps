@@ -108,6 +108,7 @@ pub use retention::{
 };
 pub use s3_sources::{PromotedDefaultSource, S3SourceDeletion};
 use schedules::exclude_source_backing_services;
+pub use schedules::SCHEDULE_BACKUP_TYPE;
 pub use types::{
     BackupAlertEntry, BackupTriggerParams, ChildBackupEntry, EnqueuedJob, ScheduleRunContext,
     ScheduleRunEntry, ScheduleRunJobEntry, ScheduleRunListResponse, ScheduleRunOutcome,

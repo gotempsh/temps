@@ -4,11 +4,29 @@
 //! Tests for [`super`].
 
 use super::*;
-use crate::compose::test_support::{executor_with_checks_disabled, test_executor};
+use crate::compose::test_support::{
+    disabled_executor, executor_with_checks_disabled, test_executor,
+};
 use crate::compose::{ComposeError, ComposeExecutor};
 use bollard::Docker;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// An override's `environment:` or `build.args` as a map. The override
+/// writes them as `KEY=value` entries (see `compose_entry`), never as a
+/// mapping, which this asserts.
+fn entries(value: &yaml_serde::Value) -> HashMap<String, String> {
+    let list = value
+        .as_sequence()
+        .unwrap_or_else(|| panic!("written as a list of KEY=value entries: {value:?}"));
+    list.iter()
+        .map(|entry| {
+            let entry = entry.as_str().expect("a KEY=value string");
+            let (key, value) = entry.split_once('=').expect("KEY=value");
+            (key.to_string(), value.to_string())
+        })
+        .collect()
+}
 
 #[test]
 fn test_generate_env_override() {
@@ -78,28 +96,28 @@ services:
             .and_then(|s| s.get(service))
             .and_then(|s| s.get("build"))
             .and_then(|b| b.get("args"))
-            .cloned()
+            .map(entries)
     };
 
     // Short-form build: every project variable becomes a build arg, with
     // `$` escaped so Compose does not interpolate the literal value.
     let web = args("web").expect("web builds, so it gets build args");
     assert_eq!(
-        web.get("API_URL").and_then(|v| v.as_str()),
+        web.get("API_URL").map(String::as_str),
         Some("https://project.example")
     );
     assert_eq!(
-        web.get("PRICE").and_then(|v| v.as_str()),
+        web.get("PRICE").map(String::as_str),
         Some("costs $$5 or $${X}")
     );
 
     // An arg the Compose file declares (list or map form) keeps its value.
     let api = args("api").expect("api builds, so it gets build args");
-    assert!(api.get("NODE_ENV").is_none());
-    assert!(api.get("API_URL").is_some());
+    assert!(!api.contains_key("NODE_ENV"));
+    assert!(api.contains_key("API_URL"));
     let worker = args("worker").expect("worker builds, so it gets build args");
-    assert!(worker.get("API_URL").is_none());
-    assert!(worker.get("NODE_ENV").is_some());
+    assert!(!worker.contains_key("API_URL"));
+    assert!(worker.contains_key("NODE_ENV"));
 
     // An image-only service must not gain a `build:` section.
     let db = parsed.get("services").and_then(|s| s.get("db")).unwrap();
@@ -139,16 +157,17 @@ services:
         .get("services")
         .and_then(|s| s.get("hub"))
         .and_then(|h| h.get("environment"))
+        .map(entries)
         .expect("hub should have an environment override");
     assert_eq!(
-        hub_env.get("DATABASE_URL").and_then(|v| v.as_str()),
+        hub_env.get("DATABASE_URL").map(String::as_str),
         Some("postgres://user:pass@managed-db:5432/app")
     );
     // PORT is inline in compose.yml but not project-configured — untouched.
-    assert!(hub_env.get("PORT").is_none());
+    assert!(!hub_env.contains_key("PORT"));
     // UNRELATED_VAR is project-configured but not inline in compose.yml —
     // never force-injected into a service that doesn't reference it.
-    assert!(hub_env.get("UNRELATED_VAR").is_none());
+    assert!(!hub_env.contains_key("UNRELATED_VAR"));
 
     // postgres has no inline `environment:` referencing DATABASE_URL, so
     // it gets env_file only, no environment: override block at all.
@@ -187,9 +206,12 @@ services:
         .get("services")
         .and_then(|s| s.get("app"))
         .and_then(|a| a.get("environment"))
-        .and_then(|e| e.get("SECRET"))
-        .and_then(|v| v.as_str());
-    assert_eq!(secret, Some("va:lue with \"quotes\" and\nnewline"));
+        .map(entries)
+        .and_then(|e| e.get("SECRET").cloned());
+    assert_eq!(
+        secret.as_deref(),
+        Some("va:lue with \"quotes\" and\nnewline")
+    );
 }
 
 #[test]
@@ -220,9 +242,10 @@ services:
         .get("services")
         .and_then(|s| s.get("app"))
         .and_then(|a| a.get("environment"))
+        .map(entries)
         .expect("sequence-form environment keys should still be detected");
     assert_eq!(
-        app_env.get("DATABASE_URL").and_then(|v| v.as_str()),
+        app_env.get("DATABASE_URL").map(String::as_str),
         Some("postgres://managed/db")
     );
 }
@@ -1190,4 +1213,144 @@ fn acknowledged_policy_overrides_legacy_sandbox_grants() {
     assert!(app.get("cap_drop").is_some());
     assert!(app.get("security_opt").is_some());
     assert_eq!(app["init"], Value::Bool(true));
+}
+
+#[test]
+fn a_name_an_env_file_cannot_hold_reaches_every_service_through_environment() {
+    let docker = Docker::connect_with_defaults();
+    if docker.is_err() {
+        return;
+    }
+    let executor = ComposeExecutor::new(Arc::new(docker.unwrap()), PathBuf::from("/tmp/test"));
+
+    let compose = r#"
+services:
+  search:
+    image: opensearch:2
+  web:
+    image: nginx
+"#;
+    let project_vars = HashMap::from([
+        ("discovery.type".to_string(), "single-node".to_string()),
+        ("APP-MODE".to_string(), "costs $5".to_string()),
+        ("NODE_ENV".to_string(), "production".to_string()),
+    ]);
+
+    let override_yaml = executor.generate_env_override(compose, ".env.temps", &project_vars);
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&override_yaml).unwrap();
+    for service in ["search", "web"] {
+        let environment = parsed
+            .get("services")
+            .and_then(|s| s.get(service))
+            .and_then(|s| s.get("environment"))
+            .map(entries)
+            .unwrap_or_else(|| panic!("{service} gets an environment map: {override_yaml}"));
+        assert_eq!(
+            environment.get("discovery.type").map(String::as_str),
+            Some("single-node")
+        );
+        // `$` is escaped so Compose keeps the value literal.
+        assert_eq!(
+            environment.get("APP-MODE").map(String::as_str),
+            Some("costs $$5")
+        );
+        // A name the env file holds is not repeated here.
+        assert!(!environment.contains_key("NODE_ENV"), "{override_yaml}");
+    }
+}
+
+#[test]
+fn an_overriding_value_keeps_its_dollars_literal() {
+    let docker = Docker::connect_with_defaults();
+    if docker.is_err() {
+        return;
+    }
+    let executor = ComposeExecutor::new(Arc::new(docker.unwrap()), PathBuf::from("/tmp/test"));
+
+    // PASSWORD is declared inline, so the project value overrides it here;
+    // APP-MODE can only travel through this file. Both must stay literal.
+    let compose = r#"
+services:
+  web:
+    image: nginx:alpine
+    environment:
+      PASSWORD: placeholder
+"#;
+    let project_vars = HashMap::from([
+        (
+            "PASSWORD".to_string(),
+            "abc$VAR_SUFFIX and ${X}".to_string(),
+        ),
+        ("APP-MODE".to_string(), "costs $5".to_string()),
+    ]);
+
+    let override_yaml = executor.generate_env_override(compose, ".env.temps", &project_vars);
+    let parsed: yaml_serde::Value = yaml_serde::from_str(&override_yaml).unwrap();
+    let environment = parsed
+        .get("services")
+        .and_then(|s| s.get("web"))
+        .and_then(|w| w.get("environment"))
+        .map(entries)
+        .expect("web gets an environment override");
+    assert_eq!(
+        environment.get("PASSWORD").map(String::as_str),
+        Some("abc$$VAR_SUFFIX and $${X}")
+    );
+    assert_eq!(
+        environment.get("APP-MODE").map(String::as_str),
+        Some("costs $$5")
+    );
+}
+
+#[tokio::test]
+async fn a_variable_named_like_a_compose_extension_reaches_the_service() {
+    // Compose reads a mapping key starting with `x-` as an extension field,
+    // so `x-api-key` written as `x-api-key: value` would never reach the
+    // service, as an environment variable or as a build arg.
+    let compose_cli = tokio::process::Command::new("docker")
+        .args(["compose", "version"])
+        .output()
+        .await
+        .is_ok_and(|output| output.status.success());
+    if !compose_cli {
+        eprintln!("skipping: the docker compose CLI is not available");
+        return;
+    }
+    let executor = disabled_executor(PathBuf::from("/tmp/test"));
+    let compose = "services:\n  web:\n    image: nginx\n    build:\n      context: .\n";
+    let project_vars = HashMap::from([
+        ("x-api-key".to_string(), "costs $5".to_string()),
+        ("x-region".to_string(), "west".to_string()),
+        ("NODE_ENV".to_string(), "production".to_string()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("compose.yml"), compose).unwrap();
+    std::fs::write(dir.path().join(".env.temps"), "NODE_ENV=production\n").unwrap();
+    std::fs::write(
+        dir.path().join("override.yml"),
+        executor.generate_env_override(compose, ".env.temps", &project_vars),
+    )
+    .unwrap();
+
+    let output = tokio::process::Command::new("docker")
+        .args(["compose", "-p", "temps-extension-key-test"])
+        .args(["-f", "compose.yml", "-f", "override.yml"])
+        .args(["config", "--format", "json"])
+        .current_dir(dir.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resolved: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let web = &resolved["services"]["web"];
+    for section in [&web["environment"], &web["build"]["args"]] {
+        assert!(section.get("#extensions").is_none(), "{section}");
+        // `config` prints values re-escaped, so `$` shows as `$$`.
+        assert_eq!(section["x-api-key"], "costs $$5", "{section}");
+        assert_eq!(section["x-region"], "west", "{section}");
+    }
 }

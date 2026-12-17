@@ -218,20 +218,22 @@ impl ProjectGroupService {
     }
 
     pub(crate) fn validate_name(name: &str) -> Result<String, ProjectGroupError> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(ProjectGroupError::Validation {
-                message: "Project group name cannot be empty".into(),
-            });
+        temps_core::names::display_name("Project group name", name, MAX_NAME_LEN)
+            .map_err(Self::invalid_name)
+    }
+
+    /// The name to store when an update sends `name` for a group currently
+    /// named `current`: unchanged names are kept as they are, so a group saved
+    /// before the shared name check can still be edited.
+    fn validate_renamed(name: &str, current: &str) -> Result<String, ProjectGroupError> {
+        temps_core::names::renamed_display_name("Project group name", name, current, MAX_NAME_LEN)
+            .map_err(Self::invalid_name)
+    }
+
+    fn invalid_name(error: temps_core::names::NameError) -> ProjectGroupError {
+        ProjectGroupError::Validation {
+            message: error.to_string(),
         }
-        if name.chars().count() > MAX_NAME_LEN {
-            return Err(ProjectGroupError::Validation {
-                message: format!(
-                    "Project group name '{name}' is longer than {MAX_NAME_LEN} characters"
-                ),
-            });
-        }
-        Ok(name.to_string())
     }
 
     pub(crate) fn validate_slug(slug: &str) -> Result<(), ProjectGroupError> {
@@ -654,7 +656,7 @@ impl ProjectGroupService {
         let mut slug_for_errors = group.slug.clone();
 
         if let Some(name) = req.name.as_deref() {
-            active.name = Set(Self::validate_name(name)?);
+            active.name = Set(Self::validate_renamed(name, &group.name)?);
         }
         if let Some(slug) = req.slug.as_deref().map(str::trim) {
             Self::validate_slug(slug)?;
@@ -1706,6 +1708,34 @@ mod tests {
         );
         assert!(ProjectGroupService::validate_name("   ").is_err());
         assert!(ProjectGroupService::validate_name(&"x".repeat(MAX_NAME_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn a_group_name_with_control_or_bidi_characters_is_refused() {
+        for name in [
+            "line1\nline2",
+            "bell\u{7}",
+            "\u{1b}[31mred",
+            "invoice\u{202E}txt.exe",
+            "zero\u{200B}width",
+        ] {
+            let error = ProjectGroupService::validate_name(name).unwrap_err();
+            assert!(
+                matches!(&error, ProjectGroupError::Validation { message } if message.starts_with("Project group name contains")),
+                "{name:?}: {error:?}"
+            );
+        }
+        // A group saved before the check keeps its name through an edit that
+        // does not change it, and can be renamed to a clean one.
+        assert_eq!(
+            ProjectGroupService::validate_renamed("old\nname", "old\nname").unwrap(),
+            "old\nname"
+        );
+        assert_eq!(
+            ProjectGroupService::validate_renamed(" Platform ", "old\nname").unwrap(),
+            "Platform"
+        );
+        assert!(ProjectGroupService::validate_renamed("new\nname", "old\nname").is_err());
     }
 
     #[test]

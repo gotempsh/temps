@@ -152,6 +152,84 @@ async fn docker_published_ports(docker: &Docker) -> HashSet<u16> {
     ports
 }
 
+/// Drift between the host ports a managed container is bound to and the ones
+/// its service is now configured with (#2454).
+///
+/// `desired` pairs each container port key (`"6379/tcp"`) with the host port
+/// the service's stored parameters now say, so an engine passes every port it
+/// publishes (an S3 engine has an API port and a console port). An entry whose
+/// desired value is empty is skipped: a configuration that does not name a
+/// port is not a request to move one.
+///
+/// Only a binding this function can read with certainty counts as drift: the
+/// key is present and carries a non-empty host port that differs. A missing
+/// key, an empty binding list or an unreadable `HostConfig` leaves the
+/// container alone -- an unknown state must never trigger a recreate, exactly
+/// as [`crate::env_overrides::container_drift`] does for a container it
+/// cannot inspect.
+///
+/// Only port *numbers* appear in the reason; they are not secret, and the
+/// operator needs both to understand why the container is being replaced.
+pub fn host_port_drift(
+    host_config: Option<&bollard::models::HostConfig>,
+    desired: &[(&str, &str)],
+) -> Option<String> {
+    let bindings = host_config?.port_bindings.as_ref()?;
+    let mut reasons = Vec::new();
+    for (container_port, wanted) in desired {
+        if wanted.is_empty() {
+            continue;
+        }
+        let Some(actual) = bindings
+            .get(*container_port)
+            .and_then(|binding| binding.as_ref())
+            .and_then(|binding| binding.first())
+            .and_then(|binding| binding.host_port.as_deref())
+            .filter(|port| !port.is_empty())
+        else {
+            continue;
+        };
+        if actual != *wanted {
+            reasons.push(format!(
+                "host port for {container_port} is {actual}, not {wanted}"
+            ));
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
+    }
+}
+
+/// Inspect `container_name` and report its [`host_port_drift`] against
+/// `desired`. `None` when the container cannot be inspected: an unknown state
+/// must not trigger a recreate.
+pub async fn container_host_port_drift(
+    docker: &Docker,
+    container_name: &str,
+    desired: &[(&str, &str)],
+) -> Option<String> {
+    let info = match docker
+        .inspect_container(
+            container_name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        )
+        .await
+    {
+        Ok(info) => info,
+        Err(error) => {
+            tracing::warn!(
+                "Could not inspect container {} for host port drift, keeping it as is: {}",
+                container_name,
+                error
+            );
+            return None;
+        }
+    };
+    host_port_drift(info.host_config.as_ref(), desired)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +271,121 @@ mod tests {
         assert!(
             is_port_available(port),
             "port {port} was released and should be usable"
+        );
+    }
+
+    /// The reported bug (#2454): a managed service whose stored `port` was
+    /// edited keeps a container bound to the old host port, and nothing
+    /// noticed. The drift is what makes the engines recreate it.
+    #[test]
+    fn an_edited_port_reads_as_drift() {
+        let host_config = bollard::models::HostConfig {
+            port_bindings: Some(crate::utils::local_port_binding("6379/tcp", "6460")),
+            ..Default::default()
+        };
+
+        let drift = host_port_drift(Some(&host_config), &[("6379/tcp", "6390")])
+            .expect("the container is bound to 6460 while the service now says 6390");
+
+        assert!(drift.contains("6379/tcp"), "{drift}");
+        assert!(drift.contains("6460") && drift.contains("6390"), "{drift}");
+    }
+
+    /// The port that is already applied is not drift: an unchanged service
+    /// must not have its container replaced on every initialization.
+    #[test]
+    fn the_applied_port_is_not_drift() {
+        let host_config = bollard::models::HostConfig {
+            port_bindings: Some(crate::utils::local_port_binding("6379/tcp", "6460")),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            host_port_drift(Some(&host_config), &[("6379/tcp", "6460")]),
+            None
+        );
+    }
+
+    /// An engine with more than one published port (an S3 engine's API and
+    /// console ports) reports every port that moved, and only those.
+    #[test]
+    fn every_moved_port_is_reported_and_only_those() {
+        let mut bindings = crate::utils::local_port_binding("9000/tcp", "9000");
+        bindings.extend(crate::utils::local_port_binding("9001/tcp", "9001"));
+        let host_config = bollard::models::HostConfig {
+            port_bindings: Some(bindings),
+            ..Default::default()
+        };
+
+        let drift = host_port_drift(
+            Some(&host_config),
+            &[("9000/tcp", "9000"), ("9001/tcp", "9101")],
+        )
+        .expect("the console port moved");
+
+        assert!(
+            drift.contains("9001/tcp") && drift.contains("9101"),
+            "{drift}"
+        );
+        assert!(
+            !drift.contains("9000/tcp"),
+            "the API port did not move: {drift}"
+        );
+    }
+
+    /// A state the inspect cannot report is never drift: replacing a
+    /// container on a guess would cost an unnecessary restart, and for a
+    /// container Temps cannot read, possibly its data.
+    #[test]
+    fn an_unreadable_binding_is_never_drift() {
+        assert_eq!(host_port_drift(None, &[("6379/tcp", "6390")]), None);
+        assert_eq!(
+            host_port_drift(
+                Some(&bollard::models::HostConfig::default()),
+                &[("6379/tcp", "6390")]
+            ),
+            None,
+            "no PortBindings at all"
+        );
+        let unpublished = bollard::models::HostConfig {
+            port_bindings: Some(crate::utils::local_port_binding("5432/tcp", "5432")),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_port_drift(Some(&unpublished), &[("6379/tcp", "6390")]),
+            None,
+            "the port key this engine publishes is absent"
+        );
+        let empty = bollard::models::HostConfig {
+            port_bindings: Some(std::collections::HashMap::from([(
+                "6379/tcp".to_string(),
+                Some(vec![bollard::models::PortBinding {
+                    host_ip: Some("127.0.0.1".to_string()),
+                    host_port: Some(String::new()),
+                }]),
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_port_drift(Some(&empty), &[("6379/tcp", "6390")]),
+            None,
+            "an empty host port says nothing about where the container is bound"
+        );
+    }
+
+    /// A configuration that does not name a port is not a request to move
+    /// one: a service whose optional console port was never stored keeps its
+    /// container.
+    #[test]
+    fn an_unset_desired_port_is_not_drift() {
+        let host_config = bollard::models::HostConfig {
+            port_bindings: Some(crate::utils::local_port_binding("9001/tcp", "9001")),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            host_port_drift(Some(&host_config), &[("9001/tcp", "")]),
+            None
         );
     }
 

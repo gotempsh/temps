@@ -388,6 +388,44 @@ pub struct ErrorGroupOpenedJob {
     pub regression: bool,
 }
 
+/// A received email was stored for a project (`temps-email-inbound`). The
+/// webhook listener turns it into an `email.received` delivery. The body is
+/// not carried: consumers fetch it from `message_path`, which keeps mail
+/// content out of the job queue and webhook delivery logs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReceivedJob {
+    pub project_id: i32,
+    /// UUID of the stored message.
+    pub message_id: String,
+    pub inbound_domain_id: i32,
+    pub address_id: Option<i32>,
+    /// The address this copy was delivered to.
+    pub recipient: String,
+    /// `tag` of `local+tag@domain`, if any.
+    pub plus_tag: Option<String>,
+    pub from_address: String,
+    pub from_name: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: Option<String>,
+    pub spam_verdict: Option<String>,
+    pub virus_verdict: Option<String>,
+    pub spf_verdict: Option<String>,
+    pub dkim_verdict: Option<String>,
+    pub dmarc_verdict: Option<String>,
+    pub attachments: Vec<EmailReceivedAttachment>,
+    /// API path of the full message, relative to the instance URL.
+    pub message_path: String,
+    pub received_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailReceivedAttachment {
+    pub filename: Option<String>,
+    pub content_type: String,
+    pub size_bytes: i64,
+}
+
 /// Job for when an alarm is resolved
 ///
 /// `environment_id` and `deployment_id` are `Option` because service-scoped
@@ -598,6 +636,8 @@ pub enum Job {
     AutopilotTrigger(AutopilotTriggerJob),
     /// A new or regressed error group (ADR-054).
     ErrorGroupOpened(ErrorGroupOpenedJob),
+    /// A received email was stored (see [`EmailReceivedJob`]).
+    EmailReceived(Box<EmailReceivedJob>),
     // Backup events — the trigger flows through the same JobQueue as
     // deployments: the HTTP handler / cron tick publishes BackupRequested,
     // the `BackupJobProcessor` consumes it and runs the engine in a
@@ -664,6 +704,11 @@ impl fmt::Display for Job {
             Job::AlarmFired(job) => write!(f, "AlarmFired(id: {}, project: {:?}, type: {}, severity: {})", job.alarm_id, job.project_id, job.alarm_type, job.severity),
             Job::AlarmResolved(job) => write!(f, "AlarmResolved(id: {}, project: {:?}, type: {})", job.alarm_id, job.project_id, job.alarm_type),
             Job::AutopilotTrigger(job) => write!(f, "AutopilotTrigger(project: {}, type: {}, source: {:?})", job.project_id, job.trigger_type, job.trigger_source_id),
+            Job::EmailReceived(job) => write!(
+                f,
+                "EmailReceived(project: {}, message: {})",
+                job.project_id, job.message_id
+            ),
             Job::ErrorGroupOpened(job) => write!(f, "ErrorGroupOpened(project: {}, group: {}, regression: {})", job.project_id, job.error_group_id, job.regression),
             Job::BackupRequested(job) => write!(f, "BackupRequested(backup: {}, engine: {})", job.backup_id, job.engine),
             Job::BackupStarted(job) => write!(f, "BackupStarted(backup: {}, engine: {})", job.backup_id, job.engine),

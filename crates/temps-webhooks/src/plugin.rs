@@ -24,6 +24,7 @@ use utoipa::OpenApi as OpenApiTrait;
 use crate::{
     handlers::{configure_routes, WebhookState, WebhooksApiDoc},
     listener::WebhookEventListener,
+    outbox::OutboxDispatcher,
     service::WebhookService,
 };
 
@@ -69,11 +70,18 @@ impl TempsPlugin for WebhooksPlugin {
             let webhook_state = Arc::new(WebhookState::new(webhook_service.clone(), audit_service));
             context.register_service(webhook_state);
 
+            // Delivers durable events (`email.received`) to each webhook,
+            // retrying each one on its own.
+            let outbox = Arc::new(OutboxDispatcher::new(db.clone(), webhook_service.clone()));
+            outbox.start();
+            context.register_service(outbox.clone());
+
             // Create WebhookEventListener
             let event_listener = Arc::new(WebhookEventListener::new(
                 webhook_service.clone(),
                 db.clone(),
                 queue.clone(),
+                outbox,
             ));
 
             // Register the listener service FIRST

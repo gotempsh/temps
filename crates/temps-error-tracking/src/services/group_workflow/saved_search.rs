@@ -149,6 +149,9 @@ fn validate_name(name: &str) -> Result<String, ErrorTrackingError> {
             "a saved search name is at most {MAX_SAVED_SEARCH_NAME_CHARS} characters"
         )));
     }
+    // Named by position and code point, never echoed raw.
+    temps_core::names::check_printable("name", name)
+        .map_err(|error| ErrorTrackingError::Validation(error.to_string()))?;
     Ok(name.to_string())
 }
 
@@ -337,6 +340,9 @@ impl GroupWorkflowService {
             });
         }
         let name = match change.name {
+            // A name saved before the character check is kept when sent back
+            // unchanged, so an old saved search can still be edited.
+            Some(name) if name.trim() == current.name => current.name,
             Some(name) => validate_name(&name)?,
             None => current.name,
         };
@@ -530,5 +536,20 @@ mod tests {
         );
         assert!(validate_name(" ").is_err());
         assert!(validate_name(&"n".repeat(MAX_SAVED_SEARCH_NAME_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn names_with_control_or_bidi_characters_are_refused() {
+        for (name, codepoint) in [
+            ("Mine\nopen", "U+000A"),
+            ("Mine\u{1b}[2J", "U+001B"),
+            ("Mine \u{202E}nepo", "U+202E"),
+        ] {
+            let message = validate_name(name).expect_err("refused").to_string();
+            assert!(message.contains(codepoint), "{message}");
+            assert!(!message.contains(name), "echoed raw: {message}");
+        }
+        // Joiners stay allowed: emoji sequences need them.
+        assert!(validate_name("On call \u{1F469}\u{200D}\u{1F4BB}").is_ok());
     }
 }
