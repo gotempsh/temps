@@ -30,10 +30,14 @@ use crate::services::secret_service::{ResolvedSecret, SecretService, SecretType}
 /// can still target `/run/secrets/...` tmpfs mounts explicitly.
 pub(crate) fn sanitize_secret_mount_path(requested: &str, secret_name: &str) -> String {
     const SAFE_ROOT: &str = "/home/temps/.temps/secrets";
+    // The fallback joins the secret name onto SAFE_ROOT. Names are stored as
+    // the admin typed them, so a name like `../../../../workspace/x` would
+    // walk back into the checkout; reduce it to one plain file name first.
+    let fallback = || format!("{}/{}", SAFE_ROOT, secret_file_name(secret_name));
     let trimmed = requested.trim();
 
     if trimmed.is_empty() {
-        return format!("{}/{}", SAFE_ROOT, secret_name);
+        return fallback();
     }
 
     // Compare segments, not raw prefixes: `//workspace/x`, `/./workspace/x` and
@@ -44,7 +48,7 @@ pub(crate) fn sanitize_secret_mount_path(requested: &str, secret_name: &str) -> 
         .filter(|segment| !segment.is_empty() && *segment != ".")
         .collect();
     if segments.is_empty() || segments.contains(&"..") {
-        return format!("{}/{}", SAFE_ROOT, secret_name);
+        return fallback();
     }
 
     if !trimmed.starts_with('/') {
@@ -54,6 +58,27 @@ pub(crate) fn sanitize_secret_mount_path(requested: &str, secret_name: &str) -> 
         Some((&"workspace", [])) => SAFE_ROOT.to_string(),
         Some((&"workspace", rest)) => format!("{}/{}", SAFE_ROOT, rest.join("/")),
         _ => format!("/{}", segments.join("/")),
+    }
+}
+
+/// A secret name as a single file name: every byte outside `[A-Za-z0-9._-]`
+/// (path separators included) becomes `_`, and a result of `.` or `..` is
+/// replaced, so the name can never leave the directory it is joined onto.
+fn secret_file_name(secret_name: &str) -> String {
+    let name: String = secret_name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    match name.as_str() {
+        "" | "." | ".." => "secret".to_string(),
+        _ => name,
     }
 }
 
@@ -722,6 +747,59 @@ mod tests {
                 "{requested}"
             );
         }
+    }
+
+    /// Resolve `.` and `..` the way the container filesystem will.
+    fn resolve(path: &str) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        for segment in path.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        format!("/{}", out.join("/"))
+    }
+
+    #[test]
+    fn sanitize_secret_mount_path_fallback_cannot_escape_via_secret_name() {
+        // Every mount path that takes the fallback, paired with names that
+        // try to walk out of the secrets directory.
+        for requested in ["", "/", "/./.", "/workspace/..", "../x"] {
+            for name in [
+                "../../../../workspace/.mcp/creds.json",
+                "../../../../../../etc/cron.d/x",
+                "a/../../../../../workspace/x",
+                "..",
+                ".",
+                "/",
+                "  ",
+            ] {
+                let path = sanitize_secret_mount_path(requested, name);
+                let resolved = resolve(&path);
+                assert!(
+                    resolved.starts_with(&format!("{SAFE_ROOT}/")),
+                    "mount_path {requested:?} + name {name:?} -> {path} resolves to {resolved}"
+                );
+                assert_eq!(
+                    resolved.matches('/').count(),
+                    SAFE_ROOT.matches('/').count() + 1,
+                    "fallback must be one file directly under the secrets root: {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn secret_file_name_keeps_ordinary_names() {
+        assert_eq!(secret_file_name("gcp-creds.json"), "gcp-creds.json");
+        assert_eq!(secret_file_name("API_KEY_2"), "API_KEY_2");
+        assert_eq!(secret_file_name("a/b c"), "a_b_c");
+        assert_eq!(secret_file_name(".."), "secret");
+        assert_eq!(secret_file_name(""), "secret");
     }
 
     #[test]
