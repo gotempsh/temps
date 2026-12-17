@@ -134371,7 +134371,7 @@
         ]
       },
       "post": {
-        "description": "Makes the changes the plan lists. Refused (400) while the plan has\nblockers. Running it again on a domain that already receives edits that\ndomain, so it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows\nthe failing step (502, with `step` and `access_denied`) and can be\nretried. When the account's active rule set belongs to the user, the\ndomain stays `awaiting_rule` and `manual_rule` holds the rule to add;\nrun `recheck` after adding it.",
+        "description": "Makes the changes the plan lists. Refused (400) while the plan has\nblockers. Running it again on a domain that already has a receiving\nrecord, including one a failed first attempt left, edits that record, so\nit also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows\nthe failing step (502, with `step` and `access_denied`) and can be\nretried. When the account's active rule set belongs to the user, the\ndomain stays `awaiting_rule` and `manual_rule` holds the rule to add;\nrun `recheck` after adding it.",
         "operationId": "apply_inbound_setup",
         "requestBody": {
           "content": {
@@ -134401,7 +134401,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions or a deployment token; running setup again on a domain that already receives needs `email_domains:write`"
+            "description": "Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`"
           },
           "404": {
             "description": "Email domain or provider not found"
@@ -207597,6 +207597,9 @@
           },
           "404": {
             "description": "Webhook not found"
+          },
+          "409": {
+            "description": "The webhook's subscription changed while this update was checked; nothing was changed"
           },
           "500": {
             "description": "Internal server error"

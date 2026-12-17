@@ -567,6 +567,11 @@ impl IngestService {
         sns_message_id: &str,
         body: &str,
     ) -> Result<Option<i64>, InboundError> {
+        // Stamped here, not left to the column default: `Entity::insert`
+        // skips `before_save`, and routing compares `created_at` with
+        // addresses' `created_at`, which this host's clock sets. The database
+        // clock may differ from it.
+        let now = chrono::Utc::now();
         let inserted =
             email_inbound_receipts::Entity::insert(email_inbound_receipts::ActiveModel {
                 topic_arn: Set(topic_arn.to_string()),
@@ -574,6 +579,8 @@ impl IngestService {
                 body: Set(body.to_string()),
                 attempts: Set(0),
                 failures: Set(0),
+                created_at: Set(now),
+                updated_at: Set(now),
                 ..Default::default()
             })
             .on_conflict(

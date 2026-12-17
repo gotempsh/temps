@@ -66791,7 +66791,7 @@ export type ApplyInboundSetupErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions or a deployment token; running setup again on a domain that already receives needs `email_domains:write`
+     * Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`
      */
     403: unknown;
     /**
@@ -112101,6 +112101,10 @@ export type UpdateWebhookErrors = {
      * Webhook not found
      */
     404: unknown;
+    /**
+     * The webhook's subscription changed while this update was checked; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

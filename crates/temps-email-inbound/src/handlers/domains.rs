@@ -135,8 +135,9 @@ async fn audit_setup(
 /// Set up receiving for a domain
 ///
 /// Makes the changes the plan lists. Refused (400) while the plan has
-/// blockers. Running it again on a domain that already receives edits that
-/// domain, so it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
+/// blockers. Running it again on a domain that already has a receiving
+/// record, including one a failed first attempt left, edits that record, so
+/// it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
 /// the failing step (502, with `step` and `access_denied`) and can be
 /// retried. When the account's active rule set belongs to the user, the
 /// domain stays `awaiting_rule` and `manual_rule` holds the rule to add;
@@ -150,7 +151,7 @@ async fn audit_setup(
         (status = 200, description = "Setup ran; see status", body = InboundDomainResponse),
         (status = 400, description = "Blocked: the detail lists each blocker and its fix"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions or a deployment token; running setup again on a domain that already receives needs `email_domains:write`"),
+        (status = 403, description = "Insufficient permissions or a deployment token; running setup again on a domain that already has a receiving record, including one left by a failed first setup, needs `email_domains:write`"),
         (status = 404, description = "Email domain or provider not found"),
         (status = 409, description = "Another receiving domain has this name"),
         (status = 502, description = "An AWS step failed; the detail names it")
@@ -177,9 +178,16 @@ pub async fn apply_inbound_setup(
         permission_check!(auth, Permission::EmailDomainsWrite);
     }
     let url = webhook_url(&state).await?;
+    // Checked again by the service against the row it would update, for a
+    // row created by a concurrent request after the check above.
     let outcome = state
         .setup_service
-        .apply(request.email_domain_id, request.retention_days, &url)
+        .apply_as(
+            request.email_domain_id,
+            request.retention_days,
+            &url,
+            auth.has_permission(&Permission::EmailDomainsWrite),
+        )
         .await?;
     audit_setup(&state, &auth, &metadata, &outcome).await;
     Ok(Json(InboundDomainResponse::from(outcome.domain)))

@@ -39,8 +39,13 @@ pub use validation::{
 /// Refuses to delete the `resource` row `id` while a receiving domain points
 /// at it through `column`: the foreign key would delete that domain and the
 /// mail it stored, and leave its SES receipt rule accepting mail.
-pub(crate) async fn refuse_while_receiving(
-    db: &sea_orm::DatabaseConnection,
+///
+/// Run it in the deleting transaction after locking the parent row
+/// `FOR UPDATE`: receiving setup's insert takes a key-share lock on that row
+/// for its foreign key, so it either committed before the check (and is
+/// seen) or waits until the delete commits (and then fails its foreign key).
+pub(crate) async fn refuse_while_receiving<C: sea_orm::ConnectionTrait>(
+    db: &C,
     resource: &'static str,
     id: i32,
     column: temps_entities::email_inbound_domains::Column,

@@ -487,6 +487,13 @@ fn every_error_maps_to_its_status() {
             StatusCode::BAD_GATEWAY,
         ),
         (
+            InboundError::EditNotPermitted {
+                inbound_domain_id: 3,
+                domain: "in.example.com".into(),
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (
             InboundError::Database(sea_orm::DbErr::Custom("connection reset".into())),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),

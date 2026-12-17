@@ -228,7 +228,7 @@ export function registerEmailInboundCommands(program: Command): void {
     .description('Rename an address or change whether suspicious mail sends the email.received webhook')
     .requiredOption('--id <id>', 'Address ID')
     .option('--name <name>', 'A label for the address')
-    .option('--deliver-suspicious', 'Send the email.received webhook for mail that fails the spam or DMARC check')
+    .option('--deliver-suspicious', 'Send the email.received webhook for mail that fails the spam or DMARC check (never for mail failing the virus scan)')
     .option('--no-deliver-suspicious', 'Store mail that fails the spam or DMARC check without sending the webhook')
     .action(updateAddressAction)
 
@@ -636,7 +636,7 @@ async function listAddressesAction(options: {
     { header: 'Address', accessor: (a) => a.address ?? a.local_part },
     { header: 'Project', key: 'project_id' },
     { header: 'Name', accessor: (a) => a.name ?? '' },
-    { header: 'Suspicious mail', accessor: (a) => (a.deliver_suspicious ? 'webhook sent' : 'stored, no webhook') },
+    { header: 'Suspicious mail', accessor: (a) => (a.deliver_suspicious ? 'announced' : 'stored only') },
   ], { style: 'minimal' })
   info(`Page ${result.page} of ${Math.max(result.total_pages, 1)}`)
 }

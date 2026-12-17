@@ -396,6 +396,24 @@ impl SetupService {
         retention_days: Option<i32>,
         webhook_url: &str,
     ) -> Result<SetupOutcome, InboundError> {
+        self.apply_as(email_domain_id, retention_days, webhook_url, true)
+            .await
+    }
+
+    /// [`Self::apply`] for a caller that may only create: with
+    /// `may_edit_existing` false, a domain that already has a receiving row,
+    /// including one left by a failed first attempt or created by a request
+    /// that raced this one, is refused (`EditNotPermitted`). The check uses the
+    /// same read that decides between creating and updating the row, and the
+    /// unique index on `domain_id` makes a concurrent create fail rather than
+    /// turn into an update.
+    pub async fn apply_as(
+        &self,
+        email_domain_id: i32,
+        retention_days: Option<i32>,
+        webhook_url: &str,
+        may_edit_existing: bool,
+    ) -> Result<SetupOutcome, InboundError> {
         if let Some(days) = retention_days {
             if !(1..=365).contains(&days) {
                 return Err(InboundError::Validation {
@@ -405,6 +423,12 @@ impl SetupService {
             }
         }
         let plan = self.plan(email_domain_id, webhook_url).await?;
+        if let (Some(existing), false) = (plan.existing.as_ref(), may_edit_existing) {
+            return Err(InboundError::EditNotPermitted {
+                inbound_domain_id: existing.id,
+                domain: existing.domain.clone(),
+            });
+        }
         if !plan.blockers.is_empty() {
             return Err(InboundError::Precondition {
                 domain: plan.domain,

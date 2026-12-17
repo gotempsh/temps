@@ -832,7 +832,7 @@ impl DomainService {
     pub async fn delete(&self, id: i32, delete_from_provider: bool) -> Result<(), EmailError> {
         let domain = self.get(id).await?;
         // Before the provider-side identity is touched: a refused deletion
-        // changes nothing.
+        // changes nothing. Checked again under a lock before the row goes.
         crate::services::refuse_while_receiving(
             self.db.as_ref(),
             "email domain",
@@ -861,10 +861,26 @@ impl DomainService {
             None
         };
 
-        // Delete from database
-        email_domains::Entity::delete_by_id(domain.id)
-            .exec(self.db.as_ref())
+        // Lock, check again and delete in one transaction, so a receiving
+        // domain set up since the check above is never removed by the cascade
+        // without its cleanup.
+        use sea_orm::{QuerySelect, TransactionTrait};
+        let txn = self.db.begin().await?;
+        email_domains::Entity::find_by_id(domain.id)
+            .lock_exclusive()
+            .one(&txn)
             .await?;
+        crate::services::refuse_while_receiving(
+            &txn,
+            "email domain",
+            id,
+            temps_entities::email_inbound_domains::Column::DomainId,
+        )
+        .await?;
+        email_domains::Entity::delete_by_id(domain.id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
 
         if let Some(Err(e)) = provider_delete_result {
             error!(
@@ -2118,6 +2134,58 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// Receiving set up while the deletion runs: the setup's insert is not
+    /// committed when the delete starts. The delete waits for it and then
+    /// refuses, instead of letting the cascade remove a receiving domain
+    /// whose AWS resources nothing would clean up.
+    #[tokio::test]
+    async fn receiving_set_up_during_a_delete_is_seen_not_cascaded_away() {
+        use sea_orm::{PaginatorTrait, TransactionTrait};
+        use temps_entities::email_inbound_domains;
+        let Some((db, domain_service, provider_service)) = setup_test_env().await else {
+            return;
+        };
+        let provider = create_test_provider(&provider_service).await;
+        let domain = create_test_domain(&db.db, provider.id, "racing.example.com").await;
+
+        let setup_txn = db.db.begin().await.unwrap();
+        email_inbound_domains::ActiveModel {
+            provider_id: Set(provider.id),
+            domain_id: Set(domain.id),
+            domain: Set("racing.example.com".to_string()),
+            region: Set("us-east-1".to_string()),
+            status: Set("pending".to_string()),
+            rule_name: Set("temps-inbound-race".to_string()),
+            retention_days: Set(30),
+            ..Default::default()
+        }
+        .insert(&setup_txn)
+        .await
+        .unwrap();
+
+        let deleting = tokio::spawn({
+            let domain_service = domain_service.clone();
+            async move { domain_service.delete(domain.id, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!deleting.is_finished(), "the delete waits for the setup");
+        setup_txn.commit().await.unwrap();
+
+        let result = deleting.await.unwrap();
+        assert!(
+            matches!(result, Err(EmailError::ReceivingStillConfigured { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            email_inbound_domains::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            1,
+            "the receiving domain survives"
+        );
     }
 
     /// Opting in to `delete_from_provider` must actually route through the

@@ -765,3 +765,68 @@ async fn a_final_pass_cut_short_by_a_restart_is_picked_up_again() {
     .unwrap();
     assert!(h.ingest.unfinished_receipts().await.unwrap().is_empty());
 }
+
+/// Routing compares a receipt's `created_at` with addresses' `created_at`,
+/// which this host's clock sets, so acceptance must stamp it from the same
+/// clock instead of leaving it to the database's `now()` (a real test
+/// database shares the host's clock, so only the statement shows this).
+#[tokio::test]
+async fn accepting_a_receipt_stamps_it_with_this_hosts_clock() {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![email_inbound_receipts::Model {
+                id: 1,
+                topic_arn: "arn:aws:sns:us-east-1:123456789012:t".into(),
+                sns_message_id: "sns-1".into(),
+                body: "{}".into(),
+                attempts: 0,
+                failures: 0,
+                last_error: None,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+            }]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let providers = Arc::new(temps_email::ProviderService::new(
+        db.clone(),
+        crate::services::test_support::encryption(),
+    ));
+    let ingest = IngestService::new(
+        db.clone(),
+        providers,
+        Arc::new(FakeFactory(FakeAws::default())),
+        Arc::new(RecordingQueue::default()),
+    );
+    let before = chrono::Utc::now();
+    ingest
+        .accept("arn:aws:sns:us-east-1:123456789012:t", "sns-1", "{}")
+        .await
+        .unwrap();
+    let after = chrono::Utc::now();
+    drop(ingest);
+
+    let log = Arc::try_unwrap(db).ok().unwrap().into_transaction_log();
+    let insert = log
+        .iter()
+        .flat_map(|t| t.statements())
+        .find(|s| s.sql.contains("INSERT INTO \"email_inbound_receipts\""))
+        .expect("receipt insert");
+    assert!(insert.sql.contains("\"created_at\""), "{}", insert.sql);
+    let stamped = insert
+        .values
+        .as_ref()
+        .unwrap()
+        .0
+        .iter()
+        .find_map(|v| match v {
+            sea_orm::Value::ChronoDateTimeUtc(Some(t)) => Some(**t),
+            _ => None,
+        })
+        .expect("a timestamp value");
+    assert!(before <= stamped && stamped <= after, "{stamped}");
+}

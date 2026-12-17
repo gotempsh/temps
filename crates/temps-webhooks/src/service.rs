@@ -48,6 +48,16 @@ pub enum WebhookError {
         attempt_number: i32,
     },
 
+    /// The webhook's subscription changed between the caller's permission
+    /// check and the update, so the check no longer covers what would be
+    /// changed. Nothing was written; reading the webhook again and retrying is
+    /// safe.
+    #[error(
+        "Webhook {webhook_id} was changed by another request while this update was being \
+         checked; nothing was changed. Load it again and retry"
+    )]
+    ChangedConcurrently { webhook_id: i32 },
+
     #[error("HTTP request failed: {0}")]
     HttpError(#[from] reqwest::Error),
 
@@ -182,6 +192,10 @@ pub struct UpdateWebhookRequest {
     pub secret: Option<Option<String>>,
     pub events: Option<Vec<WebhookEventType>>,
     pub enabled: Option<bool>,
+    /// The stored `events` the caller's permissions were checked against.
+    /// When set, the update is refused (`ChangedConcurrently`) if the row's
+    /// subscription differs once locked.
+    pub authorized_events: Option<String>,
 }
 
 /// Shared reqwest settings for webhook delivery. Redirects are disabled so a
@@ -326,13 +340,25 @@ impl WebhookService {
         webhook_id: i32,
         request: UpdateWebhookRequest,
     ) -> Result<Option<temps_entities::webhooks::Model>, WebhookError> {
+        use sea_orm::{QuerySelect, TransactionTrait};
+        // Locked for the whole update, so the subscription the caller was
+        // authorized against is the one this update changes.
+        let txn = self.db.begin().await?;
         let webhook = temps_entities::webhooks::Entity::find_by_id(webhook_id)
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?;
 
         let Some(webhook) = webhook else {
             return Ok(None);
         };
+        if request
+            .authorized_events
+            .as_deref()
+            .is_some_and(|authorized| authorized != webhook.events)
+        {
+            return Err(WebhookError::ChangedConcurrently { webhook_id });
+        }
 
         let mut active_model: temps_entities::webhooks::ActiveModel = webhook.into();
 
@@ -364,7 +390,8 @@ impl WebhookService {
             active_model.enabled = Set(enabled);
         }
 
-        let result = active_model.update(self.db.as_ref()).await?;
+        let result = active_model.update(&txn).await?;
+        txn.commit().await?;
         info!("Updated webhook {}", webhook_id);
         Ok(Some(result))
     }
@@ -1121,6 +1148,7 @@ mod tests {
                     secret: Some(Some(String::new())),
                     events: None,
                     enabled: None,
+                    authorized_events: None,
                 },
             )
             .await
@@ -1135,6 +1163,70 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// The handler checks permissions against the subscription it read; if
+    /// another request changed it before this update locked the row, the
+    /// check no longer covers it and nothing is written.
+    #[tokio::test]
+    async fn an_update_is_refused_when_the_subscription_changed_after_the_check() {
+        let mut stored = webhook(5, 1);
+        stored.events = r#"["email.received"]"#.to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![stored.clone()]])
+                .into_connection(),
+        );
+        let error = service_with_db(db.clone())
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: Some("https://hooks.example.net/elsewhere".to_string()),
+                    secret: None,
+                    events: None,
+                    enabled: None,
+                    authorized_events: Some(r#"["deployment.succeeded"]"#.to_string()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WebhookError::ChangedConcurrently { webhook_id: 5 }),
+            "{error:?}"
+        );
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("service dropped")
+                .into_transaction_log()
+        );
+        assert!(log.contains("FOR UPDATE"), "the row is locked: {log}");
+        assert!(
+            !log.contains("UPDATE \"webhooks\""),
+            "nothing written: {log}"
+        );
+
+        // The subscription that was checked is still the stored one: updated.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![stored.clone()]])
+                .append_query_results(vec![vec![stored.clone()]])
+                .into_connection(),
+        );
+        let updated = service_with_db(db)
+            .update_webhook(
+                5,
+                UpdateWebhookRequest {
+                    url: None,
+                    secret: None,
+                    events: None,
+                    enabled: Some(false),
+                    authorized_events: Some(stored.events.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(updated.is_some());
     }
 
     #[tokio::test]
@@ -1156,6 +1248,7 @@ mod tests {
                     secret: Some(None),
                     events: None,
                     enabled: None,
+                    authorized_events: None,
                 },
             )
             .await

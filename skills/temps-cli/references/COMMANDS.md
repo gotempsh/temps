@@ -16501,7 +16501,7 @@ Rename an address or change whether suspicious mail sends the email.received web
 |------|-------------|---------|----------|
 | `--id <id>` | Address ID | - | Yes |
 | `--name <name>` | A label for the address | - | No |
-| `--deliver-suspicious` | Send the email.received webhook for mail that fails the spam or DMARC check | - | No |
+| `--deliver-suspicious` | Send the email.received webhook for mail that fails the spam or DMARC check (never for mail failing the virus scan) | - | No |
 | `--no-deliver-suspicious` | Store mail that fails the spam or DMARC check without sending the webhook | - | No |
 
 #### `email-inbound addresses remove` (alias: `rm`)

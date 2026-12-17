@@ -8315,8 +8315,9 @@ export const listInboundDomainsOptions = (options?: Options<ListInboundDomainsDa
  * Set up receiving for a domain
  *
  * Makes the changes the plan lists. Refused (400) while the plan has
- * blockers. Running it again on a domain that already receives edits that
- * domain, so it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
+ * blockers. Running it again on a domain that already has a receiving
+ * record, including one a failed first attempt left, edits that record, so
+ * it also needs `email_domains:write`. Each step is persisted before the next, so a failed run shows
  * the failing step (502, with `step` and `access_denied`) and can be
  * retried. When the account's active rule set belongs to the user, the
  * domain stays `awaiting_rule` and `manual_rule` holds the rule to add;

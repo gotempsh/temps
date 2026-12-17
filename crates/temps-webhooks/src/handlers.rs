@@ -281,6 +281,10 @@ fn webhook_error_problem(error: WebhookError, title: &str) -> Problem {
             .detail(error.to_string())
             .value("field", field)
             .build(),
+        WebhookError::ChangedConcurrently { .. } => ErrorBuilder::new(StatusCode::CONFLICT)
+            .title("Webhook Changed")
+            .detail(error.to_string())
+            .build(),
         WebhookError::Database(_)
         | WebhookError::NotFound(_)
         | WebhookError::DeliveryNotInScope { .. }
@@ -559,6 +563,7 @@ async fn create_webhook(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Webhook not found"),
+        (status = 409, description = "The webhook's subscription changed while this update was checked; nothing was changed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -578,18 +583,21 @@ async fn update_webhook(
     permission_guard!(auth, WebhooksWrite);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
-    // Verify webhook belongs to project
-    let mut existing_events: Vec<WebhookEventType> = Vec::new();
-    if let Ok(Some(existing)) = state.webhook_service.get_webhook(webhook_id).await {
-        if existing.project_id != project_id {
-            return Err(webhook_not_found(project_id, webhook_id));
-        }
-        let names: Vec<String> = serde_json::from_str(&existing.events).unwrap_or_default();
-        existing_events = names
-            .iter()
-            .filter_map(|s| WebhookEventType::from_str(s))
-            .collect();
-    }
+    // The webhook must belong to the project, and a failed lookup refuses
+    // the update: without the stored events the permission check below
+    // could not see what the webhook already sends.
+    let existing = state
+        .webhook_service
+        .get_webhook(webhook_id)
+        .await
+        .map_err(|e| webhook_error_problem(e, "Failed to load webhook"))?
+        .filter(|existing| existing.project_id == project_id)
+        .ok_or_else(|| webhook_not_found(project_id, webhook_id))?;
+    let names: Vec<String> = serde_json::from_str(&existing.events).unwrap_or_default();
+    let existing_events: Vec<WebhookEventType> = names
+        .iter()
+        .filter_map(|s| WebhookEventType::from_str(s))
+        .collect();
 
     // Parse event types if provided
     let events = body.events.as_deref().map(parse_event_types).transpose()?;
@@ -610,6 +618,9 @@ async fn update_webhook(
             .map(|secret| secret.map(SecretString::into_exposed)),
         events,
         enabled: body.enabled,
+        // The service refuses the update if the subscription changed after
+        // the check above.
+        authorized_events: Some(existing.events),
     };
 
     match state
@@ -864,10 +875,18 @@ async fn retry_delivery(
     // event. Only a delivery in scope is checked, so a 403 never tells the
     // caller about another project's delivery; the service answers the rest
     // with its non-enumerating 404.
-    if let (Ok(Some(webhook)), Ok(Some(delivery))) = (
-        state.webhook_service.get_webhook(webhook_id).await,
-        state.webhook_service.get_delivery(delivery_id).await,
-    ) {
+    // A failed lookup refuses the retry rather than skipping the check.
+    let webhook = state
+        .webhook_service
+        .get_webhook(webhook_id)
+        .await
+        .map_err(|e| webhook_error_problem(e, "Failed to retry delivery"))?;
+    let delivery = state
+        .webhook_service
+        .get_delivery(delivery_id)
+        .await
+        .map_err(|e| webhook_error_problem(e, "Failed to retry delivery"))?;
+    if let (Some(webhook), Some(delivery)) = (webhook, delivery) {
         if webhook.project_id == project_id && delivery.webhook_id == webhook_id {
             require_delivery_read_permission(&auth, &delivery.event_type)?;
         }
@@ -1158,6 +1177,15 @@ mod backup_permission_tests {
             };
             assert_eq!(event_read_permission(&event), expected, "{event}");
         }
+    }
+
+    #[test]
+    fn a_subscription_changed_during_an_update_is_a_409() {
+        let problem = super::webhook_error_problem(
+            crate::service::WebhookError::ChangedConcurrently { webhook_id: 5 },
+            "Failed to update webhook",
+        );
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
     }
 
     #[test]

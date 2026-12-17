@@ -13,6 +13,17 @@ pub enum InboundError {
     #[error("Receiving domain {id} not found")]
     DomainNotFound { id: i32 },
 
+    /// Setup found receiving already set up for the domain (possibly by a
+    /// request that raced this one) and the caller may only create.
+    #[error(
+        "Receiving domain {inbound_domain_id} ('{domain}') is already set up; running setup on it \
+         again changes it and needs the email_domains:write permission"
+    )]
+    EditNotPermitted {
+        inbound_domain_id: i32,
+        domain: String,
+    },
+
     #[error("Email domain {domain_id} not found")]
     EmailDomainNotFound { domain_id: i32 },
 
