@@ -324,16 +324,17 @@ async fn test_has_traces() {
 /// `Staging` environment, returning `(project_id, production_id, staging_id)`.
 async fn insert_external_project_with_environments(
     db: &sea_orm::DatabaseConnection,
+    slug: &str,
 ) -> (i32, i32, i32) {
     use sea_orm::{ActiveModelTrait, Set};
     let project_id = temps_entities::projects::ActiveModel {
-        name: Set("monitored-app".into()),
+        name: Set(slug.into()),
         repo_name: Set(String::new()),
         repo_owner: Set(String::new()),
         directory: Set("/".into()),
         main_branch: Set("main".into()),
         preset: Set(temps_entities::preset::Preset::Dockerfile),
-        slug: Set("monitored-app".into()),
+        slug: Set(slug.into()),
         is_deleted: Set(false),
         is_public_repo: Set(false),
         attack_mode: Set(false),
@@ -376,7 +377,7 @@ async fn environment_filter_finds_spans_without_a_deployment_by_environment_name
         return;
     };
     let (project_id, production_id, staging_id) =
-        insert_external_project_with_environments(test_db.db.as_ref()).await;
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
 
     let in_environment = |trace: &str, environment: &str| {
         let mut span = sample_span(
@@ -478,6 +479,68 @@ async fn environment_filter_finds_spans_without_a_deployment_by_environment_name
             "span stats for environment {environment_id}"
         );
     }
+}
+
+/// The environment filter matches a span without a deployment by the name of
+/// an environment in the span's own project. Another project's environment
+/// with the same name must not match it.
+#[tokio::test]
+async fn environment_filter_ignores_a_same_named_environment_of_another_project() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, _) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "monitored-app").await;
+    let (_, other_production_id, _) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "other-app").await;
+
+    let mut span = sample_span(
+        project_id,
+        "trace_production",
+        "trace_production-root",
+        None,
+        "trace_production-op",
+        SpanKind::Server,
+        SpanStatusCode::Ok,
+        10.0,
+    );
+    span.resource.deployment_environment = Some("production".to_string());
+    storage.store_spans(vec![span]).await.unwrap();
+
+    let start = Utc::now() - Duration::hours(1);
+    let end = Utc::now() + Duration::minutes(1);
+    let query = |environment_id: i32| TraceQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        start_time: Some(start),
+        end_time: Some(end),
+        ..Default::default()
+    };
+
+    let spans = storage.query_spans(query(production_id)).await.unwrap();
+    assert_eq!(spans.len(), 1, "own production environment");
+
+    let spans = storage
+        .query_spans(query(other_production_id))
+        .await
+        .unwrap();
+    assert!(
+        spans.is_empty(),
+        "another project's production environment matched {} span(s)",
+        spans.len()
+    );
+    assert!(storage
+        .query_trace_summaries(query(other_production_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        storage
+            .count_traces(query(other_production_id))
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
