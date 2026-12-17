@@ -686,6 +686,32 @@ where
     }
 }
 
+/// Like [`scoped`], for work that stops itself.
+///
+/// `scoped` ends a task by dropping its future, which is right for a sweep or
+/// a poll loop but wrong for anything with connections in flight: a listener
+/// needs to stop accepting, finish what it is serving and only then report
+/// that the port is free. Such a task is handed the `stop` signal and watches
+/// it; returning is how it says it has finished, and the handoff waits for
+/// exactly that before telling the successor the port is its own.
+pub(crate) fn gated<F>(
+    gates: &HandoffGates,
+    name: &'static str,
+    work: F,
+) -> impl std::future::Future<Output = ()> + Send + 'static
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let start = gates.start.clone();
+    let stop = gates.stop.clone();
+    async move {
+        start.wait().await;
+        let _hold = stop.hold(name);
+        work.await;
+        info!(task = name, "Finished; its listeners are free");
+    }
+}
+
 /// The successor's half of the handoff: announce readiness, wait to be
 /// released, then start everything that was held back.
 ///

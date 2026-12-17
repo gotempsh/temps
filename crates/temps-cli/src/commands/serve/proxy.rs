@@ -144,6 +144,10 @@ pub struct ProxyHandoff {
     pub hand_over_public_listeners: temps_core::ReleaseSignal,
     /// Set in both halves of a handoff; `None` on every ordinary start.
     pub graceful_upgrade: Option<temps_proxy::GracefulUpgrade>,
+    /// This process's gates, for the listeners the proxy half owns besides
+    /// 80/443: container DNS on the bridge and the internal proxy on the same
+    /// gateway.
+    pub gates: temps_core::HandoffGates,
 }
 
 /// Reload the route table once, so the deployment DNS publisher runs and
@@ -185,8 +189,17 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
     dns_policy: Option<temps_dns::DnsPolicySlot>,
     config_service: Arc<temps_config::ConfigService>,
     local_routing: Option<LocalRouting>,
+    gates: temps_core::HandoffGates,
 ) {
-    runtime.spawn(async move {
+    // ADR-130: port 53 on the container bridge and the internal proxy on the
+    // same gateway can only be held by one process. A successor waits for its
+    // predecessor to give them up; a predecessor gives them up in order, and
+    // reports that it has, when an update hands over.
+    let release = gates.stop.clone();
+    runtime.spawn(super::self_update::handoff::gated(
+        &gates,
+        "container DNS and internal routing",
+        async move {
         let routing_docker = (*docker).clone();
         // ADR-104: the internal proxy that answers the names this resolver
         // gives local containers, on the same gateway, while it serves.
@@ -223,6 +236,28 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
         // Whether the resolver was tried since cluster DNS was last enabled.
         let mut attempted = false;
         loop {
+            if release.is_fired() {
+                // Give them up in the order a successor can take them: the
+                // internal proxy first (its gateway is the resolver's), then
+                // the resolver itself, then say nothing is served here.
+                if let Some(running) = routing.take() {
+                    running.stop().await;
+                }
+                if let Some(resolver) = active.take() {
+                    resolver.shutdown().await;
+                }
+                let _ = publish_dns_gateway(&overlay_dns_slot, None);
+                if published.take().is_some() {
+                    if let Some(local) = local_routing.as_ref() {
+                        let _ = publish_dns_gateway(&local.names_slot, None);
+                    }
+                }
+                info!(
+                    "Released the container DNS resolver and the internal proxy for the new \
+                     version"
+                );
+                return;
+            }
             let read = match config_service.get_settings().await {
                 Ok(settings) => Some(settings.cluster_dns.enabled),
                 Err(error) => {
@@ -430,9 +465,15 @@ pub(crate) fn spawn_control_plane_dns_bootstrap(
                     );
                 }
             }
-            tokio::time::sleep(next_pass_delay(failures, unsupported.is_some())).await;
+            tokio::select! {
+                () = tokio::time::sleep(next_pass_delay(failures, unsupported.is_some())) => {}
+                // Woken rather than waited out: a pass can be minutes away,
+                // and the handoff is holding the rest of the platform.
+                () = release.wait() => {}
+            }
         }
-    });
+        },
+    ));
 }
 
 #[allow(
@@ -447,6 +488,7 @@ pub(crate) fn spawn_control_plane_dns_bootstrap_with_docker_discovery(
     dns_policy: Option<temps_dns::DnsPolicySlot>,
     config_service: Arc<temps_config::ConfigService>,
     local_routing: Option<LocalRouting>,
+    gates: temps_core::HandoffGates,
 ) {
     let runtime_handle = runtime.clone();
     runtime.spawn(async move {
@@ -480,6 +522,7 @@ pub(crate) fn spawn_control_plane_dns_bootstrap_with_docker_discovery(
                         dns_policy,
                         config_service,
                         local_routing,
+                        gates,
                     );
                     return;
                 }
@@ -615,6 +658,7 @@ pub fn start_proxy_server(
     listeners_bound: temps_proxy::fatal_service::ListenersBound,
     handoff: ProxyHandoff,
 ) -> anyhow::Result<()> {
+    let handoff_gates = handoff.gates.clone();
     let console_address = config.console_address.clone();
     let console_ingress_address = config.public_surface_address().map(str::to_string);
     // Runtime for the startup settings fetch AND, when ADR-018 on-demand TLS is
@@ -702,6 +746,7 @@ pub fn start_proxy_server(
             dns_policy.clone(),
             config_service.clone(),
             Some(local_routing()),
+            handoff_gates.clone(),
         );
     } else if local_workloads_enabled {
         spawn_control_plane_dns_bootstrap_with_docker_discovery(
@@ -712,6 +757,7 @@ pub fn start_proxy_server(
             dns_policy.clone(),
             config_service.clone(),
             Some(local_routing()),
+            handoff_gates,
         );
     }
 

@@ -1708,6 +1708,11 @@ impl ServeCommand {
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),
+            // ADR-130: the console's own listeners, the node API on the mesh
+            // and the plugins' background work are all sequenced through
+            // these, rather than having the console's future dropped
+            // underneath them.
+            handoff_gates: handoff_gates.clone(),
         };
 
         if self.role == ServeRole::Console {
@@ -1781,9 +1786,9 @@ impl ServeCommand {
         // public-only listeners, registering plugins' schedulers, taking a
         // leader election, writing a row — happens inside `start_console_api`,
         // so this one gate covers all of it.
-        rt.spawn(self_update::handoff::scoped(
+        rt.spawn(self_update::handoff::gated(
             &handoff_gates,
-            "console API and plugins",
+            "console listeners and plugins",
             async move {
                 match start_console_api(params).await {
                     Ok(()) => {
@@ -1934,6 +1939,7 @@ impl ServeCommand {
             private_ingress,
             listeners_bound,
             proxy::ProxyHandoff {
+                gates: handoff_gates.clone(),
                 hand_over_public_listeners,
                 // Both halves name the same socket. The predecessor only
                 // sends to it when an update fires the signal above; a

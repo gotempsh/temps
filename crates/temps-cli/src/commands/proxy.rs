@@ -478,6 +478,9 @@ impl ProxyCommand {
             // ADR-104: split mode is not served. The console process deploys
             // the containers and never points them at this resolver.
             None,
+            // The standalone proxy hands nothing over (ADR-130): a handoff
+            // belongs to `temps serve --role=all`, which owns both halves.
+            temps_core::HandoffGates::standalone(),
         );
 
         info!(
