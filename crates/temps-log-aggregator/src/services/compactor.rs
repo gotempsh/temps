@@ -36,7 +36,9 @@ use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
 use crate::store::manifest::{Manifest, ManifestRepo};
+use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
+use sha2::{Digest, Sha256};
 
 /// A tombstoned manifest must be at least this old before its object is
 /// deleted. Longer than any search budget by a wide margin.
@@ -436,6 +438,14 @@ impl CompactorService {
         let encoded = encoder.finish(true)?;
         let labels = &encoded.footer.labels;
 
+        // Name the merged object by its content, as the writer names its
+        // chunks. Two different merges can start at the same instant (a
+        // second pass over a day already compacted starts its first merge
+        // where an existing compacted chunk starts), and a key built from the
+        // first timestamp alone would overwrite that chunk's object and then
+        // retire its manifest as a source. A retry of the same merge still
+        // lands on the same key.
+        let content_hash = hex::encode(Sha256::digest(&encoded.bytes));
         let storage_key = build_storage_key_v2(
             identity.project_id,
             identity.external_service_id,
@@ -443,8 +453,20 @@ impl CompactorService {
             &identity.service,
             labels.started_at,
             &identity.container_id,
-            Some("c"),
+            Some(&format!("c-{content_hash}")),
         );
+        if let Some(source) = run.iter().find(|m| m.storage_key == storage_key) {
+            // The merge reproduced one of its own sources byte for byte, so
+            // the others added nothing. Writing it and retiring the sources
+            // would retire the only manifest of that object.
+            warn!(
+                container_id = identity.container_id,
+                seq = source.seq,
+                storage_key,
+                "compacted chunk equals one of its sources; leaving the group as it is"
+            );
+            return Ok(CompactionReport::default());
+        }
         let size = self
             .storage
             .write_chunk(&storage_key, &encoded.bytes)
@@ -479,6 +501,23 @@ impl CompactorService {
             bloom_len: trailer.bloom_len,
         };
         let seq = self.manifests.insert(&meta).await?;
+        // The insert absorbs a conflict on the storage key and returns the
+        // row already there. That row holds this exact content (the key is
+        // its hash), but the sources may only be retired for a live one: a
+        // tombstoned row would hide the merged chunk, and its object is due
+        // for deletion.
+        let created = match self.manifests.by_seq(&LogAccessScope::All, seq).await? {
+            Some(row) => row.id == meta.id,
+            None => {
+                warn!(
+                    container_id = identity.container_id,
+                    seq,
+                    storage_key,
+                    "compacted chunk's key belongs to a tombstoned manifest; keeping sources"
+                );
+                return Ok(CompactionReport::default());
+            }
+        };
 
         // The index must cover the replacement before the sources leave it,
         // or every line of this window vanishes from facets, histograms and
@@ -489,12 +528,17 @@ impl CompactorService {
         // object), not tombstoned: its storage key is deterministic, and a
         // tombstoned row under that key would absorb the retry's insert
         // via `ON CONFLICT DO NOTHING` and hide the merged chunk forever.
+        // Only a replacement this pass created is removed: a row that was
+        // already there, and its object, belong to an earlier pass.
         let segments = [Arc::new(log_lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
             Ok(IndexOutcome::Indexed) => self.manifests.mark_indexed(seq).await?,
             Ok(IndexOutcome::Skipped) => {}
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
+                if !created {
+                    return Err(e);
+                }
                 self.manifests.mark_deleted(&[meta.id]).await?;
                 self.manifests.hard_delete(&[meta.id]).await?;
                 if let Err(del) = self.storage.delete_chunk(&storage_key).await {
@@ -1104,6 +1148,111 @@ mod tests {
             merged.iter().map(|m| m.line_count).collect::<Vec<_>>(),
             [100, 100, 100],
             "three merges of two chunks each, no line lost"
+        );
+    }
+
+    /// A second pass over a day already compacted (a restart the same UTC
+    /// day runs the daily pass again) can merge the first pass's chunks. The
+    /// new merge starts where the first of them starts, so a key built from
+    /// the first timestamp alone overwrote that chunk's object, the insert
+    /// returned its existing row, and retiring the sources retired the only
+    /// manifest left: every line of the day disappeared.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn compacting_an_already_compacted_day_again_keeps_every_line() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping second compaction pass test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("second compaction pass test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        let writer = crate::services::ChunkWriterService::open_with_index(
+            storage.clone(),
+            manifests.clone(),
+            Some(tmp.path().join("wal")),
+            None,
+            Arc::new(NoLineIndex::default()),
+        )
+        .await
+        .unwrap();
+
+        let container = "compact-twice-0000000003";
+        let (start, end) = CompactorService::previous_day(Utc::now());
+        let mut ts = start + chrono::Duration::hours(3);
+        let mut n = 0usize;
+        for _ in 0..8 {
+            for _ in 0..50 {
+                ts += chrono::Duration::milliseconds(3);
+                n += 1;
+                writer.write_line(line(container, ts, n)).await.unwrap();
+            }
+            writer.flush_all().await;
+        }
+        let sources = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 8);
+
+        // First pass: a cap that fits two chunks, so four merged chunks.
+        let compactor = CompactorService::new(manifests.clone(), storage.clone(), None);
+        let mut largest = 0;
+        for m in &sources {
+            let identity = identity_of(m);
+            let resident: usize = compactor
+                .read_all(m)
+                .await
+                .unwrap()
+                .iter()
+                .map(|l| resident_bytes(l, &identity))
+                .sum();
+            largest = largest.max(resident);
+        }
+        let first = CompactorService::new(manifests.clone(), storage.clone(), None)
+            .with_max_merge_bytes(2 * largest + largest / 2)
+            .compact_window(start, end)
+            .await;
+        assert_eq!(
+            (first.chunks_in, first.chunks_out, first.failed),
+            (8, 4, 0),
+            "{first:?}"
+        );
+
+        // Second pass over the same day with room for all of them.
+        let second = CompactorService::new(manifests.clone(), storage.clone(), None)
+            .with_max_merge_bytes(usize::MAX / 2)
+            .compact_window(start, end)
+            .await;
+        assert_eq!(
+            (second.chunks_in, second.chunks_out, second.failed),
+            (4, 1, 0),
+            "{second:?}"
+        );
+
+        let live = manifests
+            .for_container_window(container, start, end)
+            .await
+            .unwrap();
+        assert_eq!(
+            live.iter().map(|m| m.line_count).sum::<u32>(),
+            400,
+            "every line still has a live manifest: {live:?}"
+        );
+        let mut readable = 0;
+        for m in &live {
+            readable += compactor.read_all(m).await.unwrap().len();
+        }
+        assert_eq!(
+            readable, 400,
+            "every live manifest's object holds its lines"
         );
     }
 
