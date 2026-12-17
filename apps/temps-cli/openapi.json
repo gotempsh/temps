@@ -27772,7 +27772,7 @@
       "DeploymentTokenResponse": {
         "properties": {
           "auto_injected": {
-            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also `CRON_SECRET` and the\nOTLP exporter's credential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\ndeployments get no token. Delete it to have a new full-access one\nminted on the next deploy.",
+            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also `CRON_SECRET` and the\nOTLP exporter's credential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\ndeployments get no token. Once it is deleted, the next deploy mints a\nnew full-access one, unless an environment's deploy falls back to a\nproject-wide injected token. At most one token per project and\nenvironment (or project-wide) carries it.",
             "type": "boolean"
           },
           "created_at": {
