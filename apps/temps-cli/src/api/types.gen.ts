@@ -81114,6 +81114,10 @@ export type QueryLogsData = {
          */
         project_id: number;
         /**
+         * Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case
+         */
+        environment_id?: number;
+        /**
          * Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)
          */
         severity?: string;
