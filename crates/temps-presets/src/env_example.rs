@@ -132,7 +132,7 @@ pub fn parse_env_example(content: &str) -> Vec<EnvExampleVariable> {
 
         variables.push(EnvExampleVariable {
             key: key.to_string(),
-            default_value: unquote(value.trim()),
+            default_value: unquote(value),
             description,
         });
         pending_comment_lines.clear();
@@ -156,23 +156,44 @@ fn is_valid_env_key(key: &str) -> bool {
 /// dotenv rules: a quoted value ends at its closing quote (anything after it,
 /// such as a trailing `# comment`, is ignored), while an unquoted value ends
 /// at the first `#` that is preceded by whitespace. A `#` glued to text, as in
-/// `COLOR=#fff` or `URL=http://host/#anchor`, is part of the value.
-fn unquote(value: &str) -> String {
+/// `COLOR=#fff` or `URL=http://host/#anchor`, is part of the value. `raw` is
+/// the text after `=` before any trimming, so the whitespace in
+/// `KEY= # fill this in` still marks the `#` as a comment and the default is
+/// empty.
+fn unquote(raw: &str) -> String {
+    let value = raw.trim_start();
     if let Some(quote) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        if let Some(end) = value[1..].find(quote) {
+        if let Some(end) = closing_quote(&value[1..], quote) {
             return value[1..1 + end].to_string();
         }
-        return value.to_string();
+        return value.trim_end().to_string();
     }
 
-    let mut previous_is_whitespace = false;
+    let mut previous_is_whitespace = value.len() != raw.len();
     for (index, c) in value.char_indices() {
         if c == '#' && previous_is_whitespace {
             return value[..index].trim_end().to_string();
         }
         previous_is_whitespace = c.is_whitespace();
     }
-    value.to_string()
+    value.trim_end().to_string()
+}
+
+/// Byte offset in `rest` of the quote that closes a value opened with
+/// `quote`. In a double-quoted value a backslash escapes the next character,
+/// so `\"` does not close it; a single-quoted value has no escapes.
+fn closing_quote(rest: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, c) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return Some(index);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -315,6 +336,32 @@ mod tests {
         assert_eq!(vars[1].default_value, "http://x/#a");
         assert_eq!(vars[2].default_value, "a # b");
         assert_eq!(vars[3].default_value, "x #y");
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_close_a_double_quoted_value() {
+        let content = concat!(
+            r#"MESSAGE="say \"hello\" now" # greeting"#,
+            "\n",
+            r#"PATH_LIKE="a\\" # trailing backslash"#,
+            "\n",
+            r#"SINGLE='it\'s' # no escapes in single quotes"#,
+            "\n",
+        );
+        let vars = parse_env_example(content);
+        assert_eq!(vars[0].default_value, r#"say \"hello\" now"#);
+        assert_eq!(vars[1].default_value, r"a\\");
+        assert_eq!(vars[2].default_value, r"it\");
+    }
+
+    #[test]
+    fn a_comment_after_an_empty_value_leaves_the_default_empty() {
+        let content = "API_KEY= # fill this in\nTOKEN=\t# from the dashboard\nCOLOR=#fff\nPADDED=   value   # note\n";
+        let vars = parse_env_example(content);
+        assert_eq!(vars[0].default_value, "");
+        assert_eq!(vars[1].default_value, "");
+        assert_eq!(vars[2].default_value, "#fff");
+        assert_eq!(vars[3].default_value, "value");
     }
 
     #[test]
