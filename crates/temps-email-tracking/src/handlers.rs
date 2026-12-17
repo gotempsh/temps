@@ -33,7 +33,7 @@ use crate::event_service::{
 };
 use crate::hit_guard::{TrackingHitGuard, TrackingHitKind};
 use crate::hmac::verify_tracking_hmac;
-use crate::sns::SnsVerifier;
+use crate::sns::{classify_ses_notification, SesNotificationAction, SnsVerifier};
 use temps_email::{ProviderService, SuppressionService};
 
 /// Shared state for tracking handlers
@@ -298,53 +298,40 @@ async fn ses_webhook_handler(State(state): State<Arc<TrackingState>>, body: Stri
             }
         }
         "Notification" => {
-            let ses_event = match SnsVerifier::parse_ses_event(&sns_message.message) {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!("Invalid SES event in SNS notification: {}", e);
-                    return StatusCode::BAD_REQUEST.into_response();
+            // A notification Temps does not record is not an error: it has
+            // already passed topic authorization and signature
+            // verification, and SNS never retries a 4xx, so answering 400
+            // would only count against the endpoint's delivery health.
+            let event = match classify_ses_notification(&sns_message.message) {
+                SesNotificationAction::Record(event) => event,
+                SesNotificationAction::Ignore { reason } => {
+                    debug!(
+                        sns_message_id = %sns_message.message_id,
+                        %reason,
+                        "Ignoring SES notification"
+                    );
+                    return StatusCode::OK.into_response();
                 }
             };
 
-            let provider_message_id = ses_event.mail.message_id.clone();
-            let (event_type, metadata, recipients) = SnsVerifier::map_ses_event(&ses_event);
-
-            // Only a *permanent* bounce means the mailbox is really gone —
-            // a transient/soft bounce (mailbox full, greylisting, etc.) is
-            // expected to succeed on a later send and must not suppress it.
-            let is_hard_bounce = ses_event
-                .bounce
-                .as_ref()
-                .map(|b| b.bounce_type == "Permanent")
-                .unwrap_or(false);
-            let is_complaint = event_type == "complained";
-
-            if recipients.is_empty() {
-                warn!("SES {} event contained no recipients", event_type);
-                return StatusCode::BAD_REQUEST.into_response();
-            }
-
-            let suppression_reason = if is_complaint {
-                Some(temps_email::SuppressionReason::Complained)
-            } else if is_hard_bounce {
-                Some(temps_email::SuppressionReason::Bounced)
-            } else {
-                None
-            };
             let processing_result = state
                 .event_service
                 .process_sns_event(
                     state.suppression_service.as_ref(),
                     topic_arn,
                     &sns_message.message_id,
-                    &provider_message_id,
-                    &event_type,
-                    &recipients,
-                    metadata,
-                    suppression_reason,
+                    &event.provider_message_id,
+                    &event.event_type,
+                    &event.recipients,
+                    event.metadata,
+                    event.suppression_reason,
                 )
                 .await;
-            sns_processing_response(processing_result, &event_type, &provider_message_id)
+            sns_processing_response(
+                processing_result,
+                &event.event_type,
+                &event.provider_message_id,
+            )
         }
         "UnsubscribeConfirmation" => {
             warn!("Received SNS UnsubscribeConfirmation — ignored");
