@@ -1444,9 +1444,11 @@ async fn audit_saved_but_not_applied(
     parameters: &std::collections::HashMap<String, serde_json::Value>,
     error: &crate::services::ExternalServiceError,
 ) {
-    if !error.is_saved_but_not_applied() {
+    // The summary, never `error.to_string()`: the full message can quote
+    // the replacement's output, and audit readers need not hold SecretsRead.
+    let Some(not_applied) = error.saved_but_not_applied_summary() else {
         return;
-    }
+    };
     let service = match app_state
         .external_service_manager
         .get_service(service_id)
@@ -1472,7 +1474,7 @@ async fn audit_saved_but_not_applied(
         service.name,
         service.service_type,
         parameters,
-        Some(error.to_string()),
+        Some(not_applied),
     );
     if let Err(audit_error) = app_state.audit_service.create_audit_log(&audit).await {
         error!(

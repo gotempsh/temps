@@ -126,6 +126,16 @@ pub fn env_recreate_on_start(
     }
 }
 
+/// How a change that was saved but not applied ended, as the `reason` of
+/// [`EngineError::EnvOverridesNotApplied`] and
+/// [`EngineError::HostPortNotApplied`] begins: the guard refused the
+/// replacement, or the replacement failed and was rolled back. Fixed text, so
+/// a record that must not carry the guard's diagnostic (container output, a
+/// value) can still say which happened.
+pub const NOT_APPLIED_REFUSED: &str = "replacing the container was refused to keep its data";
+/// See [`NOT_APPLIED_REFUSED`].
+pub const NOT_APPLIED_ROLLED_BACK: &str = "the replacement failed and the original was restored";
+
 /// The error returned after starting a service's original container when
 /// its environment overrides could not be applied: the guard refused to
 /// replace it (`guard` says why, and how to keep the data), or the
@@ -136,9 +146,9 @@ pub fn env_overrides_not_applied(
     guard: &recreate_guard::RecreateGuardError,
 ) -> EngineError {
     let what = if guard.is_refusal() {
-        "replacing the container was refused to keep its data"
+        NOT_APPLIED_REFUSED
     } else {
-        "the replacement failed and the original was restored"
+        NOT_APPLIED_ROLLED_BACK
     };
     EngineError::EnvOverridesNotApplied {
         service: service_name.to_string(),
@@ -158,9 +168,9 @@ pub fn host_port_not_applied(
     guard: &recreate_guard::RecreateGuardError,
 ) -> EngineError {
     let what = if guard.is_refusal() {
-        "replacing the container was refused to keep its data"
+        NOT_APPLIED_REFUSED
     } else {
-        "the replacement failed and the original was restored"
+        NOT_APPLIED_ROLLED_BACK
     };
     EngineError::HostPortNotApplied {
         service: service_name.to_string(),
@@ -179,7 +189,9 @@ pub fn host_port_not_applied(
 /// service is stored with the new port while the container still answers on
 /// the old one, so a recreate that left the original in place (refused, or
 /// rolled back) must not read as success (#2454). The original is started
-/// again, so the service keeps answering where it did, and
+/// again, so the service keeps answering where it did (the manager stops its
+/// container before `init`, so this is how a running service comes back; it
+/// stops a service that was stopped before the update again), and
 /// [`EngineError::HostPortNotApplied`] names the service and both ports.
 /// Anything else, a rollback that did not complete included, is returned as
 /// is: that state needs an operator, not a blind start.

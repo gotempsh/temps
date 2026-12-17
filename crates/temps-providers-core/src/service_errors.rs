@@ -697,6 +697,37 @@ impl ExternalServiceError {
                 )
         )
     }
+
+    /// What a record of a saved but unapplied change may keep: which change
+    /// did not apply, the port numbers for an edited host port, and whether
+    /// the replacement was refused or rolled back. Never the guard's
+    /// diagnostic, which can quote the replacement's output, and with it a
+    /// write-only value the image printed. `None` for any other error.
+    pub fn saved_but_not_applied_summary(&self) -> Option<String> {
+        let Self::Engine { source, .. } = self else {
+            return None;
+        };
+        let outcome = |reason: &str| {
+            if reason.starts_with(crate::externalsvc::NOT_APPLIED_REFUSED) {
+                crate::externalsvc::NOT_APPLIED_REFUSED
+            } else if reason.starts_with(crate::externalsvc::NOT_APPLIED_ROLLED_BACK) {
+                crate::externalsvc::NOT_APPLIED_ROLLED_BACK
+            } else {
+                "the replacement did not happen"
+            }
+        };
+        match source.as_ref() {
+            EngineError::HostPortNotApplied { ports, reason, .. } => Some(format!(
+                "edited host port not applied ({ports}): {}",
+                outcome(reason)
+            )),
+            EngineError::EnvOverridesNotApplied { reason, .. } => Some(format!(
+                "environment overrides not applied: {}",
+                outcome(reason)
+            )),
+            _ => None,
+        }
+    }
 }
 
 impl From<temps_service_protocol::ServiceTypeParseError> for ExternalServiceError {
@@ -811,6 +842,49 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
 mod engine_error_tests {
     use super::*;
 
+    /// The audit of a saved but unapplied change keeps the ports and the
+    /// outcome, never the guard's diagnostic: it can quote the replacement's
+    /// output, where an image may print a write-only value.
+    #[test]
+    fn a_saved_but_unapplied_summary_never_carries_the_diagnostic() {
+        let engine = |source: EngineError| ExternalServiceError::Engine {
+            service_id: Some(7),
+            source: Box::new(source),
+        };
+        let leaked = "invalid exporter credential 'synthetic-token-4832'";
+        let port = engine(EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+            reason: format!(
+                "{}: replacement exited: {leaked}",
+                crate::externalsvc::NOT_APPLIED_ROLLED_BACK
+            ),
+        });
+        assert!(
+            port.to_string().contains(leaked),
+            "the response still explains"
+        );
+        assert_eq!(
+            port.saved_but_not_applied_summary().as_deref(),
+            Some(
+                "edited host port not applied (host port for 5432/tcp is 5433, not 5599): \
+                 the replacement failed and the original was restored"
+            )
+        );
+        let env = engine(EngineError::EnvOverridesNotApplied {
+            service: "cache".to_string(),
+            container: "redis-cache".to_string(),
+            reason: format!("{}: {leaked}", crate::externalsvc::NOT_APPLIED_REFUSED),
+        });
+        let summary = env.saved_but_not_applied_summary().unwrap_or_default();
+        assert_eq!(
+            summary,
+            "environment overrides not applied: replacing the container was refused to keep its data"
+        );
+        assert!(!summary.contains("synthetic-token"));
+    }
+
     /// An edited port or override that was saved but not applied is told
     /// apart from a failure that changed nothing, so the update is audited.
     #[test]
@@ -836,6 +910,9 @@ mod engine_error_tests {
             !engine(EngineError::failed("cache", "container is missing"))
                 .is_saved_but_not_applied()
         );
+        assert!(engine(EngineError::failed("cache", "container is missing"))
+            .saved_but_not_applied_summary()
+            .is_none());
         assert!(!ExternalServiceError::ParameterValidationFailed {
             service_id: 7,
             reason: "port out of range".to_string(),
