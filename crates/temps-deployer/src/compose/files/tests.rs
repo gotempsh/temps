@@ -842,6 +842,30 @@ fn render_env_file_rejects_invalid_keys_and_control_characters() {
 }
 
 #[test]
+fn render_env_file_leaves_out_names_only_the_override_can_carry() {
+    let vars = HashMap::from([
+        ("discovery.type".to_string(), "single-node".to_string()),
+        ("APP-MODE".to_string(), "x".to_string()),
+        ("NODE_ENV".to_string(), "production".to_string()),
+    ]);
+    // Dotted and hyphenated names go through the env override instead; the
+    // env file keeps the rest, and the deployment does not fail.
+    assert_eq!(render_env_file(&vars).unwrap(), "NODE_ENV=\"production\"\n");
+
+    // A name no container accepts still fails the deployment.
+    for key in ["A=B", "A B", "1ABC"] {
+        let invalid = HashMap::from([(key.to_string(), "x".to_string())]);
+        assert!(
+            matches!(
+                render_env_file(&invalid),
+                Err(ComposeError::InvalidEnvironmentVariable { .. })
+            ),
+            "{key:?}"
+        );
+    }
+}
+
+#[test]
 fn env_files_resolve_relative_to_the_compose_file_directory() {
     let compose = r#"
 services:

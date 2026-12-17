@@ -13,6 +13,15 @@ pub enum SurveyError {
     #[error("Invalid survey '{name}': {message}")]
     Validation { name: String, message: String },
 
+    /// The name has a control or invisible formatting character. The error
+    /// names the character by position and code point instead of echoing the
+    /// name, so the character never reaches a response or a log raw.
+    #[error("Invalid name for a survey in project {project_id}: {source}")]
+    InvalidName {
+        project_id: i32,
+        source: temps_core::names::NameError,
+    },
+
     #[error("Invalid results query for survey {survey_id}: {message}")]
     InvalidQuery { survey_id: i32, message: String },
 

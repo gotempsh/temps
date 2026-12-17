@@ -53,10 +53,12 @@ pub struct UpdateGroupEnvVarRequest {
 }
 
 fn validate_key(key: &str) -> Result<String, ProjectGroupError> {
-    // The environment variable name rule every key in Temps follows; the
-    // error quotes the key escaped, so a control character is never echoed.
-    temps_core::names::env_var_key("key", key).map_err(|error| ProjectGroupError::Validation {
-        message: error.to_string(),
+    // The shell-identifier rule group variables have always used; the error
+    // quotes the key escaped, so a control character is never echoed.
+    temps_core::names::identifier_env_var_key("key", key).map_err(|error| {
+        ProjectGroupError::Validation {
+            message: error.to_string(),
+        }
     })
 }
 

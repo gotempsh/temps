@@ -129,6 +129,17 @@ pub async fn send_email(
             .build());
     }
 
+    if let Err(crate::errors::EmailError::Validation(msg)) =
+        crate::services::validate_email_recipients(
+            &request.to,
+            request.cc.as_deref(),
+            request.bcc.as_deref(),
+            request.reply_to.as_deref(),
+        )
+    {
+        return Err(bad_request().detail(msg).build());
+    }
+
     let send_request = SendEmailRequest {
         from: request.from.clone(),
         from_name: request.from_name.clone(),
