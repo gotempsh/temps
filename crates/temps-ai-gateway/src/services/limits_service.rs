@@ -471,9 +471,25 @@ impl AiLimitsService {
         request: &R,
         generates: bool,
     ) -> Result<Option<BudgetReservation>, AiGatewayError> {
-        let expected_cost = async {
+        self.enforce_sized_request(gateway, project_id, byok, model, || {
             let body = serde_json::to_value(request).unwrap_or_default();
-            let expected = ExpectedTokens::of_request(&body, generates);
+            ExpectedTokens::of_request(&body, generates)
+        })
+        .await
+    }
+
+    /// [`Self::enforce_request`] for a request sized by `size`, which runs
+    /// only when a budget applies.
+    pub(crate) async fn enforce_sized_request(
+        &self,
+        gateway: &GatewayService,
+        project_id: i32,
+        byok: &ByokOverride,
+        model: &str,
+        size: impl FnOnce() -> ExpectedTokens,
+    ) -> Result<Option<BudgetReservation>, AiGatewayError> {
+        let expected_cost = async {
+            let expected = size();
             // A request no provider can be resolved for is priced as a model no
             // price covers; it fails right after, releasing what it held.
             let provider = gateway

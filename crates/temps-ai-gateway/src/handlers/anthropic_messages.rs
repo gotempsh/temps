@@ -33,7 +33,7 @@ use crate::anthropic_types::*;
 use crate::error::AiGatewayError;
 use crate::handlers::gateway::{
     credential_type_str, enforce_project_limits, error_parts, extract_ai_context, extract_byok,
-    log_failed_request, reject_deployment_token_base_url, reserve_project_budget, settle,
+    log_failed_request, reject_deployment_token_base_url, reserve_sized_project_budget, settle,
     wrap_stream_with_usage_tracking, FailedRequest,
 };
 use crate::handlers::types::AiGatewayAppState;
@@ -42,6 +42,7 @@ use crate::providers::openai_native::UpstreamReply;
 use crate::services::anthropic_messages::{
     anthropic_headers, MessagesOutcome, MessagesRequest, MAX_MESSAGES_BODY_BYTES,
 };
+use crate::services::budget_reservation::ExpectedTokens;
 use crate::services::gateway_service::{ByokOverride, CredentialType};
 use crate::types::PromptTokensDetails;
 
@@ -200,29 +201,18 @@ async fn create_message(
         Ok(prepared) => prepared,
         Err(error) => return Ok(anthropic_error(error)),
     };
-    // Sized from the body only when a budget applies; borrowing it as raw
-    // JSON builds nothing until then.
-    let sized = match serde_json::from_slice::<&serde_json::value::RawValue>(&request.body) {
-        Ok(raw) => raw,
-        Err(parse_error) => {
-            return Ok(anthropic_error(AiGatewayError::Validation {
-                message: format!("Invalid Messages request body: {parse_error}"),
-            }))
-        }
-    };
-    let reservation = match reserve_project_budget(
-        &app_state,
-        &auth,
-        &byok,
-        &request.model,
-        &sized,
-        true,
-    )
-    .await
-    {
-        Ok(reservation) => reservation,
-        Err(limit_error) => return Ok(anthropic_error(limit_error)),
-    };
+    // Sized from the body only when a budget applies, by reading its bytes:
+    // a large body is never built into a tree. It was parsed as JSON above,
+    // so the fallback is not expected; it holds the most a request may.
+    let reservation =
+        match reserve_sized_project_budget(&app_state, &auth, &byok, &request.model, || {
+            ExpectedTokens::of_json(&request.body, true).unwrap_or(ExpectedTokens::LARGEST)
+        })
+        .await
+        {
+            Ok(reservation) => reservation,
+            Err(limit_error) => return Ok(anthropic_error(limit_error)),
+        };
     let ai_context = extract_ai_context(&headers).attributed_to(&auth);
     let start = Instant::now();
     let user_id = auth.user_id_opt();

@@ -671,6 +671,30 @@ pub(crate) async fn reserve_project_budget<R: serde::Serialize>(
         .await
 }
 
+/// [`reserve_project_budget`] for a request sized by `size`, which runs only
+/// when a budget applies.
+pub(crate) async fn reserve_sized_project_budget(
+    app_state: &AiGatewayAppState,
+    auth: &temps_authz::AuthContext,
+    byok: &ByokOverride,
+    model: &str,
+    size: impl FnOnce() -> crate::services::budget_reservation::ExpectedTokens,
+) -> Result<Option<BudgetReservation>, AiGatewayError> {
+    let Some(token) = auth.deployment_token_info() else {
+        return Ok(None);
+    };
+    app_state
+        .limits_service
+        .enforce_sized_request(
+            &app_state.gateway_service,
+            token.project_id,
+            byok,
+            model,
+            size,
+        )
+        .await
+}
+
 // ============================================================================
 // Handlers
 // ============================================================================
