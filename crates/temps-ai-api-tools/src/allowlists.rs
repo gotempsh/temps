@@ -2035,6 +2035,7 @@ mod tests {
             "reveal_service_parameter",
             "reveal_service_environment_variables",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_resolved_environment_variable_value",
             "get_container_environment_variable",
             "get_service_environment_variable",

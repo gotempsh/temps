@@ -6,7 +6,8 @@ use super::audit::{
     EnvironmentSleepStateChangedAudit, EnvironmentSubdomainUpdatedAudit,
     EnvironmentVariableDeletedAudit, EnvironmentVariablePromotedToSecretAudit,
     EnvironmentVariableSecretSuggestionDismissedAudit, EnvironmentVariableValueRevealedAudit,
-    EnvironmentVariableWrittenAudit, ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
+    EnvironmentVariableValuesRevealedAudit, EnvironmentVariableWrittenAudit,
+    ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
 use super::types::AppState;
 use axum::Router;
@@ -31,9 +32,11 @@ use super::types::{
     AddEnvironmentDomainRequest, CreateEnvironmentRequest, CreateEnvironmentVariableRequest,
     CreateProjectSecretRequest, EnvVarIntegrationInfo, EnvironmentDomainResponse, EnvironmentInfo,
     EnvironmentResponse, EnvironmentVariableResponse, EnvironmentVariableValueResponse,
+    EnvironmentVariableValuesQuery, EnvironmentVariableValuesResponse,
     GetEnvironmentVariablesQuery, GetProjectSecretsQuery, ProjectSecretEnvironmentInfo,
     ProjectSecretList, ProjectSecretResponse, ResolvedEnvVarResponse, ResolvedEnvVarSource,
-    SecretSuggestionResponse, UpdateEnvironmentSettingsRequest, UpdateEnvironmentSubdomainRequest,
+    RevealedEnvironmentVariableResponse, SecretSuggestionResponse,
+    UpdateEnvironmentSettingsRequest, UpdateEnvironmentSubdomainRequest,
     UpdateEnvironmentVariableRequest, UpdateProjectSecretRequest,
 };
 use crate::services::EnvironmentTeardownError;
@@ -1514,6 +1517,123 @@ pub async fn get_environment_variable_value(
     Ok(environment_variable_value_response(value))
 }
 
+/// Reveal every regular environment variable value of a project at once
+///
+/// The list (`GET /projects/{project_id}/env-vars`) masks each regular value
+/// as `***`. This returns the same rows with their plaintext, for a caller
+/// that may already reveal them one at a time
+/// (`GET /projects/{project_id}/env-vars/{key}/value`): it needs the same
+/// `secrets:read` or `environments:write` permission and is one audit
+/// record (`ENVIRONMENT_VARIABLE_VALUES_REVEALED`) naming every key, instead
+/// of one request and one record per key. Marked secrets stay write-only:
+/// their keys are listed in `omitted_secret_keys`, never their values.
+#[utoipa::path(
+    get,
+    path = "/projects/{project_id}/env-vars/values",
+    tag = "Projects",
+    responses(
+        (status = 200, description = "Regular variables with their plaintext values", body = EnvironmentVariableValuesResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions to reveal values"),
+        (status = 404, description = "Project not found"),
+        (status = 500, description = "Internal server error, or the reveal could not be audited")
+    ),
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        EnvironmentVariableValuesQuery
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_environment_variable_values(
+    State(state): State<Arc<AppState>>,
+    Path(project_id): Path<i32>,
+    Query(params): Query<EnvironmentVariableValuesQuery>,
+    RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, EnvironmentsRead);
+    project_scope_guard!(auth, project_id);
+    project_access_guard!(auth, project_id, state.project_access_checker);
+    // The same rule as the per-key reveal, checked before anything is read.
+    require_environment_variable_reveal(&auth, false)?;
+    require_project_environment_variable_reveal(
+        state.project_access_checker.as_ref(),
+        &auth,
+        project_id,
+    )
+    .await?;
+
+    state
+        .environment_service
+        .require_project(project_id)
+        .await?;
+    let values = state
+        .env_var_service
+        .get_environment_variable_values(project_id, params.environment_id)
+        .await?;
+
+    let audit_event = EnvironmentVariableValuesRevealedAudit {
+        context: reveal_audit_context(&auth, &metadata),
+        project_id,
+        environment_id: params.environment_id,
+        keys: values.variables.iter().map(|v| v.key.clone()).collect(),
+        var_ids: values.variables.iter().map(|v| v.id).collect(),
+    };
+    // Fail closed, as the per-key reveal does: no audit record, no values.
+    if let Err(audit_error) = state.audit_service.create_audit_log(&audit_event).await {
+        error!(
+            project_id = project_id,
+            environment_id = ?params.environment_id,
+            key_count = audit_event.keys.len(),
+            error = %audit_error,
+            "Failed to audit environment variable bulk reveal"
+        );
+        return Err(temps_core::error_builder::internal_server_error()
+            .title("Environment variables could not be revealed")
+            .detail(format!(
+                "The audit record for revealing {} value(s) of project {} could not be written",
+                audit_event.keys.len(),
+                project_id
+            ))
+            .build());
+    }
+    info!(
+        user_id = auth.user_id(),
+        project_id = project_id,
+        environment_id = ?params.environment_id,
+        key_count = audit_event.keys.len(),
+        omitted_secret_count = values.omitted_secret_keys.len(),
+        "env_var.reveal_bulk"
+    );
+
+    let response = EnvironmentVariableValuesResponse {
+        variables: values
+            .variables
+            .into_iter()
+            .map(|v| RevealedEnvironmentVariableResponse {
+                id: v.id,
+                key: v.key,
+                value: v.value,
+                created_at: v.created_at,
+                updated_at: v.updated_at,
+                environments: v
+                    .environments
+                    .into_iter()
+                    .map(|env| EnvironmentInfo {
+                        id: env.id,
+                        name: env.name,
+                        main_url: env.main_url,
+                        current_deployment_id: env.current_deployment_id,
+                    })
+                    .collect(),
+                include_in_preview: v.include_in_preview,
+            })
+            .collect(),
+        omitted_secret_keys: values.omitted_secret_keys,
+    };
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
+}
+
 fn reveal_audit_context(
     auth: &temps_auth::AuthContext,
     metadata: &RequestMetadata,
@@ -2928,6 +3048,10 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             get(get_resolved_environment_variables),
         )
         .route(
+            "/projects/{project_id}/env-vars/values",
+            get(get_environment_variable_values),
+        )
+        .route(
             "/projects/{project_id}/env-vars",
             post(create_environment_variable),
         )
@@ -2991,6 +3115,7 @@ fn secret_routes() -> Router<Arc<AppState>> {
         delete_environment_variable,
         dismiss_environment_variable_secret_suggestion,
         get_environment_variable_value,
+        get_environment_variable_values,
         get_resolved_environment_variable_value,
         list_project_secrets,
         get_project_secret,
@@ -3015,6 +3140,8 @@ fn secret_routes() -> Router<Arc<AppState>> {
             crate::services::generated_value::GeneratedValueKind,
             UpdateEnvironmentVariableRequest,
             EnvironmentVariableValueResponse,
+            EnvironmentVariableValuesResponse,
+            RevealedEnvironmentVariableResponse,
             GetEnvironmentVariablesQuery,
             EnvironmentInfo,
             ResolvedEnvVarResponse,
@@ -4501,6 +4628,232 @@ mod tests {
             let (_, _, body) = get_json(app, &uri, reader()).await;
             assert_eq!(body["items"].as_array().unwrap().len(), 1);
             assert_eq!(body["items"][0]["key"], "FIRST_TOKEN");
+        }
+
+        /// `GET /projects/{project_id}/env-vars/values`, with the request
+        /// metadata the reveal's audit record needs.
+        async fn reveal_values(
+            app: axum::Router,
+            uri: &str,
+            auth: Option<temps_auth::AuthContext>,
+        ) -> (StatusCode, HeaderMap, serde_json::Value) {
+            let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "127.0.0.1".to_string(),
+                user_agent: "bulk-reveal-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "https://cp.example.test".to_string(),
+                scheme: "https".to_string(),
+                host: "cp.example.test".to_string(),
+                is_secure: true,
+            });
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, headers, body)
+        }
+
+        async fn insert_keyed_variable(
+            test_db: &TestDatabase,
+            project_id: i32,
+            key: &str,
+            value: &str,
+            is_secret: bool,
+        ) -> i32 {
+            EnvVarService::new(
+                test_db.connection_arc(),
+                Arc::new(EncryptionService::new(ENCRYPTION_KEY).unwrap()),
+            )
+            .create_environment_variable(
+                project_id,
+                vec![],
+                key.to_string(),
+                value.to_string(),
+                false,
+                is_secret,
+            )
+            .await
+            .unwrap()
+            .id
+        }
+
+        /// The bulk reveal is refused before anything is read: without a
+        /// token, for a caller who may only see that variables exist, and for
+        /// a project viewer whose instance role alone would allow it.
+        #[tokio::test]
+        async fn bulk_reveal_needs_the_reveal_permission_and_reads_nothing_otherwise() {
+            let uri = "/projects/3/env-vars/values";
+            let refused = [
+                (None, None, StatusCode::UNAUTHORIZED),
+                (
+                    Some(test_auth_context(temps_auth::Role::Reader)),
+                    None,
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(test_api_key_context(vec![Permission::EnvironmentsRead])),
+                    None,
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(test_auth_context(temps_auth::Role::User)),
+                    Some(checker(Ok(Some(project_viewer())))),
+                    StatusCode::FORBIDDEN,
+                ),
+            ];
+            for (auth, project_checker, expected) in refused {
+                let audit = Arc::new(RecordingAuditLogger::default());
+                let (status, headers, body) = reveal_values(
+                    app(untouchable_db(), audit.clone(), project_checker),
+                    uri,
+                    auth,
+                )
+                .await;
+                assert_eq!(status, expected, "{body}");
+                if expected == StatusCode::FORBIDDEN {
+                    assert!(is_problem(&headers), "403 must be Problem Details");
+                }
+                assert!(audit.serialized_operations.lock().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn bulk_reveal_of_a_missing_project_is_a_404_naming_it() {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<temps_entities::projects::Model>::new()])
+                .into_connection();
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let (status, headers, body) = reveal_values(
+                app(Arc::new(db), audit.clone(), None),
+                "/projects/999/env-vars/values",
+                Some(test_auth_context(temps_auth::Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(is_problem(&headers));
+            assert!(body["detail"].as_str().unwrap().contains("999"), "{body}");
+            assert!(audit.serialized_operations.lock().unwrap().is_empty());
+        }
+
+        /// One request returns every regular value of the project, names the
+        /// marked secrets without their values, is not cached, and writes one
+        /// audit record that lists the keys and never a value. Another
+        /// project's variables are not included.
+        #[tokio::test]
+        async fn bulk_reveal_returns_regular_values_and_audits_once() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let api_url =
+                insert_keyed_variable(&test_db, project_id, "API_URL", "https://api.test", false)
+                    .await;
+            let db_url = insert_keyed_variable(
+                &test_db,
+                project_id,
+                "DATABASE_URL",
+                "postgres://app:hunter2@db/app",
+                false,
+            )
+            .await;
+            insert_keyed_variable(&test_db, project_id, "STRIPE_KEY", "sk-write-only", true).await;
+            let other_project = projects::ActiveModel {
+                name: Set("Other".to_string()),
+                slug: Set("other".to_string()),
+                repo_name: Set("other".to_string()),
+                repo_owner: Set("operator".to_string()),
+                directory: Set("/".to_string()),
+                main_branch: Set("main".to_string()),
+                preset: Set(Preset::Nixpacks),
+                ..Default::default()
+            }
+            .insert(test_db.connection())
+            .await
+            .unwrap()
+            .id;
+            insert_keyed_variable(&test_db, other_project, "OTHER_TOKEN", "not-yours", false).await;
+
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let (status, headers, body) = reveal_values(
+                app(test_db.connection_arc(), audit.clone(), None),
+                &format!("/projects/{project_id}/env-vars/values"),
+                Some(test_auth_context(temps_auth::Role::User)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                headers
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store")
+            );
+            let variables = body["variables"].as_array().unwrap();
+            let pairs: Vec<(&str, &str)> = variables
+                .iter()
+                .map(|v| (v["key"].as_str().unwrap(), v["value"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                pairs,
+                [
+                    ("API_URL", "https://api.test"),
+                    ("DATABASE_URL", "postgres://app:hunter2@db/app"),
+                ]
+            );
+            assert_eq!(variables[0]["id"], api_url);
+            assert!(variables[0]["created_at"].as_str().unwrap().ends_with('Z'));
+            assert_eq!(
+                body["omitted_secret_keys"],
+                serde_json::json!(["STRIPE_KEY"])
+            );
+            let text = body.to_string();
+            assert!(!text.contains("sk-write-only"), "{text}");
+            assert!(!text.contains("not-yours"), "{text}");
+
+            let records = audit.serialized_operations.lock().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].0, "ENVIRONMENT_VARIABLE_VALUES_REVEALED");
+            let record: serde_json::Value = serde_json::from_str(&records[0].1).unwrap();
+            assert_eq!(record["project_id"], project_id);
+            assert_eq!(
+                record["keys"],
+                serde_json::json!(["API_URL", "DATABASE_URL"])
+            );
+            assert_eq!(record["var_ids"], serde_json::json!([api_url, db_url]));
+            assert!(!records[0].1.contains("hunter2"), "no value in the audit");
+            assert!(!records[0].1.contains("api.test"), "no value in the audit");
+        }
+
+        /// Without an audit record there is no reveal: the values are not
+        /// returned when the record cannot be written.
+        #[tokio::test]
+        async fn bulk_reveal_fails_closed_when_the_audit_write_fails() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            insert_variable(&test_db, project_id, false).await;
+            let audit = Arc::new(RecordingAuditLogger {
+                fail: true,
+                ..Default::default()
+            });
+            let (status, headers, body) = reveal_values(
+                app(test_db.connection_arc(), audit, None),
+                &format!("/projects/{project_id}/env-vars/values"),
+                Some(test_auth_context(temps_auth::Role::Admin)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(is_problem(&headers));
+            assert!(!body.to_string().contains("hunter2"), "{body}");
         }
     }
 

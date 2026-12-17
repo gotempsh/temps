@@ -855,6 +855,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_challenge_token",
             "get_container_environment_variable",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_or_create_dsn",
             "get_provider_key",
             "get_resolved_environment_variable_value",

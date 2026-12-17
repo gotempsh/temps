@@ -35390,6 +35390,30 @@
         ],
         "type": "object"
       },
+      "EnvironmentVariableValuesResponse": {
+        "description": "Every regular variable of a project (or of one environment) with its\nplaintext, from one audited reveal.",
+        "properties": {
+          "omitted_secret_keys": {
+            "description": "Keys of the marked secrets in the same scope. Secrets are write-only:\nthey are named here so a copy or a comparison knows they exist, and\ntheir values are never returned.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "variables": {
+            "description": "Regular variables, in the list's order (by key, then ID).",
+            "items": {
+              "$ref": "#/components/schemas/RevealedEnvironmentVariableResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "variables",
+          "omitted_secret_keys"
+        ],
+        "type": "object"
+      },
       "EnvironmentVolumeListResponse": {
         "properties": {
           "page": {
@@ -77958,6 +77982,49 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RevealedEnvironmentVariableResponse": {
+        "description": "A regular environment variable with its plaintext value.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "environments": {
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentInfo"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "include_in_preview": {
+            "description": "Include this environment variable in preview environments",
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "value",
+          "created_at",
+          "updated_at",
+          "environments",
+          "include_in_preview"
+        ],
         "type": "object"
       },
       "RevenueAmount": {
@@ -181776,6 +181843,70 @@
           }
         ],
         "summary": "Reveal the plaintext value of a resolved environment variable.",
+        "tags": [
+          "Projects"
+        ]
+      }
+    },
+    "/projects/{project_id}/env-vars/values": {
+      "get": {
+        "description": "The list (`GET /projects/{project_id}/env-vars`) masks each regular value\nas `***`. This returns the same rows with their plaintext, for a caller\nthat may already reveal them one at a time\n(`GET /projects/{project_id}/env-vars/{key}/value`): it needs the same\n`secrets:read` or `environments:write` permission and is one audit\nrecord (`ENVIRONMENT_VARIABLE_VALUES_REVEALED`) naming every key, instead\nof one request and one record per key. Marked secrets stay write-only:\ntheir keys are listed in `omitted_secret_keys`, never their values.",
+        "operationId": "get_environment_variable_values",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the variables of this environment, as the list filters them.",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentVariableValuesResponse"
+                }
+              }
+            },
+            "description": "Regular variables with their plaintext values"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions to reveal values"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error, or the reveal could not be audited"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Reveal every regular environment variable value of a project at once",
         "tags": [
           "Projects"
         ]

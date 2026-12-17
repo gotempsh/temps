@@ -7,7 +7,7 @@ use temps_core::secret_string::SecretString;
 use temps_core::{AuditLogger, ProjectEnvVarsProvider};
 use temps_entities::deployment_config::DeploymentConfig;
 use temps_shield::ShieldMode;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::services::env_var_service::EnvVarService;
 use crate::services::environment_service::EnvironmentService;
@@ -130,6 +130,38 @@ pub struct EnvironmentVariableResponse {
     /// should probably be stored as a secret. Advice only: nothing is changed
     /// automatically. Absent for secrets and once dismissed.
     pub secret_suggestion: Option<SecretSuggestionResponse>,
+}
+
+/// Query of the bulk value reveal.
+#[derive(Deserialize, IntoParams)]
+pub struct EnvironmentVariableValuesQuery {
+    /// Only the variables of this environment, as the list filters them.
+    pub environment_id: Option<i32>,
+}
+
+/// Every regular variable of a project (or of one environment) with its
+/// plaintext, from one audited reveal.
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct EnvironmentVariableValuesResponse {
+    /// Regular variables, in the list's order (by key, then ID).
+    pub variables: Vec<RevealedEnvironmentVariableResponse>,
+    /// Keys of the marked secrets in the same scope. Secrets are write-only:
+    /// they are named here so a copy or a comparison knows they exist, and
+    /// their values are never returned.
+    pub omitted_secret_keys: Vec<String>,
+}
+
+/// A regular environment variable with its plaintext value.
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct RevealedEnvironmentVariableResponse {
+    pub id: i32,
+    pub key: String,
+    pub value: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub environments: Vec<EnvironmentInfo>,
+    /// Include this environment variable in preview environments
+    pub include_in_preview: bool,
 }
 
 /// Why a regular environment variable should probably be a secret.
