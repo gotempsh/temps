@@ -16460,7 +16460,7 @@ Addresses that deliver mail to a project
 
 - `list` (`ls`) - List receiving addresses
 - `add` - Route an address (local part @ receiving domain) to a project
-- `update` - Rename an address or change whether it accepts suspicious mail
+- `update` - Rename an address or change whether suspicious mail sends the email.received webhook
 - `remove` (`rm`) - Stop receiving on an address; received mail is kept
 
 #### `email-inbound addresses list` (alias: `ls`)
@@ -16489,11 +16489,11 @@ Route an address (local part @ receiving domain) to a project
 | `--local-part <name>` | The part before @, e.g. support | - | Yes |
 | `--project-id <id>` | Project that receives the mail | - | Yes |
 | `--name <name>` | A label for the address | - | No |
-| `--deliver-suspicious` | Also deliver mail SES flags as spam or virus | - | No |
+| `--deliver-suspicious` | Also send the email.received webhook for mail that fails the spam or DMARC check (all mail is stored; mail failing the virus scan never sends it) | - | No |
 
 #### `email-inbound addresses update`
 
-Rename an address or change whether it accepts suspicious mail
+Rename an address or change whether suspicious mail sends the email.received webhook
 
 **Options:**
 
@@ -16501,8 +16501,8 @@ Rename an address or change whether it accepts suspicious mail
 |------|-------------|---------|----------|
 | `--id <id>` | Address ID | - | Yes |
 | `--name <name>` | A label for the address | - | No |
-| `--deliver-suspicious` | Deliver mail SES flags as spam or virus | - | No |
-| `--no-deliver-suspicious` | Drop mail SES flags as spam or virus | - | No |
+| `--deliver-suspicious` | Send the email.received webhook for mail that fails the spam or DMARC check | - | No |
+| `--no-deliver-suspicious` | Store mail that fails the spam or DMARC check without sending the webhook | - | No |
 
 #### `email-inbound addresses remove` (alias: `rm`)
 
