@@ -87,21 +87,41 @@ pub struct EnvFilePlan {
     pub source: EnvFileSource,
 }
 
+/// Whether `key` can be written to a dotenv file: a shell identifier.
+pub(super) fn is_env_file_key(key: &str) -> bool {
+    let mut key_chars = key.chars();
+    key_chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && key_chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Whether `key` is a name a container accepts that a dotenv file does not
+/// (it has a `.` or a `-`), so it reaches services through the env
+/// override's `environment:` map rather than an env file.
+pub(super) fn is_override_only_key(key: &str) -> bool {
+    !is_env_file_key(key) && temps_core::names::check_env_var_key("key", key).is_ok()
+}
+
 /// Render environment variables as `KEY=value` lines for an env file.
 ///
 /// Keys are emitted in sorted order so redeploying with an unchanged set
 /// produces an identical file (`HashMap` iteration order is not stable).
+///
+/// A dotenv file only takes shell identifiers. A name a container still
+/// accepts but a dotenv file does not (`discovery.type`, `APP-MODE`) is left
+/// out here: [`is_override_only_key`] names those, and the generated env
+/// override passes them to every service through its `environment:` map
+/// instead. Any other name fails the deployment.
 pub(super) fn render_env_file(vars: &HashMap<String, String>) -> Result<String, ComposeError> {
     let mut entries: Vec<(&String, &String)> = vars.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     let mut rendered = String::new();
     for (key, value) in entries {
-        let mut key_chars = key.chars();
-        let valid_key = key_chars
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-            && key_chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        if !valid_key {
+        if !is_env_file_key(key) {
+            if is_override_only_key(key) {
+                continue;
+            }
             return Err(ComposeError::InvalidEnvironmentVariable {
                 key: key.clone(),
                 reason: "keys must match [A-Za-z_][A-Za-z0-9_]*".to_string(),

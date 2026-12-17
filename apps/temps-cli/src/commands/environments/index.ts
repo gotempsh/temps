@@ -8,6 +8,7 @@ import * as tty from 'node:tty'
 import { requireAuth } from '../../config/store.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { applyEnvVariables, envImportRequests } from '../../lib/env-var-import.js'
 import { parseEnvFile } from '../../lib/env-file.js'
 import { resolveProjectFlag } from '../../lib/project-id.js'
 import {
@@ -1108,56 +1109,25 @@ async function importEnvVars(
     })
     environmentIds = selected
   }
+  if (environmentIds.length === 0) {
+    // Nothing selected would make every variable project-wide, inherited
+    // by every non-preview environment.
+    errorOutput('No environment selected. Select at least one environment to import into.')
+    return
+  }
 
   const projectId = await getProjectId(project)
-  let created = 0
-  let updated = 0
-  let skipped = 0
-  let failed = 0
-
-  for (const [key, value] of Object.entries(variables)) {
-    const existing = existingVars.find(v => v.key === key)
-
-    if (existing) {
-      if (options.overwrite) {
-        try {
-          await updateEnvironmentVariable({
-            client,
-            path: { project_id: projectId, var_id: existing.id },
-            body: {
-              key,
-              value,
-              environment_ids: environmentIds,
-              include_in_preview: true,
-            },
-          })
-          updated++
-        } catch (e) {
-          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
-          failed++
-        }
-      } else {
-        skipped++
-      }
-    } else {
-      try {
-        await createEnvironmentVariable({
-          client,
-          path: { project_id: projectId },
-          body: {
-            key,
-            value,
-            environment_ids: environmentIds,
-            include_in_preview: true,
-          },
-        })
-        created++
-      } catch (e) {
-        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
-        failed++
-      }
-    }
-  }
+  const { created, updated, skipped, failed } = await applyEnvVariables(
+    variables,
+    existingVars,
+    Boolean(options.overwrite),
+    envs.filter(environment => environmentIds.includes(environment.id)),
+    envImportRequests(projectId, {
+      create: request => createEnvironmentVariable({ client, ...request }),
+      update: request => updateEnvironmentVariable({ client, ...request }),
+    }),
+    failure,
+  )
 
   newline()
   const summary = `${created} created, ${updated} updated, ${skipped} skipped`

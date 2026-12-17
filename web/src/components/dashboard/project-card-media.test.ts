@@ -2,7 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { projectCardMediaSources } from './project-card-media'
+import {
+  DEPLOYMENT_ICON_PATHS,
+  projectCardMediaSources,
+} from './project-card-media'
+
+const SITE_ICONS = DEPLOYMENT_ICON_PATHS.map((path) => ({
+  kind: 'favicon' as const,
+  src: `https://example.temps.sh${path}`,
+}))
 
 describe('project card media fallbacks', () => {
   test('prefers the persisted service-template logo over deployment media', () => {
@@ -14,7 +22,7 @@ describe('project card media fallbacks', () => {
       )
     ).toEqual([
       { kind: 'template', src: '/templates/keycloak.svg' },
-      { kind: 'favicon', src: 'https://example.temps.sh/favicon.ico' },
+      ...SITE_ICONS,
       {
         kind: 'screenshot',
         src: '/api/files/screenshots/project.webp',
@@ -29,12 +37,24 @@ describe('project card media fallbacks', () => {
         'screenshots/project.webp'
       )
     ).toEqual([
-      { kind: 'favicon', src: 'https://example.temps.sh/favicon.ico' },
+      ...SITE_ICONS,
       {
         kind: 'screenshot',
         src: '/api/files/screenshots/project.webp',
       },
     ])
+  })
+
+  test('after /favicon.ico, tries the paths a site declares its icon at', () => {
+    // A site can declare its icon only in <link rel="icon"> and answer
+    // /favicon.ico with a 404 (Next.js app/icon.png is served at /icon.png).
+    const favicons = projectCardMediaSources('https://example.temps.sh/a/b')
+      .filter((source) => source.kind === 'favicon')
+      .map((source) => source.src)
+    expect(favicons[0]).toBe('https://example.temps.sh/favicon.ico')
+    expect(favicons).toContain('https://example.temps.sh/icon.png')
+    expect(favicons).toContain('https://example.temps.sh/icon.svg')
+    expect(new Set(favicons).size).toBe(favicons.length)
   })
 
   test('keeps an absolute screenshot storage path valid', () => {

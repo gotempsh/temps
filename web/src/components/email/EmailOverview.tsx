@@ -11,6 +11,7 @@ import { Check } from 'lucide-react'
 import { Link } from 'react-router'
 import { useEmailSetupInput } from './useEmailSetup'
 import { fetchEmailStats, fetchEventStats } from './email-queries'
+import { StatTile } from './StatTile'
 
 function SetupStep({
   step,
@@ -97,32 +98,6 @@ export function EmailGetStarted() {
   )
 }
 
-function Tile({
-  label,
-  value,
-  rate,
-}: {
-  label: string
-  value: number
-  rate?: number | null
-}) {
-  return (
-    <div className="min-w-0 space-y-1 bg-background p-4">
-      <dt className="truncate text-sm text-muted-foreground">{label}</dt>
-      <dd className="flex items-baseline gap-2">
-        <span className="text-2xl font-semibold tabular-nums">
-          {value.toLocaleString()}
-        </span>
-        {rate != null && (
-          <span className="text-sm text-muted-foreground tabular-nums">
-            {Math.round(rate)}%
-          </span>
-        )}
-      </dd>
-    </div>
-  )
-}
-
 /**
  * Delivery and engagement in one strip. Events span every email on the
  * instance, so only an administrator can read them; everyone else gets the
@@ -170,30 +145,30 @@ export function EmailStatsStrip() {
       >
         {engagement ? (
           <>
-            <Tile label="Sent" value={sent} />
-            <Tile
+            <StatTile label="Sent" value={sent} />
+            <StatTile
               label="Opened"
               value={engagement.opened}
               rate={engagement.open_rate}
             />
-            <Tile
+            <StatTile
               label="Clicked"
               value={engagement.clicked}
               rate={engagement.click_rate}
             />
-            <Tile
+            <StatTile
               label="Bounced"
               value={engagement.bounced}
               rate={engagement.bounce_rate}
             />
-            <Tile label="Complained" value={engagement.complained} />
-            <Tile label="Failed" value={failed} />
+            <StatTile label="Complained" value={engagement.complained} />
+            <StatTile label="Failed" value={failed} />
           </>
         ) : (
           <>
-            <Tile label="Total" value={total} />
-            <Tile label="Sent" value={sent} />
-            <Tile label="Failed" value={failed} />
+            <StatTile label="Total" value={total} />
+            <StatTile label="Sent" value={sent} />
+            <StatTile label="Failed" value={failed} />
           </>
         )}
       </dl>

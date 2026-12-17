@@ -1792,7 +1792,8 @@ jobs:
         or (kind(=example) and package(temps-plugin-sdk))
         or (kind(=lib) and (package(temps-auth) or package(temps-ai-gateway) or
         package(temps-project-groups) or package(temps-analytics) or
-        package(temps-email) or package(temps-status-page)))
+        package(temps-email) or package(temps-email-inbound) or
+        package(temps-status-page)))
     steps: *unit-test-steps
 
   # ---------------------------------------------------------------------------

@@ -13,6 +13,14 @@ pub enum FunnelError {
     #[error("Funnel {funnel_id} not found in project {project_id}")]
     NotFound { project_id: i32, funnel_id: i32 },
 
+    /// The funnel name is blank, too long, or contains a control or
+    /// invisible formatting character.
+    #[error("Invalid funnel name in project {project_id}: {source}")]
+    InvalidName {
+        project_id: i32,
+        source: temps_core::names::NameError,
+    },
+
     /// The funnels or funnel steps tables could not be read or written.
     #[error("Funnel query failed: {0}")]
     Database(#[from] DbErr),

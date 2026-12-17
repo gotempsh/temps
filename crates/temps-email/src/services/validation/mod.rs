@@ -10,6 +10,7 @@
 
 mod misc;
 mod mx;
+pub use mx::{lookup_mx, MxRecords};
 mod smtp;
 mod syntax;
 

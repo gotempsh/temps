@@ -46,6 +46,7 @@ temps-providers-postgres = { path = "../temps-providers-postgres" }
 temps-providers-core = { path = "../temps-providers-core", features = ["test-support"] }
 anyhow = { workspace = true }
 testcontainers = { workspace = true }
+axum = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

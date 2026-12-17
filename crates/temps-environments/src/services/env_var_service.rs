@@ -34,6 +34,14 @@ pub enum EnvVarError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
+    /// The key is not a name a container accepts as an environment variable,
+    /// so a deployment with it would fail.
+    #[error("Invalid environment variable in project {project_id}: {source}")]
+    InvalidKey {
+        project_id: i32,
+        source: temps_core::names::NameError,
+    },
+
     #[error("Failed to encrypt environment variable '{key}': {reason}")]
     EncryptionFailed { key: String, reason: String },
 
@@ -502,6 +510,8 @@ impl EnvVarService {
         include_in_preview: bool,
         is_secret: bool,
     ) -> Result<EnvVarWithEnvironments, EnvVarError> {
+        let key = temps_core::names::env_var_key("key", &key)
+            .map_err(|source| EnvVarError::InvalidKey { project_id, source })?;
         if is_secret && value.is_empty() {
             return Err(EnvVarError::SecretValueRequired {
                 key,
@@ -644,9 +654,8 @@ impl EnvVarService {
                     // read and our own write lets a deliberate blank land on
                     // a row that has since become secret, which is the
                     // unrecoverable state both guards exist to prevent.
-                    let env_var = Self::lock_for_write(txn, project_id, var_id).await?.ok_or(
-                        EnvVarError::Other("Environment variable not found".to_string()),
-                    )?;
+                    let (env_var, key) =
+                        Self::lock_to_save_as(txn, project_id, var_id, &key).await?;
                     // Links to deleted environments survive the update (see
                     // `linked_deleted_environments`). A client that read the
                     // variable's environments and sends them back includes
@@ -914,6 +923,27 @@ impl EnvVarService {
     /// modifying the variable (rotation resets them, deletion cascades to them)
     /// keeps the lock order the same as a running check's, so the two cannot
     /// deadlock.
+    /// Locks the variable for an update (see [`Self::lock_for_write`]) and
+    /// checks `key`, the key it is about to be saved under. The key is
+    /// checked only when it changes: a variable saved before the check still
+    /// loads and saves, and can be renamed to a valid key.
+    async fn lock_to_save_as(
+        txn: &DatabaseTransaction,
+        project_id: i32,
+        var_id: i32,
+        key: &str,
+    ) -> Result<(env_vars::Model, String), EnvVarError> {
+        let env_var =
+            Self::lock_for_write(txn, project_id, var_id)
+                .await?
+                .ok_or(EnvVarError::Other(
+                    "Environment variable not found".to_string(),
+                ))?;
+        let key = temps_core::names::renamed_env_var_key("key", key, &env_var.key)
+            .map_err(|source| EnvVarError::InvalidKey { project_id, source })?;
+        Ok((env_var, key))
+    }
+
     async fn lock_for_write(
         txn: &DatabaseTransaction,
         project_id: i32,
@@ -2150,6 +2180,82 @@ mod tests {
         assert!(outcome.changed_fields.contains(&"value"));
         assert!(!outcome.changed_fields.contains(&"key"));
         assert!(!outcome.promoted_to_secret);
+    }
+
+    #[tokio::test]
+    async fn test_create_rejects_a_key_a_container_cannot_use_before_touching_the_database() {
+        // No query results are queued: reaching the database would fail with
+        // a different error than the one asserted.
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = EnvVarService::new(db, make_encryption_service());
+        let too_long = "K".repeat(256);
+        for key in [
+            "",
+            "   ",
+            "A B",
+            "A=B",
+            "1ABC",
+            "export API_URL",
+            too_long.as_str(),
+        ] {
+            let error = service
+                .create_environment_variable(10, vec![], key.to_string(), "v".into(), false, false)
+                .await
+                .expect_err("an invalid key must be refused");
+            assert!(
+                matches!(&error, EnvVarError::InvalidKey { project_id: 10, source } if source.field() == "key"),
+                "{key:?}: {error:?}"
+            );
+            let problem = temps_core::problemdetails::Problem::from(error);
+            assert_eq!(
+                problem.status_code,
+                axum::http::StatusCode::BAD_REQUEST,
+                "{key:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_rejects_renaming_a_variable_to_an_invalid_key() {
+        let encryption_service = make_encryption_service();
+        let encrypted = encryption_service.encrypt_string("v").unwrap();
+        let before = make_env_var_model_full(8, 10, "API_URL", &encrypted, true, false);
+        let after = before.clone();
+        let service = EnvVarService::new(mock_update_db(before, after), encryption_service);
+
+        let error = service
+            .update_environment_variable(10, 8, "".to_string(), None, vec![], false, None)
+            .await
+            .expect_err("an empty key must be refused");
+        assert!(
+            matches!(error, EnvVarError::InvalidKey { project_id: 10, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_keeps_a_key_saved_before_the_check() {
+        // A variable stored with a key the check now refuses still saves when
+        // its key is sent back unchanged, so it can be edited and renamed.
+        let encryption_service = make_encryption_service();
+        let encrypted = encryption_service.encrypt_string("v").unwrap();
+        let before = make_env_var_model_full(9, 10, "export API_URL", &encrypted, true, false);
+        let after = before.clone();
+        let service = EnvVarService::new(mock_update_db(before, after), encryption_service);
+
+        let outcome = service
+            .update_environment_variable(
+                10,
+                9,
+                "export API_URL".to_string(),
+                None,
+                vec![],
+                false,
+                None,
+            )
+            .await
+            .expect("an unchanged legacy key must still save");
+        assert!(!outcome.changed_fields.contains(&"key"));
     }
 
     #[tokio::test]
