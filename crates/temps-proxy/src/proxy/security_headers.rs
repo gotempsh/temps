@@ -360,6 +360,13 @@ mod security_headers_tests {
                 None,
             ),
             (json!({}), None, instance),
+            // "custom" with no header of its own has no values, and does not
+            // fall back to the instance's.
+            (
+                json!({ "headers": { "enabled": true, "preset": "custom" } }),
+                None,
+                None,
+            ),
         ] {
             assert_eq!(
                 referrer_policy(false, security.clone()).await?.as_deref(),
@@ -390,6 +397,13 @@ mod security_headers_tests {
                 None,
             ),
             (json!({ "enabled": true }), Some("same-origin")),
+            // The shared off outranks inheriting the instance's headers and the
+            // headers set here alike.
+            (json!({ "enabled": false }), None),
+            (
+                json!({ "enabled": false, "headers": { "referrerPolicy": "origin" } }),
+                None,
+            ),
             // Saved as "Inherit from global", which never applied any. Live
             // sites do not gain a Content-Security-Policy until someone
             // switches their headers on.

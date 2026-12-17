@@ -52,8 +52,12 @@ pub async fn lock_node_placements<C: sea_orm::ConnectionTrait>(
 pub struct SecurityConfig {
     /// Older switch shared by security headers and rate limiting, kept for
     /// configurations saved before each had its own. It is only read for a
-    /// feature whose own `enabled` is not set. Prefer `headers.enabled` and
-    /// `rateLimiting.enabled`.
+    /// feature whose own `enabled` is not set. Its `false` then adds no
+    /// security headers at all: not a preset's, not headers set here, and not
+    /// the instance's that a missing `headers` would otherwise inherit. For
+    /// rate limiting it withholds the limits stored here but not the
+    /// instance's. Its `true` switches on a `rateLimiting` object stored here.
+    /// Prefer `headers.enabled` and `rateLimiting.enabled`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 
@@ -141,8 +145,9 @@ pub struct SecurityHeadersConfig {
     /// none, even when the instance does, and so does the preset "disabled".
     /// When absent, the older shared `security.enabled: false` adds none, an
     /// empty `headers` object adds none whatever that switch says, a `headers`
-    /// object with a preset or a header of its own adds those, and no
-    /// `headers` at all inherits from the instance. An environment's headers
+    /// object with a preset or a header of its own adds those (none for a
+    /// "custom" or unknown preset with no header set), and no `headers` at
+    /// all inherits from the instance. An environment's headers
     /// are stored but not applied: the proxy uses the project's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -151,6 +156,8 @@ pub struct SecurityHeadersConfig {
     /// Its headers are sent only while none of the four headers below is
     /// set: setting any of them replaces the whole preset, so only the
     /// headers set here are sent. "disabled" sends none, even then.
+    /// "custom", or a name not listed here, has no headers of its own: with
+    /// none of the four set it sends none, not the instance's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
 
