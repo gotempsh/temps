@@ -1,0 +1,224 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+# ADR-131: Consolidate the vault and access data model
+
+**Status:** Draft
+**Date:** 2026-12-17
+
+## Context
+
+Vault access (ADR-013, ADR-103) grew in steps: first per-project services
+and grants for sandboxes, then vaults, bundles and sessions, then
+instance-level vaults with explicit links. Each step kept the previous
+schema working, so the current tables carry four kinds of debt:
+
+- **Relationships stored as arrays.**
+  - `access_vaults.service_ids`, `access_bundles.service_ids`,
+    `access_sessions.grant_ids` and
+    `sandbox_access_runtime_records.applied_grant_ids` are `text[]`.
+  - No foreign key protects them. Triggers and side tables make up for
+    it: `access_vault_service_history`, `legacy_removed_service_ids` and the
+    membership fences.
+- **Version numbers without history.**
+  - Services, vaults and bundles carry a `version` counter, but earlier
+    versions are not kept.
+  - So every grant copies the service policy into `policy_snapshot`, and
+    every session copies `bundle_name` and `bundle_version`. "What exactly
+    did this person approve" is answered from copies, not references.
+- **Sandbox-only consumers.** `sandbox_id NOT NULL` sits on sessions,
+  grants, runtimes and authorizations, next to
+  `consumer_kind CHECK (= 'sandbox')`. Every new kind of consumer (ADR-130's
+  API keys, and later deployments, functions, jobs or CI identities) would
+  add a nullable column to each of these tables. ADR-118 asks for the
+  opposite.
+- **Two approval paths and transition scaffolding.**
+  - Two ways to approve access exist side by side:
+    - per service: `sandbox_service_assignments` and
+      `sandbox_access_authorizations`;
+    - per bundle: `access_sessions`.
+  - Scaffolding from the move to instance-level vaults remains:
+    - `legacy_approval_before`, `legacy_service_ids` and
+      `legacy_project_link`;
+    - the backfill tables;
+    - nullable `project_id` columns on resources no longer owned by a
+      project;
+    - a writable view kept for older binaries.
+  - The `sandbox_` prefix sits on tables that are no longer sandbox-only.
+
+## Decision
+
+### Target model
+
+```mermaid
+erDiagram
+    access_services ||--|{ access_service_revisions : "immutable revisions"
+    access_vaults ||--o{ access_vault_services : "membership"
+    access_services ||--o{ access_vault_services : ""
+    access_vaults ||--o{ access_bundles : ""
+    access_bundles ||--|{ access_bundle_revisions : "immutable revisions"
+    access_bundle_revisions ||--|{ access_bundle_revision_services : "contents"
+
+    access_consumers ||--o{ access_vault_links : "or a project"
+    access_vaults ||--o{ access_vault_links : ""
+    access_consumers ||--o{ access_sessions : ""
+    access_vault_links ||--o{ access_sessions : "always set"
+    access_bundle_revisions ||--o{ access_sessions : "what was approved"
+    access_sessions ||--|{ access_grants : "one per service"
+    access_service_revisions ||--o{ access_grants : "policy in force"
+
+    access_consumers ||--o{ access_runtimes : "placed proxies"
+    access_authorities ||--o{ access_runtimes : ""
+    access_runtimes ||--o{ access_runtime_grants : "applied"
+    access_grants ||--o{ access_runtime_grants : ""
+    access_runtimes ||--o{ access_delivery : "outbox"
+```
+
+Rules of the target model:
+
+1. **Revisions are immutable.**
+   - Editing a service or bundle writes a new revision row.
+   - A session references the bundle revision it was approved for, and a
+     grant references the service revision it enforces, both by foreign
+     key. No policy or bundle copies remain.
+   - The credential stays on the service, not on the revision, so rotating
+     a credential never changes an approval.
+2. **No arrays for relationships.** Vault membership, bundle contents, a
+   session's grants (`access_grants.session_id`) and the grants applied to
+   a runtime are rows with foreign keys.
+3. **One consumer table.**
+   - `access_consumers` holds one row per principal, with one nullable
+     foreign key per kind and a check that exactly one matches the kind.
+   - Sessions and runtimes reference the consumer. A grant gets it through
+     its session, and the access log through the session as well.
+   - A new kind of consumer adds a column to this one table.
+4. **One approval path:** a link, then a session, then grants.
+   - Every session has a link.
+   - A single-service approval is a session for a one-service bundle.
+   - `sandbox_service_assignments` and `sandbox_access_authorizations` are
+     retired.
+5. **Data plane state is separate.** `access_authorities` per node,
+   `access_runtimes` per placed proxy (owned by a consumer), the
+   `access_runtime_grants` join and the `access_delivery` outbox. Only
+   consumers that need a placed proxy have runtimes.
+6. **Projects are link targets only.** No `project_id` on services, vaults
+   or bundles. All tables use the `access_` prefix.
+
+`access_vault_service_history` stays: it answers a different question
+("which services was this vault ever allowed to audit"), which current
+membership cannot.
+
+### Migration in phases
+
+The tables hold approval history, and ADR-103 requires a downgrade to refuse
+rather than lose it. So the model changes in phases. Each phase is its own
+migration, compatible with the previous binary, with a guarded `down`.
+
+**Phase 1: the new tables, mirrored from the old ones (this ADR's
+migration, `m20261217_000001_access_data_model_foundation`).** Additive
+only: no existing table is altered and no existing row is rewritten.
+
+- `access_consumers`:
+  - one row per sandbox, `consumer_sandbox_<id>`, filled for existing
+    sandboxes and by a trigger on new ones;
+  - deleted with its sandbox.
+- `access_service_revisions`:
+  - each service's current version;
+  - plus older versions recovered from the `policy_snapshot` that existing
+    grants copied, marked `recovered` with an unknown maximum lifetime;
+  - a trigger records every later version.
+- `access_bundle_revisions` and `access_bundle_revision_services`:
+  - each bundle's current version;
+  - plus older versions recovered from the sessions approved for them (the
+    session's bundle name, and its grants' services), marked `recovered`;
+  - a trigger records every later version.
+- `access_vault_services`:
+  - current membership as rows, kept in step with `service_ids` by a
+    trigger;
+  - `added_at` is unknown for members older than the table.
+
+A change that does not move the version number only happens through manual
+SQL and test fixtures: the service code bumps the version on every edit.
+Such a change amends that revision instead of failing, so the previous
+binary and existing tests behave exactly as before. `down` refuses once a
+revision has been recorded since the upgrade, because that history cannot
+be rebuilt.
+
+**Phase 2: the code reads and writes the new model.**
+- The service layer reads revisions, consumers and membership from the new
+  tables.
+- Sessions and grants get `consumer_id`, `bundle_revision` and
+  `service_revision` references, filled in for existing rows in committed
+  batches.
+- `sandbox_service_grants` is renamed to `access_grants` and
+  `sandbox_access_services` to `access_services`. A writable view keeps the
+  old names for the previous binary, as ADR-103 did for runtime records.
+- Revisions become strict: a content change without a new version is
+  refused.
+- ADR-130's API key consumers land here, as a second kind in
+  `access_consumers`.
+
+**Phase 3: arrays become derived.**
+- The service code stops writing `service_ids` and `grant_ids`.
+- The triggers run the other way, filling the arrays from the join tables,
+  until the compatibility window closes.
+- The membership fences and the legacy membership trigger are replaced by
+  foreign keys.
+
+**Phase 4: retire the transition scaffolding.**
+- The legacy columns, the backfill tables and the per-service approval path
+  are dropped once no approval made before the upgrade is still live.
+  Grants last at most 24 hours, but legacy approvals that renew themselves
+  have to be counted first.
+- The compatibility views and the arrays are dropped one release after
+  phase 3.
+
+## Consequences
+
+**Positive**
+
+- Approval history is answered by foreign keys, not by copies and
+  triggers.
+- A new kind of consumer is one column in one table (ADR-118).
+- Phase 1 changes nothing for running code, so it can ship before the code
+  that uses it.
+
+**Negative**
+
+- Until phase 3, the arrays and the join tables both exist, with triggers
+  keeping them in step. Writes to vaults, bundles and services do slightly
+  more work.
+- Revisions recovered from grants and sessions are best effort: their
+  lifetimes are unknown. A version no grant or session ever used is not
+  recovered at all.
+- Four migrations, each with a guarded downgrade, are more work than one
+  rewrite. A rewrite would break the downgrade guarantee ADR-103 makes.
+
+## Required verification
+
+- **Phase 1** (in the migration's test, against a real database):
+  - existing sandboxes, services, bundles, sessions, grants and vaults are
+    mirrored, including the recovered revisions;
+  - `down` and `up` again give the same result while nothing has been
+    recorded;
+  - new and deleted sandboxes, and versioned edits to services, bundles and
+    vaults, are kept in step;
+  - a same-version change amends its revision;
+  - `down` refuses once history was recorded;
+  - the existing vault and access test suites pass unchanged with the
+    triggers in place.
+- **Each later phase:** the previous binary runs against the new schema; a
+  downgrade refuses instead of losing data; the backfill runs in committed
+  batches.
+
+## References
+
+- [ADR-013](./013-sandbox-egress-credential-proxy.md): sandbox egress
+  credential proxy.
+- [ADR-103](./103-general-access-vaults.md): general access vaults with
+  explicit consumer links.
+- [ADR-118](./118-workload-capabilities-written-once.md): workload
+  capabilities written once.
+- [ADR-130](./130-agent-access-keys-for-vaults.md): vault access for
+  outside agents, the first new consumer kind.

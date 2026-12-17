@@ -148,6 +148,8 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [127](./127-postgres-ha-apps-reach-the-primary-only-through-the-endpoint.md) | PostgreSQL HA apps reach the primary only through the stable endpoint | Accepted | supersedes in part [011](./011-internal-dns-ha-databases.md) |
 | [128](./128-dns-provider-record-scope.md) | A DNS provider can be limited to part of its zones | Accepted |  |
 | [129](./129-post-quantum-cryptography-migration.md) | Post-quantum cryptography migration | Proposed |  |
+| [130](./130-agent-access-keys-for-vaults.md) | Vault access for outside agents through bundle-scoped API keys, with an access log and alerts | Draft |  |
+| [131](./131-access-data-model-consolidation.md) | Consolidate the vault and access data model | Draft |  |
 
 ## Supporting documents
 

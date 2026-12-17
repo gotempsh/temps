@@ -1,0 +1,402 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+# ADR-130: Vault access for outside agents through bundle-scoped API keys, with an access log and alerts
+
+**Status:** Draft
+**Date:** 2026-12-17
+
+## Context
+
+A vault (ADR-103) holds credentials for external services. Today only
+sandboxes use them: a human approves an access session from one of the
+vault's bundles, and the tokenless data plane proxy on the worker (ADR-013,
+`temps-service-access-runtime`) swaps placeholders for the real credential.
+The sandbox never holds the secret.
+
+Agents also run outside Temps: on a developer's laptop, in CI, on another
+platform. Such an agent can only use a vault credential if someone copies
+the secret into its environment. It then holds the real secret, can use it
+anywhere, keeps it, and nothing records what it does.
+
+Two gaps also exist for sandboxes:
+
+- **No access log.** The data plane emits one `tokenless_core::audit::AuditEvent`
+  per brokered request (actor, action, outcome, vault, target, details without
+  secret material). Temps' `HostAudit` shipper reduces each batch to one log
+  line of counts and drops the events.
+- **No alerts** on repeated refusals or on an upstream rejecting a credential.
+
+The data plane already does the hard part: it holds the credential, applies
+each service's host, method and path policy, and injects the credential into
+requests. What an outside agent lacks is a way to reach it: today a
+connection's identity comes from the Unix socket mounted into one sandbox's
+container.
+
+## Decision
+
+Outside agents get the same broker sandboxes use, through Temps' own
+pieces: an API key, the existing access sessions, Temps API endpoints and
+the Temps CLI (`bunx @temps-sdk/cli`). The agent's machine needs nothing
+else installed, and Temps does not depend on any other client's protocol.
+
+### 1. The key: an API key scoped to a bundle
+
+An agent key is a Temps API key, like a project-scoped one:
+
+- **Scope:** a new nullable column `api_keys.bundle_id`. Like `project_id`,
+  it is set at creation, never changed, and exclusive with `project_id`,
+  `environment_id` and `service_id` (check constraint).
+- **Prefix:** `tkv_`. Key validation already refuses a key whose prefix
+  disagrees with its scope (`tkp_` and `project_id`), and the same check
+  covers `tkv_` and `bundle_id`.
+- **Role:** `vault_launcher`. It grants exactly one permission, starting and
+  ending access sessions of its own bundle, and nothing else on the API.
+  Every other handler refuses it through the normal `permission_guard!`.
+- **Everything else is the existing API key:**
+  - hash-only storage, shown once with `Cache-Control: no-store`;
+  - `expires_at`, `last_used_at`, revoke and rotate;
+  - `user_id` and `created_by_user_id`;
+  - the normal audit log for issuing and revoking;
+  - the API keys page.
+- **Expiry is required** for this scope, at most 90 days.
+- **Who issues it:** only an admin, because vault management is admin-only
+  (ADR-103). Issuing the key also creates the key's consumer and its link to
+  the bundle's vault, in the same transaction, so agent sessions follow the
+  same link-then-session rule as sandboxes. The admin issuing the key is the
+  approval.
+
+One key reaches one bundle. A bundle can already group
+several services of its vault. An agent that needs two vaults gets two keys
+(see Open questions).
+
+### 2. Sessions: the existing access sessions, with an API key as consumer
+
+A key starts ordinary ADR-103 access sessions:
+
+- the session's consumer is the key's row in `access_consumers` (§7), and
+  its link is the one created when the key was issued;
+- the bundle version is pinned at session start, and the lifetime is capped
+  by the bundle's `ttl_seconds`;
+- the CLI renews a session before it expires; a renewal is refused once the
+  key is revoked or expired;
+- revoking the key revokes its live sessions in the same transaction.
+
+So revocation, expiry and bundle pinning behave exactly as they do for
+sandboxes, through the same code.
+
+### 3. Connection: `temps vault run`, from the Temps CLI
+
+The agent's machine runs its agent under the Temps CLI:
+
+```
+TEMPS_URL=https://<temps> TEMPS_API_KEY=tkv_... \
+  bunx @temps-sdk/cli vault run -- claude
+```
+
+**The API** is ordinary Temps endpoints, in the OpenAPI spec and both
+generated clients, guarded by the `vault_launcher` permission:
+
+| Endpoint | Does |
+|---|---|
+| `POST /api/vault-agent/sessions` | Starts a session from the key's bundle. Returns the session ID, a short-lived session token, its expiry, the proxy address, the CA certificate to trust, and the placeholder value for each credential the agent asks for by name |
+| `POST /api/vault-agent/sessions/{id}/renew` | Replaces the session before it expires. Refused once the key is revoked or expired |
+| `DELETE /api/vault-agent/sessions/{id}` | Ends the session |
+
+The session token is returned once with `Cache-Control: no-store` and never
+logged. Only its hash is stored.
+
+**The CLI command** does what a sandbox's mount does, on the agent's
+machine:
+
+1. starts a session with the key;
+2. opens a proxy on `127.0.0.1` with a random password made up for this run;
+3. starts the command with:
+   - `HTTPS_PROXY` and `HTTP_PROXY` pointing at that port, password included;
+   - `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` pointing
+     at a file of the system roots plus the Temps CA;
+   - the placeholders the session returned (`ANTHROPIC_API_KEY=<placeholder>`);
+   - `TEMPS_API_KEY` removed;
+4. for each connection, opens a TLS connection to the Temps proxy listener,
+   replaces any `Proxy-Authorization` with the session token, and relays
+   bytes;
+5. renews the session at three quarters of its lifetime, and ends it when the
+   command exits or the CLI is interrupted.
+
+The agent process sees placeholders, never the key, the session token or a
+credential. The local proxy and its password stop with the command.
+
+**The proxy listener.** The data plane proxy must be reachable from outside
+the sandbox network. Temps adds a TLS listener on the control plane node:
+- it reads the request head;
+- it verifies the session token, which must belong to a live API-key
+  session;
+- it hands the connection to that session's binding, the same
+  `SandboxBinding::serve` a sandbox's socket uses.
+
+Requests without a live session token are refused before any upstream
+connection, and sandbox placeholders never work there. This is the only new
+network surface. The listener's port is a column on the instance's settings,
+not an environment variable.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent (claude)
+    participant C as temps vault run (agent's machine)
+    participant T as Temps API /api/vault-agent
+    participant P as Temps proxy listener
+    participant U as Upstream (e.g. AI provider)
+
+    C->>T: start session (Bearer tkv_ key)
+    T->>T: check key scope, expiry, bundle<br/>insert session + grants, create binding
+    T-->>C: session token, proxy address, CA, placeholders
+    C->>A: HTTPS_PROXY=127.0.0.1:port, CA file, placeholders
+    A->>C: request with placeholder
+    C->>P: TLS, same request + session token
+    P->>U: placeholder swapped for the real credential
+    U-->>A: streamed response (via P and C)
+    P--)T: AuditEvent batch
+    T->>T: insert vault_access_events, update alarm counters
+    C->>T: renew before expiry (refused once the key is revoked)
+```
+
+No new gateway, injection code or key cache is needed: policy evaluation and
+injection are the data plane's, and key checks happen only when a session
+starts or renews, not per request.
+
+### 4. Access log: keep the events the data plane already emits
+
+`HostAudit` is replaced by a shipper that writes each `AuditEvent` to a new
+hypertable, `vault_access_events`, for sandboxes and agents alike:
+
+| Column | From |
+|---|---|
+| `at`, `action`, `outcome`, `vault_id`, `target` | The event as emitted |
+| `session_id` | The event's session |
+| `consumer_kind`, `consumer_id` | The session: a sandbox ID or an API key ID |
+| `detail` | The event's details, which tokenless guarantees carry no secret material |
+
+"Who accessed it" is the session's consumer. For an agent, that is the key,
+joined at read time to its name and to the user who issued it.
+
+- The data plane already batches events. The shipper inserts each batch in
+  one statement through a bounded channel. When the channel is full it drops
+  the batch, counts it in a metric and logs a warning; the proxy is never
+  slowed.
+- Retention: 30 days, through a TimescaleDB retention policy.
+- Reading: admins only, like the rest of vault management. The console shows
+  it on the vault, the API key and the sandbox pages, paginated (20 by
+  default, 100 at most, newest first).
+- A test asserts that no header, body, query string or credential reaches
+  the table.
+
+### 5. Alerts: two signals from the same events
+
+The shipper keeps per-consumer and per-service counters in memory over a
+5-minute window, so there is no extra query loop. It raises two new
+`AlarmType`s through the existing alarm channels:
+
+| Alarm | Fires when |
+|---|---|
+| `VaultAccessDenied` | One consumer's refused requests in 5 minutes reach 20 |
+| `VaultCredentialRejected` | A service's upstream answers 401 or 403 to 10 brokered requests in 5 minutes (the stored credential was likely revoked at the provider) |
+
+Both resolve after a window below the threshold. Key expiry needs no alarm:
+the API keys page already shows expiry.
+
+### 6. Console
+
+- **API keys → New key → "Agent vault access":** pick the vault, then the
+  bundle, then the expiry. The key is shown once, together with the
+  `bunx @temps-sdk/cli vault run` command to copy.
+- **Vault page:** the keys issued for its bundles, and an access log tab.
+- **No vault yet:** the option is still listed. It explains what it does
+  ("Let a coding agent on your laptop call the Anthropic API without holding
+  the key") and links to vault setup.
+
+### 7. Data model changes
+
+This builds on the consolidated access model of ADR-131 and needs its
+phase 2: sessions and grants reference a consumer in `access_consumers`
+instead of carrying `sandbox_id`. An API key then becomes a second kind of
+consumer. Sessions, grants and links get no per-kind column.
+
+```mermaid
+erDiagram
+    users ||--o{ api_keys : "issues (user_id)"
+    access_bundles |o--o{ api_keys : "bundle_id (NEW scope)"
+    api_keys |o--o| access_consumers : "api_key_id (NEW kind)"
+    sandboxes |o--o| access_consumers : "sandbox_id"
+    access_consumers ||--o{ access_vault_links : "consumer_id"
+    access_consumers ||--o{ access_sessions : "consumer_id"
+    access_vault_links ||--o{ access_sessions : "link_id"
+    access_bundle_revisions ||--o{ access_sessions : "approved revision"
+    access_sessions ||--|{ access_grants : "session_id"
+    access_sessions ||..o{ vault_access_events : "session_id (no FK)"
+
+    api_keys {
+        int id PK
+        text key_prefix "tk_, tkp_, si_, tkv_ (NEW)"
+        text role_type "adds vault_launcher"
+        int project_id FK "scope"
+        int environment_id FK "scope"
+        int service_id FK "scope"
+        text bundle_id FK "NEW scope, exclusive with the others"
+        timestamptz expires_at "required for tkv_, max 90 days"
+    }
+    access_consumers {
+        text id PK
+        text kind "sandbox or api_key (NEW)"
+        int sandbox_id FK
+        int api_key_id FK "NEW, exactly one target"
+    }
+    vault_access_events {
+        timestamptz at "hypertable, 30-day retention"
+        text event_id
+        text session_id
+        text consumer_id
+        text vault_id
+        text action
+        text outcome
+        text target
+        jsonb detail
+    }
+```
+
+**New: `vault_access_events`** (TimescaleDB hypertable on `at`, 30-day
+retention policy):
+
+```sql
+at          timestamptz NOT NULL,
+event_id    text        NOT NULL,  -- AuditEvent.id, for idempotent retries
+session_id  text,                  -- null for events outside a session
+consumer_id text        NOT NULL,  -- access_consumers.id
+vault_id    text,
+action      text        NOT NULL,  -- e.g. proxy.inject
+outcome     text        NOT NULL,  -- success | denied | failure
+target      text,                  -- upstream host
+detail      jsonb       NOT NULL DEFAULT '{}'
+-- indexes: (vault_id, at DESC), (consumer_id, at DESC)
+```
+
+No foreign keys, so deleting a key or a sandbox keeps its history; consumer
+IDs are deterministic (`consumer_sandbox_<id>`, `consumer_api_key_<id>`), so
+old rows still say who they were. The existing `access_vault_audit_events`
+does not fit: it indexes management entries in `audit_logs` by vault, one
+row per admin action, not one per brokered request.
+
+**Changed: `api_keys`**
+
+- `bundle_id text NULL REFERENCES access_bundles(id) ON DELETE CASCADE`,
+  with a partial index where it is set.
+- The `api_key_resource_scope` check constraint is extended: `bundle_id` is
+  exclusive with `project_id`, `environment_id` and `service_id`.
+- `role_type` gains the value `vault_launcher`. It is a text column, so
+  this needs no schema change.
+
+**Changed: `access_consumers`** (from ADR-131)
+
+- New: `api_key_id integer NULL UNIQUE REFERENCES api_keys(id) ON DELETE
+  CASCADE`.
+- The kind check allows `api_key`, with exactly one target matching the
+  kind.
+- Issuing a `tkv_` key creates its consumer and its link to the bundle's
+  vault in the same transaction. Revoking the key revokes the link, which
+  already revokes the link's sessions (ADR-103).
+
+**Unchanged:**
+- `access_sessions`, `access_grants` and `access_vault_links`: after
+  ADR-131 phase 2 they reference the consumer, whatever its kind;
+- `alarms`, whose `alarm_type` is a text column: the two new alarm types
+  are new values only.
+
+**Rollback:** each migration's `down` refuses to run while rows use the new
+values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
+`api_keys` scope and `access_sessions` migrations already do.
+
+## Consequences
+
+**Positive**
+
+- Outside agents use vault credentials without ever holding them. Access ends
+  when the key or session is revoked or expires, with nothing to rotate at
+  the provider.
+- Little new server code: an API key scope, a consumer kind, three session
+  endpoints, a proxy listener, an audit shipper and two alarms. Policy,
+  injection and sessions are reused.
+- The agent's machine needs only the Temps CLI, which `bunx` runs without an
+  install, and Temps controls both ends of the protocol.
+- Every brokered request is logged, for sandboxes too.
+
+**Negative**
+
+- The data plane proxy becomes reachable from the internet. It accepts only
+  live session tokens, and sessions are short, but the exposure is new.
+- A leaked key can start sessions until it is revoked or expires. One bundle,
+  required expiry, revocation and the denied-requests alarm bound this.
+- The CLI's local proxy is new client code to maintain: CONNECT handling,
+  CA bundling per runtime, renewal and clean shutdown.
+- One key per bundle: an agent that needs several vaults holds several keys.
+
+## Implementation phases
+
+1. **Access log and alerts for sandboxes:**
+   - the hypertable and the shipper replacing `HostAudit`;
+   - the two alarms;
+   - the console log view.
+2. **Agent keys** (after ADR-131 phase 2):
+   - the `bundle_id` scope, the `tkv_` prefix and the `vault_launcher` role;
+   - the `api_key` consumer kind, and sessions for it;
+   - the session endpoints and the proxy listener;
+   - `temps vault run` in the CLI;
+   - the console flow.
+
+## Open questions
+
+- **Several vaults through one key.** One key per bundle keeps the scope a
+  single column. If agents routinely need
+  several vaults, is the better fix a bundle that spans vaults, or a key with
+  several bundles?
+- **Source networks and a request limit** per key: are they needed in the
+  first version?
+- Should retention be configurable per instance, as a column?
+- Should the public proxy listener also run on worker nodes, closer to
+  agents?
+
+## Required verification before acceptance
+
+- **Keys:**
+  - a `tkv_` key is refused by every API route except starting and ending
+    its own bundle's sessions;
+  - it cannot start a session from another bundle;
+  - the prefix and scope must agree, and the database rejects `bundle_id`
+    combined with another scope;
+  - issuing one without an expiry, or with more than 90 days, is refused;
+  - it is issued only by an admin.
+- **Sessions:**
+  - revoking the key ends its live sessions and refuses renewal;
+  - the bundle version is pinned.
+- **CLI:** `temps vault run` works end to end against Temps, with a streamed
+  model response:
+  - the child process never sees the key or the session token;
+  - the session renews before expiry and ends when the command exits or is
+    interrupted.
+- **Public listener:** it refuses requests without a live session token, and
+  sandbox placeholders.
+- **Access log:**
+  - rows are written for sandbox and agent requests;
+  - no header, body, query string or secret material is stored;
+  - a full channel drops events with the metric and never blocks the proxy.
+- **Alerts:** each one fires and resolves.
+- **Clients and checks:** regenerate both OpenAPI clients, and run the Rust,
+  web and CLI checks.
+
+## References
+
+- [ADR-013](./013-sandbox-egress-credential-proxy.md): sandbox egress
+  credential proxy.
+- [ADR-103](./103-general-access-vaults.md): general access vaults with
+  explicit consumer links.
+- [ADR-131](./131-access-data-model-consolidation.md): the consolidated
+  access data model this builds on.
