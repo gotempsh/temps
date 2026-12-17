@@ -5233,7 +5233,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/AnalyticsIdentityMode",
-            "description": "`persistent` (the default): ids stored in a cookie or `localStorage`,\nvisitors recognised across days. `cookieless`: nothing stored on the\ndevice; a visitor is a new visitor every day."
+            "description": "`persistent`: ids stored in a cookie or `localStorage`, visitors\nrecognised across days. `cookieless` (the default for new projects):\nnothing stored on the device; a visitor is a new visitor every day."
           },
           "project_id": {
             "format": "int32",

@@ -4552,6 +4552,11 @@ mod tests {
             preset: Set(Preset::NextJs),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
+            // Replay storage and forwarding need a stored visitor id; a new
+            // project would otherwise start cookieless.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             ..Default::default()
         }
         .insert(db.connection())

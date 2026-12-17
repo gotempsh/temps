@@ -13,9 +13,9 @@ use utoipa::ToSchema;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AnalyticsIdentitySettings {
     pub project_id: i32,
-    /// `persistent` (the default): ids stored in a cookie or `localStorage`,
-    /// visitors recognised across days. `cookieless`: nothing stored on the
-    /// device; a visitor is a new visitor every day.
+    /// `persistent`: ids stored in a cookie or `localStorage`, visitors
+    /// recognised across days. `cookieless` (the default for new projects):
+    /// nothing stored on the device; a visitor is a new visitor every day.
     pub mode: AnalyticsIdentityMode,
     /// Whether `identify()` from the browser is applied (ADR 109 D4). When
     /// `false`, only the app's backend can identify a visitor. Defaults to

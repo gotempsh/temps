@@ -1433,15 +1433,20 @@ visitors.forEach(v => {
 
 ## Cookieless Tracking {{ anchor: true, id: 'cookieless' }}
 
-By default Temps recognises a returning visitor by an id kept on their device: the `_temps_visitor_id` cookie (365 days) when Temps serves the page, or `localStorage` when Temps is only the analytics backend. In the EU that usually needs consent before tracking starts.
+A project has one of two identity modes:
 
-A project can instead be **cookieless**. Nothing is stored on the device. Temps counts a visitor by a hash of a daily salt, the project, the client address and the browser's user agent. The salt is 32 random bytes per UTC day, kept encrypted in the database so every node derives the same id, and deleted once the day is over, after which yesterday's ids cannot be recomputed from anything Temps keeps.
+- **Persistent** recognises a returning visitor by an id kept on their device: the `_temps_visitor_id` cookie (365 days) when Temps serves the page, or `localStorage` when Temps is only the analytics backend. In the EU that usually needs consent before tracking starts.
+- **Cookieless** stores nothing on the device. It is the mode a new project starts in. Projects created before it became the default keep the mode they had, which for most is persistent; check with `temps analytics identity show`.
+
+In cookieless mode nothing is stored on the device. Temps counts a visitor by a hash of a daily salt, the project, the client address and the browser's user agent. The salt is 32 random bytes per UTC day, kept encrypted in the database so every node derives the same id, and deleted once the day is over, after which yesterday's ids cannot be recomputed from anything Temps keeps.
 
 Switch it under **Analytics → Settings → Visitor identity**, or from the CLI:
 
 ```bash
 temps analytics identity show -p my-site
 temps analytics identity set -p my-site --mode cookieless
+# or, to recognise visitors across days (needs consent in the EU):
+temps analytics identity set -p my-site --mode persistent
 ```
 
 In cookieless mode the proxy stops setting `_temps_visitor_id` and `_temps_sid`, and expires them when a browser still sends them. Tell the tracker too, so it does not write to `localStorage` either:
@@ -1539,7 +1544,7 @@ What a completed deletion does:
 ### GDPR Compliance
 
 <Note>
-  In the default `persistent` identity mode, the **proxy** sets cookies on the pages it serves, whether or not a page loads the analytics script: `_temps_sid` (30 minutes) on every navigation, renewing the session window, and `_temps_visitor_id` (365 days) whenever the request does not already carry a valid one. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
+  In the `persistent` identity mode (which projects created before cookieless became the default still use), the **proxy** sets cookies on the pages it serves, whether or not a page loads the analytics script: `_temps_sid` (30 minutes) on every navigation, renewing the session window, and `_temps_visitor_id` (365 days) whenever the request does not already carry a valid one. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
 </Note>
 
 <CodeGroup title="Consent for the tracker">
