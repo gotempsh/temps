@@ -82874,7 +82874,7 @@
             ]
           },
           "enabled": {
-            "description": "Older switch shared by security headers and rate limiting, kept for\nconfigurations saved before each had its own. It is only read for a\nfeature whose own `enabled` is not set. Prefer `headers.enabled` and\n`rateLimiting.enabled`.",
+            "description": "Older switch shared by security headers and rate limiting, kept for\nconfigurations saved before each had its own. It is only read for a\nfeature whose own `enabled` is not set. Its `false` then adds no\nsecurity headers at all: not a preset's, not headers set here, and not\nthe instance's that a missing `headers` would otherwise inherit. For\nrate limiting it withholds the limits stored here but not the\ninstance's. Its `true` switches on a `rateLimiting` object stored here.\nPrefer `headers.enabled` and `rateLimiting.enabled`.",
             "type": [
               "boolean",
               "null"
@@ -82938,14 +82938,14 @@
             ]
           },
           "enabled": {
-            "description": "Whether a project's security headers are added. `true` with no preset\nand no header of its own uses the instance's headers; `false` adds\nnone, even when the instance does, and so does the preset \"disabled\".\nWhen absent, the older shared `security.enabled: false` adds none, an\nempty `headers` object adds none whatever that switch says, a `headers`\nobject with a preset or a header of its own adds those, and no\n`headers` at all inherits from the instance. An environment's headers\nare stored but not applied: the proxy uses the project's.",
+            "description": "Whether a project's security headers are added. `true` with no preset\nand no header of its own uses the instance's headers; `false` adds\nnone, even when the instance does, and so does the preset \"disabled\".\nWhen absent, the older shared `security.enabled: false` adds none, an\nempty `headers` object adds none whatever that switch says, a `headers`\nobject with a preset or a header of its own adds those (none for a\n\"custom\" or unknown preset with no header set), and no `headers` at\nall inherits from the instance. An environment's headers\nare stored but not applied: the proxy uses the project's.",
             "type": [
               "boolean",
               "null"
             ]
           },
           "preset": {
-            "description": "Use a preset: \"strict\", \"moderate\", \"permissive\", \"disabled\", \"custom\".\nIts headers are sent only while none of the four headers below is\nset: setting any of them replaces the whole preset, so only the\nheaders set here are sent. \"disabled\" sends none, even then.",
+            "description": "Use a preset: \"strict\", \"moderate\", \"permissive\", \"disabled\", \"custom\".\nIts headers are sent only while none of the four headers below is\nset: setting any of them replaces the whole preset, so only the\nheaders set here are sent. \"disabled\" sends none, even then.\n\"custom\", or a name not listed here, has no headers of its own: with\nnone of the four set it sends none, not the instance's.",
             "type": [
               "string",
               "null"
