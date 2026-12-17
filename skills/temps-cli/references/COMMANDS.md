@@ -4979,6 +4979,8 @@ Create a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id> (default: every project) | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform (default: every kind) | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false, default: true) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -4996,6 +4998,8 @@ Update a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs (replaces the current set) | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>; replaces the current filter, "" forwards every project | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -5022,6 +5026,11 @@ Check whether a notification of the given severity would be delivered
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--severity <value>` | Severity of the notification to check: debug, info, warning, error, critical or emergency [required] | - | No |
+| `--project-id <n>` | Project the notification would be about; absent, routes filtered by project count as covering it | - | No |
+| `--environment-id <n>` | Environment of the project the notification would be about | - | No |
+| `--without-environment` | The notification carries no environment (metric alerts never do), so routes narrowed to an environment do not cover it | - | No |
+| `--no-without-environment` | Set without_environment to false | - | No |
+| `--source <value>` | Kind of notification: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment or platform | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes test`
