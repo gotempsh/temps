@@ -779,7 +779,7 @@ impl DeploymentService {
 }
 
 /// Whether a deployment was created from an uploaded source archive.
-fn is_uploaded_source(deployment: &deployments::Model) -> bool {
+pub fn is_uploaded_source(deployment: &deployments::Model) -> bool {
     deployment
         .metadata
         .as_ref()
@@ -833,6 +833,51 @@ mod source_upload_request_tests {
         }
         .insert(db)
         .await
+    }
+
+    /// A source upload whose planning failed after it was committed is kept,
+    /// failed, under its ID: a retry that was already handed the ID still
+    /// finds it, and learns it failed and why.
+    #[tokio::test]
+    async fn a_source_upload_marked_failed_is_still_found_by_its_request_id() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, _) = setup_test_data(&db).await.expect("fixtures");
+        let source = insert_upload(
+            db.as_ref(),
+            project.id,
+            environment.id,
+            "app-source",
+            SourceType::UploadedSource,
+            "attempt-1",
+        )
+        .await
+        .expect("source deployment");
+
+        crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
+            &db,
+            source.id,
+            temps_entities::types::PipelineStatus::Failed,
+            Some("Planning the deployment failed: no node can run it".to_string()),
+        )
+        .await
+        .expect("marked failed");
+
+        let service = create_deployment_service_for_test(db.clone());
+        match service
+            .find_source_deployment_by_upload_request_id(project.id, environment.id, "attempt-1")
+            .await
+            .expect("lookup")
+        {
+            SourceUploadRequestMatch::Found(found) => {
+                assert_eq!(found.id, source.id);
+                assert_eq!(found.state, "failed");
+                assert!(found.finished_at.is_some());
+            }
+            other => panic!("expected the failed source deployment, got {other:?}"),
+        }
     }
 
     /// A source upload's ID finds its deployment; an unknown ID, the same

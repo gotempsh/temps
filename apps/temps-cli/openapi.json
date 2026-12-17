@@ -184677,7 +184677,7 @@
             "description": "Project or environment not found"
           },
           "409": {
-            "description": "Deployment method unavailable in stateless mode"
+            "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"
           },
           "413": {
             "description": "Image tarball too large"

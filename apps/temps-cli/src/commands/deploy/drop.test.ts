@@ -358,4 +358,42 @@ describe('source upload request id', () => {
     ).rejects.toThrow('Invalid ZIP Archive')
     expect(lookups).toBe(0)
   })
+
+  test('a lookup that never answers is abandoned at its deadline and the next one is tried', async () => {
+    const aborted: boolean[] = []
+    let lookups = 0
+    const deployment = await deployUploadedSource({
+      ...base,
+      lookupTimeoutMs: 20,
+      upload: async () => {
+        throw new Error('socket hang up')
+      },
+      lookup: async (_path, signal) => {
+        lookups++
+        if (lookups === 1) {
+          // Silent: never settles, whatever the signal says.
+          signal.addEventListener('abort', () => aborted.push(true))
+          return new Promise(() => {})
+        }
+        return { data: { id: 51, slug: 'app-51' } }
+      },
+    })
+    expect(deployment).toEqual({ id: 51, slug: 'app-51' })
+    expect(lookups).toBe(2)
+    expect(aborted).toEqual([true])
+  })
+
+  test('when every lookup times out the original upload error is reported', async () => {
+    await expect(
+      deployUploadedSource({
+        ...base,
+        attempts: 2,
+        lookupTimeoutMs: 10,
+        upload: async () => {
+          throw new Error('socket hang up')
+        },
+        lookup: () => new Promise(() => {}),
+      })
+    ).rejects.toThrow('socket hang up')
+  })
 })

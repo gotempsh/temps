@@ -212,6 +212,56 @@ async fn rollback_uploaded_source(
     }
 }
 
+/// What is left of a committed source upload that could not be planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbandonedSourceUpload {
+    /// Removed, with its bundle and archive: no caller can have seen it.
+    Removed,
+    /// Kept, failed, under its `upload_request_id`: a retry or a lookup may
+    /// already hold that ID, which must keep naming what happened.
+    KeptAsFailed,
+}
+
+fn abandoned_source_upload(deployment: &deployments::Model) -> AbandonedSourceUpload {
+    if deployment.upload_request_id.is_some() {
+        AbandonedSourceUpload::KeptAsFailed
+    } else {
+        AbandonedSourceUpload::Removed
+    }
+}
+
+/// Undo or settle a source upload whose deployment was committed but could
+/// not be planned or queued (see [`AbandonedSourceUpload`]). A deployment
+/// that cannot be marked failed is removed instead, so it is never left
+/// pending with nothing to run it.
+async fn abandon_uploaded_source(
+    state: &AppState,
+    deployment: &deployments::Model,
+    bundle_id: i32,
+    archive_path: &std::path::Path,
+    reason: String,
+) {
+    if abandoned_source_upload(deployment) == AbandonedSourceUpload::KeptAsFailed {
+        match crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
+            &state.db,
+            deployment.id,
+            PipelineStatus::Failed,
+            Some(reason),
+        )
+        .await
+        {
+            Ok(()) => return,
+            Err(error) => error!(
+                deployment_id = deployment.id,
+                upload_request_id = ?deployment.upload_request_id,
+                %error,
+                "Could not mark the unplanned source deployment failed; removing it instead"
+            ),
+        }
+    }
+    rollback_uploaded_source(state, Some(deployment.id), Some(bundle_id), archive_path).await;
+}
+
 /// A failed project or environment lookup for a deployment request.
 fn deployment_target_problem(error: RemoteDeploymentError) -> Problem {
     match error {
@@ -666,8 +716,14 @@ pub async fn deploy_from_uploaded_source(
         .create_deployment_jobs(deployment.id, super::docker_socket::deploy_caller(&auth))
         .await
     {
-        rollback_uploaded_source(&state, Some(deployment.id), Some(bundle.id), &absolute_path)
-            .await;
+        abandon_uploaded_source(
+            &state,
+            &deployment,
+            bundle.id,
+            &absolute_path,
+            format!("Planning the deployment failed: {error}"),
+        )
+        .await;
         return Err(job_creation_problem(error.as_ref()));
     }
 
@@ -683,8 +739,14 @@ pub async fn deploy_from_uploaded_source(
         }))
         .await
     {
-        rollback_uploaded_source(&state, Some(deployment.id), Some(bundle.id), &absolute_path)
-            .await;
+        abandon_uploaded_source(
+            &state,
+            &deployment,
+            bundle.id,
+            &absolute_path,
+            format!("Queueing the deployment failed: {error}"),
+        )
+        .await;
         return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
             .with_title("Deployment Queue Failed")
             .with_detail(error.to_string()));
@@ -789,6 +851,25 @@ fn source_upload_match_outcome(
     }
 }
 
+/// An image upload's lookup by `upload_request_id`. Both kinds share one
+/// unique index: an ID a source upload holds is a 409, never that deployment.
+fn image_upload_match_outcome(
+    found: Option<deployments::Model>,
+    upload_request_id: &str,
+) -> Result<Option<deployments::Model>, Problem> {
+    match found {
+        Some(deployment) if crate::services::is_uploaded_source(&deployment) => {
+            Err(problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Upload Request ID Already Used")
+                .with_detail(format!(
+                    "upload_request_id {upload_request_id} already belongs to deployment {}, which is a source upload. Generate a new ID for each upload.",
+                    deployment.id
+                )))
+        }
+        found => Ok(found),
+    }
+}
+
 /// The longest `upload_request_id` accepted. A UUID is 36 characters.
 const MAX_UPLOAD_REQUEST_ID_LEN: usize = 128;
 
@@ -800,14 +881,17 @@ fn validate_upload_request_id(upload_request_id: &str) -> Result<(), Problem> {
         && upload_request_id.len() <= MAX_UPLOAD_REQUEST_ID_LEN
         && upload_request_id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        // A path segment of `.` or `..` is normalized away by URL parsers,
+        // so the lookup by this ID could never reach the deployment.
+        && !matches!(upload_request_id, "." | "..");
     if valid {
         return Ok(());
     }
     Err(problemdetails::new(StatusCode::BAD_REQUEST)
         .with_title("Invalid Upload Request ID")
         .with_detail(format!(
-            "upload_request_id must be 1 to {MAX_UPLOAD_REQUEST_ID_LEN} ASCII letters, digits, '-', '_' or '.' (a UUID works); got {} characters",
+            "upload_request_id must be 1 to {MAX_UPLOAD_REQUEST_ID_LEN} ASCII letters, digits, '-', '_' or '.', and not '.' or '..' alone (a UUID works); got {} characters",
             upload_request_id.chars().count()
         )))
 }
@@ -1861,7 +1945,7 @@ pub async fn deploy_from_static(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project or environment not found"),
-        (status = 409, description = "Deployment method unavailable in stateless mode"),
+        (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"),
         (status = 413, description = "Image tarball too large"),
         (status = 500, description = "Internal server error")
     ),
@@ -1951,7 +2035,7 @@ pub async fn deploy_from_image_upload(
                     .with_detail(e.to_string())
             })?;
 
-        if let Some(existing) = existing {
+        if let Some(existing) = image_upload_match_outcome(existing, upload_request_id)? {
             info!(
                 "Upload request {} already produced deployment {} — returning it instead of re-importing",
                 upload_request_id, existing.id
@@ -2118,7 +2202,8 @@ pub async fn deploy_from_image_upload(
                     problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                         .with_title("Database Error")
                         .with_detail(e.to_string())
-                })?
+                })
+                .and_then(|found| image_upload_match_outcome(found, upload_request_id))?
                 .ok_or_else(|| {
                     error!(
                         "Upload request {} hit a unique-constraint violation on insert, but no matching deployment exists",
@@ -2319,6 +2404,8 @@ pub async fn get_deployment_by_upload_request_id(
                 .with_title("Database Error")
                 .with_detail(e.to_string())
         })?
+        // A source upload's ID: not an image upload, so not found here.
+        .filter(|deployment| !crate::services::is_uploaded_source(deployment))
         .ok_or_else(|| {
             problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Deployment Not Found")
@@ -3411,6 +3498,7 @@ mod tests {
         for valid in [
             "9b1f7a4e-6e3e-4d9b-8c34-5b6b6a6d7e21",
             "attempt_1.retry",
+            "...",
             &"a".repeat(MAX_UPLOAD_REQUEST_ID_LEN),
         ] {
             assert!(validate_upload_request_id(valid).is_ok(), "{valid}");
@@ -3422,6 +3510,8 @@ mod tests {
             "a/b".to_string(),
             "line\nbreak".to_string(),
             "caf\u{e9}".to_string(),
+            ".".to_string(),
+            "..".to_string(),
         ] {
             let (status, body) =
                 problem_parts(validate_upload_request_id(&invalid).expect_err("rejected"));
@@ -3499,6 +3589,91 @@ mod tests {
         assert!(
             detail.contains("77") && detail.contains("attempt-1"),
             "{detail}"
+        );
+    }
+
+    fn source_upload_row(id: i32, upload_request_id: Option<&str>) -> deployments::Model {
+        deployments::Model {
+            metadata: Some(DeploymentMetadata {
+                deployment_source_type: Some(SourceType::UploadedSource),
+                ..Default::default()
+            }),
+            upload_request_id: upload_request_id.map(str::to_string),
+            ..deployment_row(id)
+        }
+    }
+
+    /// An image upload never answers with a source upload's deployment: the
+    /// POST refuses the ID (409, naming the deployment), and its own and
+    /// another image upload's rows pass through unchanged.
+    #[test]
+    fn an_image_upload_refuses_an_id_a_source_upload_holds() {
+        let (status, body) = problem_parts(
+            image_upload_match_outcome(Some(source_upload_row(42, Some("attempt-1"))), "attempt-1")
+                .expect_err("a source upload holds the ID"),
+        );
+        assert_eq!(status, StatusCode::CONFLICT);
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("42") && detail.contains("attempt-1"),
+            "{detail}"
+        );
+
+        let image = deployment_row(7);
+        assert_eq!(
+            image_upload_match_outcome(Some(image), "attempt-1")
+                .expect("an image upload's own row")
+                .map(|deployment| deployment.id),
+            Some(7)
+        );
+        assert!(image_upload_match_outcome(None, "attempt-1")
+            .expect("unknown")
+            .is_none());
+
+        // Both image POST checks and the image GET apply it.
+        let source = include_str!("remote_deployments.rs");
+        let handler = |name: &str| {
+            let start = source
+                .find(&format!("pub async fn {name}("))
+                .unwrap_or_else(|| panic!("{name} exists"));
+            let body = &source[start..];
+            body[..body[1..].find("\npub async fn ").unwrap_or(body.len())].to_string()
+        };
+        assert_eq!(
+            handler("deploy_from_image_upload")
+                .matches("image_upload_match_outcome(")
+                .count(),
+            2,
+            "the precheck and the insert-race recovery"
+        );
+        assert!(handler("get_deployment_by_upload_request_id")
+            .contains(".filter(|deployment| !crate::services::is_uploaded_source(deployment))"));
+    }
+
+    /// A committed source upload that cannot be planned or queued stays,
+    /// failed, when a client gave it an ID it may already have been handed;
+    /// without an ID nobody can have seen it, and it is removed.
+    #[test]
+    fn an_unplanned_source_upload_with_a_request_id_is_kept_as_failed() {
+        assert_eq!(
+            abandoned_source_upload(&source_upload_row(1, Some("attempt-1"))),
+            AbandonedSourceUpload::KeptAsFailed
+        );
+        assert_eq!(
+            abandoned_source_upload(&source_upload_row(1, None)),
+            AbandonedSourceUpload::Removed
+        );
+
+        let source = include_str!("remote_deployments.rs");
+        let start = source
+            .find("pub async fn deploy_from_uploaded_source")
+            .expect("handler exists");
+        let body = &source[start..];
+        let body = &body[..body[1..].find("\npub async fn ").unwrap_or(body.len())];
+        assert_eq!(body.matches("abandon_uploaded_source(").count(), 2);
+        assert!(
+            !body.contains("rollback_uploaded_source(&state, Some(deployment.id)"),
+            "a committed deployment is settled through abandon_uploaded_source"
         );
     }
 

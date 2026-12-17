@@ -97006,7 +97006,7 @@ export type DeployFromImageUploadErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload
      */
     409: unknown;
     /**

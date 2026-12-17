@@ -512,17 +512,46 @@ export interface DeployUploadedSourceOptions {
   uploadRequestId: string
   attempts?: number
   delayMs?: number
+  /** Deadline of one recovery lookup, response body included. */
+  lookupTimeoutMs?: number
   upload?: (options: {
     projectId: number
     environmentId: number
     archive: Blob
     uploadRequestId: string
   }) => Promise<SourceUploadResult>
-  lookup?: (path: {
-    project_id: number
-    environment_id: number
-    upload_request_id: string
-  }) => Promise<{ data?: { id: number; slug: string } }>
+  lookup?: (
+    path: {
+      project_id: number
+      environment_id: number
+      upload_request_id: string
+    },
+    signal: AbortSignal
+  ) => Promise<{ data?: { id: number; slug: string } }>
+}
+
+/**
+ * Run `operation` with an abort signal that fires after `timeoutMs`, and
+ * settle with `undefined` at that deadline even if the operation ignores the
+ * signal, so a silent or endlessly streaming answer cannot hold the caller.
+ */
+async function withDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T | undefined> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<undefined>((resolveDeadline) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolveDeadline(undefined)
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([operation(controller.signal).catch(() => undefined), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -549,8 +578,8 @@ export async function deployUploadedSource(
       }))
   const lookup =
     options.lookup ??
-    (async (path) => {
-      const { data } = await getSourceDeploymentByUploadRequestId({ client, path })
+    (async (path, signal) => {
+      const { data } = await getSourceDeploymentByUploadRequestId({ client, path, signal })
       return { data }
     })
 
@@ -571,14 +600,23 @@ export async function deployUploadedSource(
 
   const attempts = options.attempts ?? 4
   const delayMs = options.delayMs ?? 3_000
+  const lookupTimeoutMs = options.lookupTimeoutMs ?? 15_000
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
-    const { data } = await lookup({
-      project_id: options.projectId,
-      environment_id: options.environmentId,
-      upload_request_id: options.uploadRequestId,
-    }).catch(() => ({ data: undefined }))
-    if (data) return data
+    // A lookup that does not answer in time counts as a failed one.
+    const found = await withDeadline(
+      (signal) =>
+        lookup(
+          {
+            project_id: options.projectId,
+            environment_id: options.environmentId,
+            upload_request_id: options.uploadRequestId,
+          },
+          signal
+        ),
+      lookupTimeoutMs
+    )
+    if (found?.data) return found.data
   }
   throw failure instanceof Error ? failure : new Error(String(failure))
 }
