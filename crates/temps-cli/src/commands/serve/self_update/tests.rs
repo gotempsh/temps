@@ -183,6 +183,7 @@ fn updater(dir: &Path, disabled_by_flag: bool, supervisor: SupervisorKind) -> Bi
         data_dir: dir.to_path_buf(),
         disabled_by_flag,
         supervisor,
+        systemd_restart: None,
         topology_caveat: None,
         update_status: Arc::new(UpdateStatusSlot::new()),
         state: Arc::new(RwLock::new(UpdaterState::default())),
@@ -1106,4 +1107,118 @@ fn test_capability_reports_migration_progress_from_state() {
         Some("m20260811_add_column")
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A systemd updater whose unit has `Restart={restart}`.
+fn updater_with_restart(dir: &Path, restart: &str) -> BinarySelfUpdater {
+    let mut updater = updater(dir, false, SupervisorKind::Systemd);
+    updater.systemd_restart = Some(SystemdRestartPolicy {
+        unit: "temps.service".to_string(),
+        restart: restart.to_string(),
+    });
+    updater
+}
+
+/// The exit after an update must be non-zero: `Restart=on-failure` treats a
+/// clean exit as a deliberate stop and leaves temps down on the new binary.
+#[test]
+fn test_update_exit_status_is_relaunched_by_on_failure_units() {
+    assert_ne!(RESTART_EXIT_CODE, 0);
+}
+
+#[test]
+fn test_units_that_relaunch_keep_the_automatic_restart() {
+    for restart in ["always", "on-failure"] {
+        let dir = temp_dir(&format!("restart-{restart}"));
+        let cap = updater_with_restart(&dir, restart).capability(&policy(true));
+        assert!(cap.can_apply, "Restart={restart}");
+        assert_eq!(
+            cap.restart_mode,
+            SelfUpdateRestartMode::Automatic,
+            "Restart={restart}"
+        );
+        assert!(cap.caveat.is_none(), "Restart={restart}: {:?}", cap.caveat);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A unit that would not start temps again after the update exits must not
+/// be exited: install, keep serving, and say how to finish.
+#[test]
+fn test_units_that_do_not_relaunch_get_a_manual_restart_and_say_why() {
+    for restart in ["no", "on-success", "on-abnormal", "on-abort", "on-watchdog"] {
+        let dir = temp_dir(&format!("restart-{restart}"));
+        let cap = updater_with_restart(&dir, restart).capability(&policy(true));
+        assert!(cap.can_apply, "Restart={restart} still installs");
+        assert_eq!(
+            cap.restart_mode,
+            SelfUpdateRestartMode::Manual,
+            "Restart={restart}"
+        );
+        let caveat = cap.caveat.unwrap_or_default();
+        assert!(
+            caveat.contains(&format!("Restart={restart}")),
+            "caveat names the policy: {caveat}"
+        );
+        assert!(
+            caveat.contains("sudo systemctl restart temps.service"),
+            "caveat gives the command: {caveat}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An unreadable policy keeps the automatic restart: the non-zero exit
+/// already covers the policies that relaunch, and refusing would downgrade
+/// every install where `systemctl` is not on the PATH.
+#[test]
+fn test_unknown_systemd_policy_keeps_the_automatic_restart() {
+    let dir = temp_dir("restart-unknown");
+    let cap = updater(&dir, false, SupervisorKind::Systemd).capability(&policy(true));
+    assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Automatic);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The policy only matters under systemd.
+#[test]
+fn test_restart_policy_is_ignored_outside_systemd() {
+    let dir = temp_dir("restart-launchd");
+    let mut updater = updater(&dir, false, SupervisorKind::Launchd);
+    updater.systemd_restart = Some(SystemdRestartPolicy {
+        unit: "temps.service".to_string(),
+        restart: "no".to_string(),
+    });
+    let cap = updater.capability(&policy(true));
+    assert_eq!(cap.restart_mode, SelfUpdateRestartMode::Automatic);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_service_unit_is_read_from_the_cgroup_listing() {
+    assert_eq!(
+        service_unit_from_cgroup("0::/system.slice/temps.service\n").as_deref(),
+        Some("temps.service")
+    );
+    // cgroup v1 lists one line per hierarchy.
+    assert_eq!(
+        service_unit_from_cgroup(
+            "12:pids:/system.slice/temps-eu.service\n1:name=systemd:/system.slice/temps-eu.service\n"
+        )
+        .as_deref(),
+        Some("temps-eu.service")
+    );
+    // A shell inside a session scope is not a service.
+    assert_eq!(
+        service_unit_from_cgroup("0::/user.slice/user-1000.slice/session-3.scope\n"),
+        None
+    );
+}
+
+#[test]
+fn test_restart_value_is_trimmed_and_empty_means_unknown() {
+    assert_eq!(
+        parse_restart_value("on-failure\n").as_deref(),
+        Some("on-failure")
+    );
+    assert_eq!(parse_restart_value("  \n"), None);
 }

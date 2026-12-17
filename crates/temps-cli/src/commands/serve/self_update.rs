@@ -11,9 +11,11 @@
 //! operation that by definition kills the process that started it.
 //!
 //! **How the restart works.** Nothing in temps restarts temps. Where a
-//! supervisor is detected (systemd `Restart=always`, launchd `KeepAlive`) the
-//! binary is swapped and the process exits, and the supervisor brings it back
-//! on the new one. Where no supervisor is detected the binary is still
+//! supervisor is detected (systemd, launchd `KeepAlive`) the binary is swapped
+//! and the process exits with [`RESTART_EXIT_CODE`], and the supervisor brings
+//! it back on the new one. The status is non-zero so `Restart=on-failure`
+//! relaunches it too; a systemd unit whose `Restart=` would not (`no`,
+//! `on-abnormal`, ...) gets the manual mode below instead of an outage. Where no supervisor is detected the binary is still
 //! installed — the operator asked for the update and gets it — but the process
 //! deliberately keeps running the OLD version instead of exiting into an
 //! outage nothing would recover from. The capability says which of the two
@@ -55,6 +57,36 @@ use crate::commands::upgrade::{
 /// enough for the 202 response and one status poll to reach the console, so the
 /// UI can show "restarting" instead of an unexplained connection drop.
 const RESTART_GRACE: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Exit status of the process handing over to its supervisor after an update.
+///
+/// Non-zero on purpose. A clean `0` reads as "stopped on purpose" to systemd's
+/// common `Restart=on-failure` and to launchd's `KeepAlive.SuccessfulExit =
+/// false`, which then leave temps down on the new binary; a non-zero status
+/// is relaunched by those and by `Restart=always` alike. 75 is `EX_TEMPFAIL`
+/// ("try again"), which is what the exit means.
+pub(crate) const RESTART_EXIT_CODE: i32 = 75;
+
+/// Bound on asking systemd for the unit's restart policy at startup.
+const SYSTEMCTL_SHOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The systemd unit temps runs as and its `Restart=` setting, read at startup
+/// so an update never exits into a unit that will not relaunch it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemdRestartPolicy {
+    pub(crate) unit: String,
+    pub(crate) restart: String,
+}
+
+impl SystemdRestartPolicy {
+    /// Whether systemd relaunches the unit after it exits with
+    /// [`RESTART_EXIT_CODE`]: only `always` and `on-failure` do.
+    /// `on-abnormal`, `on-abort` and `on-watchdog` react to signals, timeouts
+    /// and watchdogs, not exit codes; `on-success` and `no` never restart on it.
+    pub(crate) fn relaunches_after_update(&self) -> bool {
+        matches!(self.restart.as_str(), "always" | "on-failure")
+    }
+}
 
 /// What the console should budget for the server to come back: the systemd unit
 /// installed by `deploy.sh` uses `RestartSec=5`, plus boot (migrations, plugin
@@ -137,6 +169,10 @@ pub struct BinarySelfUpdater {
     /// the settings toggle, nothing reachable over HTTP can clear it.
     disabled_by_flag: bool,
     supervisor: SupervisorKind,
+    /// The unit's `Restart=` setting when `supervisor` is systemd and it could
+    /// be read. `None` keeps the automatic restart: the non-zero exit status
+    /// already covers the two policies that relaunch on one.
+    systemd_restart: Option<SystemdRestartPolicy>,
     /// Split-topology note supplied by the caller, merged into `caveats()`.
     topology_caveat: Option<String>,
     /// Shared notice slot the background notifier also writes. An on-demand
@@ -186,8 +222,14 @@ impl BinarySelfUpdater {
             });
 
         let supervisor = detect_supervisor();
+        let systemd_restart = match supervisor {
+            SupervisorKind::Systemd => read_systemd_restart_policy(),
+            _ => None,
+        };
         info!(
             supervisor = supervisor.as_str(),
+            systemd_unit = systemd_restart.as_ref().map(|p| p.unit.as_str()),
+            systemd_restart = systemd_restart.as_ref().map(|p| p.restart.as_str()),
             binary = %binary_path.display(),
             disabled_by_flag,
             "Self-update capability initialized"
@@ -198,6 +240,7 @@ impl BinarySelfUpdater {
             data_dir,
             disabled_by_flag,
             supervisor,
+            systemd_restart,
             topology_caveat,
             update_status,
             state: Arc::new(RwLock::new(UpdaterState::default())),
@@ -484,12 +527,43 @@ impl BinarySelfUpdater {
         }
     }
 
+    /// The systemd unit's restart policy when it is known not to relaunch temps
+    /// after an update exits.
+    fn systemd_policy_without_relaunch(&self) -> Option<&SystemdRestartPolicy> {
+        if self.supervisor != SupervisorKind::Systemd {
+            return None;
+        }
+        self.systemd_restart
+            .as_ref()
+            .filter(|policy| !policy.relaunches_after_update())
+    }
+
+    /// How this install picks up a new binary. The supervisor decides, except
+    /// that a systemd unit whose `Restart=` would not relaunch temps gets the
+    /// manual mode: exiting there is an outage nothing recovers from.
+    fn restart_mode(&self) -> SelfUpdateRestartMode {
+        if self.systemd_policy_without_relaunch().is_some() {
+            return SelfUpdateRestartMode::Manual;
+        }
+        self.supervisor.restart_mode()
+    }
+
     /// Everything true about this install that the operator should know before
     /// clicking, but that does not stop the update. Composed rather than
     /// single-valued because a split-topology console in a container has two
     /// separate things worth saying.
     fn caveats(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
+        if let Some(policy) = self.systemd_policy_without_relaunch() {
+            parts.push(format!(
+                "temps runs as the systemd unit {unit} with Restart={restart}, which does not \
+                 start it again after it exits. The new binary will be installed and temps will \
+                 keep serving the current version until you run `sudo systemctl restart {unit}`. \
+                 Set Restart=always in the unit to let updates restart temps on their own.",
+                unit = policy.unit,
+                restart = policy.restart,
+            ));
+        }
         match self.supervisor {
             SupervisorKind::Container => parts.push(
                 "This server runs in a container. The new binary is written into the container's \
@@ -715,7 +789,7 @@ impl SelfUpdater for BinarySelfUpdater {
             channel: channel.as_str().to_string(),
             channel_is_pinned: pinned,
             supervisor: self.supervisor,
-            restart_mode: self.supervisor.restart_mode(),
+            restart_mode: self.restart_mode(),
             binary_path: self.binary_path.display().to_string(),
             caveat: self.caveats(),
             phase,
@@ -766,7 +840,7 @@ impl SelfUpdater for BinarySelfUpdater {
 
         let current_version = current_version_tag();
 
-        let restart_mode = self.supervisor.restart_mode();
+        let restart_mode = self.restart_mode();
         let (channel, _) = resolve_channel(policy.channel.as_deref(), &current_version);
         let job = UpdateJob {
             binary_path: self.binary_path.clone(),
@@ -989,7 +1063,7 @@ impl UpdateJob {
                          restarts temps on the new version"
                     );
                     tokio::time::sleep(RESTART_GRACE).await;
-                    std::process::exit(0);
+                    std::process::exit(RESTART_EXIT_CODE);
                 }
                 SelfUpdateRestartMode::Manual => {
                     // Installed and migrated, but exiting here would take the
@@ -1625,13 +1699,92 @@ fn detect_supervisor() -> SupervisorKind {
 /// downgrading a legitimate systemd install to manual restarts.
 fn running_under_systemd_service() -> bool {
     match std::fs::read_to_string("/proc/self/cgroup") {
-        Ok(cgroup) => cgroup.lines().any(|line| {
-            line.rsplit('/')
-                .next()
-                .is_some_and(|unit| unit.ends_with(".service"))
-        }),
+        Ok(cgroup) => service_unit_from_cgroup(&cgroup).is_some(),
         Err(_) => true,
     }
+}
+
+/// The `*.service` unit a `/proc/self/cgroup` listing places this process in.
+fn service_unit_from_cgroup(cgroup: &str) -> Option<String> {
+    cgroup.lines().find_map(|line| {
+        line.rsplit('/')
+            .next()
+            .filter(|unit| unit.ends_with(".service"))
+            .map(str::to_string)
+    })
+}
+
+/// Read the `Restart=` setting of the unit this process runs as.
+///
+/// `None` when the unit or its policy cannot be determined (no cgroup file,
+/// no `systemctl`, a hung or failing call): the caller then keeps the
+/// automatic restart, which the non-zero [`RESTART_EXIT_CODE`] makes safe for
+/// both `Restart=always` and `Restart=on-failure`.
+fn read_systemd_restart_policy() -> Option<SystemdRestartPolicy> {
+    let cgroup = match std::fs::read_to_string("/proc/self/cgroup") {
+        Ok(cgroup) => cgroup,
+        Err(e) => {
+            warn!("Could not read /proc/self/cgroup to find the systemd unit: {e}");
+            return None;
+        }
+    };
+    let unit = service_unit_from_cgroup(&cgroup)?;
+    match systemctl_show_restart(&unit) {
+        Ok(restart) => Some(SystemdRestartPolicy { unit, restart }),
+        Err(reason) => {
+            warn!(unit = %unit, "Could not read the unit's Restart= setting: {reason}");
+            None
+        }
+    }
+}
+
+/// `systemctl show <unit> --property=Restart --value`, bounded by
+/// [`SYSTEMCTL_SHOW_TIMEOUT`] so a stuck D-Bus cannot hold up startup.
+fn systemctl_show_restart(unit: &str) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("systemctl")
+        .args(["show", unit, "--property=Restart", "--value"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not run systemctl show {unit}: {e}"))?;
+    let deadline = std::time::Instant::now() + SYSTEMCTL_SHOW_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "systemctl show {unit} did not answer within {} s",
+                    SYSTEMCTL_SHOW_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => return Err(format!("waiting for systemctl show {unit} failed: {e}")),
+        }
+    };
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_string(&mut stdout)
+            .map_err(|e| format!("reading systemctl show {unit} output failed: {e}"))?;
+    }
+    if !status.success() {
+        return Err(format!("systemctl show {unit} exited with {status}"));
+    }
+    parse_restart_value(&stdout)
+        .ok_or_else(|| format!("systemctl show {unit} printed no Restart= value"))
+}
+
+/// The trimmed value `systemctl show --property=Restart --value` printed.
+fn parse_restart_value(stdout: &str) -> Option<String> {
+    let value = stdout.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Arguments for the `temps migrate` child of an update. With
