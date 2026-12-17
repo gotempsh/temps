@@ -79,14 +79,32 @@ pub trait NotificationService: Send + Sync {
     }
 
     /// How many destinations a notification at `severity` (e.g. `"critical"`)
-    /// would reach *right now*: enabled providers on an enabled route whose
-    /// severity range covers it, plus Temps Cloud when it delivers.
+    /// about `scope` would reach *right now*: enabled providers on an enabled
+    /// route whose severity range covers it and whose project and source
+    /// filters accept `scope`, plus Temps Cloud when it delivers.
     ///
     /// This describes current configuration only; it says nothing about
     /// whether any earlier notification was delivered. `None` means this
     /// service cannot tell, which callers must not present as "zero".
-    async fn destination_count(&self, _severity: &str) -> Result<Option<usize>, NotificationError> {
+    async fn destination_count(
+        &self,
+        _severity: &str,
+        _scope: &NotificationScope,
+    ) -> Result<Option<usize>, NotificationError> {
         Ok(None)
+    }
+
+    /// Whether some notification about `scope`, at any severity, would reach
+    /// a destination: [`is_configured`](Self::is_configured) narrowed by the
+    /// routes' project and source filters.
+    ///
+    /// Default impl answers [`is_configured`](Self::is_configured), for a
+    /// service without route filters.
+    async fn is_configured_for(
+        &self,
+        _scope: &NotificationScope,
+    ) -> Result<bool, NotificationError> {
+        self.is_configured().await
     }
 
     /// Send `notification` under `batch_key` once per episode: when no
@@ -135,6 +153,16 @@ pub struct NotificationData {
     /// recovery for a container's lifecycle and metric alarms. A route
     /// filtered by source receives it when it accepts any of them.
     pub extra_sources: Vec<NotificationSource>,
+}
+
+/// The project, environment and source a notification carries, which routes
+/// filtered on them match exactly: `None` is "this notification has none",
+/// never "unknown".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotificationScope {
+    pub project_id: Option<i32>,
+    pub environment_id: Option<i32>,
+    pub source: Option<NotificationSource>,
 }
 
 /// What raised a notification, for routes that forward only some kinds.

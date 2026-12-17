@@ -156,6 +156,16 @@ impl RouteQuery {
         }
     }
 
+    /// Exactly what a notification about `scope` carries, as
+    /// [`Self::for_notification`] reads it from the notification itself.
+    pub fn exactly(scope: &temps_core::notifications::NotificationScope) -> Self {
+        Self {
+            project: Scope::Exactly(scope.project_id),
+            environment: Scope::Exactly(scope.environment_id),
+            source: Scope::Exactly(scope.source.map(|source| SourceSet::of([source]))),
+        }
+    }
+
     /// What a form knows before anything is sent: each `None` is unknown and
     /// matches any filter on that dimension.
     pub fn partial(
@@ -174,8 +184,9 @@ impl RouteQuery {
         }
     }
 
-    /// The notification is known to carry no environment, as metric alerts
-    /// never do: routes narrowed to an environment do not receive it.
+    /// The notification is known to carry no environment, as a metric alert
+    /// from a rule created in the console: routes narrowed to an environment
+    /// do not receive it.
     pub fn without_environment(self) -> Self {
         Self {
             environment: Scope::Exactly(None),
@@ -1095,24 +1106,56 @@ impl NotificationRoutingService {
         Ok(())
     }
 
-    /// Enabled routes whose severity range contains `severity` and whose
-    /// project and source filters match `query`, paired with the enabled
-    /// providers those routes deliver to.
+    /// Enabled routes whose severity range contains `severity` (any valid
+    /// range when `None`) and whose project and source filters match `query`,
+    /// paired with the enabled providers those routes deliver to.
     async fn routed_providers(
         &self,
-        severity: NotificationSeverity,
+        severity: Option<NotificationSeverity>,
         query: &RouteQuery,
     ) -> Result<(Vec<i32>, Vec<notification_providers::Model>), NotificationRouteError> {
+        self.routed_providers_between(severity, query, || std::future::ready(()))
+            .await
+    }
+
+    /// [`Self::routed_providers`], running `between` after the routes are
+    /// read and before their projects and providers are. Every read happens
+    /// in one REPEATABLE READ transaction, so a route update committed in
+    /// between (a new project filter together with new destinations) is seen
+    /// whole or not at all: never the old filter with the new destinations.
+    async fn routed_providers_between<F, Fut>(
+        &self,
+        severity: Option<NotificationSeverity>,
+        query: &RouteQuery,
+        between: F,
+    ) -> Result<(Vec<i32>, Vec<notification_providers::Model>), NotificationRouteError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let snapshot = self
+            .db
+            .begin_with_config(
+                Some(sea_orm::IsolationLevel::RepeatableRead),
+                Some(sea_orm::AccessMode::ReadOnly),
+            )
+            .await
+            .map_err(|source| NotificationRouteError::Database {
+                route_id: None,
+                operation: "begin resolving routes for",
+                source,
+            })?;
         let routes = notification_routes::Entity::find()
             .filter(notification_routes::Column::Enabled.eq(true))
             .order_by_asc(notification_routes::Column::Id)
-            .all(self.db.as_ref())
+            .all(&snapshot)
             .await
             .map_err(|source| NotificationRouteError::Database {
                 route_id: None,
                 operation: "load enabled routes for",
                 source,
             })?;
+        between().await;
         let candidates: Vec<notification_routes::Model> = routes
             .into_iter()
             .filter(|route| {
@@ -1120,8 +1163,7 @@ impl NotificationRoutingService {
                 let maximum = NotificationSeverity::from_str(&route.max_severity);
                 match (minimum, maximum) {
                     (Some(minimum), Some(maximum)) => {
-                        severity >= minimum
-                            && severity <= maximum
+                        severity.is_none_or(|severity| severity >= minimum && severity <= maximum)
                             && query.matches_sources(route.sources.as_deref())
                     }
                     _ => {
@@ -1141,7 +1183,7 @@ impl NotificationRoutingService {
             .filter(|route| route.project_filter)
             .map(|route| route.id)
             .collect();
-        let mut projects = Self::load_projects(self.db.as_ref(), &filtered_route_ids, None).await?;
+        let mut projects = Self::load_projects(&snapshot, &filtered_route_ids, None).await?;
         let matching_route_ids: Vec<i32> = candidates
             .into_iter()
             .filter(|route| {
@@ -1150,21 +1192,29 @@ impl NotificationRoutingService {
             })
             .map(|route| route.id)
             .collect();
-        let assignments =
-            Self::load_provider_ids(self.db.as_ref(), &matching_route_ids, None).await?;
+        let assignments = Self::load_provider_ids(&snapshot, &matching_route_ids, None).await?;
         let provider_ids: HashSet<i32> = assignments.into_values().flatten().collect();
-        if provider_ids.is_empty() {
-            return Ok((matching_route_ids, Vec::new()));
-        }
-        let providers = notification_providers::Entity::find()
-            .filter(notification_providers::Column::Enabled.eq(true))
-            .filter(notification_providers::Column::Id.is_in(provider_ids))
-            .order_by_asc(notification_providers::Column::CreatedAt)
-            .all(self.db.as_ref())
+        let providers = if provider_ids.is_empty() {
+            Vec::new()
+        } else {
+            notification_providers::Entity::find()
+                .filter(notification_providers::Column::Enabled.eq(true))
+                .filter(notification_providers::Column::Id.is_in(provider_ids))
+                .order_by_asc(notification_providers::Column::CreatedAt)
+                .all(&snapshot)
+                .await
+                .map_err(|source| NotificationRouteError::Database {
+                    route_id: None,
+                    operation: "resolve providers for",
+                    source,
+                })?
+        };
+        snapshot
+            .commit()
             .await
             .map_err(|source| NotificationRouteError::Database {
                 route_id: None,
-                operation: "resolve providers for",
+                operation: "finish resolving routes for",
                 source,
             })?;
         Ok((matching_route_ids, providers))
@@ -1175,9 +1225,20 @@ impl NotificationRoutingService {
         severity: NotificationSeverity,
         query: &RouteQuery,
     ) -> Result<Vec<notification_providers::Model>, NotificationRouteError> {
-        self.routed_providers(severity, query)
+        self.routed_providers(Some(severity), query)
             .await
             .map(|(_, providers)| providers)
+    }
+
+    /// Whether a notification about `query`, at some severity, reaches an
+    /// enabled provider: a route accepts its project and source and has one.
+    pub async fn has_routable_provider_for(
+        &self,
+        query: &RouteQuery,
+    ) -> Result<bool, NotificationRouteError> {
+        self.routed_providers(None, query)
+            .await
+            .map(|(_, providers)| !providers.is_empty())
     }
 
     /// Reports which routes and providers a notification at `severity` would
@@ -1188,7 +1249,7 @@ impl NotificationRoutingService {
         severity: NotificationSeverity,
         query: &RouteQuery,
     ) -> Result<NotificationRouteCoverage, NotificationRouteError> {
-        let (route_ids, providers) = self.routed_providers(severity, query).await?;
+        let (route_ids, providers) = self.routed_providers(Some(severity), query).await?;
         let any_provider_configured = notification_providers::Entity::find()
             .filter(notification_providers::Column::ProviderType.ne("cloud"))
             .count(self.db.as_ref())
@@ -2330,6 +2391,90 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_route_update_during_resolution_is_seen_whole_or_not_at_all() {
+        let test_db = routing_test_database_or_skip!();
+        let db = test_db.db.as_ref();
+        let now = Utc::now();
+        let insert_provider = |name: &'static str| notification_providers::ActiveModel {
+            name: Set(name.to_string()),
+            provider_type: Set("webhook".to_string()),
+            config: Set("test-config".to_string()),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        let operations = insert_provider("operations webhook")
+            .insert(db)
+            .await
+            .expect("provider");
+        let project_b_hook = insert_provider("project B webhook")
+            .insert(db)
+            .await
+            .expect("provider");
+        let (project_a, _) = insert_project(db, "project-a").await;
+        let (project_b, _) = insert_project(db, "project-b").await;
+        let service = NotificationRoutingService::new(test_db.connection_arc());
+        let route = service
+            .create(CreateNotificationRoute {
+                name: "Everything to operations".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![operations.id],
+                ..Default::default()
+            })
+            .await
+            .expect("route should create");
+
+        // While a project A alert is being resolved, an admin narrows the
+        // route to project B and points it at B's webhook in one save.
+        let editor = service.clone();
+        let (_, providers) = service
+            .routed_providers_between(
+                Some(NotificationSeverity::Critical),
+                &notification_in(Some(project_a), None, None),
+                || async move {
+                    editor
+                        .update(
+                            route.id,
+                            UpdateNotificationRoute {
+                                provider_ids: Some(vec![project_b_hook.id]),
+                                projects: Some(vec![row(project_b, None)]),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("route should update");
+                },
+            )
+            .await
+            .expect("routing should resolve");
+        let reached: Vec<i32> = providers.iter().map(|provider| provider.id).collect();
+        assert_eq!(
+            reached,
+            vec![operations.id],
+            "project A's alert follows the route as it was when resolution began, \
+             never the old filter with the new destinations"
+        );
+        assert!(
+            provider_ids_for(
+                &service,
+                NotificationSeverity::Critical,
+                notification_in(Some(project_a), None, None)
+            )
+            .await
+            .is_empty(),
+            "after the update, project A's alerts reach nobody"
+        );
+
+        test_db
+            .cleanup_all_tables()
+            .await
+            .expect("snapshot test data should clean up");
+    }
+
+    #[tokio::test]
     async fn a_route_whose_projects_are_deleted_stops_forwarding_instead_of_widening() {
         let test_db = routing_test_database_or_skip!();
         let db = test_db.db.as_ref();
@@ -2646,6 +2791,30 @@ pub(crate) mod tests {
             })
             .await
             .expect("route should create");
+        let (project_id, _) = insert_project(test_db.db.as_ref(), "rollback").await;
+        let project_route = service
+            .create(CreateNotificationRoute {
+                name: "One project".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![provider.id],
+                projects: vec![row(project_id, None)],
+                ..Default::default()
+            })
+            .await
+            .expect("project route should create");
+        let unfiltered_route = service
+            .create(CreateNotificationRoute {
+                name: "Everything".to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![provider.id],
+                ..Default::default()
+            })
+            .await
+            .expect("unfiltered route should create");
 
         Migrator::down(test_db.db.as_ref(), Some(migrations_to_remove))
             .await
@@ -2689,6 +2858,20 @@ pub(crate) mod tests {
         );
         assert!(!reapplied.project_filter);
         assert_eq!(reapplied.provider_ids, vec![provider.id]);
+        for filtered in [route.id, project_route.id] {
+            assert!(
+                !service.get(filtered).await.expect("route survives").enabled,
+                "a route that lost its filters is disabled rather than widened to every project"
+            );
+        }
+        assert!(
+            service
+                .get(unfiltered_route.id)
+                .await
+                .expect("route survives")
+                .enabled,
+            "a route without filters keeps forwarding"
+        );
         assert!(
             test_db
                 .db

@@ -2189,6 +2189,19 @@ async fn get_cluster_health(
     Ok((StatusCode::OK, Json(body)))
 }
 
+/// What a service's down alarm carries (the project the health monitor
+/// raises it for, no environment, the alarm's source), so routes filtered on
+/// another project or kind of alert do not count as its destinations.
+fn down_alarm_scope(alarm_project_id: Option<i32>) -> temps_core::notifications::NotificationScope {
+    temps_core::notifications::NotificationScope {
+        project_id: alarm_project_id,
+        environment_id: None,
+        source: Some(
+            temps_alarms::alarm_service::AlarmType::ExternalServiceDown.notification_source(),
+        ),
+    }
+}
+
 /// Build the health response, adding the down-alert state once the failure
 /// streak has reached the alert threshold.
 async fn service_health_response(
@@ -2199,12 +2212,13 @@ async fn service_health_response(
     let reached_threshold =
         snap.consecutive_failures >= crate::health_monitor::CONSECUTIVE_FAILURES_BEFORE_ALERT;
     let alarm = snap.down_alarm.clone();
+    let scope = down_alarm_scope(snap.alarm_project_id);
     let mut response = ServiceHealthResponse::from(snap);
     if reached_threshold {
         let severity = crate::health_monitor::DOWN_ALERT_SEVERITY.as_str();
         let destinations = match app_state
             .notification_service
-            .destination_count(severity)
+            .destination_count(severity, &scope)
             .await
         {
             Ok(count) => count,
@@ -4756,6 +4770,18 @@ mod tests {
     /// A delete that unlinked several projects reconciles every one of them,
     /// even when an earlier one fails: the service is already gone, so a
     /// retried delete could never reach a project skipped here.
+    #[test]
+    fn the_down_alarm_destinations_are_counted_for_its_project_and_source() {
+        let scope = down_alarm_scope(Some(12));
+        assert_eq!(scope.project_id, Some(12));
+        assert_eq!(scope.environment_id, None);
+        assert_eq!(
+            scope.source,
+            Some(temps_core::notifications::NotificationSource::Platform),
+            "an uptime-only route never receives a database-down alarm"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_reconciliation_still_reconciles_every_other_unlinked_project() {
         let recorder = Arc::new(RecordingNetworkReconciler {

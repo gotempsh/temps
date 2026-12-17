@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::{
     notifications::{
-        NotificationData, NotificationPriority, NotificationService, NotificationSource,
-        NotificationType,
+        NotificationData, NotificationPriority, NotificationScope, NotificationService,
+        NotificationSource, NotificationType,
     },
     EncryptionService,
 };
@@ -335,11 +335,27 @@ impl HttpChecksService {
         }
         Ok(view)
     }
-    pub async fn capabilities(&self) -> HttpChecksCapabilities {
+    /// What a check of `project_id` can do; `alerts_configured` says whether
+    /// its alerts, which carry that project and the HTTP check source, reach
+    /// any destination through the routes' filters.
+    pub async fn capabilities(&self, project_id: i32) -> HttpChecksCapabilities {
         HttpChecksCapabilities {
             detection_rule_count: self.detector.rule_count(),
-            alerts_configured: self.notifications.is_configured().await.unwrap_or(false),
+            alerts_configured: self
+                .notifications
+                .is_configured_for(&Self::alert_scope(project_id))
+                .await
+                .unwrap_or(false),
             alerts_setup_path: "/settings/notifications".into(),
+        }
+    }
+
+    /// What a check's alert carries, which notification routes match on.
+    fn alert_scope(project_id: i32) -> NotificationScope {
+        NotificationScope {
+            project_id: Some(project_id),
+            environment_id: None,
+            source: Some(NotificationSource::HttpCheck),
         }
     }
     pub async fn set_enabled(
@@ -889,7 +905,13 @@ impl HttpChecksService {
             && (result.status != CheckStatus::Unknown || unknowns >= 2);
         let mut notified = row.last_notified_fingerprint.clone();
         let mut retry = false;
-        if should_notify && self.notifications.is_configured().await.unwrap_or(false) {
+        if should_notify
+            && self
+                .notifications
+                .is_configured_for(&Self::alert_scope(row.project_id))
+                .await
+                .unwrap_or(false)
+        {
             let severity = match result.status {
                 CheckStatus::Healthy => "recovered",
                 CheckStatus::Error => "failed",
@@ -1151,6 +1173,42 @@ mod tests {
         async fn is_configured(&self) -> Result<bool, NotificationError> {
             Ok(true)
         }
+    }
+    /// Routes only project 1's HTTP check alerts, while some route exists.
+    struct RoutedToProjectOne;
+    #[async_trait]
+    impl NotificationService for RoutedToProjectOne {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(&self, _: NotificationData) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn is_configured_for(
+            &self,
+            scope: &NotificationScope,
+        ) -> Result<bool, NotificationError> {
+            Ok(scope.project_id == Some(1) && scope.source == Some(NotificationSource::HttpCheck))
+        }
+    }
+    #[tokio::test]
+    async fn capabilities_report_alerts_for_the_project_being_configured() {
+        let service = HttpChecksService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(EncryptionService::new_from_password(
+                "test-only-not-a-live-credential",
+            )),
+            Arc::new(RoutedToProjectOne),
+        )
+        .unwrap();
+        assert!(service.capabilities(1).await.alerts_configured);
+        assert!(
+            !service.capabilities(2).await.alerts_configured,
+            "a route for another project does not deliver this project's check alerts"
+        );
     }
     fn service(db: MockDatabase) -> HttpChecksService {
         HttpChecksService::new(

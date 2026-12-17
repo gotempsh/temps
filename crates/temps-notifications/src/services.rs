@@ -3595,6 +3595,33 @@ impl NotificationService {
         self.destinations_for(severity, &RouteQuery::any()).await
     }
 
+    /// Destinations a notification at `severity` about exactly `scope` would
+    /// reach: routes filtered on another project, environment or source do
+    /// not count, nor do ones filtered on any when `scope` has none.
+    pub async fn scoped_destination_count(
+        &self,
+        severity: NotificationSeverity,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(severity, &RouteQuery::exactly(scope))
+            .await
+    }
+
+    /// Whether a notification about exactly `scope`, at some severity, would
+    /// reach a destination: Temps Cloud, or an enabled provider on a route
+    /// whose project and source filters accept it.
+    pub async fn is_configured_for(
+        &self,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> std::result::Result<bool, NotificationRouteError> {
+        if self.cloud_notifications_enabled() {
+            return Ok(true);
+        }
+        self.routing_service
+            .has_routable_provider_for(&RouteQuery::exactly(scope))
+            .await
+    }
+
     /// Destinations this exact notification would reach: routes filtered on
     /// another project, environment or source do not count.
     pub async fn notification_destination_count(
@@ -3870,12 +3897,22 @@ impl CoreNotificationService for NotificationService {
     async fn destination_count(
         &self,
         severity: &str,
+        scope: &temps_core::notifications::NotificationScope,
     ) -> Result<Option<usize>, CoreNotificationError> {
         let severity = NotificationRoutingService::parse_severity(severity)
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))?;
-        self.destination_count(severity)
+        self.scoped_destination_count(severity, scope)
             .await
             .map(Some)
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+    }
+
+    async fn is_configured_for(
+        &self,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> Result<bool, CoreNotificationError> {
+        self.is_configured_for(scope)
+            .await
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
     }
 }
@@ -4719,8 +4756,16 @@ mod tests {
             let log = Arc::try_unwrap(db)
                 .expect("notification service released the mock database")
                 .into_transaction_log();
+            // One snapshot transaction that only reads the routes.
             assert_eq!(log.len(), 1, "provider discovery must be read-only");
-            let sql = &log[0].statements()[0].sql;
+            let statements: Vec<&str> = log[0]
+                .statements()
+                .iter()
+                .map(|statement| statement.sql.as_str())
+                .filter(|sql| !matches!(*sql, "BEGIN" | "COMMIT"))
+                .collect();
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let sql = statements[0];
             assert!(sql.starts_with("SELECT"));
             assert!(sql.contains("notification_routes"));
             assert!(!sql.contains("INSERT"));
@@ -7112,6 +7157,83 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn scoped_counts_leave_out_routes_filtered_on_another_project_or_source() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-scoped-destination-count-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        let provider = service
+            .add_provider(
+                "Uptime channel".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/TEST/TEST/scoped",
+                    "channel": "#uptime"
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        let routing = NotificationRoutingService::new(test_db.connection_arc());
+        let route = routing
+            .list(1, 20)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|route| route.provider_ids == vec![provider.id])
+            .unwrap();
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["uptime".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let database_down = temps_core::notifications::NotificationScope {
+            project_id: Some(4),
+            environment_id: None,
+            source: Some(temps_core::notifications::NotificationSource::Platform),
+        };
+        let uptime = temps_core::notifications::NotificationScope {
+            source: Some(temps_core::notifications::NotificationSource::Uptime),
+            ..database_down
+        };
+
+        assert_eq!(
+            service
+                .destination_count(NotificationSeverity::Critical)
+                .await
+                .unwrap(),
+            1,
+            "a caller that names no scope still counts the uptime route"
+        );
+        assert_eq!(
+            service
+                .scoped_destination_count(NotificationSeverity::Critical, &database_down)
+                .await
+                .unwrap(),
+            0,
+            "a platform alarm never reaches an uptime-only route"
+        );
+        assert!(!service.is_configured_for(&database_down).await.unwrap());
+        assert_eq!(
+            service
+                .scoped_destination_count(NotificationSeverity::Critical, &uptime)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(service.is_configured_for(&uptime).await.unwrap());
+
+        test_db.cleanup_all_tables().await.unwrap();
     }
 
     #[tokio::test]

@@ -50,6 +50,22 @@ pub(crate) const CONSECUTIVE_FAILURES_BEFORE_ALERT: i32 = 3;
 /// Severity of the alarm raised when that streak is reached.
 pub(crate) const DOWN_ALERT_SEVERITY: AlarmSeverity = AlarmSeverity::Critical;
 
+/// The project a service's health alarms are scoped to: its first linked
+/// project. External services have no `project_id` column of their own; it
+/// is only known through `project_services`. Ordered, so firing, resolving
+/// and reporting the alarm's destinations always pick the same one.
+pub(crate) async fn alarm_project_id(
+    db: &sea_orm::DatabaseConnection,
+    service_id: i32,
+) -> Result<Option<i32>, sea_orm::DbErr> {
+    project_services::Entity::find()
+        .filter(project_services::Column::ServiceId.eq(service_id))
+        .order_by_asc(project_services::Column::ProjectId)
+        .one(db)
+        .await
+        .map(|link| link.map(|link| link.project_id))
+}
+
 /// Configuration for `ExternalServiceHealthMonitor`.
 #[derive(Debug, Clone)]
 pub struct ExternalServiceHealthConfig {
@@ -1485,14 +1501,10 @@ impl ExternalServiceHealthMonitor {
     /// project. Ordered, so firing and resolving always pick the same one,
     /// here and for the alarm a lost node raises.
     async fn resolve_project_id(&self, service_id: i32) -> Option<i32> {
-        project_services::Entity::find()
-            .filter(project_services::Column::ServiceId.eq(service_id))
-            .order_by_asc(project_services::Column::ProjectId)
-            .one(self.db.as_ref())
+        alarm_project_id(self.db.as_ref(), service_id)
             .await
             .ok()
             .flatten()
-            .map(|ps| ps.project_id)
     }
 
     async fn send_down_alert(
