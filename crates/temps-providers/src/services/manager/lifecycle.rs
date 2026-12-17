@@ -1510,6 +1510,66 @@ mod tests {
             .ok();
     }
 
+    /// An update reads, merges and saves the parameters under the service's
+    /// lock, not only while it applies them: a second update saved while the
+    /// first one's container was still being replaced used to be overwritten
+    /// by the port the first one's `init` inferred. Here the update would be
+    /// refused at once (port out of range) if it read before taking the lock.
+    #[tokio::test]
+    async fn an_update_waits_for_the_service_lock_before_it_reads_anything() {
+        let row = encrypted_service_model(7, serde_json::json!({}));
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![row.clone()], vec![]])
+                .append_query_results(vec![vec![row]; 6])
+                .into_connection(),
+        );
+        let manager = std::sync::Arc::new(control_plane_manager_with_db(db));
+        // As another update (or a start) holds it while it replaces the
+        // container.
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let updating = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .update_service(
+                        7,
+                        crate::services::UpdateExternalServiceRequest {
+                            parameters: HashMap::from([(
+                                "port".to_string(),
+                                serde_json::json!("99999"),
+                            )]),
+                            name: None,
+                            docker_image: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        let mut updating = std::pin::pin!(updating);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut updating)
+                .await
+                .is_err(),
+            "the update read the service while its lock was held"
+        );
+
+        drop(held);
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(10), updating)
+            .await
+            .expect("the update goes on once the lock is released")
+            .expect("the update task does not panic");
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::ParameterValidationFailed { service_id: 7, .. })
+            ),
+            "{refused:?}"
+        );
+    }
+
     #[tokio::test]
     async fn legacy_duplicate_service_cannot_stop_shared_container() {
         let existing = encrypted_service_model(17, serde_json::json!({}));

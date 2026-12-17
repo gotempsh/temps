@@ -998,6 +998,14 @@ impl ExternalServiceManager {
         service_id: i32,
         request: UpdateExternalServiceRequest,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        // One update at a time per service, from reading its parameters
+        // through applying them, and never while a start, recreate or TLS
+        // change holds the service. Otherwise a second update saved while the
+        // first one's container is still being replaced is overwritten when
+        // the first stores what its `init` inferred (its own port), and the
+        // second then applies the first one's configuration and succeeds.
+        let lock = self.service_tls_locks.for_service(service_id).await;
+        let held = lock.lock().await;
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
 
@@ -1214,7 +1222,7 @@ impl ExternalServiceManager {
         }
 
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
-        self.initialize_service(service_id).await?;
+        self.initialize_service_holding(service_id, &held).await?;
 
         self.get_service_info(service_id).await
     }
