@@ -112,6 +112,11 @@ export function RouteFilterFields({
               setSearch(event.target.value)
               setPage(1)
             }}
+            // Enter in a text field submits the enclosing route form, which
+            // would save the route for every project before one is picked.
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.preventDefault()
+            }}
           />
         )}
         {projectList.isError && !projectList.data ? (

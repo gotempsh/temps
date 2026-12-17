@@ -4,7 +4,9 @@
 import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
+  applyDraftEdit,
   configuredSlackChannel,
+  metricRuleCoverageEnvironment,
   routeProjectsLabel,
   routeCreateBody,
   routeUpdateBody,
@@ -186,5 +188,57 @@ describe('notification route presentation', () => {
       projects: [{ project_id: 1 }],
       sources: [],
     })
+  })
+})
+
+describe('editing a route while another operator changes it', () => {
+  const unrestricted = {
+    name: 'Ops',
+    enabled: true,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [1],
+    project_filter: false,
+    projects: [] as { project_id: number; environment_id?: number | null }[],
+    sources: [] as string[],
+  }
+
+  it('a rename saved after a refetch keeps the restriction another operator added', () => {
+    const changes = applyDraftEdit(unrestricted, {}, (current) => ({
+      ...current,
+      name: 'Ops on call',
+    }))
+    expect(changes).toEqual({ name: 'Ops on call' })
+
+    // The page refetches and now sees the route narrowed to project 7 and one source.
+    const refetched = {
+      ...unrestricted,
+      project_filter: true,
+      projects: [{ project_id: 7, environment_id: null }],
+      sources: ['uptime'],
+    }
+    const body = routeUpdateBody(refetched, { ...refetched, ...changes })
+    expect(body.name).toBe('Ops on call')
+    expect('projects' in body).toBe(false)
+    expect('sources' in body).toBe(false)
+  })
+
+  it('keeps every field the user did edit, across several edits', () => {
+    let changes = applyDraftEdit(unrestricted, {}, (current) => ({
+      ...current,
+      sources: ['uptime'],
+    }))
+    changes = applyDraftEdit(unrestricted, changes, (current) => ({
+      ...current,
+      name: 'Uptime',
+    }))
+    expect(changes).toEqual({ sources: ['uptime'], name: 'Uptime' })
+  })
+})
+
+describe('metric rule coverage environment', () => {
+  it('a new rule carries no environment; a saved one may carry its deployment environment', () => {
+    expect(metricRuleCoverageEnvironment(false)).toBe('none')
+    expect(metricRuleCoverageEnvironment(true)).toBeUndefined()
   })
 })

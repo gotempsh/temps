@@ -15,6 +15,7 @@ import type {
   NotificationRouteProject,
 } from '@/api/client/types.gen'
 import {
+  applyDraftEdit,
   configuredSlackChannel,
   routeCreateBody,
   routeUpdateBody,
@@ -160,7 +161,7 @@ export function NotificationRouteForm() {
     [baseDraft, draftChanges]
   )
   const setDraft = (update: (current: RouteDraft) => RouteDraft) => {
-    setDraftChanges((current) => update({ ...baseDraft, ...current }))
+    setDraftChanges((current) => applyDraftEdit(baseDraft, current, update))
   }
 
   useEffect(() => {

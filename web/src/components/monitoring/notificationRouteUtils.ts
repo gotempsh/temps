@@ -176,6 +176,26 @@ export const routeUpdateBody = <T extends RouteFilterDraft>(
   }
 }
 
+// Applies a form edit and keeps only the fields it actually changed. The form shows
+// `{ ...saved, ...changes }`, so a refetch of the saved route (another operator narrowed it
+// meanwhile) still shows through every field this user left alone, and a later save of the
+// name does not write back the filters as they were when the page first loaded.
+export function applyDraftEdit<T extends object>(
+  saved: T,
+  changes: Partial<T>,
+  edit: (current: T) => T
+): Partial<T> {
+  const current = { ...saved, ...changes } as T
+  const next = edit(current)
+  const result: Partial<T> = { ...changes }
+  for (const key of Object.keys(next) as (keyof T)[]) {
+    if (!Object.is(next[key], current[key])) {
+      result[key] = next[key]
+    }
+  }
+  return result
+}
+
 // A new route has no stored filter state: the project list alone decides it.
 export const routeCreateBody = <T extends RouteFilterDraft>(draft: T) => {
   const { project_filter: _projectFilter, ...body } = draft
@@ -205,4 +225,13 @@ export function coverageQuery({
         : {}),
     ...(source ? { source } : {}),
   }
+}
+
+// The environment a metric rule's notifications carry, as `coverageQuery` takes it. A rule created
+// in the console has none. A saved rule may have come from a deployment's config, scoped to that
+// deployment's environment, and the rule response does not say which: report it as unknown.
+export function metricRuleCoverageEnvironment(
+  saved: boolean
+): 'none' | undefined {
+  return saved ? undefined : 'none'
 }
