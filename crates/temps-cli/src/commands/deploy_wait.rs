@@ -22,7 +22,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Longest one poll may take, response body included. The client the CLI
 /// passes in sets no timeout, so without this a server that sent headers and
-/// stalled would hold the loop past its own deadline.
+/// stalled would hold the loop. Inside a `--wait`, a poll is further capped at
+/// the time left before the deadline ([`request_budget`]).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Attempts at reading the pre-trigger baseline before `--wait` gives up on
@@ -129,7 +130,7 @@ fn is_transient_body_error(error: &reqwest::Error) -> bool {
 }
 
 /// The body of a refused request, for the error message. Bounded by the
-/// request timeout set on the request, so it cannot stall the wait.
+/// budget of the read it belongs to, so it cannot stall the wait.
 async fn error_body(response: reqwest::Response) -> String {
     response
         .text()
@@ -140,52 +141,95 @@ async fn error_body(response: reqwest::Response) -> String {
         .collect()
 }
 
-/// Read one deployment. `Ok(None)` when the API answered a status worth
-/// retrying; `Err` when it answered one that never will (401, 403, a 4xx that
-/// is not transient), so a wrong token or project fails at once instead of
-/// waiting out the timeout.
+/// What one read of the API produced.
+enum Poll<T> {
+    /// The server answered in full, within the budget.
+    Ready(T),
+    /// The server was briefly unable to answer, or did not answer within the
+    /// budget; asking again can work. Carries what went wrong, for the
+    /// message if the wait runs out of time.
+    Retry(String),
+}
+
+/// How long the next read may take: the time left before `deadline`, capped
+/// at [`REQUEST_TIMEOUT`]. Zero once the deadline has passed.
+fn request_budget(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(REQUEST_TIMEOUT)
+}
+
+/// Run one read, response body included, within `budget`. The request carries
+/// the same timeout, and this bounds whatever it does not cover (reading the
+/// body of a refused request for the error message), so a read that started
+/// before the deadline cannot finish after it.
+async fn within_budget<T>(
+    budget: Duration,
+    read: impl std::future::Future<Output = anyhow::Result<Poll<T>>>,
+) -> anyhow::Result<Poll<T>> {
+    match tokio::time::timeout(budget, read).await {
+        Ok(result) => result,
+        Err(_) => Ok(Poll::Retry(format!(
+            "no complete answer within {}ms",
+            budget.as_millis()
+        ))),
+    }
+}
+
+/// Read one deployment within `budget`. `Retry` when the API answered a
+/// status worth retrying or did not answer in time; `Err` when it answered one
+/// that never will (401, 403, a 4xx that is not transient), so a wrong token
+/// or project fails at once instead of waiting out the timeout.
 async fn read_deployment(
     client: &reqwest::Client,
     url: &str,
     api_token: &str,
-) -> anyhow::Result<Option<DeploymentStatusResponse>> {
-    let response = match client
-        .get(url)
-        .header("Authorization", format!("Bearer {api_token}"))
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) if is_transient_send_error(&error) => return Ok(None),
-        Err(error) => {
+    budget: Duration,
+) -> anyhow::Result<Poll<DeploymentStatusResponse>> {
+    within_budget(budget, async {
+        let response = match client
+            .get(url)
+            .header("Authorization", format!("Bearer {api_token}"))
+            .timeout(budget)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if is_transient_send_error(&error) => {
+                return Ok(Poll::Retry(format!("request failed: {error}")))
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to get deployment status: {}",
+                    error
+                ))
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            if is_retryable(status) {
+                return Ok(Poll::Retry(format!("the API answered {status}")));
+            }
             return Err(anyhow::anyhow!(
-                "Failed to get deployment status: {}",
+                "Reading the deployment failed with status {}: {}",
+                status,
+                error_body(response).await
+            ));
+        }
+
+        match response.json().await {
+            Ok(deployment) => Ok(Poll::Ready(deployment)),
+            Err(error) if is_transient_body_error(&error) => Ok(Poll::Retry(format!(
+                "the response body could not be read: {error}"
+            ))),
+            Err(error) => Err(anyhow::anyhow!(
+                "Failed to parse deployment status response: {}",
                 error
-            ))
+            )),
         }
-    };
-
-    let status = response.status();
-    if !status.is_success() {
-        if is_retryable(status) {
-            return Ok(None);
-        }
-        return Err(anyhow::anyhow!(
-            "Reading the deployment failed with status {}: {}",
-            status,
-            error_body(response).await
-        ));
-    }
-
-    match response.json().await {
-        Ok(deployment) => Ok(Some(deployment)),
-        Err(error) if is_transient_body_error(&error) => Ok(None),
-        Err(error) => Err(anyhow::anyhow!(
-            "Failed to parse deployment status response: {}",
-            error
-        )),
-    }
+    })
+    .await
 }
 
 /// Poll one deployment until it reaches a terminal state, printing each state
@@ -199,54 +243,112 @@ pub(crate) async fn wait_for_deployment(
     deployment_id: i32,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    wait_for_deployment_until(
+        client,
+        api_url,
+        api_token,
+        project_id,
+        deployment_id,
+        deadline,
+        timeout_secs,
+    )
+    .await
+}
+
+/// The timeout error of a status wait: the last status seen, or, when no read
+/// succeeded, why the deployment could not be read.
+fn status_wait_timed_out(
+    timeout_secs: u64,
+    deployment_id: i32,
+    last_seen: Option<String>,
+    last_error: Option<String>,
+) -> anyhow::Error {
+    let detail = match (last_seen, last_error) {
+        (Some(status), _) => format!(" (last status: {status})"),
+        (None, Some(error)) => {
+            format!(": deployment {deployment_id} could not be read ({error})")
+        }
+        (None, None) => format!(": no time was left to read deployment {deployment_id}"),
+    };
+    anyhow::anyhow!("Deployment timed out after {timeout_secs}s{detail}")
+}
+
+/// [`wait_for_deployment`] against an absolute deadline, so the wait after a
+/// git trigger shares the budget its discovery already used. Every read is
+/// capped at the time left, and an answer that only completes after the
+/// deadline is not accepted: `--timeout` bounds the whole command.
+async fn wait_for_deployment_until(
+    client: &reqwest::Client,
+    api_url: &str,
+    api_token: &str,
+    project_id: i32,
+    deployment_id: i32,
+    deadline: Instant,
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
     use colored::Colorize;
 
     let url = management_api_url(
         api_url,
         &format!("/projects/{project_id}/deployments/{deployment_id}"),
     );
-    let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs);
     let mut last_seen: Option<String> = None;
+    let mut last_error: Option<String> = None;
 
     loop {
-        if let Some(deployment) = read_deployment(client, &url, api_token).await? {
-            if last_seen.as_deref() != Some(deployment.status.as_str()) {
-                print!(
-                    "\r  {} Current status: {}     ",
-                    "⏳".bright_yellow(),
-                    deployment.status
-                );
-                last_seen = Some(deployment.status.clone());
-            }
-            match classify_deployment_status(&deployment.status) {
-                DeploymentOutcome::Succeeded => {
-                    println!();
-                    println!(
-                        "  {} Deployment completed successfully!",
-                        "✅".bright_green()
+        let budget = request_budget(deadline);
+        if budget.is_zero() {
+            println!();
+            return Err(status_wait_timed_out(
+                timeout_secs,
+                deployment_id,
+                last_seen,
+                last_error,
+            ));
+        }
+        match read_deployment(client, &url, api_token, budget).await? {
+            // Read within the budget, but the deadline passed while it
+            // completed: too late to count.
+            Poll::Ready(_) if Instant::now() > deadline => {}
+            Poll::Ready(deployment) => {
+                if last_seen.as_deref() != Some(deployment.status.as_str()) {
+                    print!(
+                        "\r  {} Current status: {}     ",
+                        "⏳".bright_yellow(),
+                        deployment.status
                     );
-                    return Ok(());
+                    last_seen = Some(deployment.status.clone());
                 }
-                DeploymentOutcome::Failed => {
-                    println!();
-                    return Err(anyhow::anyhow!(failure_reason(
-                        &deployment.status,
-                        deployment.cancelled_reason.as_deref()
-                    )));
+                match classify_deployment_status(&deployment.status) {
+                    DeploymentOutcome::Succeeded => {
+                        println!();
+                        println!(
+                            "  {} Deployment completed successfully!",
+                            "✅".bright_green()
+                        );
+                        return Ok(());
+                    }
+                    DeploymentOutcome::Failed => {
+                        println!();
+                        return Err(anyhow::anyhow!(failure_reason(
+                            &deployment.status,
+                            deployment.cancelled_reason.as_deref()
+                        )));
+                    }
+                    DeploymentOutcome::InProgress => {}
                 }
-                DeploymentOutcome::InProgress => {}
             }
+            Poll::Retry(reason) => last_error = Some(reason),
         }
 
-        if start.elapsed() + POLL_INTERVAL > timeout {
+        if Instant::now() + POLL_INTERVAL > deadline {
             println!();
-            return Err(anyhow::anyhow!(
-                "Deployment timed out after {}s{}",
+            return Err(status_wait_timed_out(
                 timeout_secs,
-                last_seen
-                    .map(|status| format!(" (last status: {status})"))
-                    .unwrap_or_default()
+                deployment_id,
+                last_seen,
+                last_error,
             ));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -266,65 +368,84 @@ pub(crate) async fn latest_deployment_id(
     environment_id: i32,
 ) -> Option<i32> {
     for attempt in 1..=BASELINE_ATTEMPTS {
-        match read_deployment_page(client, api_url, api_token, project_id, environment_id).await {
+        match read_deployment_page(
+            client,
+            api_url,
+            api_token,
+            project_id,
+            environment_id,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        {
             // Newest first: the API orders a project's deployments by
             // `created_at` descending. An empty history is a baseline of 0,
             // not "unknown".
-            Ok(Some(page)) => {
+            Ok(Poll::Ready(page)) => {
                 return Some(page.deployments.first().map(|entry| entry.id).unwrap_or(0))
             }
-            Ok(None) if attempt < BASELINE_ATTEMPTS => tokio::time::sleep(POLL_INTERVAL).await,
-            Ok(None) | Err(_) => return None,
+            Ok(Poll::Retry(_)) if attempt < BASELINE_ATTEMPTS => {
+                tokio::time::sleep(POLL_INTERVAL).await
+            }
+            Ok(Poll::Retry(_)) | Err(_) => return None,
         }
     }
     None
 }
 
-/// One page of an environment's deployments. `Ok(None)` when the server was
-/// briefly unable to answer (a 5xx, 429, a timeout), so the caller asks again
-/// within its own deadline; `Err` for an answer that will not change (401,
-/// 403, a 404 for the project).
+/// One page of an environment's deployments, read within `budget`. `Retry`
+/// when the server was briefly unable to answer (a 5xx, 429, a timeout, a
+/// dropped body), so the caller asks again within its own deadline; `Err` for
+/// an answer that will not change (401, 403, a 404 for the project).
 async fn read_deployment_page(
     client: &reqwest::Client,
     api_url: &str,
     api_token: &str,
     project_id: i32,
     environment_id: i32,
-) -> anyhow::Result<Option<DeploymentListResponse>> {
+    budget: Duration,
+) -> anyhow::Result<Poll<DeploymentListResponse>> {
     let url = management_api_url(
         api_url,
         &format!("/projects/{project_id}/deployments?environment_id={environment_id}"),
     );
-    let response = match client
-        .get(&url)
-        .header("Authorization", format!("Bearer {api_token}"))
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) if is_transient_send_error(&error) => return Ok(None),
-        Err(error) => return Err(anyhow::anyhow!("Failed to list deployments: {}", error)),
-    };
-    let status = response.status();
-    if !status.is_success() {
-        if is_transient(status) {
-            return Ok(None);
+    within_budget(budget, async {
+        let response = match client
+            .get(&url)
+            .header("Authorization", format!("Bearer {api_token}"))
+            .timeout(budget)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if is_transient_send_error(&error) => {
+                return Ok(Poll::Retry(format!("request failed: {error}")))
+            }
+            Err(error) => return Err(anyhow::anyhow!("Failed to list deployments: {}", error)),
+        };
+        let status = response.status();
+        if !status.is_success() {
+            if is_transient(status) {
+                return Ok(Poll::Retry(format!("the API answered {status}")));
+            }
+            return Err(anyhow::anyhow!(
+                "Listing the deployments failed with status {}: {}",
+                status,
+                error_body(response).await
+            ));
         }
-        return Err(anyhow::anyhow!(
-            "Listing the deployments failed with status {}: {}",
-            status,
-            error_body(response).await
-        ));
-    }
-    match response.json().await {
-        Ok(deployments) => Ok(Some(deployments)),
-        Err(error) if is_transient_body_error(&error) => Ok(None),
-        Err(error) => Err(anyhow::anyhow!(
-            "Failed to parse deployments response: {}",
-            error
-        )),
-    }
+        match response.json().await {
+            Ok(deployments) => Ok(Poll::Ready(deployments)),
+            Err(error) if is_transient_body_error(&error) => Ok(Poll::Retry(format!(
+                "the response body could not be read: {error}"
+            ))),
+            Err(error) => Err(anyhow::anyhow!(
+                "Failed to parse deployments response: {}",
+                error
+            )),
+        }
+    })
+    .await
 }
 
 /// Wait for the deployment a pipeline trigger created, then wait for it to
@@ -339,6 +460,10 @@ async fn read_deployment_page(
 /// one supersedes it and stops it. Without a deployment id from the trigger,
 /// a deploy someone else starts in the same environment during the wait is
 /// indistinguishable from this one.
+///
+/// Finding the deployment and waiting for it share one deadline: every list
+/// read is capped at the time left, a page that completes after the deadline
+/// is not accepted, and the status wait gets only what discovery left over.
 pub(crate) async fn wait_for_triggered_deployment(
     client: &reqwest::Client,
     api_url: &str,
@@ -348,41 +473,68 @@ pub(crate) async fn wait_for_triggered_deployment(
     after_id: i32,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut listed = false;
+    let mut last_error: Option<String> = None;
 
     let deployment_id = loop {
-        let newest = read_deployment_page(client, api_url, api_token, project_id, environment_id)
+        let budget = request_budget(deadline);
+        if !budget.is_zero() {
+            match read_deployment_page(
+                client,
+                api_url,
+                api_token,
+                project_id,
+                environment_id,
+                budget,
+            )
             .await?
-            .and_then(|page| {
-                page.deployments
-                    .iter()
-                    .map(|entry| entry.id)
-                    .filter(|id| *id > after_id)
-                    .max()
-            });
-        if let Some(id) = newest {
-            break id;
+            {
+                // Completed after the deadline: too late to count.
+                Poll::Ready(_) if Instant::now() > deadline => {}
+                Poll::Ready(page) => {
+                    listed = true;
+                    let newest = page
+                        .deployments
+                        .iter()
+                        .map(|entry| entry.id)
+                        .filter(|id| *id > after_id)
+                        .max();
+                    if let Some(id) = newest {
+                        break id;
+                    }
+                }
+                Poll::Retry(reason) => last_error = Some(reason),
+            }
         }
-        if start.elapsed() + POLL_INTERVAL > timeout {
+        if Instant::now() + POLL_INTERVAL > deadline {
+            if listed {
+                return Err(anyhow::anyhow!(
+                    "Deployment timed out after {}s: the pipeline was triggered but no new deployment appeared for project {} environment {}",
+                    timeout_secs,
+                    project_id,
+                    environment_id
+                ));
+            }
             return Err(anyhow::anyhow!(
-                "Deployment timed out after {}s: the pipeline was triggered but no new deployment appeared for project {} environment {}",
+                "Deployment timed out after {}s: the pipeline was triggered but the deployments of project {} environment {} could not be read to find it ({})",
                 timeout_secs,
                 project_id,
-                environment_id
+                environment_id,
+                last_error.unwrap_or_else(|| "no time was left to ask".to_string())
             ));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     };
 
-    let remaining = timeout.saturating_sub(start.elapsed()).as_secs();
-    wait_for_deployment(
+    wait_for_deployment_until(
         client,
         api_url,
         api_token,
         project_id,
         deployment_id,
-        remaining,
+        deadline,
+        timeout_secs,
     )
     .await
 }
@@ -834,5 +986,223 @@ mod tests {
             .await
             .expect_err("the body is not JSON");
         assert!(!is_transient_body_error(&error), "{error:?}");
+    }
+
+    /// What a scripted server does with one request.
+    enum Reply {
+        /// Headers promising 100 bytes, one byte, then the socket drops.
+        DropBody,
+        /// Headers at once, the full JSON body only after the delay.
+        SlowBody(Duration, String),
+        /// A bare status with an empty body.
+        Status(u16),
+    }
+
+    /// A local API whose reply to each request is chosen by `script` from the
+    /// request path. Every reply closes its connection.
+    async fn serve_script<F>(script: F) -> String
+    where
+        F: Fn(&str) -> Reply + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let addr = listener.local_addr().expect("local address");
+        let script = std::sync::Arc::new(script);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let script = script.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    match script(&path) {
+                        Reply::DropBody => {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
+                                .await;
+                        }
+                        Reply::SlowBody(delay, body) => {
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.flush().await;
+                            tokio::time::sleep(delay).await;
+                            let _ = socket.write_all(body.as_bytes()).await;
+                        }
+                        Reply::Status(code) => {
+                            let head = format!(
+                                "HTTP/1.1 {code} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                        }
+                    }
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    const COMPLETED_DEPLOYMENT: &str = r#"{"id":7,"project_id":2,"environment_id":3,"status":"completed","created_at":"2026-12-03T06:07:15Z"}"#;
+
+    /// With `--timeout 3`, the first read drops its body and the retry at
+    /// t=2s gets headers at once and its body only at t=7s. The retry is
+    /// capped at the second left, so the wait times out at the deadline
+    /// instead of reporting a `completed` that arrived four seconds late (and,
+    /// had the body never come, hanging for the fixed 30s request timeout).
+    /// The elapsed-time bound leaves slack for a loaded test runner.
+    #[tokio::test]
+    async fn a_retry_is_bounded_by_the_wait_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = AtomicUsize::new(0);
+        let api = serve_script(move |path| {
+            if path != "/api/projects/2/deployments/7" {
+                return Reply::Status(404);
+            }
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::DropBody
+            } else {
+                Reply::SlowBody(Duration::from_secs(5), COMPLETED_DEPLOYMENT.to_string())
+            }
+        })
+        .await;
+        let started = Instant::now();
+
+        let error = wait_for_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 7, 3)
+            .await
+            .expect_err("a status that arrives after the deadline is not a success");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wait ran {:?}, past its 3s deadline",
+            started.elapsed()
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with("Deployment timed out after 3s"),
+            "{message}"
+        );
+        assert!(message.contains("could not be read"), "{message}");
+    }
+
+    /// The git path with `--timeout 3`: the first list read drops its body,
+    /// and the retry only delivers the new deployment's id at t=7s. That id is
+    /// not accepted after the deadline, and no status wait runs on the time
+    /// that is no longer there.
+    #[tokio::test]
+    async fn a_deployment_found_after_the_deadline_is_not_waited_on() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let list_reads = AtomicUsize::new(0);
+        let status_reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let status_counter = status_reads.clone();
+        let api = serve_script(move |path| match path {
+            "/api/projects/2/deployments?environment_id=3" => {
+                if list_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Reply::DropBody
+                } else {
+                    Reply::SlowBody(
+                        Duration::from_secs(5),
+                        r#"{"deployments":[{"id":7,"status":"completed"}],"total":1,"page":1,"per_page":20}"#
+                            .to_string(),
+                    )
+                }
+            }
+            "/api/projects/2/deployments/7" => {
+                status_counter.fetch_add(1, Ordering::SeqCst);
+                Reply::SlowBody(Duration::ZERO, COMPLETED_DEPLOYMENT.to_string())
+            }
+            _ => Reply::Status(404),
+        })
+        .await;
+        let started = Instant::now();
+
+        let error =
+            wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 3)
+                .await
+                .expect_err("a deployment id that arrives after the deadline is not followed");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wait ran {:?}, past its 3s deadline",
+            started.elapsed()
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("Deployment timed out after 3s"),
+            "{error}"
+        );
+        assert_eq!(
+            status_reads.load(Ordering::SeqCst),
+            0,
+            "the late deployment was polled after the deadline"
+        );
+    }
+
+    /// When no list read succeeded before the deadline, the timeout says the
+    /// deployments could not be read, not that no new deployment appeared: the
+    /// wait never saw the list at all.
+    #[tokio::test]
+    async fn a_discovery_timeout_with_no_readable_list_says_so() {
+        let api = serve_script(|_| Reply::Status(503)).await;
+
+        let error =
+            wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 1)
+                .await
+                .expect_err("the list never answers");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("could not be read") && message.contains("503"),
+            "{message}"
+        );
+        assert!(!message.contains("no new deployment appeared"), "{message}");
+    }
+
+    /// A list that was read but holds nothing newer than the baseline keeps
+    /// the existing message.
+    #[tokio::test]
+    async fn a_discovery_timeout_after_reading_the_list_says_nothing_appeared() {
+        let api = serve_script(|_| {
+            Reply::SlowBody(
+                Duration::ZERO,
+                r#"{"deployments":[{"id":6,"status":"completed"}],"total":1,"page":1,"per_page":20}"#
+                    .to_string(),
+            )
+        })
+        .await;
+
+        let error =
+            wait_for_triggered_deployment(&reqwest::Client::new(), &api, "tk_test", 2, 3, 6, 1)
+                .await
+                .expect_err("no deployment above the baseline");
+
+        assert!(
+            error.to_string().contains("no new deployment appeared"),
+            "{error}"
+        );
+    }
+
+    /// The budget of a read is the time left, capped at the request timeout,
+    /// and nothing once the deadline has passed.
+    #[test]
+    fn a_read_budget_never_exceeds_the_time_left() {
+        assert_eq!(
+            request_budget(Instant::now() + Duration::from_secs(600)),
+            REQUEST_TIMEOUT
+        );
+        assert!(request_budget(Instant::now() + Duration::from_secs(1)) <= Duration::from_secs(1));
+        assert_eq!(
+            request_budget(Instant::now() - Duration::from_secs(1)),
+            Duration::ZERO
+        );
     }
 }
