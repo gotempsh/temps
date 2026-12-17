@@ -370,20 +370,26 @@ pub(super) fn validate_connection_clone_origin(
     Ok(())
 }
 
-/// Where a project's workspace clones from.
+/// Where a project's workspace clones from, as a deployment of it would.
 ///
-/// A project that names its repository (`repo_owner`/`repo_name`) and the
-/// connection that reaches it clones what that connection's provider reports
-/// for the repository, as a deployment of the project does: the repository is
+/// A public repository with a stored `git_url` is cloned from it without
+/// credentials, as its deployments do. A project that names its repository
+/// (`repo_owner`/`repo_name`) and the connection that reaches it clones what
+/// that connection's provider reports for the repository: the repository is
 /// identified by owner and name, never by reading an address. Only a project
-/// without that falls back to its stored `git_url`.
+/// without either falls back to its stored `git_url`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ProjectCloneUrl<'a> {
-    /// The project's repository, through the project's connection.
+    /// A public repository's stored URL, cloned without credentials.
+    Public(&'a str),
+    /// The project's repository, through the project's connection. `stored`
+    /// is the project's `git_url`, cloned instead only when the provider has
+    /// no repository API to ask.
     FromConnection {
         connection_id: i32,
         owner: &'a str,
         name: &'a str,
+        stored: Option<&'a str>,
     },
     /// No connected repository, but the project stores its clone URL.
     Stored(&'a str),
@@ -392,9 +398,19 @@ pub(super) enum ProjectCloneUrl<'a> {
 }
 
 pub(super) fn project_clone_url(project: &projects::Model) -> ProjectCloneUrl<'_> {
+    let stored = project
+        .git_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
     // Repository metadata left on a git-less project type (a manual upload,
     // an image) is not a source: its workspace starts empty, as it always has.
     let git_project = project.source_type.requires_git_info();
+    if git_project && project.is_public_repo {
+        if let Some(url) = stored {
+            return ProjectCloneUrl::Public(url);
+        }
+    }
     let owner = project.repo_owner.trim();
     let name = project.repo_name.trim();
     if let Some(connection_id) = project.git_provider_connection_id {
@@ -403,18 +419,24 @@ pub(super) fn project_clone_url(project: &projects::Model) -> ProjectCloneUrl<'_
                 connection_id,
                 owner,
                 name,
+                stored,
             };
         }
     }
-    match project
-        .git_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    {
+    match stored {
         Some(url) => ProjectCloneUrl::Stored(url),
         None => ProjectCloneUrl::None,
     }
+}
+
+/// What a project's connection clones its repository from.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ConnectedClone {
+    /// The URL the provider reports for the project's repository, after it
+    /// confirmed that repository is the one asked for.
+    Repository(String),
+    /// The project's stored URL: the provider has no repository API.
+    Stored(String),
 }
 
 /// A seed source derived from a project, with the grant that lets that
@@ -569,12 +591,14 @@ impl SandboxService {
     /// re-typing the clone URL or re-picking the credential. The project
     /// row already knows both, so we read them here.
     ///
-    /// A project that names its repository (`repo_owner`/`repo_name`) and its
-    /// connection clones from the URL that connection's provider reports for
-    /// it, the same lookup a deployment of the project makes, and only that
-    /// URL carries a [`ProjectRepositoryGrant`]. A project without a
-    /// connected repository clones its stored `git_url`, under the ordinary
-    /// rules for a connection (see [`authorize_seed_connection`]).
+    /// The source is the one a deployment of the project uses (see
+    /// [`project_clone_url`]): a public repository's stored `git_url` without
+    /// credentials; otherwise, for a project that names its repository
+    /// (`repo_owner`/`repo_name`) and its connection, the URL that
+    /// connection's provider reports for it. Only that looked-up URL carries
+    /// a [`ProjectRepositoryGrant`]. Any other stored `git_url` is cloned
+    /// under the ordinary rules for a connection (see
+    /// [`authorize_seed_connection`]).
     ///
     /// Checks out the project's `main_branch` and reuses its
     /// `git_provider_connection_id`, so private repos clone without the
@@ -596,40 +620,26 @@ impl SandboxService {
             .await?
             .ok_or(SandboxError::ProjectNotFound { project_id })?;
 
-        let (url, repository) = match project_clone_url(&project) {
-            ProjectCloneUrl::Stored(url) => (url.to_string(), None),
+        let (url, git_connection_id, repository) = match project_clone_url(&project) {
+            ProjectCloneUrl::Public(url) => (url.to_string(), None, None),
+            ProjectCloneUrl::Stored(url) => {
+                (url.to_string(), project.git_provider_connection_id, None)
+            }
             ProjectCloneUrl::FromConnection {
                 connection_id,
                 owner,
                 name,
-            } => {
-                let url = self
-                    .git_provider_manager
-                    .repository_clone_url(connection_id, owner, name)
-                    .await
-                    .map_err(|error| {
-                        // The provider's own error describes a connection the
-                        // caller may not own (an organization's), so it is logged
-                        // here, once for every create path, and kept out of what
-                        // the caller reads (`SandboxError::caller_detail`).
-                        tracing::warn!(
-                            project_id,
-                            connection_id,
-                            repository = %format!("{owner}/{name}"),
-                            reason = %error,
-                            "project repository could not be resolved for a sandbox seed"
-                        );
-                        SandboxError::ProjectRepositoryUnresolved {
-                            project_id,
-                            name: project.name.clone(),
-                            connection_id,
-                            repository: format!("{owner}/{name}"),
-                            reason: error.to_string(),
-                        }
-                    })?;
-                let repository = ProjectRepositoryGrant::for_project(&project, &url);
-                (url, repository)
-            }
+                stored,
+            } => match self
+                .project_repository_clone(&project, connection_id, owner, name, stored)
+                .await?
+            {
+                ConnectedClone::Repository(url) => {
+                    let repository = ProjectRepositoryGrant::for_project(&project, &url);
+                    (url, Some(connection_id), repository)
+                }
+                ConnectedClone::Stored(url) => (url, Some(connection_id), None),
+            },
             ProjectCloneUrl::None => {
                 // A Git project with no repository is inconsistent state and
                 // must still fail closed. Git-less project types, however,
@@ -653,12 +663,83 @@ impl SandboxService {
                 depth: None,
                 username: None,
                 password: None,
-                git_connection_id: project.git_provider_connection_id,
+                git_connection_id,
                 destination: None,
                 strip_git_metadata: false,
             },
             repository,
         }))
+    }
+
+    /// Where `project`'s connection clones its repository `owner/name` from.
+    ///
+    /// The provider is checked before the connection's token is used: an
+    /// inactive one is refused without being contacted. A generic git server
+    /// has no repository API, so its project's stored URL is cloned under the
+    /// ordinary rules for a connection, without the project's grant.
+    /// Otherwise the provider is asked for the repository, and its answer is
+    /// used only when it names that repository.
+    async fn project_repository_clone(
+        &self,
+        project: &projects::Model,
+        connection_id: i32,
+        owner: &str,
+        name: &str,
+        stored: Option<&str>,
+    ) -> Result<ConnectedClone, SandboxError> {
+        let unresolved = |reason: String| {
+            // The provider's own error describes a connection the caller may
+            // not own (an organization's), so it is logged here, once for
+            // every create path, and kept out of what the caller reads
+            // (`SandboxError::caller_detail`).
+            tracing::warn!(
+                project_id = project.id,
+                connection_id,
+                repository = %format!("{owner}/{name}"),
+                reason = %reason,
+                "project repository could not be resolved for a sandbox seed"
+            );
+            SandboxError::ProjectRepositoryUnresolved {
+                project_id: project.id,
+                name: project.name.clone(),
+                connection_id,
+                repository: format!("{owner}/{name}"),
+                reason,
+            }
+        };
+        let connection = self
+            .git_provider_manager
+            .get_connection(connection_id)
+            .await
+            .map_err(|error| unresolved(error.to_string()))?;
+        let provider = self
+            .git_provider_manager
+            .get_provider(connection.provider_id)
+            .await
+            .map_err(|error| unresolved(error.to_string()))?;
+        if !provider.is_active {
+            return Err(SandboxError::Validation {
+                message: format!(
+                    "Git provider {} for connection {} is inactive",
+                    provider.id, connection_id
+                ),
+            });
+        }
+        if provider.provider_type.eq_ignore_ascii_case("generic") {
+            return match stored {
+                Some(url) => Ok(ConnectedClone::Stored(url.to_string())),
+                None => Err(unresolved(
+                    "the provider is a generic git server, which has no repository API, \
+                     and the project stores no clone URL"
+                        .to_string(),
+                )),
+            };
+        }
+        self.git_provider_manager
+            .repository_clone_url(connection_id, owner, name)
+            .await
+            .map(ConnectedClone::Repository)
+            .map_err(|error| unresolved(error.to_string()))
     }
 
     /// Seed a fresh sandbox's `/workspace` with the requested content.
