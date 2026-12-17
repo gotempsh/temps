@@ -3580,9 +3580,30 @@ impl NotificationService {
         &self,
         severity: NotificationSeverity,
     ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(severity, &RouteQuery::any()).await
+    }
+
+    /// Destinations this exact notification would reach: routes filtered on
+    /// another project, environment or source do not count.
+    pub async fn notification_destination_count(
+        &self,
+        notification: &Notification,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(
+            notification.effective_severity(),
+            &RouteQuery::for_notification(notification),
+        )
+        .await
+    }
+
+    async fn destinations_for(
+        &self,
+        severity: NotificationSeverity,
+        query: &RouteQuery,
+    ) -> std::result::Result<usize, NotificationRouteError> {
         let routed = self
             .routing_service
-            .resolve_provider_models(severity, &RouteQuery::any())
+            .resolve_provider_models(severity, query)
             .await?
             .len();
         Ok(routed + usize::from(self.cloud_notifications_enabled()))
@@ -7166,6 +7187,39 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+
+        // A route narrowed to error tracking counts only for notifications of that source.
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["error_tracking".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let alert = Notification::new("Error alert", "An error happened")
+            .with_severity(NotificationSeverity::Warning)
+            .with_source(crate::types::NotificationSource::ErrorTracking);
+        let uptime = Notification::new("Monitor down", "The monitor is down")
+            .with_severity(NotificationSeverity::Warning)
+            .with_source(crate::types::NotificationSource::Uptime);
+        assert_eq!(
+            service
+                .notification_destination_count(&alert)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service
+                .notification_destination_count(&uptime)
+                .await
+                .unwrap(),
+            0,
+            "a route filtered on another source is not a destination of this notification"
         );
     }
 
