@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import type { EnvironmentResponse, ProjectResponse } from '@/api/client'
@@ -27,7 +27,8 @@ afterEach(() => {
 /** Renders the logs page under a project bar and records every log query. */
 function renderWithBar(
   selection: ProjectEnvironmentContextValue['selection'],
-  path = '/logs?env=staging'
+  path = '/logs?env=staging',
+  respond?: (url: URL) => Response
 ) {
   const requests: URL[] = []
   client.setConfig({
@@ -36,6 +37,7 @@ function renderWithBar(
       (input: RequestInfo | URL) => {
         const url = new URL(input instanceof Request ? input.url : input)
         if (url.pathname.endsWith('/otel/logs')) requests.push(url)
+        if (respond) return Promise.resolve(respond(url))
         return new Promise<Response>(() => {})
       },
       { preconnect: fetch.preconnect }
@@ -129,4 +131,47 @@ test('a pinned workload lifts the environment the bar picked', async () => {
         url.searchParams.get('workload_id') === '42'
     )
   ).toBe(true)
+})
+
+/** Answers the environment's query with no logs and the project-wide one with `projectLogs`. */
+function emptyEnvironment(projectLogs: number) {
+  return (url: URL) => {
+    const lines = url.searchParams.has('environment_id') ? 0 : projectLogs
+    const data = Array.from({ length: lines }, () => ({
+      body: 'a line',
+      severity: 'INFO',
+      timestamp: '2026-01-01T00:00:00Z',
+    }))
+    return new Response(JSON.stringify({ count: data.length, data }), {
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+}
+
+const stagingSelection = {
+  environment: { id: 5, name: 'Staging', slug: 'staging' },
+  all: false,
+  source: 'url',
+} as ProjectEnvironmentContextValue['selection']
+
+test('an empty environment of a project with logs elsewhere shows a filtered empty state', async () => {
+  const requests = renderWithBar(
+    stagingSelection,
+    '/logs?env=staging',
+    emptyEnvironment(1)
+  )
+
+  expect(await screen.findByText('No logs in Staging')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'All environments' })).toBeTruthy()
+  expect(screen.queryByText('No telemetry logs yet')).toBeNull()
+  expect(requests.some((url) => !url.searchParams.has('environment_id'))).toBe(
+    true
+  )
+})
+
+test('an empty environment of a project with no logs at all shows the setup prompt', async () => {
+  renderWithBar(stagingSelection, '/logs?env=staging', emptyEnvironment(0))
+
+  expect(await screen.findByText('No telemetry logs yet')).toBeTruthy()
+  expect(screen.queryByText('No logs in Staging')).toBeNull()
 })

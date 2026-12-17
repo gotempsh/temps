@@ -43,11 +43,12 @@ import {
   Search,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useContext, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useUrlSearchText, useUrlState } from '@temps-sdk/ds'
 import { LogsEmptyState } from '@/components/observability/LogsEmptyState'
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
+import { ProjectEnvironmentContext } from '@/components/project-frame/project-environment-context'
 
 interface LogsListProps {
   project: ProjectResponse
@@ -103,7 +104,8 @@ export default function LogsList({ project }: LogsListProps) {
   >()
   const { state, patch } = urlState
   // The project bar picks the environment (and owns `?env=`).
-  const [environmentId] = useEnvironmentFilter()
+  const [environmentId, setEnvironmentId] = useEnvironmentFilter()
+  const environmentBar = useContext(ProjectEnvironmentContext)
   const { setBreadcrumbs } = useBreadcrumbs()
   usePageTitle(`Logs - ${project.name}`)
 
@@ -217,6 +219,30 @@ export default function LogsList({ project }: LogsListProps) {
   const hasMore = logs.length === PAGE_SIZE
   const hasFilters =
     severity !== ALL || !!service || !!search || !!attributeFilter || !!workload
+
+  // An empty environment shows setup only when the whole project has no logs in the range either.
+  const probeOtherEnvironments =
+    logsEnvironmentId !== undefined &&
+    !isLoading &&
+    !isError &&
+    logs.length === 0 &&
+    !hasFilters &&
+    !traceId
+  const projectProbe = useQuery({
+    ...queryLogsOptions({
+      query: {
+        project_id: project.id,
+        start_time: startTime,
+        end_time: endTime,
+        limit: 1,
+        offset: 0,
+      },
+    }),
+    enabled: probeOtherEnvironments,
+  })
+  const environmentName =
+    environmentBar?.environments.find((env) => env.id === logsEnvironmentId)
+      ?.name ?? 'this environment'
 
   // Tell the assistant the user is exploring logs (+ active filters).
   const assistantContext = useMemo(() => {
@@ -401,6 +427,28 @@ export default function LogsList({ project }: LogsListProps) {
             icon={ScrollText}
             title="No logs found"
             description="Try adjusting your filters or time range."
+          />
+        ) : probeOtherEnvironments && projectProbe.isLoading ? (
+          <div className="space-y-2">
+            {Array.from({ length: 10 }).map((_, i) => (
+              <Skeleton key={i} className="h-10 w-full" />
+            ))}
+          </div>
+        ) : probeOtherEnvironments &&
+          (projectProbe.data?.data.length ?? 0) > 0 ? (
+          <EmptyState
+            icon={ScrollText}
+            title={`No logs in ${environmentName}`}
+            description="Other environments have logs in this time range."
+            action={
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setEnvironmentId(undefined)}
+              >
+                All environments
+              </Button>
+            }
           />
         ) : (
           <LogsEmptyState project={project} />
