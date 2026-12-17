@@ -77,6 +77,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         startup_state,
         control_plane_tunnels,
         control_plane_private_ingress,
+        handoff_gates,
     } = params;
 
     // Count panics for the anonymous `error_summary` telemetry event. Only
@@ -188,6 +189,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             provided_admin_gate_service,
             provided_admin_gate_handle,
             ready_flag: ready_flag.clone(),
+            handoff_gates: handoff_gates.clone(),
         },
     )
     .await?;
@@ -203,6 +205,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             post_init,
             upgrade_probe,
             startup_state,
+            release_listeners: handoff_gates.stop.clone(),
         },
     )
     .await
