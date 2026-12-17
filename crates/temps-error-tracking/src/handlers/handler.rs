@@ -1797,6 +1797,135 @@ mod tests {
         assert_eq!(body["type"], "https://temps.sh/probs/api-key-scope-denied");
     }
 
+    /// #2489: the scope only checks the project in the path, so a key reading
+    /// its own project's routes with another project's group or event ID must
+    /// get nothing of that project: the neighbour's group is not listed, and
+    /// its group, events and event are not found through the key's project.
+    #[tokio::test]
+    async fn project_key_cannot_read_a_neighbours_errors_through_its_own_project() {
+        use crate::services::types::CreateErrorEventData;
+        use tower::ServiceExt;
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping neighbour error-tracking test: {error}");
+                return;
+            }
+            Err(error) => panic!("neighbour error-tracking test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let (project_id, _) = seed_group(db.as_ref()).await;
+        let (other_project, _) = seed_group(db.as_ref()).await;
+        let state = Arc::new(AppState {
+            error_tracking_service: Arc::new(ErrorTrackingService::new(db.clone())),
+            alert_service: Arc::new(ErrorAlertService::new(db.clone())),
+            audit_service: Arc::new(RecordingAuditLogger::default()),
+            project_access_checker: None,
+        });
+        let ingest = |project_id: i32| CreateErrorEventData {
+            source: Some("sentry".to_string()),
+            exception_type: Some("RangeError".to_string()),
+            exception_value: Some("index out of range".to_string()),
+            project_id,
+            ..Default::default()
+        };
+        let own_group = state
+            .error_tracking_service
+            .process_error_event(ingest(project_id))
+            .await
+            .expect("ingest into the key's project");
+        let other_group = state
+            .error_tracking_service
+            .process_error_event(ingest(other_project))
+            .await
+            .expect("ingest into the neighbour");
+        let event_of = |group_id: i32, project_id: i32| {
+            let state = state.clone();
+            async move {
+                let (events, _) = state
+                    .error_tracking_service
+                    .list_error_events_filtered(
+                        group_id,
+                        project_id,
+                        Some(1),
+                        Some(1),
+                        &crate::services::ErrorEventFilter::default(),
+                    )
+                    .await
+                    .expect("list events");
+                events.first().expect("one event").id
+            }
+        };
+        let own_event = event_of(own_group, project_id).await;
+        let other_event = event_of(other_group, other_project).await;
+        let send = |uri: String| {
+            let router = configure_routes().with_state(state.clone());
+            async move {
+                let mut request = axum::http::Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .expect("request");
+                request.extensions_mut().insert(
+                    AuthContext::new_api_key(
+                        test_user(5),
+                        Some(Role::Reader),
+                        None,
+                        "tkp_synthetic".to_string(),
+                        1,
+                    )
+                    .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                        project_id,
+                        environment_id: None,
+                    })),
+                );
+                request.extensions_mut().insert(metadata());
+                let response = router.oneshot(request).await.expect("router answers");
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        // The key's own data is readable, so the refusals below are about
+        // the neighbour, not a broken route.
+        let (status, body) = send(format!(
+            "/projects/{project_id}/error-groups/{own_group}/events/{own_event}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send(format!("/projects/{project_id}/error-groups")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: Vec<i64> = body["data"]
+            .as_array()
+            .expect("a list of groups")
+            .iter()
+            .filter_map(|group| group["id"].as_i64())
+            .collect();
+        assert!(listed.contains(&i64::from(own_group)), "{body}");
+        assert!(!listed.contains(&i64::from(other_group)), "{body}");
+
+        for uri in [
+            format!("/projects/{project_id}/error-groups/{other_group}"),
+            format!("/projects/{project_id}/error-groups/{other_group}/events/{other_event}"),
+            format!("/projects/{project_id}/error-groups/{own_group}/events/{other_event}"),
+        ] {
+            let (status, body) = send(uri.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+
+        let uri = format!("/projects/{project_id}/error-groups/{other_group}/events");
+        let (status, body) = send(uri.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(body["data"].as_array().map(Vec::len), Some(0), "{body}");
+        assert_eq!(body["pagination"]["total_count"], 0, "{body}");
+    }
+
     #[tokio::test]
     async fn update_error_group_emits_audit_event_only_on_success() {
         let test_db = match TestDatabase::with_migrations().await {
