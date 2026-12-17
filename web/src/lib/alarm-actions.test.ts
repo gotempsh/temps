@@ -162,6 +162,27 @@ test('a vault alarm links to the access log it was counted from', () => {
   ).toEqual([
     { label: 'access log', href: '/vault/vaults/vault_1?tab=access-log' },
   ])
+  // Refusals open the refusing sandbox's log of refused requests: most of
+  // them matched no rule and so no vault.
+  expect(
+    alarmScopeLinks(
+      alarm({
+        alarm_type: 'vault_access_denied',
+        metadata: {
+          consumer_id: 'consumer_sandbox_42',
+          sandbox_id: 'sbx_fixture',
+          sandbox_name: 'fixture box',
+          count: 20,
+        },
+      }),
+      'app'
+    )
+  ).toEqual([
+    {
+      label: 'access log',
+      href: '/sandboxes/sbx_fixture?tab=access-log&log_outcome=denied',
+    },
+  ])
   // Other alarms do not grow a link from a stray metadata key.
   expect(
     alarmScopeLinks(alarm({ metadata: { vault_id: 'vault_1' } }), 'app')

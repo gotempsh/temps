@@ -15,7 +15,7 @@ use super::{
     event::AccessEvent,
     resolve::{GrantCache, GrantResolution},
     store::StoredEvent,
-    writer::{apply_alarm, AccessLogShipper, DropCounter, Writer},
+    writer::{apply_alarm, name_sandbox, AccessLogShipper, DropCounter, Writer},
     *,
 };
 
@@ -201,6 +201,9 @@ fn denied_requests_fire_once_at_the_threshold_and_resolve_after_a_quiet_window()
     let metadata = request.metadata.unwrap();
     assert_eq!(metadata["consumer_id"], "consumer_sandbox_42");
     assert_eq!(metadata["count"], 20);
+    // A consumer's refusals span vaults (or none): the alarm names no vault,
+    // so its link is the sandbox's log, not one vault's.
+    assert!(metadata.get("vault_id").is_none(), "{metadata:?}");
     // Past the threshold in the same window: no second alarm.
     for _ in 0..50 {
         assert!(window.observe(&refused, start).is_empty());
@@ -225,30 +228,52 @@ fn denied_requests_fire_once_at_the_threshold_and_resolve_after_a_quiet_window()
 }
 
 #[test]
-fn a_window_still_over_the_threshold_keeps_the_alarm_and_idle_windows_resolve_it() {
+fn a_window_still_over_the_threshold_keeps_the_open_alarm_without_raising_another() {
     let start = Utc::now();
     let mut window = AlertWindow::new(start);
     let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
     for _ in 0..DENIED_THRESHOLD {
         window.observe(&refused, start);
     }
-    let second = start + Duration::seconds(ALERT_WINDOW_SECS);
+    // The problem lasts for an hour: still one alarm, never resolved, no
+    // new alarm (and notification) each window.
     let mut actions = Vec::new();
-    for _ in 0..DENIED_THRESHOLD {
-        actions.extend(window.observe(&refused, second));
+    let mut second = start;
+    for n in 1..=12 {
+        second = start + Duration::seconds(n * ALERT_WINDOW_SECS);
+        for _ in 0..DENIED_THRESHOLD * 2 {
+            actions.extend(window.observe(&refused, second));
+        }
     }
-    // It fires again in the new window (the alarm service's cooldown
-    // absorbs the repeat) and is not resolved.
-    assert_eq!(
-        fires(&actions),
-        [(VaultAlarm::AccessDenied, DENIED_THRESHOLD)]
-    );
-    assert!(!actions
-        .iter()
-        .any(|a| matches!(a, AlertAction::Resolve { .. })));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(window.firing(), 1);
     // Nothing at all for two windows: resolved on the next tick.
     let resolved = window.rotate(second + Duration::seconds(3 * ALERT_WINDOW_SECS));
     assert_eq!(resolved.len(), 1);
+}
+
+#[test]
+fn a_fire_that_never_reached_the_alarm_service_is_raised_again_next_window() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut first = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        first.extend(window.observe(&refused, start));
+    }
+    let AlertAction::Fire(fire) = &first[0] else {
+        panic!("expected a fire")
+    };
+    window.forget(fire.key());
+    let next = start + Duration::seconds(ALERT_WINDOW_SECS);
+    let mut again = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        again.extend(window.observe(&refused, next));
+    }
+    assert_eq!(
+        fires(&again),
+        [(VaultAlarm::AccessDenied, DENIED_THRESHOLD)]
+    );
 }
 
 #[test]
@@ -358,7 +383,7 @@ async fn alert_actions_fire_and_resolve_by_project_and_type() {
         project_id: Some(7),
     });
     for action in actions {
-        apply_alarm(&alarms, action).await;
+        assert_eq!(apply_alarm(&alarms, action).await, None);
     }
     let fired = alarms.fired.lock().unwrap();
     assert_eq!(fired.len(), 1);
@@ -367,6 +392,78 @@ async fn alert_actions_fire_and_resolve_by_project_and_type() {
     assert_eq!(
         *alarms.resolved.lock().unwrap(),
         [(Some(7), AlarmType::VaultCredentialRejected)]
+    );
+}
+
+struct FailingAlarms;
+
+#[async_trait::async_trait]
+impl AlarmSink for FailingAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        Err(AlarmError::Database {
+            operation: "storing an alarm".into(),
+            reason: "unavailable".into(),
+        })
+    }
+    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+        Err(AlarmError::Database {
+            operation: "storing an alarm".into(),
+            reason: "unavailable".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_fire_that_fails_is_handed_back_and_the_writer_forgets_it() {
+    let mut window = AlertWindow::new(Utc::now());
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut actions = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        actions.extend(window.observe(&refused, Utc::now()));
+    }
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    assert_eq!(
+        apply_alarm(&FailingAlarms, actions.remove(0)).await,
+        Some(key)
+    );
+    // A failed resolve is only logged: nothing is open on this side.
+    let resolve = AlertAction::Resolve {
+        alarm: VaultAlarm::AccessDenied,
+        project_id: Some(7),
+    };
+    assert_eq!(apply_alarm(&FailingAlarms, resolve).await, None);
+
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let (mut writer, _, _alarms, failed) = writer_with_queue(db, 1);
+    writer.window = window;
+    assert_eq!(writer.window.firing(), 1);
+    failed.try_send(key).unwrap();
+    writer.forget_failed_fires();
+    assert_eq!(writer.window.firing(), 0);
+}
+
+#[tokio::test]
+async fn a_fire_the_alarm_queue_cannot_take_is_forgotten() {
+    let db =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
+    let (mut writer, _, _alarms, _failed) = writer_with_queue(db, 1);
+    // Fill the one-slot queue.
+    writer.queue_alarms(vec![AlertAction::Resolve {
+        alarm: VaultAlarm::CredentialRejected,
+        project_id: Some(7),
+    }]);
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut actions = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        actions.extend(writer.window.observe(&refused, Utc::now()));
+    }
+    assert_eq!(writer.window.firing(), 1);
+    writer.queue_alarms(actions);
+    assert_eq!(
+        writer.window.firing(),
+        0,
+        "the dropped fire can be raised again"
     );
 }
 
@@ -428,8 +525,24 @@ async fn seed(db: &DatabaseConnection) {
 }
 
 fn writer(db: Arc<DatabaseConnection>) -> (Writer, Arc<DropCounter>, mpsc::Receiver<AlertAction>) {
+    let (writer, dropped, alarm_rx, _) = writer_with_queue(db, 64);
+    (writer, dropped, alarm_rx)
+}
+
+type FailedFires = mpsc::Sender<(VaultAlarm, Option<i32>)>;
+
+fn writer_with_queue(
+    db: Arc<DatabaseConnection>,
+    alarm_queue: usize,
+) -> (
+    Writer,
+    Arc<DropCounter>,
+    mpsc::Receiver<AlertAction>,
+    FailedFires,
+) {
     let dropped = Arc::new(DropCounter::default());
-    let (alarm_tx, alarm_rx) = mpsc::channel(64);
+    let (alarm_tx, alarm_rx) = mpsc::channel(alarm_queue);
+    let (failed_tx, failed_rx) = mpsc::channel(alarm_queue);
     (
         Writer {
             db,
@@ -437,9 +550,11 @@ fn writer(db: Arc<DatabaseConnection>) -> (Writer, Arc<DropCounter>, mpsc::Recei
             grants: GrantCache::default(),
             window: AlertWindow::new(Utc::now()),
             alarm_tx,
+            failed_fires: failed_rx,
         },
         dropped,
         alarm_rx,
+        failed_tx,
     )
 }
 
@@ -639,6 +754,65 @@ async fn the_log_lists_newest_first_with_names_filters_and_pages() {
         .await
         .unwrap();
     assert_eq!(capped.page_size, MAX_PAGE_SIZE);
+
+    // Events lost to a full channel or a failed write belong to nobody we
+    // know, so every scoped view shows the gap instead of looking complete.
+    let (mut gap_writer, dropped, _alarms, _failed) = writer_with_queue(db.clone(), 64);
+    dropped.add_for_tests(7);
+    gap_writer.flush(&mut Vec::new()).await;
+    for scoped in [
+        VaultAccessEventQuery {
+            vault_id: Some("vault_1".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            sandbox_id: Some("sbx_other".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            consumer_id: Some("consumer_sandbox_43".into()),
+            outcome: Some("failure".into()),
+            ..Default::default()
+        },
+    ] {
+        let page = service.list(scoped).await.unwrap();
+        assert_eq!(page.items[0].action, DROPPED_ACTION, "{:?}", page.items[0]);
+        assert_eq!(page.items[0].detail["dropped_events"], "7");
+    }
+    // Other filters still apply to it.
+    let denied_only = service
+        .list(VaultAccessEventQuery {
+            sandbox_id: Some("sbx_other".into()),
+            outcome: Some("denied".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied_only.total, 1);
+    assert_eq!(denied_only.items[0].action, "proxy.deny");
+
+    // An alarm about a sandbox names it by its public ID, which the console
+    // links to.
+    let mut fire = super::alerts::FireVaultAlarm {
+        alarm: VaultAlarm::AccessDenied,
+        project_id: Some(7),
+        subject: sandbox_consumer_id(42),
+        sandbox_id: Some(42),
+        sandbox: None,
+        service_name: None,
+        vault_id: None,
+        count: DENIED_THRESHOLD,
+    };
+    name_sandbox(db.as_ref(), &mut fire).await;
+    let request = fire.request();
+    assert!(
+        request.message.contains("sandbox log box (sbx_log)"),
+        "{}",
+        request.message
+    );
+    let metadata = request.metadata.unwrap();
+    assert_eq!(metadata["sandbox_id"], "sbx_log");
+    assert_eq!(metadata["sandbox_name"], "log box");
     test.cleanup().await;
 }
 

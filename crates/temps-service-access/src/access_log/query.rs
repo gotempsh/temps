@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use temps_service_access_runtime::AuditOutcome;
 use utoipa::{IntoParams, ToSchema};
 
-use super::error::AccessLogError;
+use super::{error::AccessLogError, event::DROPPED_ACTION};
 
 pub const DEFAULT_PAGE_SIZE: u64 = 20;
 pub const MAX_PAGE_SIZE: u64 = 100;
@@ -267,32 +267,46 @@ impl<'a> Filter<'a> {
     }
 
     fn sql(&self) -> (String, Vec<Value>) {
-        let mut clauses = Vec::new();
         let mut values: Vec<Value> = Vec::new();
-        let mut bind = |clause: &str, value: Value| {
+        let mut placeholder = |value: Value| {
             values.push(value);
-            clauses.push(clause.replace('?', &format!("${}", values.len())));
+            format!("${}", values.len())
         };
+        // Who the event is about. A gap row is about nobody in particular:
+        // the events it stands for could have been any vault's or sandbox's,
+        // so every scoped view shows it rather than looking complete.
+        let mut scope = Vec::new();
         if let Some(id) = self.vault_id {
-            bind("e.vault_id = ?", id.into());
+            scope.push(format!("e.vault_id = {}", placeholder(id.into())));
         }
         if let Some(id) = self.sandbox_id {
-            bind(
-                "e.sandbox_id = (SELECT id FROM sandboxes WHERE public_id = ?)",
-                id.into(),
-            );
+            scope.push(format!(
+                "e.sandbox_id = (SELECT id FROM sandboxes WHERE public_id = {})",
+                placeholder(id.into())
+            ));
         }
         if let Some(id) = self.consumer_id {
-            bind("e.consumer_id = ?", id.into());
+            scope.push(format!("e.consumer_id = {}", placeholder(id.into())));
+        }
+        let mut clauses = Vec::new();
+        if !scope.is_empty() {
+            clauses.push(format!(
+                "(({}) OR e.action = {})",
+                scope.join(" AND "),
+                placeholder(DROPPED_ACTION.into())
+            ));
         }
         if let Some(outcome) = self.outcome {
-            bind("e.outcome = ?", outcome.as_str().into());
+            clauses.push(format!(
+                "e.outcome = {}",
+                placeholder(outcome.as_str().into())
+            ));
         }
         if let Some(since) = self.since {
-            bind("e.at >= ?", since.into());
+            clauses.push(format!("e.at >= {}", placeholder(since.into())));
         }
         if let Some(until) = self.until {
-            bind("e.at < ?", until.into());
+            clauses.push(format!("e.at < {}", placeholder(until.into())));
         }
         let where_sql = if clauses.is_empty() {
             String::new()

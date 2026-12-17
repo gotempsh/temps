@@ -108,8 +108,17 @@ export function alarmScopeLinks(
     })
   }
   // Vault alarms are counted from the access log; it shows the requests.
+  // Refusals are about one sandbox and often match no vault, so they open
+  // that sandbox's log of refused requests; a rejected credential belongs to
+  // one vault's service.
+  const sandboxId = metadataString(alarm, 'sandbox_id')
   const vaultId = metadataString(alarm, 'vault_id')
-  if (VAULT_ALARMS.has(alarm.alarm_type) && vaultId) {
+  if (alarm.alarm_type === 'vault_access_denied' && sandboxId) {
+    links.push({
+      label: 'access log',
+      href: `/sandboxes/${encodeURIComponent(sandboxId)}?tab=access-log&log_outcome=denied`,
+    })
+  } else if (VAULT_ALARMS.has(alarm.alarm_type) && vaultId) {
     links.push({
       label: 'access log',
       href: `/vault/vaults/${encodeURIComponent(vaultId)}?tab=access-log`,

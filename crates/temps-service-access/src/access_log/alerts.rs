@@ -5,10 +5,13 @@
 //! already storing, so there is no query loop.
 //!
 //! Counters cover a 5-minute tumbling window. An alarm fires the moment a
-//! counter reaches its threshold, at most once per key and window; the
-//! alarm service's cooldown then buckets it by type and project. An alarm
-//! this writer fired is resolved after a full window in which no key of its
-//! type and project reached the threshold.
+//! counter reaches its threshold, once per type and project for as long as
+//! the problem lasts: a window still over the threshold keeps the open alarm
+//! instead of raising another one (and another notification). An alarm this
+//! writer fired is resolved after a full window in which no key of its type
+//! and project reached the threshold. A fire that never reached the alarm
+//! service is forgotten ([`AlertWindow::forget`]), so the next window over
+//! the threshold tries again.
 
 use std::collections::{HashMap, HashSet};
 
@@ -78,9 +81,27 @@ pub struct FireVaultAlarm {
     /// rejected credentials.
     pub subject: String,
     pub sandbox_id: Option<i32>,
+    /// The sandbox's public ID and name, looked up when the alarm is raised
+    /// so the alarm can name it and link to its access log.
+    pub sandbox: Option<SandboxRef>,
     pub service_name: Option<String>,
+    /// Only for rejected credentials, whose service belongs to one vault. A
+    /// consumer's refusals often have no vault at all (no rule matched).
     pub vault_id: Option<String>,
     pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxRef {
+    pub public_id: String,
+    pub name: String,
+}
+
+impl FireVaultAlarm {
+    /// The (type, project) this alarm is tracked by while it is open.
+    pub fn key(&self) -> (VaultAlarm, Option<i32>) {
+        (self.alarm, self.project_id)
+    }
 }
 
 impl FireVaultAlarm {
@@ -90,14 +111,15 @@ impl FireVaultAlarm {
             VaultAlarm::AccessDenied => (
                 "Repeated vault access refusals".to_owned(),
                 format!(
-                    "The credential proxy refused {} requests from {}{} in {minutes} minutes. \
+                    "The credential proxy refused {} requests from {} in {minutes} minutes. \
                      It is asking for services or paths its grants do not cover. Check its \
                      access log, then its grants or what it is running.",
                     self.count,
-                    self.subject,
-                    self.sandbox_id
-                        .map(|id| format!(" (sandbox {id})"))
-                        .unwrap_or_default(),
+                    match &self.sandbox {
+                        Some(sandbox) =>
+                            format!("sandbox {} ({})", sandbox.name, sandbox.public_id),
+                        None => self.subject.clone(),
+                    },
                 ),
                 AlarmSeverity::Warning,
             ),
@@ -119,8 +141,9 @@ impl FireVaultAlarm {
             VaultAlarm::CredentialRejected => "access_service_id",
         };
         metadata.insert(subject_key.into(), self.subject.clone().into());
-        if let Some(id) = self.sandbox_id {
-            metadata.insert("sandbox_id".into(), id.into());
+        if let Some(sandbox) = &self.sandbox {
+            metadata.insert("sandbox_id".into(), sandbox.public_id.clone().into());
+            metadata.insert("sandbox_name".into(), sandbox.name.clone().into());
         }
         if let Some(name) = &self.service_name {
             metadata.insert("access_service_name".into(), name.clone().into());
@@ -216,16 +239,23 @@ impl AlertWindow {
         *count = count.saturating_add(1);
         if *count == alarm.threshold() {
             self.over.insert((alarm, key.project_id));
-            self.firing.insert((alarm, key.project_id));
-            actions.push(AlertAction::Fire(FireVaultAlarm {
-                alarm,
-                project_id: key.project_id,
-                subject: key.subject,
-                sandbox_id: event.sandbox_id,
-                service_name: event.service_name.clone(),
-                vault_id: event.vault_id.clone(),
-                count: *count,
-            }));
+            // Already open: the alarm stays as it is until a quiet window
+            // resolves it, rather than a new alarm every window.
+            if self.firing.insert((alarm, key.project_id)) {
+                actions.push(AlertAction::Fire(FireVaultAlarm {
+                    alarm,
+                    project_id: key.project_id,
+                    subject: key.subject,
+                    sandbox_id: event.sandbox_id,
+                    sandbox: None,
+                    service_name: event.service_name.clone(),
+                    vault_id: match alarm {
+                        VaultAlarm::AccessDenied => None,
+                        VaultAlarm::CredentialRejected => event.vault_id.clone(),
+                    },
+                    count: *count,
+                }));
+            }
         }
         actions
     }
@@ -262,6 +292,13 @@ impl AlertWindow {
             .into_iter()
             .map(|(alarm, project_id)| AlertAction::Resolve { alarm, project_id })
             .collect()
+    }
+
+    /// Stops tracking an alarm whose fire never reached the alarm service
+    /// (queue full, error, timeout), so the next window over the threshold
+    /// raises it again instead of assuming it is open.
+    pub fn forget(&mut self, key: (VaultAlarm, Option<i32>)) {
+        self.firing.remove(&key);
     }
 
     #[cfg(test)]
