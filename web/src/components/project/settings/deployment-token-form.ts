@@ -92,3 +92,38 @@ export function deploymentTokenErrorMessage(error: unknown): string {
   }
   return 'Failed to create deployment token.'
 }
+
+/** The fields of a token that say whether deploys inject it. */
+export interface InjectedTokenState {
+  auto_injected: boolean
+  is_active: boolean
+  expires_at?: string | null
+}
+
+/**
+ * What the token list says under the token deploys inject as
+ * `TEMPS_API_TOKEN`, or `null` for any other token. Deploys respect its
+ * state: while it is inactive or expired they inject no token at all.
+ */
+export function injectedTokenNote(
+  token: InjectedTokenState,
+  now: number = Date.now()
+): string | null {
+  if (!token.auto_injected) return null
+  const expired =
+    token.expires_at != null && new Date(token.expires_at).getTime() <= now
+  if (!token.is_active || expired) {
+    return 'Deploys get no TEMPS_API_TOKEN while this is inactive'
+  }
+  return 'Injected into deploys as TEMPS_API_TOKEN'
+}
+
+/** What deleting a token does, for its confirmation dialog. */
+export function deploymentTokenDeleteConsequences(
+  token: Pick<InjectedTokenState, 'auto_injected'> | null
+): string {
+  const revoked =
+    'The token is permanently revoked. Any deployed application still using it will lose API access immediately.'
+  if (!token?.auto_injected) return revoked
+  return `${revoked} The next deploy mints a new full-access TEMPS_API_TOKEN; deactivate the token instead to stop injecting one.`
+}

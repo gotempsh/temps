@@ -61,9 +61,25 @@ import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
+  deploymentTokenDeleteConsequences,
   deploymentTokenErrorMessage,
+  injectedTokenNote,
   validateDeploymentTokenInput,
 } from './deployment-token-form'
+
+/** The line under the token deploys inject, saying whether they still do. */
+function InjectedTokenNote({ token }: { token: DeploymentTokenResponse }) {
+  const note = injectedTokenNote(token)
+  if (!note) return null
+  return (
+    <div
+      className="text-xs text-muted-foreground"
+      title="Temps injects this token into the project's deployments as TEMPS_API_TOKEN and CRON_SECRET. Narrowed permissions are kept. Deactivate it to stop injecting a token; delete it to have a new full-access one minted on the next deploy."
+    >
+      {note}
+    </div>
+  )
+}
 
 interface DeploymentTokensSettingsProps {
   project: ProjectResponse
@@ -319,7 +335,12 @@ export function DeploymentTokensSettings({
               <TableBody>
                 {tokens.map((token) => (
                   <TableRow key={token.id}>
-                    <TableCell className="font-medium">{token.name}</TableCell>
+                    <TableCell>
+                      <div className="font-medium [overflow-wrap:anywhere]">
+                        {token.name}
+                      </div>
+                      <InjectedTokenNote token={token} />
+                    </TableCell>
                     <TableCell className="hidden md:table-cell font-mono text-xs">
                       {token.token_prefix}…
                     </TableCell>
@@ -499,7 +520,7 @@ export function DeploymentTokensSettings({
         }}
         resourceType="deployment token"
         resourceName={deleteTarget?.name ?? ''}
-        consequences="The token is permanently revoked. Any deployed application still using it will lose API access immediately."
+        consequences={deploymentTokenDeleteConsequences(deleteTarget)}
         isPending={deleteMutation.isPending}
         onConfirm={() => {
           if (!deleteTarget) return

@@ -949,6 +949,7 @@ fn test_token_response_structure() {
         last_used_at: None,
         created_at: Utc::now(),
         created_by: Some(1),
+        auto_injected: false,
     };
 
     assert_eq!(response.id, 1);
@@ -958,24 +959,38 @@ fn test_token_response_structure() {
     assert_eq!(response.permissions.as_ref().unwrap().len(), 2);
 }
 
-/// Regression test for the production bug where the deploy pipeline got
-/// handed a short-lived `workflow-run-*` token instead of a permanent
-/// one. The container baked the expiring token into TEMPS_API_TOKEN at
-/// create time, then 401'd every API call once the token's 2h window
-/// closed.
-///
-/// `get_or_create_deployment_token` MUST skip any row with a non-NULL
-/// `expires_at`, even if that row hasn't expired yet — those rows
-/// belong to other subsystems (workflow runs, workspace sessions) and
-/// are not intended for the deploy pipeline.
+/// The plaintext of an issued token; panics when it was withheld.
+fn issued(outcome: DeploymentTokenForDeploy) -> IssuedDeploymentToken {
+    match outcome {
+        DeploymentTokenForDeploy::Issued(issued) => issued,
+        DeploymentTokenForDeploy::Withheld { token_id, reason } => {
+            panic!("token {token_id} was withheld: {reason}")
+        }
+    }
+}
+
+/// Marks a user's token as the injected one, as the migration's backfill or
+/// an older pipeline would have left it.
+async fn mark_injected(service: &DeploymentTokenService, token_id: i32) {
+    let token = DeploymentTokenEntity::find_by_id(token_id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .expect("token exists");
+    let mut active: DeploymentTokenActiveModel = token.into();
+    active.auto_injected = Set(true);
+    active.update(service.db.as_ref()).await.unwrap();
+}
+
+/// The deploy pipeline is never handed a short-lived token another
+/// subsystem holds (`workflow-run-*`, 2h): the container would bake it into
+/// TEMPS_API_TOKEN and 401 once it expired. It mints its own instead.
 #[tokio::test]
 async fn test_get_or_create_skips_short_lived_tokens() {
     let Some((_db, service, project)) = setup_test_env().await else {
         return;
     };
 
-    // Seed an active, non-expired, short-lived token that mimics a
-    // workflow-run token (2h expiry, future).
     let short_lived = service
         .create_token(
             project.id,
@@ -991,58 +1006,58 @@ async fn test_get_or_create_skips_short_lived_tokens() {
         .await
         .unwrap();
 
-    // Now ask the deploy pipeline's helper for a token.
-    let returned = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
-        .unwrap();
-
-    // The short-lived row's plaintext is in `short_lived.token`. The
-    // returned token must NOT equal it — the function should have
-    // fallen through to the create branch and minted a fresh
-    // permanent row.
+    let returned = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
     assert_ne!(
-        returned, short_lived.token,
+        returned.token, short_lived.token,
         "deploy pipeline reused a short-lived (expiring) token — would 401 after expiry"
     );
 
-    // And the newly-minted permanent row must exist with expires_at = NULL.
-    let permanent = DeploymentTokenEntity::find()
-        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
-        .filter(temps_entities::deployment_tokens::Column::ExpiresAt.is_null())
+    let minted = DeploymentTokenEntity::find_by_id(returned.token_id)
         .one(service.db.as_ref())
         .await
         .unwrap()
-        .expect("get_or_create should have created a permanent token");
-    assert!(permanent.name.starts_with("Auto-generated"));
+        .expect("get_or_create should have created a token");
+    assert!(minted.name.starts_with("Auto-generated"));
+    assert!(
+        minted.auto_injected,
+        "the minted token is marked as injected"
+    );
+    assert_eq!(minted.expires_at, None);
+    assert_eq!(minted.created_by, None);
+    assert_eq!(minted.permissions, Some(serde_json::json!(["*"])));
+    assert!(returned.can_write_telemetry);
+
+    let response = DeploymentTokenResponse::from(minted);
+    assert!(response.auto_injected, "the console can tell it apart");
 }
 
-/// Happy-path test: when a permanent token already exists for the
-/// project, `get_or_create_deployment_token` reuses it instead of
-/// minting a new one. Without this, every redeploy of every app would
-/// orphan the previous deployment's token.
+/// When the injected token exists, every deploy reuses it instead of
+/// minting a new one.
 #[tokio::test]
 async fn test_get_or_create_reuses_permanent_token() {
     let Some((_db, service, project)) = setup_test_env().await else {
         return;
     };
 
-    // First call: no token exists, so this creates a permanent one.
-    let first = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
-        .unwrap();
-
-    // Second call: must return the SAME plaintext.
-    let second = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        first, second,
-        "get_or_create should reuse the existing permanent token"
+    let first = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
     );
+    let second = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(first.token, second.token);
+    assert_eq!(first.token_id, second.token_id);
 }
 
 #[test]
@@ -1056,223 +1071,373 @@ fn first_free_token_name_skips_taken_suffixes() {
     );
 }
 
-/// The skipped restricted token may be the auto-generated one, holding the
-/// default name. Names are unique per project, so the replacement must take
-/// another name instead of failing the deployment's token injection.
+/// #2410: an owner who narrows the injected token keeps it narrowed. It used
+/// to be skipped once it lacked `events:write`, and the next deploy minted a
+/// fresh full-access token. It is now issued as it is, and flagged so the
+/// OTLP exporter, which ingest would refuse, is not given it.
 #[tokio::test]
-async fn test_get_or_create_replaces_a_restricted_default_named_token() {
+async fn narrowing_the_injected_token_sticks() {
     let Some((_db, service, project)) = setup_test_env().await else {
         return;
     };
-    let original = service
-        .get_or_create_deployment_token(project.id, None, None)
+    let original = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    service
+        .update_token(
+            project.id,
+            original.token_id,
+            UpdateDeploymentTokenRequest {
+                permissions: Some(vec!["kv:read".to_string()]),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    let auto = DeploymentTokenEntity::find()
-        .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
-        .one(service.db.as_ref())
-        .await
-        .unwrap()
-        .expect("auto-generated token exists");
-    let mut restricted: DeploymentTokenActiveModel = auto.clone().into();
-    restricted.permissions = Set(Some(serde_json::json!(["analytics:read"])));
-    restricted.update(service.db.as_ref()).await.unwrap();
 
-    let replacement = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
-        .expect("a replacement token is created despite the name clash");
-    assert_ne!(replacement, original);
-
+    let next = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(next.token, original.token, "no replacement is minted");
+    assert!(!next.can_write_telemetry);
     let tokens = DeploymentTokenEntity::find()
         .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project.id))
         .all(service.db.as_ref())
         .await
         .unwrap();
-    let names: std::collections::BTreeSet<_> = tokens.iter().map(|t| t.name.clone()).collect();
-    assert_eq!(
-        names,
-        std::collections::BTreeSet::from([
-            "Auto-generated project token".to_string(),
-            "Auto-generated project token (2)".to_string(),
-        ])
-    );
-    let kept = tokens.iter().find(|t| t.id == auto.id).unwrap();
-    assert_eq!(
-        kept.permissions,
-        Some(serde_json::json!(["analytics:read"]))
-    );
-}
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0].permissions, Some(serde_json::json!(["kv:read"])));
 
-/// The deployment's OTel exporter authenticates with this token and ingest
-/// requires `events:write`, so a permanent token restricted to other grants
-/// must not be handed to the container. It is skipped, not widened.
-#[tokio::test]
-async fn test_get_or_create_skips_tokens_without_events_write() {
-    let Some((_db, service, project)) = setup_test_env().await else {
-        return;
-    };
-
-    let restricted = service
-        .create_token(
+    // Narrowed but still allowed to write telemetry: the exporter gets it.
+    service
+        .update_token(
             project.id,
-            Some(1),
-            CreateDeploymentTokenRequest {
-                name: "read-only analytics".to_string(),
-                environment_id: None,
-                deployment_id: None,
-                permissions: Some(vec!["analytics:read".to_string()]),
-                expires_at: None,
+            original.token_id,
+            UpdateDeploymentTokenRequest {
+                permissions: Some(vec!["events:write".to_string()]),
+                ..Default::default()
             },
         )
         .await
         .unwrap();
+    let telemetry = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(telemetry.token, original.token);
+    assert!(telemetry.can_write_telemetry);
+}
 
-    let returned = service
+/// #2410: a revoked injected token is withheld, not replaced, on every
+/// later deploy.
+#[tokio::test]
+async fn a_revoked_injected_token_is_withheld_not_replaced() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let original = issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
+            .await
+            .unwrap(),
+    );
+    service.revoke_token_by_id(original.token_id).await.unwrap();
+
+    for _ in 0..2 {
+        let outcome = service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                DeploymentTokenForDeploy::Withheld { token_id, .. }
+                    if token_id == original.token_id
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(token_count(&db).await, 1, "no replacement was minted");
+}
+
+/// #2410: a deactivated injected token is withheld too; reactivating it
+/// restores the same token, and deleting it lets a new one be minted.
+#[tokio::test]
+async fn a_deactivated_injected_token_is_withheld_until_reactivated_or_deleted() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let original = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    let set_active = |is_active| UpdateDeploymentTokenRequest {
+        is_active: Some(is_active),
+        ..Default::default()
+    };
+    service
+        .update_token(project.id, original.token_id, set_active(false))
+        .await
+        .unwrap();
+    let outcome = service
         .get_or_create_deployment_token(project.id, None, None)
         .await
         .unwrap();
-    assert_ne!(
-        returned, restricted.token,
-        "a token without events:write was handed to the deployment"
+    assert!(
+        matches!(
+            outcome,
+            DeploymentTokenForDeploy::Withheld {
+                reason: WithheldDeploymentTokenReason::Deactivated,
+                ..
+            }
+        ),
+        "{outcome:?}"
     );
+    assert_eq!(token_count(&db).await, 1);
 
-    let (_, _, granted) = service.validate_token(&returned).await.unwrap();
-    assert!(granted
-        .iter()
-        .any(|p| p.grants(&DeploymentTokenPermission::EventsWrite)));
+    service
+        .update_token(project.id, original.token_id, set_active(true))
+        .await
+        .unwrap();
+    let reactivated = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(reactivated.token, original.token);
 
-    let stored = DeploymentTokenEntity::find_by_id(restricted.id)
+    service
+        .delete_token(project.id, original.token_id)
+        .await
+        .unwrap();
+    let fresh = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(fresh.token, original.token);
+    assert_ne!(fresh.token_id, original.token_id);
+}
+
+/// An expiry the owner gave the injected token is respected: the token is
+/// issued until then, and withheld afterwards.
+#[tokio::test]
+async fn an_injected_token_with_a_future_expiry_is_issued_until_it_passes() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let original = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    service
+        .update_token(
+            project.id,
+            original.token_id,
+            UpdateDeploymentTokenRequest {
+                expires_at: Some(Some(Utc::now() + Duration::days(30))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(before.token, original.token);
+
+    let stored = DeploymentTokenEntity::find_by_id(original.token_id)
         .one(service.db.as_ref())
         .await
         .unwrap()
-        .expect("restricted token must survive");
-    assert_eq!(
-        stored.permissions,
-        Some(serde_json::json!(["analytics:read"])),
-        "the restricted token's grants must be left unchanged"
-    );
-
-    // An events:write token is reused on the next call.
-    let again = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
         .unwrap();
-    assert_eq!(again, returned);
+    let mut lapsed: DeploymentTokenActiveModel = stored.into();
+    lapsed.expires_at = Set(Some(Utc::now() - Duration::minutes(1)));
+    lapsed.update(service.db.as_ref()).await.unwrap();
+    assert!(matches!(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+        DeploymentTokenForDeploy::Withheld {
+            reason: WithheldDeploymentTokenReason::Expired { .. },
+            ..
+        }
+    ));
 }
 
-/// Restricted tokens that sort ahead of an eligible one must not fill the
-/// candidate limit and hide it: eligibility is filtered before the limit.
+/// #2410: a token a user created, however broad and permanent, is never
+/// injected; it used to be picked whenever it granted `events:write`.
 #[tokio::test]
-async fn test_get_or_create_finds_eligible_token_behind_many_restricted_ones() {
+async fn a_users_permanent_full_access_token_is_never_injected() {
     let Some((_db, service, project)) = setup_test_env().await else {
         return;
     };
-
-    let eligible = service
-        .create_token(
-            project.id,
-            Some(1),
-            CreateDeploymentTokenRequest {
-                name: "telemetry writer".to_string(),
-                environment_id: None,
-                deployment_id: None,
-                permissions: Some(vec!["events:write".to_string()]),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-    // Newer, so they are ordered first, and more than the candidate limit.
-    for i in 0..=MAX_REUSABLE_TOKEN_CANDIDATES {
+    for (name, permissions) in [("long-form full access", "full_access"), ("star", "*")] {
         service
             .create_token(
                 project.id,
                 Some(1),
                 CreateDeploymentTokenRequest {
-                    name: format!("read-only {i}"),
+                    name: name.to_string(),
                     environment_id: None,
                     deployment_id: None,
-                    permissions: Some(vec!["analytics:read".to_string()]),
+                    permissions: Some(vec![permissions.to_string()]),
                     expires_at: None,
                 },
             )
             .await
             .unwrap();
     }
+    // A user token that took the default name keeps it; the minted token
+    // takes the next free one.
+    let squatter = service
+        .create_token(project.id, Some(1), named("Auto-generated project token"))
+        .await
+        .unwrap();
 
-    let returned = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        returned,
-        eligible.token,
-        "the eligible token behind {} restricted ones must be reused, not a new one minted",
-        MAX_REUSABLE_TOKEN_CANDIDATES + 1
+    let returned = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
     );
-    let returned_again = service
-        .get_or_create_deployment_token(project.id, None, None)
+    assert_ne!(returned.token, squatter.token);
+    let minted = DeploymentTokenEntity::find_by_id(returned.token_id)
+        .one(service.db.as_ref())
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(
-        returned_again, eligible.token,
-        "a second deployment must get the same token, not a newly minted one"
-    );
+    assert!(minted.auto_injected);
+    assert_eq!(minted.name, "Auto-generated project token (2)");
 }
 
-/// A permanent token stored with the long `full_access` name grants
-/// `events:write` like `*`, so it is reused rather than a new token minted.
+/// #2410: an environment's own injected token wins over a project-wide one.
+/// `ORDER BY environment_id DESC` put the project-wide token (NULL) first.
 #[tokio::test]
-async fn test_get_or_create_reuses_a_full_access_token() {
-    let Some((_db, service, project)) = setup_test_env().await else {
+async fn an_environments_own_injected_token_wins_over_a_project_wide_one() {
+    let Some((db, service, project)) = setup_test_env().await else {
         return;
     };
-
-    let full_access = service
+    let (environment, _) = environment_with_deployment(&db, project.id, "production").await;
+    let own = service
         .create_token(
             project.id,
-            Some(1),
+            None,
             CreateDeploymentTokenRequest {
-                name: "long-form full access".to_string(),
-                environment_id: None,
-                deployment_id: None,
-                permissions: Some(vec!["full_access".to_string()]),
-                expires_at: None,
+                environment_id: Some(environment.id),
+                ..named("environment's own")
             },
         )
         .await
         .unwrap();
-
-    let returned = service
-        .get_or_create_deployment_token(project.id, None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        returned, full_access.token,
-        "a full_access token must be reused, not replaced by a new one"
+    mark_injected(&service, own.id).await;
+    // Newer, so only the NULLS LAST ordering keeps it second.
+    let project_wide = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
     );
+    assert_ne!(project_wide.token, own.token);
+
+    let returned = issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(returned.token, own.token);
+
+    // And the environment's revoked token is withheld rather than falling
+    // back to the project-wide one.
+    service.revoke_token_by_id(own.id).await.unwrap();
+    assert!(matches!(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment.id), None)
+            .await
+            .unwrap(),
+        DeploymentTokenForDeploy::Withheld { token_id, .. } if token_id == own.id
+    ));
 }
 
-/// Every name the SQL filter lists grants `events:write`, and the names it
-/// leaves out do not, so the filter and the row check agree.
+/// Where older releases left several injected tokens for one scope (each
+/// minted when the previous one was skipped), the newest is the one in use.
+#[tokio::test]
+async fn the_newest_injected_token_of_a_scope_is_the_one_issued() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let mut newest = None;
+    for name in [
+        "Auto-generated project token",
+        "Auto-generated project token (2)",
+    ] {
+        let created = service
+            .create_token(project.id, None, named(name))
+            .await
+            .unwrap();
+        mark_injected(&service, created.id).await;
+        newest = Some(created);
+    }
+    let newest = newest.unwrap();
+    let returned = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(returned.token_id, newest.id);
+    assert_eq!(returned.token, newest.token);
+}
+
 #[test]
-fn events_write_grant_names_match_the_permission_model() {
-    for name in EVENTS_WRITE_GRANT_NAMES {
-        assert!(
-            token_grants_events_write(Some(&serde_json::json!([name]))),
-            "{name} is listed but does not grant events:write"
-        );
-    }
-    for permission in DeploymentTokenPermission::all() {
-        let grants = permission.grants(&DeploymentTokenPermission::EventsWrite);
+fn only_grants_that_include_events_write_allow_telemetry() {
+    for (permissions, expected) in [
+        (serde_json::json!(["*"]), true),
+        (serde_json::json!(["full_access"]), true),
+        (serde_json::json!(["kv:read", "events:write"]), true),
+        (serde_json::json!(["kv:read"]), false),
+        (serde_json::json!([]), false),
+        (serde_json::json!("not a list"), false),
+    ] {
         assert_eq!(
-            EVENTS_WRITE_GRANT_NAMES.contains(&permission.as_str()),
-            grants,
-            "{} must be listed exactly when it grants events:write",
-            permission.as_str()
+            token_grants_events_write(Some(&permissions)),
+            expected,
+            "{permissions}"
         );
     }
+    assert!(!token_grants_events_write(None));
+}
+
+#[test]
+fn an_issued_tokens_debug_output_hides_the_secret() {
+    let issued = IssuedDeploymentToken {
+        token: "dt_secret_value".to_string(),
+        token_id: 7,
+        can_write_telemetry: true,
+    };
+    let rendered = format!("{issued:?}");
+    assert!(!rendered.contains("dt_secret_value"), "{rendered}");
+    assert!(rendered.contains("***"));
 }
 
 /// Concurrent deployments of a project with no token race to create the
@@ -1288,15 +1453,19 @@ async fn test_concurrent_get_or_create_all_receive_a_token() {
     let (a, b, c, d, e, f) = tokio::join!(call(), call(), call(), call(), call(), call());
     let tokens = [a, b, c, d, e, f]
         .into_iter()
-        .map(|result| result.expect("every concurrent deployment must receive a token"))
+        .map(|result| issued(result.expect("every concurrent deployment must receive a token")))
         .collect::<Vec<_>>();
 
     for token in &tokens {
-        let (_, _, granted) = service.validate_token(token).await.unwrap();
+        let (_, _, granted) = service.validate_token(&token.token).await.unwrap();
         assert!(granted
             .iter()
             .any(|p| p.grants(&DeploymentTokenPermission::EventsWrite)));
     }
+    assert!(
+        tokens.iter().all(|token| token.token == tokens[0].token),
+        "every deployment gets the one injected token"
+    );
 }
 
 // ── Security: run token revocation ────────────────────────────────────────
@@ -1934,6 +2103,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         updated_at: now,
         created_by: None,
         sandbox_id: None,
+        auto_injected: false,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
@@ -2113,6 +2283,8 @@ async fn destroying_a_workspace_revokes_its_token_and_no_other() {
     let deployed = service
         .get_or_create_deployment_token(project.id, Some(environment.id), None)
         .await
+        .unwrap()
+        .into_token()
         .unwrap();
     assert!(service.validate_token(&workspace.token).await.is_ok());
 
@@ -2170,11 +2342,15 @@ async fn the_deploy_path_never_reuses_a_workspace_token() {
     let deployed = service
         .get_or_create_deployment_token(project.id, Some(environment.id), None)
         .await
+        .unwrap()
+        .into_token()
         .unwrap();
     assert_ne!(deployed, workspace.token);
     let project_wide = service
         .get_or_create_deployment_token(project.id, None, None)
         .await
+        .unwrap()
+        .into_token()
         .unwrap();
     assert_ne!(project_wide, workspace.token);
     assert_eq!(token_count(&db).await, 3);

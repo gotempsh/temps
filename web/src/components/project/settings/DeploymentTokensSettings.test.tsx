@@ -4,7 +4,9 @@
 import { expect, test } from 'bun:test'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
+  deploymentTokenDeleteConsequences,
   deploymentTokenErrorMessage,
+  injectedTokenNote,
   validateDeploymentTokenInput,
 } from './deployment-token-form'
 
@@ -56,4 +58,46 @@ test('offers every permission accepted by the deployment-token service', () => {
     'kv:write',
     'kv:delete',
   ])
+})
+
+test('says which token deploys inject, and that an inactive one stops it', () => {
+  const now = Date.parse('2026-12-17T12:00:00Z')
+  expect(
+    injectedTokenNote({ auto_injected: false, is_active: true }, now)
+  ).toBeNull()
+  expect(injectedTokenNote({ auto_injected: true, is_active: true }, now)).toBe(
+    'Injected into deploys as TEMPS_API_TOKEN'
+  )
+  expect(
+    injectedTokenNote(
+      {
+        auto_injected: true,
+        is_active: true,
+        expires_at: '2027-01-01T00:00:00Z',
+      },
+      now
+    )
+  ).toBe('Injected into deploys as TEMPS_API_TOKEN')
+  for (const state of [
+    { auto_injected: true, is_active: false },
+    {
+      auto_injected: true,
+      is_active: true,
+      expires_at: '2026-12-01T00:00:00Z',
+    },
+  ]) {
+    expect(injectedTokenNote(state, now)).toBe(
+      'Deploys get no TEMPS_API_TOKEN while this is inactive'
+    )
+  }
+})
+
+test('warns that deleting the injected token mints a new one on the next deploy', () => {
+  expect(
+    deploymentTokenDeleteConsequences({ auto_injected: false })
+  ).not.toContain('next deploy')
+  expect(deploymentTokenDeleteConsequences(null)).not.toContain('next deploy')
+  expect(deploymentTokenDeleteConsequences({ auto_injected: true })).toContain(
+    'The next deploy mints a new full-access TEMPS_API_TOKEN'
+  )
 })

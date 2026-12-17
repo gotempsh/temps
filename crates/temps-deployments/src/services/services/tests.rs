@@ -3214,6 +3214,8 @@ async fn rollback_and_promotion_record_the_cron_secret_they_start_with(
             tokens
                 .get_or_create_deployment_token(project.id, Some(environment_id), None)
                 .await?
+                .into_token()
+                .ok_or("the deployment is issued a token")?
         );
         assert!(!config.to_string().contains(&secret), "stored sealed");
         recorded.push(secret);

@@ -954,47 +954,27 @@ impl WorkflowPlanner {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
+        let mut otel_token = None;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
                 public_values.record_present(&env_vars_map, &["TEMPS_API_URL"]);
 
-                // Get or create the deployment token
-                match self
+                let outcome = self
                     .deployment_token_service
                     .get_or_create_deployment_token(
                         project.id,
                         Some(environment.id),
                         Some(deployment.id),
                     )
-                    .await
-                {
-                    Ok(token) => {
-                        debug!(
-                            "Got deployment token for project {} environment {} (prefix: {}...)",
-                            project.id,
-                            environment.id,
-                            &token[..8.min(token.len())]
-                        );
-                        env_vars_map.insert("TEMPS_API_TOKEN".to_string(), token.clone());
-
-                        // 5. CRON_SECRET - same token so the cron scheduler can send
-                        // Authorization: Bearer <CRON_SECRET> and the deployed app can verify it
-                        env_vars_map.insert("CRON_SECRET".to_string(), token);
-                    }
-                    Err(e) => {
-                        // Warn about deployment token failure but don't fail the deployment
-                        // Deployment tokens are optional for API access
-                        tracing::warn!(
-                            "Failed to get or create deployment token for project {} environment {}: {}. \
-                            TEMPS_API_TOKEN environment variable will NOT be included.",
-                            project.id,
-                            environment.id,
-                            e
-                        );
-                    }
-                }
+                    .await;
+                otel_token = super::env_resolver::insert_deployment_token(
+                    &mut env_vars_map,
+                    outcome,
+                    project.id,
+                    environment.id,
+                );
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1021,14 +1001,16 @@ impl WorkflowPlanner {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when token provisioning
-            // succeeded (the token is already in TEMPS_API_TOKEN).
-            let token = env_vars_map.get("TEMPS_API_TOKEN").map(String::as_str);
+            // project context. Authorization is added when the deployment
+            // token was provided and may write telemetry.
             let existing_headers = env_vars_map
                 .get("OTEL_EXPORTER_OTLP_HEADERS")
                 .map(String::as_str);
-            let otel_headers =
-                super::env_resolver::otel_exporter_headers(token, existing_headers, &project.slug);
+            let otel_headers = super::env_resolver::otel_exporter_headers(
+                otel_token.as_deref(),
+                existing_headers,
+                &project.slug,
+            );
             env_vars_map.insert("OTEL_EXPORTER_OTLP_HEADERS".to_string(), otel_headers);
 
             env_vars_map.insert("OTEL_SERVICE_NAME".to_string(), project.name.clone());

@@ -14616,3 +14616,91 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
     Ok(())
 }
+
+/// #2410: `deployment_tokens.auto_injected` marks only the tokens the deploy
+/// pipeline minted (no creator, no sandbox, its default name), so the
+/// pipeline stops reusing or replacing anyone else's; `down` drops it.
+#[tokio::test]
+async fn test_deployment_tokens_auto_injected_backfill_up_and_down() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261217_000001_deployment_tokens_auto_injected";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!(
+                    "Skipping deployment token auto_injected migration test: Docker unavailable"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let before = Migrator::migrations().len() as u32 - steps_back_to(MIGRATION);
+    Migrator::up(&db, Some(before)).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO users (id,name,email,created_at,updated_at) VALUES \
+         (9701,'Token owner','owner@example.com',now(),now());
+         INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9701,'Inject test','repo','owner','/','main','nodejs',\
+         'inject-test',now(),now());
+         INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
+         (9701,'sbx_inject_one','one',9701,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,created_by,sandbox_id,expires_at,created_at,updated_at) VALUES \
+         (9701,9701,'Auto-generated project token','h1','dt_a','[\"*\"]',true,NULL,NULL,NULL,now(),now()),\
+         (9702,9701,'Auto-generated for environment 4 (2)','h2','dt_b','[\"*\"]',false,NULL,NULL,now(),now(),now()),\
+         (9703,9701,'Auto-generated project token (3)','h3','dt_c','[\"*\"]',true,9701,NULL,NULL,now(),now()),\
+         (9704,9701,'Auto-generated for environment 5','h4','dt_d','[\"*\"]',true,NULL,9701,NULL,now(),now()),\
+         (9705,9701,'workflow-run-agent-1','h5','dt_e','[\"*\"]',true,NULL,NULL,now(),now(),now());",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM deployment_tokens WHERE auto_injected ORDER BY id",
+        ))
+        .await?;
+    let marked = rows
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        marked,
+        vec![9701, 9702],
+        "only the pipeline's own tokens are marked, whatever their state; a user's, a \
+         sandbox's and a workflow run's are not"
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "auto_injected").await?);
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "auto_injected").await?);
+    Ok(())
+}
