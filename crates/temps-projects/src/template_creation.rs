@@ -596,8 +596,17 @@ pub fn canonicalize_template_environment_variables(
     }
 
     let mut resolved = Vec::with_capacity(variables.len() + requested_by_name.len());
+    let mut declared = BTreeSet::new();
     for variable in variables {
-        let requested_value = requested_by_name.remove(&variable.name);
+        // A template may declare a name with stray spaces (` CONFIG `); it
+        // is matched, generated and stored under the name project creation
+        // keeps, as the requested names above are.
+        let name = temps_core::names::env_var_key("name", &variable.name)
+            .map_err(|source| TemplateEnvironmentError::InvalidName { source })?;
+        if !declared.insert(name.clone()) {
+            return Err(TemplateEnvironmentError::Duplicate { name });
+        }
+        let requested_value = requested_by_name.remove(&name);
         let explicitly_supplied = requested_value.is_some();
         let requested_secret = requested_value
             .as_ref()
@@ -611,11 +620,11 @@ pub fn canonicalize_template_environment_variables(
             value = match variable.default_generator.as_deref() {
                 Some("app_url") => generated_app_url.map(str::to_string),
                 Some(generator @ ("random_secret" | "random_hex_32")) => {
-                    Some(secure_template_value(&variable.name, generator)?)
+                    Some(secure_template_value(&name, generator)?)
                 }
                 Some(generator) => {
                     return Err(TemplateEnvironmentError::UnsupportedGenerator {
-                        name: variable.name.clone(),
+                        name: name.clone(),
                         generator: generator.to_string(),
                     });
                 }
@@ -624,14 +633,12 @@ pub fn canonicalize_template_environment_variables(
         }
 
         if variable.required && value.as_deref().is_none_or(str::is_empty) {
-            return Err(TemplateEnvironmentError::MissingRequired {
-                name: variable.name.clone(),
-            });
+            return Err(TemplateEnvironmentError::MissingRequired { name: name.clone() });
         }
         if let Some(value) = value {
             if !value.is_empty() || explicitly_supplied {
                 resolved.push(CreateProjectEnvVar {
-                    key: variable.name.clone(),
+                    key: name.clone(),
                     value,
                     is_secret: requested_secret
                         || template_environment_variable_is_secret(variable),
@@ -1441,6 +1448,28 @@ mod tests {
         .expect("valid names are accepted");
         let keys: Vec<&str> = resolved.iter().map(|v| v.key.as_str()).collect();
         assert_eq!(keys, vec!["API_TOKEN", "app.port"]);
+    }
+
+    #[test]
+    fn a_template_name_declared_with_spaces_matches_the_trimmed_name() {
+        let padded = vec![variable(" CONFIG ", true)];
+        for supplied in ["CONFIG", " CONFIG "] {
+            let resolved =
+                canonicalize_template_environment_variables(&padded, &[input(supplied, "x")], None)
+                    .expect("the declared variable is matched");
+            let keys: Vec<(&str, &str)> = resolved
+                .iter()
+                .map(|v| (v.key.as_str(), v.value.as_str()))
+                .collect();
+            assert_eq!(keys, vec![("CONFIG", "x")]);
+        }
+
+        // Two declarations that are the same name once trimmed are refused.
+        let twice = vec![variable("CONFIG", false), variable(" CONFIG", false)];
+        assert!(matches!(
+            canonicalize_template_environment_variables(&twice, &[], None),
+            Err(TemplateEnvironmentError::Duplicate { ref name }) if name == "CONFIG"
+        ));
     }
 
     #[test]
