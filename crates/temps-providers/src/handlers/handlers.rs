@@ -1377,7 +1377,16 @@ async fn update_service(
     Json(request): Json<UpdateExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    // Membership of a linked project is not enough to change the service's
+    // port or image and restart it: the caller's role in that project must
+    // grant the write as well.
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     // The manager commits the new configuration, stops the container and
     // replaces it, then the outcome is audited. A client that disconnects
@@ -1408,11 +1417,21 @@ async fn update_and_audit(
         docker_image: request.docker_image.clone(),
     };
 
-    match app_state
+    // The update waits for any start, recreate or other change of the
+    // service to finish. The caller's access is checked again once it no
+    // longer waits: a project unlinked meanwhile no longer grants it.
+    let updated = app_state
         .external_service_manager
-        .update_service(id, service_config)
-        .await
-    {
+        .update_service_if(id, service_config, || {
+            super::metrics_handlers::assert_service_permission_for_caller(
+                id,
+                &auth,
+                &app_state,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?;
+    match updated {
         Ok(service) => {
             let audit = ExternalServiceUpdatedAudit::for_update(
                 AuditContext {
@@ -1766,13 +1785,28 @@ async fn upgrade_service(
     Json(request): Json<UpgradeExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    // As for an update: a new image replaces the project's database, which
+    // needs the write in a linked project, not only membership of one.
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
-    match app_state
+    let upgraded = app_state
         .external_service_manager
-        .upgrade_service(id, request.docker_image.clone())
-        .await
-    {
+        .upgrade_service_if(id, request.docker_image.clone(), || {
+            super::metrics_handlers::assert_service_permission_for_caller(
+                id,
+                &auth,
+                &app_state,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?;
+    match upgraded {
         Ok(service) => {
             // Create audit log
             let audit = ExternalServiceUpdatedAudit {
@@ -5184,10 +5218,10 @@ mod tests {
         assert_eq!(recorded(), vec!["EXTERNAL_SERVICE_UPDATED".to_string()]);
     }
 
-    /// `external_services:read`: the instance-level write permission must not
-    /// let them change the service's log ingestion budget.
-    #[tokio::test]
-    async fn log_ingestion_update_requires_write_in_a_linked_project() {
+    /// A service (17) linked only to project 99, where the caller's role
+    /// grants `external_services:read` and nothing else, and the audit log
+    /// that would record a write.
+    fn read_only_project_state() -> (Arc<AppState>, Arc<RecordingAuditLogger>) {
         let now = chrono::Utc::now();
         let service = external_services::Model {
             id: 17,
@@ -5279,6 +5313,14 @@ mod tests {
             }),
         });
 
+        (state, audit)
+    }
+
+    /// `external_services:read`: the instance-level write permission must not
+    /// let them change the service's log ingestion budget.
+    #[tokio::test]
+    async fn log_ingestion_update_requires_write_in_a_linked_project() {
+        let (state, audit) = read_only_project_state();
         let result = update_service_log_ingestion(
             RequireAuth(test_auth_context_with_role(temps_auth::Role::User)),
             State(state),
@@ -5304,6 +5346,62 @@ mod tests {
                 .is_empty(),
             "a denied update writes nothing and audits nothing"
         );
+    }
+
+    /// Review of #2555: membership of the service's project was enough to
+    /// change its port or image, and with it restart the project's
+    /// database. A role that only reads the project's services is refused,
+    /// for an update and an image upgrade alike, before anything is queued.
+    #[tokio::test]
+    async fn a_read_only_project_role_cannot_change_a_service_port_or_image() {
+        let (state, audit) = read_only_project_state();
+        let updated = update_service(
+            RequireAuth(test_auth_context_with_role(temps_auth::Role::User)),
+            State(state),
+            Path(17),
+            Extension(test_request_metadata()),
+            Json(UpdateExternalServiceRequest {
+                parameters: std::collections::HashMap::from([(
+                    "port".to_string(),
+                    serde_json::json!("5599"),
+                )]),
+                docker_image: None,
+            }),
+        )
+        .await;
+        let error = match updated {
+            Ok(_) => panic!("a read-only project role must not change the port"),
+            Err(error) => error,
+        };
+        assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
+
+        let (state, upgrade_audit) = read_only_project_state();
+        let upgraded = upgrade_service(
+            RequireAuth(test_auth_context_with_role(temps_auth::Role::User)),
+            State(state),
+            Path(17),
+            Extension(test_request_metadata()),
+            Json(UpgradeExternalServiceRequest {
+                docker_image: "postgres:18".to_string(),
+            }),
+        )
+        .await;
+        let error = match upgraded {
+            Ok(_) => panic!("a read-only project role must not change the image"),
+            Err(error) => error,
+        };
+        assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
+
+        for audit in [audit, upgrade_audit] {
+            assert!(
+                audit
+                    .operations
+                    .lock()
+                    .expect("recording audit mutex should not be poisoned")
+                    .is_empty(),
+                "a denied change writes nothing and audits nothing"
+            );
+        }
     }
 
     struct ListProjectAccessChecker {

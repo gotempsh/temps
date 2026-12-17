@@ -1570,6 +1570,121 @@ mod tests {
         );
     }
 
+    /// An image upgrade stores its snapshot of every parameter, so it reads
+    /// them under the service's lock too: a port edit applied while the
+    /// upgrade pulled its image used to be written back to the old port. With
+    /// no rows to read, an upgrade that read before taking the lock would
+    /// fail at once.
+    #[tokio::test]
+    async fn an_upgrade_waits_for_the_service_lock_before_it_reads_anything() {
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let manager = std::sync::Arc::new(control_plane_manager_with_db(db));
+        // As an update (or a start) holds it while it replaces the container.
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let upgrading = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .upgrade_service(7, "redis:8-alpine".to_string())
+                    .await
+            }
+        });
+        let mut upgrading = std::pin::pin!(upgrading);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut upgrading)
+                .await
+                .is_err(),
+            "the upgrade read the service while its lock was held"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), upgrading)
+            .await
+            .expect("the upgrade goes on once the lock is released")
+            .expect("the upgrade task does not panic")
+            .ok();
+    }
+
+    /// Review of #2555: an edit authorized through a project, then queued
+    /// behind a start, used to go ahead after that project was unlinked. The
+    /// caller's access is checked once the lock is held, and a caller who
+    /// lost it changes nothing: nothing is read (the database has no rows
+    /// to give) and the check's own error is returned.
+    #[tokio::test]
+    async fn a_queued_change_rechecks_access_once_the_lock_is_free() {
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let manager = std::sync::Arc::new(control_plane_manager_with_db(db));
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let updating = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .update_service_if(
+                        7,
+                        crate::services::UpdateExternalServiceRequest {
+                            parameters: HashMap::from([(
+                                "port".to_string(),
+                                serde_json::json!("6390"),
+                            )]),
+                            name: None,
+                            docker_image: None,
+                        },
+                        || async move {
+                            checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Err::<(), _>("project 99 was unlinked")
+                        },
+                    )
+                    .await
+            }
+        });
+        let upgrading = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .upgrade_service_if(7, "redis:8-alpine".to_string(), || async move {
+                        checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Err::<(), _>("project 99 was unlinked")
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            checked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "access is checked only once the change no longer waits"
+        );
+
+        drop(held);
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(10), updating)
+            .await
+            .expect("the update goes on once the lock is released")
+            .expect("the update task does not panic");
+        assert!(
+            matches!(updated, Err("project 99 was unlinked")),
+            "{updated:?}"
+        );
+        let upgraded = tokio::time::timeout(std::time::Duration::from_secs(10), upgrading)
+            .await
+            .expect("the upgrade goes on once the lock is released")
+            .expect("the upgrade task does not panic");
+        assert!(
+            matches!(upgraded, Err("project 99 was unlinked")),
+            "{upgraded:?}"
+        );
+        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn legacy_duplicate_service_cannot_stop_shared_container() {
         let existing = encrypted_service_model(17, serde_json::json!({}));
