@@ -19,7 +19,14 @@ import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptSelect, promptConfirm } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
-import { printLocations, registerTargetMonitorCommands } from './targets.js'
+import {
+  failureThreshold,
+  failureThresholdText,
+  printLocations,
+  registerTargetMonitorCommands,
+} from './targets.js'
+
+export { failureThreshold, failureThresholdText }
 
 const MONITOR_TYPES = ['http', 'tcp', 'ping']
 const CHECK_INTERVALS = [
@@ -138,6 +145,7 @@ interface CreateOptions {
   checkPath?: string
   environmentId?: string
   acceptedStatuses?: string
+  failureThreshold?: string
   yes?: boolean
 }
 
@@ -194,6 +202,7 @@ export function registerMonitorsCommands(program: Command): void {
       '--accepted-statuses <codes>',
       'HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500)',
     )
+    .option('--failure-threshold <n>', 'Failed checks in a row before an outage opens, 1 to 10 (default 1)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createMonitorAction)
 
@@ -346,6 +355,7 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
   // Optional custom health-check path (e.g. /api/healthz).
   const checkPath = normalizeCheckPath(options.checkPath)
   const accepted = acceptedStatuses(options.acceptedStatuses)
+  const threshold = failureThreshold(options.failureThreshold)
 
   await withSpinner('Creating monitor...', async () => {
     const { error } = await createMonitor({
@@ -358,6 +368,7 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
         environment_id: environmentId,
         ...(checkPath ? { check_path: checkPath } : {}),
         ...(accepted ? { accepted_statuses: accepted } : {}),
+        ...(threshold !== undefined ? { failure_threshold: threshold } : {}),
       },
     })
     if (error) {
@@ -404,6 +415,7 @@ async function showMonitor(options: ShowOptions): Promise<void> {
     keyValue('Healthy Status Codes', acceptedStatusesText(monitor.accepted_statuses))
   }
   keyValue('Check Interval', `${monitor.check_interval_seconds} seconds`)
+  keyValue('Outage After', failureThresholdText(monitor.failure_threshold))
   keyValue('Status', monitor.is_active ? colors.success('Active') : colors.muted('Paused'))
   keyValue(
     'Next Check',

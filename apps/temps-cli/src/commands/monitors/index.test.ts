@@ -5,6 +5,8 @@ import { test, expect, describe } from 'bun:test'
 import {
   acceptedStatuses,
   acceptedStatusesText,
+  failureThreshold,
+  failureThresholdText,
   historyTimeRange,
   isValidCheckInterval,
   isValidMonitorType,
@@ -128,5 +130,34 @@ describe('statusText and statusReason', () => {
     const unverified = { current_status: 'unknown', last_check_message: 'Temps answered HTTP 403 itself' }
     expect(statusText(unverified)).toBe('UNVERIFIED')
     expect(statusReason(unverified)).toBe('Temps answered HTTP 403 itself')
+  })
+})
+
+describe('failureThreshold', () => {
+  test('is left out when the flag is not passed', () => {
+    expect(failureThreshold(undefined)).toBeUndefined()
+  })
+
+  test('takes a whole number from 1 to 10', () => {
+    expect(failureThreshold('1')).toBe(1)
+    expect(failureThreshold(' 3 ')).toBe(3)
+    expect(failureThreshold('10')).toBe(10)
+  })
+
+  test('refuses anything else before a request is sent', () => {
+    for (const value of ['0', '11', '-2', '2.5', 'three', '']) {
+      expect(() => failureThreshold(value)).toThrow('--failure-threshold takes a whole number from 1 to 10')
+    }
+  })
+})
+
+describe('failureThresholdText', () => {
+  test('names the default, including a server that does not report the setting', () => {
+    expect(failureThresholdText(1)).toBe('1 failed check (default)')
+    expect(failureThresholdText(undefined)).toBe('1 failed check (default)')
+  })
+
+  test('says how many failures in a row open an outage', () => {
+    expect(failureThresholdText(3)).toBe('3 failed checks in a row')
   })
 })
