@@ -158,6 +158,46 @@ function rateLimitConfig({
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 /**
+ * A draft whose untouched feature follows what is stored now. `started` is
+ * what the draft was made from and `current` the stored configuration read
+ * against the service's current settings: a feature the draft left as it
+ * started takes its current state, so a change of the service's settings
+ * meanwhile is neither saved as an edit nor hidden from the checks before
+ * saving.
+ */
+export function rebaseSecurityDraft(
+  draft: SecurityFormValues,
+  started: SecurityFormValues,
+  current: SecurityFormValues
+): SecurityFormValues {
+  return {
+    headers: same(draft.headers, started.headers)
+      ? current.headers
+      : draft.headers,
+    rateLimiting: same(draft.rateLimiting, started.rateLimiting)
+      ? current.rateLimiting
+      : draft.rateLimiting,
+  }
+}
+
+/**
+ * What the server holds: the last save's answer, until a newer snapshot of the
+ * same record arrives. A refetch that started while the save was on its way
+ * can bring an older one, so snapshots are ordered by `updated_at`, not by
+ * being a new object.
+ */
+export function latestStored<T extends { id: number; updated_at: string }>(
+  snapshot: T,
+  saved: { over: T; updated: T } | undefined
+): T {
+  if (!saved || saved.updated.id !== snapshot.id) return snapshot
+  if (saved.over === snapshot) return saved.updated
+  return Date.parse(snapshot.updated_at) <= Date.parse(saved.updated.updated_at)
+    ? saved.updated
+    : snapshot
+}
+
+/**
  * Whether saving needs a choice for rate limiting first. Headers can only go
  * back to inheriting once the older shared switch is gone, and nothing else
  * can store the 'instance' state it stands for.

@@ -769,6 +769,31 @@ test("a change of the service's settings during an edit is not saved as one made
   })
 })
 
+test("a change of the service's settings during an edit is checked before saving", async () => {
+  const { sent, limits, choose, save, showService } = renderSecurity({
+    enabled: false,
+  })
+  choose('Security headers', 'On')
+  expect(limits()).toBe('Inherit from service')
+  // The service switches its limits off while the draft is open: the older
+  // shared off here now keeps the instance limits, which is no switch position.
+  showService({ rateLimiting: { enabled: false } })
+  expect(limits()).toBeUndefined()
+
+  // Headers back to inheriting would drop that shared off without asking.
+  choose('Security headers', 'Inherit from service')
+  save()
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  expect(sent).toHaveLength(0)
+
+  choose('Rate limiting', 'Inherit from service')
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({})
+})
+
 test('another environment shows its own switches', () => {
   const { headers, limits, choose, show } = renderSecurity({
     headers: { enabled: true },

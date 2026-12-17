@@ -35,7 +35,9 @@ import {
 import { ComposePlacementPanel } from './ComposePlacementPanel'
 import { FeatureSwitchControl } from '../FeatureSwitchControl'
 import {
+  latestStored,
   needsRateLimitChoice,
+  rebaseSecurityDraft,
   securityToForm,
   securityToPayload,
   type SecurityFormValues,
@@ -249,47 +251,55 @@ export function EnvironmentConfigurationCard({
     password: '',
     // What the form changed, or null while it changed neither feature.
     security: null as SecurityFormValues | null,
-    // What `security` started from. Saving compares the two, so a change of
-    // the service's settings meanwhile is not taken for an edit made here.
+    // What `security` was made from. A feature it still holds as it was
+    // there follows what is stored now, so a change of the service's
+    // settings meanwhile is neither taken for an edit made here nor missed.
     securityBaseline: null as SecurityFormValues | null,
   })
 
   // What the server holds, which a save builds on: the last save's answer
-  // until the refetch brings a newer environment, so a second save made before
-  // that is compared with the first one and not with what came before it.
+  // until a newer environment arrives, so a second save made before that is
+  // compared with the first one and not with what came before it.
   const [saved, setSaved] = useState<{
     over: EnvironmentResponse
     updated: EnvironmentResponse
   }>()
-  const storedSecurity = (
-    saved?.over === environment ? saved.updated : environment
-  ).deployment_config?.security
+  const storedSecurity = latestStored(environment, saved).deployment_config
+    ?.security
   const storedSecurityForm = securityToForm(
     storedSecurity,
     project.deployment_config?.security
   )
-  const security = formData.security ?? storedSecurityForm
+  const draftSecurity = (draft: typeof formData) =>
+    draft.security
+      ? rebaseSecurityDraft(
+          draft.security,
+          draft.securityBaseline ?? storedSecurityForm,
+          storedSecurityForm
+        )
+      : storedSecurityForm
+  const security = draftSecurity(formData)
   const setHeaders = (change: Partial<SecurityFormValues['headers']>) =>
     setFormData((prev) => {
-      const current = prev.security ?? storedSecurityForm
+      const current = draftSecurity(prev)
       return {
         ...prev,
         security: { ...current, headers: { ...current.headers, ...change } },
-        securityBaseline: prev.securityBaseline ?? storedSecurityForm,
+        securityBaseline: storedSecurityForm,
       }
     })
   const setRateLimiting = (
     change: Partial<SecurityFormValues['rateLimiting']>
   ) =>
     setFormData((prev) => {
-      const current = prev.security ?? storedSecurityForm
+      const current = draftSecurity(prev)
       return {
         ...prev,
         security: {
           ...current,
           rateLimiting: { ...current.rateLimiting, ...change },
         },
-        securityBaseline: prev.securityBaseline ?? storedSecurityForm,
+        securityBaseline: storedSecurityForm,
       }
     })
 
@@ -576,7 +586,7 @@ export function EnvironmentConfigurationCard({
           storedSecurity
             ? { ...storedSecurity, passwordProtection: undefined }
             : undefined,
-          formData.securityBaseline ?? storedSecurityForm,
+          storedSecurityForm,
           security,
           'environment'
         ),

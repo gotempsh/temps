@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { ProjectResponse, SecurityConfig } from '@/api/client'
+import type { ProjectResponse } from '@/api/client'
 import type { ShieldMode } from '@/api/client/types.gen'
 import {
   updateProjectDeploymentConfigMutation,
@@ -35,6 +35,7 @@ import {
 } from 'lucide-react'
 import { FeatureSwitchControl } from './FeatureSwitchControl'
 import {
+  latestStored,
   securityToForm,
   securityToPayload,
   type SecurityFormValues,
@@ -102,16 +103,15 @@ export function ProjectSecuritySettings({
   })
 
   // What the server holds, which a save builds on: the last save's answer
-  // until the refetch brings a newer project, so a second save made before
-  // that does not put back what the first one changed.
+  // until a newer project arrives, so a second save made before that does not
+  // put back what the first one changed. A refetch that started before the
+  // save finished brings an older one.
   const [saved, setSaved] = useState<{
     over: ProjectResponse
-    security: SecurityConfig
+    updated: ProjectResponse
   }>()
-  const storedSecurity =
-    saved?.over === project
-      ? saved.security
-      : project.deployment_config?.security
+  const storedSecurity = latestStored(project, saved).deployment_config
+    ?.security
 
   // `defaultValues` are only read on mount, but this component stays mounted
   // when the route switches between two projects' settings pages. Without
@@ -202,8 +202,9 @@ export function ProjectSecuritySettings({
         data.security,
         'service'
       )
+      let answer: ProjectResponse | undefined
       if (security) {
-        await toast
+        answer = await toast
           .promise(
             updateDeploymentConfig.mutateAsync({
               path: { project_id: project.id },
@@ -220,7 +221,7 @@ export function ProjectSecuritySettings({
       // What was just saved is the new baseline: Save goes back to disabled.
       // Not when the page has moved on to another project meanwhile.
       if (syncedProjectId.current === project.id) {
-        if (security) setSaved({ over: project, security })
+        if (answer) setSaved({ over: project, updated: answer })
         const edited = getValues()
         reset(data)
         // Keep what was changed while the save was on its way.

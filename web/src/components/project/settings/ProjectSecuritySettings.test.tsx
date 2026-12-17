@@ -269,6 +269,43 @@ test('a change made while a save is on its way stays and is unsaved', async () =
   })
 })
 
+test('a project read while a save was on its way does not undo it', async () => {
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  const at = (seconds: number) =>
+    `2026-01-01T00:00:0${seconds}Z` as ProjectResponse['updated_at']
+  const sent: unknown[] = []
+  mockApi({
+    'PATCH /projects/7/deployment-config': async (request) => {
+      const { security } = await request.json()
+      sent.push(security)
+      if (sent.length === 1) await pending
+      return jsonResponse({ ...withSecurity(security), updated_at: at(2) })
+    },
+  })
+  const view = renderSettings({ ...project, updated_at: at(0) })
+  const save = view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement
+
+  choose(view, LIMITS, 'Off')
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  // A refetch that started before the save finished brings the project as it
+  // was then.
+  view.rerender(settings({ ...project, updated_at: at(1) }))
+  finish()
+  await waitFor(() => expect(save.disabled).toBe(true))
+
+  choose(view, HEADERS, 'On')
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({
+    headers: { enabled: true },
+    rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
+  })
+})
+
 test('switching to another project shows its own switches', () => {
   const view = renderSettings(
     withSecurity({

@@ -4,7 +4,9 @@
 import { describe, expect, test } from 'bun:test'
 import type { SecurityConfig } from '@/api/client'
 import {
+  latestStored,
   needsRateLimitChoice,
+  rebaseSecurityDraft,
   securityToForm,
   securityToPayload,
   type FeatureSwitch,
@@ -298,5 +300,59 @@ describe('securityToPayload', () => {
     ).toEqual({
       headers: { ...stored.headers, referrerPolicy: 'origin' },
     })
+  })
+})
+
+describe('rebaseSecurityDraft', () => {
+  test('a feature the draft left alone follows what is stored now', () => {
+    // An environment on the older shared off, under a service that inherits.
+    const started = securityToForm({ enabled: false })
+    const draft = structuredClone(started)
+    draft.headers.state = 'inherit'
+    // The service then switches its rate limiting off.
+    const current = securityToForm(
+      { enabled: false },
+      { rateLimiting: { enabled: false } }
+    )
+    const rebased = rebaseSecurityDraft(draft, started, current)
+    expect(rebased.headers.state).toBe('inherit')
+    expect(rebased.rateLimiting.state).toBe('instance')
+    // So saving asks for a rate limiting choice instead of dropping the
+    // shared off, which keeps the instance limits there.
+    expect(needsRateLimitChoice(draft)).toBe(false)
+    expect(needsRateLimitChoice(rebased)).toBe(true)
+  })
+
+  test('a feature the draft changed keeps the change', () => {
+    const started = securityToForm(undefined)
+    const draft = structuredClone(started)
+    draft.rateLimiting.state = 'off'
+    const current = securityToForm({ rateLimiting: { enabled: true } })
+    expect(rebaseSecurityDraft(draft, started, current)).toEqual({
+      headers: current.headers,
+      rateLimiting: draft.rateLimiting,
+    })
+  })
+})
+
+describe('latestStored', () => {
+  const record = (updatedAt: string, id = 1) => ({ id, updated_at: updatedAt })
+  const submitted = record('2026-01-01T00:00:00Z')
+  const answer = record('2026-01-01T00:00:02Z')
+  const saved = { over: submitted, updated: answer }
+
+  test('the save answer stands until a newer snapshot of the record arrives', () => {
+    expect(latestStored(submitted, undefined)).toBe(submitted)
+    expect(latestStored(submitted, saved)).toBe(answer)
+    // Read before the save finished: older than its answer.
+    expect(latestStored(record('2026-01-01T00:00:01Z'), saved)).toBe(answer)
+    expect(latestStored(record('2026-01-01T00:00:02Z'), saved)).toBe(answer)
+    const newer = record('2026-01-01T00:00:03Z')
+    expect(latestStored(newer, saved)).toBe(newer)
+  })
+
+  test('another record never takes the answer', () => {
+    const other = record('2026-01-01T00:00:01Z', 2)
+    expect(latestStored(other, saved)).toBe(other)
   })
 })
