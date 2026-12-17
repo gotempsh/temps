@@ -49,11 +49,13 @@ export function MonitorFailureThresholdForm({
   const mutation = useMutation({
     mutationFn: (values: Values) =>
       updateMonitorFailureThreshold(monitor, values.failure_threshold),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(
-        getMonitorOptions({ path: { monitor_id: monitor.id } }).queryKey,
-        updated
-      )
+    onSuccess: async (updated) => {
+      const monitorKey = getMonitorOptions({
+        path: { monitor_id: monitor.id },
+      }).queryKey
+      // A poll that started before the save would answer with the old value.
+      await queryClient.cancelQueries({ queryKey: monitorKey })
+      queryClient.setQueryData(monitorKey, updated)
       void queryClient.invalidateQueries({
         queryKey: listMonitorsQueryKey({
           path: { project_id: monitor.project_id },

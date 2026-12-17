@@ -12,6 +12,7 @@ import {
 } from '@testing-library/react'
 import { toast } from 'sonner'
 import type { MonitorResponse } from '@/api/client'
+import { getMonitorOptions } from '@/api/client/@tanstack/react-query.gen'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { MonitorFailureThresholdForm } from './MonitorFailureThreshold'
@@ -35,7 +36,10 @@ const MONITOR = {
   is_managed: true,
 } as unknown as MonitorResponse
 
-function showForm(monitor: MonitorResponse) {
+function showForm(
+  monitor: MonitorResponse,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+) {
   const saved: { path: string; body: unknown }[] = []
   const answer = async (request: Request) => {
     const body = (await request.json()) as { failure_threshold: number }
@@ -50,11 +54,7 @@ function showForm(monitor: MonitorResponse) {
     'PATCH /projects/17/monitors/5/target': answer,
   })
   render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <MonitorFailureThresholdForm monitor={monitor} />
     </QueryClientProvider>
   )
@@ -126,4 +126,34 @@ test('a monitor from a server without the setting reads as the default', () => {
   >
   showForm(older as unknown as MonitorResponse)
   expect(thresholdInput().value).toBe('1')
+})
+
+test('a poll that started before the save does not bring the old value back', async () => {
+  spyOn(toast, 'success').mockImplementation(() => 'id')
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  showForm(MONITOR, client)
+  // After `showForm`: the key carries the mocked client's base URL.
+  const key = getMonitorOptions({ path: { monitor_id: 5 } }).queryKey
+  let answerPoll: (monitor: MonitorResponse) => void = () => {}
+  const poll = client
+    .fetchQuery({
+      queryKey: key,
+      queryFn: () =>
+        new Promise<MonitorResponse>((resolve) => {
+          answerPoll = resolve
+        }),
+    })
+    .catch(() => undefined)
+
+  fireEvent.change(thresholdInput(), { target: { value: '3' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save threshold' }))
+  await waitFor(() =>
+    expect(client.getQueryData<MonitorResponse>(key)?.failure_threshold).toBe(3)
+  )
+
+  answerPoll(MONITOR)
+  await poll
+  expect(client.getQueryData<MonitorResponse>(key)?.failure_threshold).toBe(3)
 })
