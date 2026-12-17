@@ -199,7 +199,10 @@ function VaultDetail({
         <Skeleton className="h-48" />
       ) : (
         <Tabs value={tab} onValueChange={changeTab}>
-          <TabsList>
+          <TabsList
+            aria-label="Vault sections"
+            className="flex-wrap gap-x-5 gap-y-0 overflow-visible"
+          >
             <TabsTrigger
               value="services"
               icon={PlugZap}

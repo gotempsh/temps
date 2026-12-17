@@ -14,11 +14,11 @@ afterEach(cleanup)
 
 function view(
   props: Parameters<typeof VaultAccessLog>[0],
-  entry = '/vault/vaults/vault_1?tab=access-log'
-) {
-  const client = new QueryClient({
+  entry = '/vault/vaults/vault_1?tab=access-log',
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+) {
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[entry]}>
@@ -95,5 +95,52 @@ test('a sandbox on a worker node says plainly that it is not logged, and asks no
   expect(page.getByText(/runs on worker-1/)).toBeTruthy()
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(api.calls).toHaveLength(0)
+  api.restore()
+})
+
+test('a failed refresh keeps the loaded rows and says the refresh failed', async () => {
+  let fail = false
+  const api = mockApi({
+    'GET /vault-access-events': () =>
+      fail
+        ? jsonResponse({ title: 'Unavailable' }, 500)
+        : jsonResponse({ items: [refused], total: 1, page: 1, page_size: 20 }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const page = view({ vaultId: 'vault_1' }, undefined, client)
+  await waitFor(() =>
+    expect(page.getByText('DELETE api.example.com/v1/admin')).toBeTruthy()
+  )
+  fail = true
+  await client.refetchQueries()
+  await waitFor(() =>
+    expect(page.getByText('Could not refresh the access log')).toBeTruthy()
+  )
+  expect(page.getByText('DELETE api.example.com/v1/admin')).toBeTruthy()
+  expect(page.getByRole('button', { name: 'Retry' })).toBeTruthy()
+  api.restore()
+})
+
+test('on a sandbox page each request names its vault even where that column is hidden', async () => {
+  const api = mockApi({
+    'GET /vault-access-events': () =>
+      jsonResponse({
+        items: [{ ...refused, vault_id: 'vault_1', vault_name: 'Team vault' }],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      }),
+  })
+  const page = view(
+    { sandboxId: 'sbx_fixture' },
+    '/sandboxes/sbx_fixture?tab=access-log'
+  )
+  await waitFor(() =>
+    expect(page.getByText('DELETE api.example.com/v1/admin')).toBeTruthy()
+  )
+  // Once in the request's own line (narrow screens), once in its column.
+  expect(page.getAllByText(/Team vault/)).toHaveLength(2)
   api.restore()
 })

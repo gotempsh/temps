@@ -157,11 +157,20 @@ export function VaultAccessLog({
           </p>
         )}
       </div>
-      {events.isError ? (
-        <Callout tone="error" title="Could not load the access log">
+      {events.isError && (
+        // A failed refresh keeps the rows already loaded below it.
+        <Callout
+          tone="error"
+          title={
+            events.data
+              ? 'Could not refresh the access log'
+              : 'Could not load the access log'
+          }
+        >
           <Button onClick={() => void events.refetch()}>Retry</Button>
         </Callout>
-      ) : events.isPending ? (
+      )}
+      {events.isError && !events.data ? null : events.isPending ? (
         <div
           role="status"
           aria-label="Loading access log"
@@ -270,7 +279,13 @@ function RequestCell({
         {event.duration_ms != null ? ` · ${event.duration_ms} ms` : ''}
         {/* Hidden columns' facts, below @xl / @lg. */}
         <span className="@xl:hidden">
-          {showSandbox && event.sandbox_name ? ` · ${event.sandbox_name}` : ''}
+          {showSandbox
+            ? event.sandbox_name
+              ? ` · ${event.sandbox_name}`
+              : ''
+            : event.vault_name || event.vault_id
+              ? ` · ${event.vault_name ?? event.vault_id}`
+              : ''}
         </span>
         <span className="@lg:hidden"> · {fmtRelativeTime(event.at)}</span>
       </div>
