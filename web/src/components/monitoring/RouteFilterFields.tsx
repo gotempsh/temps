@@ -23,12 +23,13 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ReadFailure } from '@/components/ui/read-failure'
+import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 
 // The projects endpoint pages at 100; a search narrows larger instances.
-const PROJECT_PAGE_SIZE = 100
+const PROJECT_PAGE_SIZE = 20
 
 type RouteFilterFieldsProps = {
   projects: NotificationRouteProject[]
@@ -49,21 +50,25 @@ export function RouteFilterFields({
   onSourcesChange,
 }: RouteFilterFieldsProps) {
   const [search, setSearch] = useState('')
+  const [page, setPage] = useState(1)
   const projectList = useQuery({
     ...getProjectsOptions({
       query: {
+        page,
         per_page: PROJECT_PAGE_SIZE,
         search: search.trim() || undefined,
       },
     }),
   })
+  const total = projectList.data?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(total / PROJECT_PAGE_SIZE))
   const listed = projectList.data?.projects ?? []
   const listedIds = new Set(listed.map((project) => project.id))
   const selectedIds = [...new Set(projects.map((row) => row.project_id))]
-  // Selected projects the current search hides stay visible and removable.
+  // Selected projects the current search or page hides stay visible and
+  // removable.
   const hiddenSelected = selectedIds.filter((id) => !listedIds.has(id))
-  const searchable =
-    search.trim() !== '' || (projectList.data?.total ?? 0) > PROJECT_PAGE_SIZE
+  const searchable = search.trim() !== '' || total > PROJECT_PAGE_SIZE
 
   return (
     <div className="space-y-6">
@@ -103,7 +108,10 @@ export function RouteFilterFields({
             value={search}
             disabled={disabled}
             className="w-full sm:w-[320px]"
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) => {
+              setSearch(event.target.value)
+              setPage(1)
+            }}
           />
         )}
         {projectList.isError && !projectList.data ? (
@@ -146,6 +154,15 @@ export function RouteFilterFields({
               </p>
             )}
           </div>
+        )}
+        {totalPages > 1 && (
+          <ResponsivePagination
+            page={page}
+            pageSize={PROJECT_PAGE_SIZE}
+            total={total}
+            totalPages={totalPages}
+            onPageChange={setPage}
+          />
         )}
       </div>
 
