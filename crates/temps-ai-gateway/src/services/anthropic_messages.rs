@@ -9,6 +9,9 @@
 //! with tool results), beta features and server tools work as they do against
 //! Anthropic directly. The gateway's model routing, catalog allowlist, BYOK,
 //! limits and usage logging apply as on `/ai/v1/chat/completions`.
+//! With the shared administrator key, a request may not use what that check
+//! and that pricing cannot see: account state (files, containers, threads),
+//! other models (fallbacks, the advisor tool), fast mode or compaction.
 
 use std::fmt;
 use std::sync::Arc;
@@ -327,9 +330,87 @@ fn check_credentials(
         });
     }
     if credentials.credential_type == CredentialType::System {
+        reject_unpriced_features(&request.body)?;
         reject_shared_state(&request.body)?;
     }
     Ok(())
+}
+
+/// The parts of a request that change which models run or what a token
+/// costs. Everything else in the body is skipped without being built.
+#[derive(Deserialize)]
+struct PricedView {
+    #[serde(default)]
+    fallbacks: Option<IgnoredAny>,
+    #[serde(default)]
+    speed: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<ToolView>>,
+    #[serde(default)]
+    context_management: Option<ContextManagementView>,
+}
+
+#[derive(Deserialize)]
+struct ToolView {
+    #[serde(default)]
+    model: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ContextManagementView {
+    #[serde(default)]
+    edits: Option<Vec<EditView>>,
+}
+
+#[derive(Deserialize)]
+struct EditView {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+/// Features the gateway can neither check against the model catalog nor
+/// price from the reply's top-level `usage`: server-side fallbacks and tools
+/// that run another model (the advisor), which bill those models' attempts
+/// under `usage.iterations`; compaction, which bills its extra pass there
+/// too; and fast mode, which costs a multiple of the model's price. With the
+/// shared administrator key the operator pays for them and the project budget
+/// would not see them, so they need the caller's own key.
+fn reject_unpriced_features(body: &[u8]) -> Result<(), AiGatewayError> {
+    let view: PricedView =
+        serde_json::from_slice(body).map_err(|error| AiGatewayError::Validation {
+            message: format!("Invalid Messages request body: {error}"),
+        })?;
+    let feature = if view.fallbacks.is_some() {
+        Some("'fallbacks' runs models other than the requested one")
+    } else if view.tools.iter().flatten().any(|tool| tool.model.is_some()) {
+        Some("A tool with its own 'model' runs a model other than the requested one")
+    } else if view
+        .speed
+        .as_deref()
+        .is_some_and(|speed| speed != "standard")
+    {
+        Some("'speed' other than \"standard\" is priced above the model's rate")
+    } else if view
+        .context_management
+        .and_then(|management| management.edits)
+        .iter()
+        .flatten()
+        .filter_map(|edit| edit.kind.as_deref())
+        .any(|kind| kind.starts_with("compact"))
+    {
+        Some("Compaction bills an extra model pass")
+    } else {
+        None
+    };
+    match feature {
+        None => Ok(()),
+        Some(feature) => Err(AiGatewayError::Validation {
+            message: format!(
+                "{feature}, which the gateway's shared key cannot check against the model \
+                 catalog or price. Send your own Anthropic key in X-Provider-Api-Key to use it."
+            ),
+        }),
+    }
 }
 
 /// The `usage` of a successful non-streaming reply.
@@ -693,6 +774,70 @@ mod tests {
             )
             .expect("a caller's own key may use their own account's state");
         }
+    }
+
+    #[test]
+    fn the_shared_key_refuses_features_it_cannot_check_or_price() {
+        for (body, feature) in [
+            (
+                r#"{"model":"claude-haiku-5-5","fallbacks":[{"model":"claude-opus-5-5"}],"messages":[]}"#,
+                "'fallbacks' runs models",
+            ),
+            (
+                r#"{"model":"claude-haiku-5-5","fallbacks":"default","messages":[]}"#,
+                "'fallbacks' runs models",
+            ),
+            (
+                r#"{"model":"claude-haiku-5-5","tools":[{"name":"open","input_schema":{}},{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}],"messages":[]}"#,
+                "A tool with its own 'model'",
+            ),
+            (
+                r#"{"model":"claude-opus-5-5","speed":"fast","messages":[]}"#,
+                "'speed' other than \"standard\"",
+            ),
+            (
+                r#"{"model":"claude-opus-5-5","context_management":{"edits":[{"type":"clear_tool_uses_20250919"},{"type":"compact_20260112"}]},"messages":[]}"#,
+                "Compaction bills an extra model pass",
+            ),
+        ] {
+            let request = request(body);
+            let shared = check_credentials(
+                &credentials(CredentialType::System, "https://api.anthropic.com"),
+                &request,
+                MESSAGES_ENDPOINT,
+            )
+            .expect_err(body);
+            let message = message(shared);
+            assert!(message.starts_with(feature), "{message}");
+            assert!(
+                message.ends_with("Send your own Anthropic key in X-Provider-Api-Key to use it."),
+                "{message}"
+            );
+            check_credentials(
+                &credentials(CredentialType::Byok, "https://api.anthropic.com"),
+                &request,
+                MESSAGES_ENDPOINT,
+            )
+            .expect("a caller's own key pays for these features itself");
+        }
+    }
+
+    #[test]
+    fn priced_features_at_their_defaults_pass_on_the_shared_key() {
+        // Standard speed, null fallbacks, tools without a model and edits that
+        // only clear context bill nothing beyond the reply's top-level usage.
+        let body = r#"{
+            "model":"claude-opus-5-5","speed":"standard","fallbacks":null,
+            "tools":[{"name":"open","input_schema":{"properties":{"model":{"type":"string"}}}},{"name":"m","model":null}],
+            "context_management":{"edits":[{"type":"clear_tool_uses_20250919"},{"type":"clear_thinking_20251015"}]},
+            "messages":[{"role":"user","content":[{"type":"tool_use","id":"t","name":"open","input":{"model":"x","speed":"fast"}}]}]
+        }"#;
+        check_credentials(
+            &credentials(CredentialType::System, "https://api.anthropic.com"),
+            &request(body),
+            MESSAGES_ENDPOINT,
+        )
+        .unwrap();
     }
 
     #[test]
