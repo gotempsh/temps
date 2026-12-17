@@ -16,8 +16,8 @@ use super::{
     resolve::{GrantCache, GrantResolution},
     store::StoredEvent,
     writer::{
-        apply_alarm, name_sandbox, with_deadline, AccessLogShipper, AlarmFeedback, DropCounter,
-        TimedOut, Writer,
+        apply_alarm, name_sandbox, run_alarms, with_deadline, AccessLogShipper, AlarmFeedback,
+        DropCounter, TimedOut, Writer,
     },
     *,
 };
@@ -981,4 +981,62 @@ async fn invalid_filters_are_refused_before_any_query() {
             Err(AccessLogError::InvalidFilter { .. })
         ));
     }
+}
+
+/// Fires slowly (past the alarm loop's 15 s wait) and then fails; resolves
+/// at once. Records the order in which changes finish.
+#[derive(Default)]
+struct SlowAlarms {
+    finished: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for SlowAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        self.finished.lock().unwrap().push("fire");
+        Err(unavailable())
+    }
+    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+        self.finished.lock().unwrap().push("resolve");
+        Ok(vec![1])
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_alarm_change_is_left_to_finish_while_later_ones_go_ahead() {
+    let alarms = Arc::new(SlowAlarms::default());
+    let (tx, rx) = mpsc::channel(4);
+    let (feedback_tx, mut feedback_rx) = mpsc::channel(4);
+    let key = (VaultAlarm::CredentialRejected, Some(7));
+    tx.send(AlertAction::Fire(super::alerts::FireVaultAlarm {
+        alarm: key.0,
+        project_id: key.1,
+        subject: "svc_model".into(),
+        sandbox_id: None,
+        sandbox: None,
+        service_name: None,
+        vault_id: None,
+        count: REJECTED_THRESHOLD,
+    }))
+    .await
+    .unwrap();
+    tx.send(AlertAction::Resolve {
+        alarm: VaultAlarm::AccessDenied,
+        project_id: Some(8),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    run_alarms(rx, alarms.clone(), mock_db(), feedback_tx).await;
+    // The slow fire was not cancelled: it finished after the resolve that
+    // was queued behind it, and reported its failure back.
+    assert_eq!(
+        feedback_rx.recv().await,
+        Some(AlarmFeedback::FireFailed(key))
+    );
+    assert_eq!(*alarms.finished.lock().unwrap(), ["resolve", "fire"]);
 }

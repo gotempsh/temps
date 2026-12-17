@@ -398,7 +398,7 @@ pub(super) async fn with_deadline<T>(
 /// not cancelled half done: it finishes on its own and reports back, while
 /// this loop moves on. Changes are rare (one per alarm and window at most),
 /// so the tasks left running stay few.
-async fn run_alarms(
+pub(super) async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
     db: Arc<DatabaseConnection>,
