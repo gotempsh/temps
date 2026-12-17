@@ -278,15 +278,7 @@ function RequestCell({
         {event.service_name ? ` · ${event.service_name}` : ''}
         {event.duration_ms != null ? ` · ${event.duration_ms} ms` : ''}
         {/* Hidden columns' facts, below @xl / @lg. */}
-        <span className="@xl:hidden">
-          {showSandbox
-            ? event.sandbox_name
-              ? ` · ${event.sandbox_name}`
-              : ''
-            : event.vault_name || event.vault_id
-              ? ` · ${event.vault_name ?? event.vault_id}`
-              : ''}
-        </span>
+        <HiddenColumnFact event={event} showSandbox={showSandbox} />
         <span className="@lg:hidden"> · {fmtRelativeTime(event.at)}</span>
       </div>
       {reason && event.outcome !== 'success' && (
@@ -295,6 +287,33 @@ function RequestCell({
         </div>
       )}
     </div>
+  )
+}
+
+/**
+ * What the sandbox or vault column says, inline below `@xl` where that column
+ * is hidden: the same link, so the way to it stays on narrow screens.
+ */
+function HiddenColumnFact({
+  event,
+  showSandbox,
+}: {
+  event: VaultAccessEventResponse
+  showSandbox: boolean
+}) {
+  const present = showSandbox
+    ? event.sandbox_id || event.consumer_id
+    : event.vault_id
+  if (!present) return null
+  return (
+    <span className="@xl:hidden">
+      {' · '}
+      {showSandbox ? (
+        <SandboxCell event={event} />
+      ) : (
+        <VaultCell event={event} />
+      )}
+    </span>
   )
 }
 

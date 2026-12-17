@@ -67,10 +67,14 @@ test('a vault lists its requests with the sandbox, outcome and reason', async ()
   expect(
     page.getByText('Sandboxes on worker nodes are not logged yet.')
   ).toBeTruthy()
-  const link = page.getByRole('link', { name: 'Agent box' })
-  expect(link.getAttribute('href')).toBe(
-    '/sandboxes/sbx_fixture?tab=access-log'
-  )
+  // In its column and, for narrow screens, in the request's own line.
+  const links = page.getAllByRole('link', { name: 'Agent box' })
+  expect(links).toHaveLength(2)
+  for (const link of links) {
+    expect(link.getAttribute('href')).toBe(
+      '/sandboxes/sbx_fixture?tab=access-log'
+    )
+  }
   expect(queries[0].get('vault_id')).toBe('vault_1')
   expect(queries[0].get('outcome')).toBe('denied')
   expect(queries[0].get('page_size')).toBe('20')
@@ -140,7 +144,14 @@ test('on a sandbox page each request names its vault even where that column is h
   await waitFor(() =>
     expect(page.getByText('DELETE api.example.com/v1/admin')).toBeTruthy()
   )
-  // Once in the request's own line (narrow screens), once in its column.
-  expect(page.getAllByText(/Team vault/)).toHaveLength(2)
+  // Once in the request's own line (narrow screens), once in its column, and
+  // a link to the vault's log in both.
+  const links = page.getAllByRole('link', { name: 'Team vault' })
+  expect(links).toHaveLength(2)
+  for (const link of links) {
+    expect(link.getAttribute('href')).toBe(
+      '/vault/vaults/vault_1?tab=access-log'
+    )
+  }
   api.restore()
 })
