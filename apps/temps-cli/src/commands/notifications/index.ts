@@ -47,6 +47,8 @@ interface RouteCreateOptions {
   minSeverity?: string
   maxSeverity?: string
   providerIds?: string
+  projects?: string
+  sources?: string
   enabled?: string
   json?: boolean
   yes?: boolean
@@ -58,6 +60,8 @@ interface RouteUpdateOptions {
   minSeverity?: string
   maxSeverity?: string
   providerIds?: string
+  projects?: string
+  sources?: string
   enabled?: string
   json?: boolean
 }
@@ -75,6 +79,45 @@ export function parseProviderIds(value: string): number[] {
     .filter((id) => id.length > 0)
     .map((id) => parseInt(id, 10))
 }
+
+/** Parses `--projects`: project IDs, each optionally narrowed as `project:environment`. */
+export function parseRouteProjects(
+  value: string
+): { project_id: number; environment_id?: number }[] {
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+    .map((item) => {
+      const [project, environment, extra] = item.split(':').map((part) => part.trim())
+      const projectId = Number(project)
+      const environmentId = environment === undefined ? undefined : Number(environment)
+      if (
+        extra !== undefined ||
+        !Number.isInteger(projectId) ||
+        projectId <= 0 ||
+        (environmentId !== undefined && (!Number.isInteger(environmentId) || environmentId <= 0))
+      ) {
+        throw new Error(`Invalid --projects entry "${item}": use <project_id> or <project_id>:<environment_id>`)
+      }
+      return environmentId === undefined
+        ? { project_id: projectId }
+        : { project_id: projectId, environment_id: environmentId }
+    })
+}
+
+/** Parses `--sources`: notification kinds, comma-separated; the server validates the names. */
+export function parseRouteSources(value: string): string[] {
+  return value
+    .split(',')
+    .map((source) => source.trim())
+    .filter((source) => source.length > 0)
+}
+
+const ROUTE_PROJECTS_HELP =
+  'Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>'
+const ROUTE_SOURCES_HELP =
+  'Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform'
 
 interface AddOptions {
   type?: string
@@ -531,6 +574,8 @@ export function registerNotificationsCommands(program: Command): void {
     .option('--min-severity <severity>', `Minimum severity: ${SEVERITIES.join(', ')}`)
     .option('--max-severity <severity>', `Maximum severity: ${SEVERITIES.join(', ')}`)
     .option('--provider-ids <ids>', 'Comma-separated notification provider IDs')
+    .option('--projects <projects>', `${ROUTE_PROJECTS_HELP} (default: every project)`)
+    .option('--sources <sources>', `${ROUTE_SOURCES_HELP} (default: every kind)`)
     .option('--enabled <enabled>', 'Enable or disable (true/false, default: true)')
     .option('--json', 'Output in JSON format')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
@@ -544,6 +589,8 @@ export function registerNotificationsCommands(program: Command): void {
     .option('--min-severity <severity>', `Minimum severity: ${SEVERITIES.join(', ')}`)
     .option('--max-severity <severity>', `Maximum severity: ${SEVERITIES.join(', ')}`)
     .option('--provider-ids <ids>', 'Comma-separated notification provider IDs (replaces the current set)')
+    .option('--projects <projects>', `${ROUTE_PROJECTS_HELP}; replaces the current filter, "" forwards every project`)
+    .option('--sources <sources>', `${ROUTE_SOURCES_HELP}; replaces the current filter, "" forwards every kind`)
     .option('--enabled <enabled>', 'Enable or disable (true/false)')
     .option('--json', 'Output in JSON format')
     .action(updateRoute)
@@ -1392,6 +1439,15 @@ async function showRoute(options: RouteShowOptions): Promise<void> {
   keyValue('ID', route.id)
   keyValue('Severity range', `${route.min_severity} → ${route.max_severity}`)
   keyValue('Providers', route.provider_ids.join(', ') || '(none)')
+  keyValue(
+    'Projects',
+    !route.project_filter
+      ? 'all'
+      : route.projects
+          .map((row) => (row.environment_id == null ? `${row.project_id}` : `${row.project_id}:${row.environment_id}`))
+          .join(', ') || '(deleted: forwards nothing)'
+  )
+  keyValue('Sources', route.sources.join(', ') || 'all')
   keyValue('Status', route.enabled ? colors.success('enabled') : colors.muted('disabled'))
   keyValue('Created', new Date(route.created_at).toLocaleString())
   keyValue('Updated', new Date(route.updated_at).toLocaleString())
@@ -1473,6 +1529,8 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
         min_severity: minSeverity,
         max_severity: maxSeverity,
         provider_ids: providerIds,
+        projects: options.projects ? parseRouteProjects(options.projects) : undefined,
+        sources: options.sources ? parseRouteSources(options.sources) : undefined,
         enabled: parsedEnabled ?? true,
       },
     })
@@ -1515,6 +1573,8 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
         min_severity: options.minSeverity ?? undefined,
         max_severity: options.maxSeverity ?? undefined,
         provider_ids: options.providerIds ? parseProviderIds(options.providerIds) : undefined,
+        projects: options.projects !== undefined ? parseRouteProjects(options.projects) : undefined,
+        sources: options.sources !== undefined ? parseRouteSources(options.sources) : undefined,
         enabled: parsedEnabled ?? undefined,
       },
     })

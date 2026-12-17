@@ -14,6 +14,8 @@ import {
   parseHeaderFlags,
   withHeaderHint,
   parseProviderIds,
+  parseRouteProjects,
+  parseRouteSources,
   hasTelegramConfigChanges,
   parseTopicId,
   buildTelegramConfigUpdate,
@@ -268,6 +270,30 @@ describe('parseProviderIds', () => {
 
   test('a single ID parses to a one-element array', () => {
     expect(parseProviderIds('42')).toEqual([42])
+  })
+})
+
+describe('route filter flags', () => {
+  test('parses whole projects and project:environment pairs', () => {
+    expect(parseRouteProjects('3, 4:12,')).toEqual([
+      { project_id: 3 },
+      { project_id: 4, environment_id: 12 },
+    ])
+  })
+
+  test('an empty value clears the project filter', () => {
+    expect(parseRouteProjects('')).toEqual([])
+  })
+
+  test('refuses entries that are not project or project:environment IDs', () => {
+    for (const value of ['shop', '3:x', '3:4:5', '0', '-1:2']) {
+      expect(() => parseRouteProjects(value)).toThrow('Invalid --projects entry')
+    }
+  })
+
+  test('parses sources and drops empty segments', () => {
+    expect(parseRouteSources(' uptime,,error_tracking ')).toEqual(['uptime', 'error_tracking'])
+    expect(parseRouteSources('')).toEqual([])
   })
 })
 
