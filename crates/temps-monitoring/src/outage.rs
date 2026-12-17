@@ -125,8 +125,9 @@ impl MonitorState {
     };
 }
 
-/// What a monitor's checks are evidence about: where and how they probe and
-/// what counts as up. Failed checks of another target or path do not count
+/// What a monitor's checks are evidence about: where and how they probe
+/// (including the encrypted request, which a target update rewrites only when
+/// the request changes) and what counts as up. Failed checks of another target or path do not count
 /// towards opening an outage of this one; the threshold and the name are left
 /// out, so changing them keeps the count.
 fn checked_subject(monitor: &status_monitors::Model) -> u64 {
@@ -135,6 +136,7 @@ fn checked_subject(monitor: &status_monitors::Model) -> u64 {
     monitor.environment_id.hash(&mut hasher);
     monitor.check_kind.hash(&mut hasher);
     monitor.target.hash(&mut hasher);
+    monitor.request_encrypted.hash(&mut hasher);
     monitor
         .check_spec
         .as_ref()
@@ -1697,6 +1699,29 @@ pub(crate) mod tests {
         assert_eq!(from, Some(MonitorStatus::Degraded));
         assert_eq!(next.active_incident_id, None);
         assert_eq!(next.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn a_new_target_or_request_is_another_subject_and_a_rename_is_not() {
+        let monitor = make_status_monitor_model(1, Some(1));
+        let subject = checked_subject(&monitor);
+        let same = status_monitors::Model {
+            name: "renamed".into(),
+            failure_threshold: Some(4),
+            ..monitor.clone()
+        };
+        assert_eq!(checked_subject(&same), subject);
+        let changes: [fn(&mut status_monitors::Model); 4] = [
+            |m| m.target = Some("https://other.example.test/".into()),
+            |m| m.request_encrypted = Some("another request".into()),
+            |m| m.check_path = Some("/healthz".into()),
+            |m| m.check_spec = Some(serde_json::json!({ "method": "HEAD" })),
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let mut changed = monitor.clone();
+            change(&mut changed);
+            assert_ne!(checked_subject(&changed), subject, "change {index}");
+        }
     }
 
     #[test]
