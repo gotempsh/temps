@@ -115,8 +115,9 @@ impl GitProviderManager {
     /// gets the same answer the deploy pipeline acts on.
     ///
     /// The answer is used only when the provider says it is `owner/name`
-    /// (its `full_name`, compared without case as providers resolve it). A
-    /// caller may authorize the URL as that repository's, so an answer for
+    /// (its `full_name`, compared without case as providers resolve it) and
+    /// its clone URL addresses that repository ([`clone_url_is_repository`]).
+    /// A caller may authorize the URL as that repository's, so an answer for
     /// another one -- a renamed repository the provider redirected to, or a
     /// self-hosted server's mistake -- is refused rather than cloned.
     pub async fn repository_clone_url(
@@ -148,6 +149,16 @@ impl GitProviderManager {
                 reason: format!(
                     "the provider answered with repository {}; update the project's repository if it was renamed or moved",
                     repository.full_name
+                ),
+            });
+        }
+        if !clone_url_is_repository(&repository.clone_url, &requested) {
+            return Err(GitProviderManagerError::RepositoryOperation {
+                connection_id,
+                repository: requested.clone(),
+                operation: "confirm the repository",
+                reason: format!(
+                    "the clone URL the provider answered with is not repository {requested}'s"
                 ),
             });
         }
@@ -320,6 +331,30 @@ impl GitProviderManager {
 
         Ok(paginated_repositories)
     }
+}
+
+/// Does `clone_url` address the repository `full_name`: an HTTP(S) URL
+/// with no query or fragment whose path ends in `/<full_name>`, with an
+/// optional `.git`, compared without case?
+///
+/// Only the end of the path is read. Where a provider serves repositories
+/// (GitHub at the host's root, whatever page a GitHub App provider keeps as
+/// its base URL; a self-hosted GitLab under a path, with nested groups) does
+/// not matter: the repository's own name must close the address.
+pub(crate) fn clone_url_is_repository(clone_url: &str, full_name: &str) -> bool {
+    let Ok(url) = url::Url::parse(clone_url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "https" | "http")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let path = url.path().trim_end_matches('/').to_ascii_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    let full_name = full_name.trim_matches('/').to_ascii_lowercase();
+    !full_name.is_empty() && path.ends_with(&format!("/{full_name}"))
 }
 
 #[cfg(test)]
@@ -556,6 +591,93 @@ mod tests {
             other => panic!("expected RepositoryOperation, got {other:?}"),
         }
         repository.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn repository_clone_url_refuses_another_repositorys_clone_url() {
+        let mut server = mockito::Server::new_async().await;
+        // The provider names the repository asked for but answers with
+        // another one's clone URL: that URL must not be taken as its.
+        let repository = server
+            .mock("GET", "/repos/example-owner/example-repository")
+            .match_header("authorization", "Bearer test-access-token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "id": 1,
+                    "name": "example-repository",
+                    "full_name": "example-owner/example-repository",
+                    "owner": { "login": "example-owner" },
+                    "description": null,
+                    "private": true,
+                    "default_branch": "main",
+                    "clone_url": "https://git.example.test/example-owner/other-repository.git",
+                    "ssh_url": "git@git.example.test:example-owner/example-repository.git",
+                    "html_url": "https://git.example.test/example-owner/example-repository",
+                    "language": null,
+                    "size": 0,
+                    "stargazers_count": 0,
+                    "forks_count": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "pushed_at": null
+                })
+                .to_string(),
+            )
+            .create_async()
+            .await;
+        let manager = mock_manager_with_provider(&server).await;
+
+        let error = manager
+            .repository_clone_url(11, "example-owner", "example-repository")
+            .await
+            .expect_err("another repository's clone URL is not this one's");
+
+        match &error {
+            GitProviderManagerError::RepositoryOperation {
+                connection_id,
+                repository,
+                operation,
+                reason,
+            } => {
+                assert_eq!(*connection_id, 11);
+                assert_eq!(repository, "example-owner/example-repository");
+                assert_eq!(*operation, "confirm the repository");
+                assert!(reason.contains("clone URL"), "{reason}");
+                assert!(!reason.contains("other-repository"), "{reason}");
+            }
+            other => panic!("expected RepositoryOperation, got {other:?}"),
+        }
+        repository.assert_async().await;
+    }
+
+    #[test]
+    fn a_clone_url_addresses_the_repository_its_path_ends_in() {
+        for url in [
+            "https://github.com/acme/api.git",
+            "https://github.com/Acme/API",
+            "https://github.com/acme/api/",
+            "https://git.example.test/gitlab/acme/platform/api.git",
+        ] {
+            let full_name = if url.contains("platform") {
+                "acme/platform/api"
+            } else {
+                "acme/api"
+            };
+            assert!(super::clone_url_is_repository(url, full_name), "{url}");
+        }
+        for url in [
+            "https://github.com/acme/other.git",
+            "https://github.com/acme/xapi.git",
+            "https://github.com/notacme/api.git",
+            "https://github.com/acme/api.git?ref=x",
+            "https://github.com/acme/api.git#x",
+            "ssh://git@github.com/acme/api.git",
+            "not a url",
+        ] {
+            assert!(!super::clone_url_is_repository(url, "acme/api"), "{url}");
+        }
     }
 
     #[tokio::test]

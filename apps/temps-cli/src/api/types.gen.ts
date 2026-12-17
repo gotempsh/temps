@@ -120039,7 +120039,7 @@ export type CreateSandboxErrors = {
      */
     500: unknown;
     /**
-     * The project stores no clone URL and its git connection could not look up the project's repository
+     * The project's git connection could not look up the project's repository
      */
     502: ProblemDetails;
 };

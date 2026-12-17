@@ -1914,6 +1914,90 @@ async fn source_from_project_clones_a_generic_servers_stored_url_without_a_grant
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+#[tokio::test]
+async fn source_from_project_clones_the_stored_url_when_its_credential_cannot_look_up() {
+    // A username-and-password (a Bitbucket app password) or SSH-key
+    // credential cannot call the repository API: the stored URL is cloned
+    // with the connection under the ordinary rules, without a grant.
+    for auth_method in ["basic", "ssh"] {
+        let data_root = unique_data_root(&format!("project-{auth_method}-credential"));
+        let stored = "https://bitbucket.org/acme/api.git";
+        let mut provider = git_provider("bitbucket", None);
+        provider.auth_method = auth_method.to_string();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![project_row(Some(stored))]])
+            .append_query_results([vec![git_connection(None, "connection-token")]])
+            .append_query_results([vec![provider]])
+            .into_connection();
+
+        let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+        let seed = service
+            .source_from_project(12)
+            .await
+            .expect("the stored URL is the source")
+            .expect("a Git project has a seed source");
+        assert!(seed.repository.is_none(), "{auth_method}");
+        match seed.source {
+            SandboxSource::Git {
+                url,
+                git_connection_id,
+                ..
+            } => {
+                assert_eq!(url, stored, "{auth_method}");
+                assert_eq!(git_connection_id, Some(3), "{auth_method}");
+            }
+            other => panic!("expected a git source, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+}
+
+#[tokio::test]
+async fn a_github_app_providers_looked_up_repository_is_authorized_for_the_project() {
+    // The provider row keeps the App's page as its base URL. The repository
+    // is looked up through the connection, and the grant minted for the
+    // answer authorizes the project's own connection without owning it.
+    let mut server = mockito::Server::new_async().await;
+    let repository = server
+        .mock("GET", "/repos/acme/api")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(github_repository_body("https://github.com/acme/api.git"))
+        .create_async()
+        .await;
+    let mut provider = github_provider_at(&server.url());
+    provider.base_url = Some("https://github.com/apps/example-app".to_string());
+    let connection = git_connection(None, "connection-token");
+    let data_root = unique_data_root("project-github-app-base-url");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![project_row(None)]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![connection]])
+        .append_query_results([vec![provider.clone()]])
+        .into_connection();
+
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let seed = service
+        .source_from_project(12)
+        .await
+        .expect("the project's repository resolves through its connection")
+        .expect("a Git project has a seed source");
+    let url = match &seed.source {
+        SandboxSource::Git { url, .. } => url.clone(),
+        other => panic!("expected a git source, got {other:?}"),
+    };
+    assert_eq!(
+        authorize_seed_connection(1, 3, None, &url, &provider, seed.repository.as_ref())
+            .expect("the project's repository through its GitHub App connection"),
+        SeedConnectionAuthority::ProjectRepository
+    );
+    repository.assert_async().await;
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// A Git project with no connection, cloning `git_url` if it has one.
 fn project_without_connection(git_url: Option<&str>) -> projects::Model {
     let mut project = project_row(git_url);

@@ -429,13 +429,25 @@ pub(super) fn project_clone_url(project: &projects::Model) -> ProjectCloneUrl<'_
     }
 }
 
+/// Can a project's repository be looked up through a connection of
+/// `provider`? Not on a generic git server, which has no repository API, nor
+/// with a username-and-password (`basic`, a Bitbucket app password) or
+/// SSH-key credential, which the lookup's token path does not take.
+pub(super) fn provider_looks_up_repositories(
+    provider: &temps_entities::git_providers::Model,
+) -> bool {
+    !provider.provider_type.eq_ignore_ascii_case("generic")
+        && !matches!(provider.auth_method.as_str(), "basic" | "ssh")
+}
+
 /// What a project's connection clones its repository from.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ConnectedClone {
     /// The URL the provider reports for the project's repository, after it
     /// confirmed that repository is the one asked for.
     Repository(String),
-    /// The project's stored URL: the provider has no repository API.
+    /// The project's stored URL: the repository cannot be looked up through
+    /// the connection.
     Stored(String),
 }
 
@@ -674,11 +686,12 @@ impl SandboxService {
     /// Where `project`'s connection clones its repository `owner/name` from.
     ///
     /// The provider is checked before the connection's token is used: an
-    /// inactive one is refused without being contacted. A generic git server
-    /// has no repository API, so its project's stored URL is cloned under the
-    /// ordinary rules for a connection, without the project's grant.
-    /// Otherwise the provider is asked for the repository, and its answer is
-    /// used only when it names that repository.
+    /// inactive one is refused without being contacted. When the repository
+    /// cannot be looked up through the connection
+    /// ([`provider_looks_up_repositories`]), its project's stored URL is
+    /// cloned under the ordinary rules for a connection, without the
+    /// project's grant. Otherwise the provider is asked for the repository,
+    /// and its answer is used only when it is that repository's.
     async fn project_repository_clone(
         &self,
         project: &projects::Model,
@@ -725,12 +738,13 @@ impl SandboxService {
                 ),
             });
         }
-        if provider.provider_type.eq_ignore_ascii_case("generic") {
+        if !provider_looks_up_repositories(&provider) {
             return match stored {
                 Some(url) => Ok(ConnectedClone::Stored(url.to_string())),
                 None => Err(unresolved(
-                    "the provider is a generic git server, which has no repository API, \
-                     and the project stores no clone URL"
+                    "the connection cannot look repositories up (a generic git server, or a \
+                     username-and-password or SSH-key credential), and the project stores no \
+                     clone URL"
                         .to_string(),
                 )),
             };
