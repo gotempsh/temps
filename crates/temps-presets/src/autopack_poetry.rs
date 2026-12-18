@@ -60,7 +60,9 @@ pub(crate) fn carry_poetry(plan: &mut BuildPlan, lock: Option<&Lock>) -> Result<
     }
 
     // Each path is checked on its own: an `autopack.json` that already copies
-    // the virtualenv still needs the link, and the other way round.
+    // the virtualenv still needs the link, and the other way round. A path a
+    // deploy input explicitly excludes is the project's choice to keep it out
+    // of the runtime image, and is not copied back.
     let missing: Vec<&str> = [POETRY_VENV, POETRY_LINK]
         .into_iter()
         .filter(|path| {
@@ -68,7 +70,7 @@ pub(crate) fn carry_poetry(plan: &mut BuildPlan, lock: Option<&Lock>) -> Result<
                 .deploy
                 .inputs
                 .iter()
-                .any(|input| copies_from_poetry(input, path))
+                .any(|input| copies_from_poetry(input, path) || excludes(input, path))
         })
         .collect();
     if !missing.is_empty() {
@@ -83,17 +85,25 @@ pub(crate) fn carry_poetry(plan: &mut BuildPlan, lock: Option<&Lock>) -> Result<
 /// its include list is empty or holds `path` or a directory above it, and
 /// nothing it excludes is `path` or a directory above it.
 fn copies_from_poetry(input: &Layer, path: &str) -> bool {
-    let within = |dir: &String| {
-        let dir = dir.trim_end_matches('/');
-        dir.is_empty()
-            || path == dir
-            || path
-                .strip_prefix(dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
+    let within = |dir: &String| is_within(path, dir);
     input.step.as_deref() == Some(POETRY_STEP)
         && (input.filter.include.is_empty() || input.filter.include.iter().any(within))
-        && !input.filter.exclude.iter().any(within)
+        && !excludes(input, path)
+}
+
+/// Whether `input` excludes `path` or a directory above it.
+fn excludes(input: &Layer, path: &str) -> bool {
+    input.filter.exclude.iter().any(|dir| is_within(path, dir))
+}
+
+/// Whether `path` is `dir` or lies below it.
+fn is_within(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    dir.is_empty()
+        || path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Replace the unpinned `pip install poetry` with `poetry==<version>`.
@@ -345,6 +355,54 @@ mod tests {
         };
         assert_eq!(copies("/opt/poetry"), 1, "{dockerfile}");
         assert_eq!(copies("/usr/local/bin/poetry"), 1, "{dockerfile}");
+    }
+
+    /// A project that keeps Poetry out of its runtime image on purpose, by
+    /// excluding its paths from a deploy input, does not get them back.
+    #[test]
+    fn an_explicit_runtime_exclusion_of_poetry_is_respected() {
+        let dir = poetry_app(&[
+            ("Procfile", "web: gunicorn app:app\n"),
+            (
+                "autopack.json",
+                r#"{"deploy":{"inputs":[
+                    {"step":"build","exclude":["/opt/poetry","/usr/local/bin/poetry"]}
+                ]}}"#,
+            ),
+        ]);
+        let dockerfile = render(dir.path());
+        let runtime = runtime_stage(&dockerfile);
+        assert!(
+            !runtime
+                .lines()
+                .any(|line| line.starts_with("COPY ") && line.contains("--from=autopack-poetry ")),
+            "Poetry is copied back after the project excluded it:\n{dockerfile}"
+        );
+        assert!(runtime.contains("gunicorn app:app"), "{dockerfile}");
+    }
+
+    /// Excluding only the link keeps the virtualenv carried, and the other way
+    /// round.
+    #[test]
+    fn an_exclusion_of_one_poetry_path_keeps_the_other() {
+        let dir = poetry_app(&[(
+            "autopack.json",
+            r#"{"deploy":{"inputs":[
+                {"step":"build","include":["/app"]},
+                {"step":"build","exclude":["/usr/local/bin/"]}
+            ]}}"#,
+        )]);
+        let dockerfile = render(dir.path());
+        let runtime = runtime_stage(&dockerfile);
+        let poetry_copies: Vec<&str> = runtime
+            .lines()
+            .filter(|line| line.starts_with("COPY ") && line.contains("--from=autopack-poetry "))
+            .collect();
+        assert_eq!(poetry_copies.len(), 1, "{dockerfile}");
+        assert!(
+            poetry_copies[0].ends_with(" /opt/poetry /opt/poetry"),
+            "{dockerfile}"
+        );
     }
 
     #[test]
