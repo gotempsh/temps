@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use temps_monitoring::alarm_service::{AlarmError, AlarmService, AlarmType, FailedNodeAlarmPage};
+use temps_monitoring::alarm_service::{
+    AlarmError, AlarmService, AlarmType, FailedNodeAlarmPage, FailedNodeAlarmScope,
+};
 
 use super::{
     group_by_deployment, FailedOverReplica, NodeError, NodeService, MAX_REPLICA_RESTORES_PER_TICK,
@@ -65,18 +67,15 @@ pub(super) trait ReturnTargets: Send + Sync {
         &self,
         after: Option<i32>,
     ) -> Result<FailedNodeAlarmPage, AlarmError>;
-    /// Whether `failed_node_id` is back and none of its failed-over replicas
-    /// of the deployment `environment_id` serves is pending any more.
-    async fn gap_closed(&self, environment_id: i32, failed_node_id: i32)
-        -> Result<bool, NodeError>;
+    /// Whether the alarm's failed node is back, none of its failed-over
+    /// replicas of the deployment the environment serves is pending any
+    /// more, and the failover took its replicas of the alarmed deployment out
+    /// of routing (the alarm is raised first, so a heartbeat in between is
+    /// not the gap closing).
+    async fn gap_closed(&self, scope: FailedNodeAlarmScope) -> Result<bool, NodeError>;
     /// Close the alarm that the environment was left below its replica count
-    /// when `failed_node_id` failed, now that its replicas are back.
-    async fn close_capacity_alarm(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        failed_node_id: i32,
-    ) -> Result<usize, AlarmError>;
+    /// when the node failed, now that its replicas are back.
+    async fn close_capacity_alarm(&self, scope: FailedNodeAlarmScope) -> Result<usize, AlarmError>;
 }
 
 struct LiveReturnTargets<'a> {
@@ -164,32 +163,22 @@ impl ReturnTargets for LiveReturnTargets<'_> {
             .await
     }
 
-    async fn gap_closed(
-        &self,
-        environment_id: i32,
-        failed_node_id: i32,
-    ) -> Result<bool, NodeError> {
+    async fn gap_closed(&self, scope: FailedNodeAlarmScope) -> Result<bool, NodeError> {
         self.node_service
-            .failed_node_gap_closed(environment_id, failed_node_id)
+            .failed_node_gap_closed(
+                scope.environment_id,
+                scope.failed_node_id,
+                scope.deployment_id,
+            )
             .await
     }
 
-    async fn close_capacity_alarm(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        failed_node_id: i32,
-    ) -> Result<usize, AlarmError> {
+    async fn close_capacity_alarm(&self, scope: FailedNodeAlarmScope) -> Result<usize, AlarmError> {
         let Some(alarm_service) = self.alarm_service else {
             return Ok(0);
         };
         alarm_service
-            .resolve_environment_alarms_of_failed_node(
-                project_id,
-                environment_id,
-                failed_node_id,
-                AlarmType::NodeFailover,
-            )
+            .resolve_environment_alarms_of_failed_node(scope, AlarmType::NodeFailover)
             .await
             .map(|closed| closed.len())
     }
@@ -249,8 +238,9 @@ pub(super) async fn restore_with(
 }
 
 /// Close each open alarm that an environment was left below its replica
-/// count by a node's failure, once the gap is closed: the node is back and
-/// none of its failed-over replicas of the serving deployment is pending.
+/// count by a node's failure, once the gap is closed: the node is back, none
+/// of its failed-over replicas of the serving deployment is pending, and the
+/// failover took its replicas of the alarmed deployment out of routing.
 /// Read from what is recorded, not from what this pass did, so a replica
 /// dropped by an earlier pass keeps the alarm open, and a close that failed
 /// is retried by the next pass even when no replica is pending any more.
@@ -281,10 +271,16 @@ async fn close_restored_capacity_alarms(targets: &dyn ReturnTargets) {
 
 async fn close_restored_capacity_alarms_of(
     targets: &dyn ReturnTargets,
-    scopes: Vec<(i32, i32, i32)>,
+    scopes: Vec<FailedNodeAlarmScope>,
 ) {
-    for (project_id, environment_id, failed_node_id) in scopes {
-        match targets.gap_closed(environment_id, failed_node_id).await {
+    for scope in scopes {
+        let FailedNodeAlarmScope {
+            project_id,
+            environment_id,
+            failed_node_id,
+            deployment_id,
+        } = scope;
+        match targets.gap_closed(scope).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -292,6 +288,7 @@ async fn close_restored_capacity_alarms_of(
                     project_id,
                     environment_id,
                     failed_node_id,
+                    deployment_id,
                     "Could not check whether the replicas a failed node owed an environment are \
                      back; checking again next health check: {}",
                     e
@@ -299,15 +296,13 @@ async fn close_restored_capacity_alarms_of(
                 continue;
             }
         }
-        match targets
-            .close_capacity_alarm(project_id, environment_id, failed_node_id)
-            .await
-        {
+        match targets.close_capacity_alarm(scope).await {
             Ok(0) => {}
             Ok(closed) => tracing::info!(
                 project_id,
                 environment_id,
                 failed_node_id,
+                deployment_id,
                 closed,
                 "Node recovered with its replicas; closed the alarm that the environment was \
                  below its replica count"
@@ -316,6 +311,7 @@ async fn close_restored_capacity_alarms_of(
                 project_id,
                 environment_id,
                 failed_node_id,
+                deployment_id,
                 "Node recovered with its replicas, but the alarm that the environment was below \
                  its replica count could not be closed; trying again next health check: {}",
                 e
@@ -513,6 +509,17 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// The capacity alarm node `failed_node_id`'s failure raised about
+    /// deployment 12 of environment 9.
+    fn capacity_alarm(failed_node_id: i32) -> FailedNodeAlarmScope {
+        FailedNodeAlarmScope {
+            project_id: 5,
+            environment_id: 9,
+            failed_node_id,
+            deployment_id: 12,
+        }
+    }
+
     fn replica(row: i32, node_id: i32, deployment_id: i32, current: i32) -> FailedOverReplica {
         FailedOverReplica {
             container_row_id: row,
@@ -532,16 +539,20 @@ mod tests {
         queued: Vec<Vec<i32>>,
         settled: Vec<Vec<i32>>,
         deferred: Vec<i32>,
-        closed_alarms: Vec<(i32, i32, i32)>,
+        closed_alarms: Vec<FailedNodeAlarmScope>,
         /// Rows still failed over (out of routing, or dropped and queued):
         /// what the gap check reads, as the database would.
         pending: HashSet<i32>,
         /// Rows whose restore was queued: not selected again this soon.
         queued_rows: HashSet<i32>,
-        /// Open capacity alarms, one per failed node of the environment.
-        open_alarms: Vec<(i32, i32, i32)>,
+        /// Open capacity alarms, one per failed node and deployment of the
+        /// environment.
+        open_alarms: Vec<FailedNodeAlarmScope>,
         /// Every alarm raised, in order: an alarm's id is its position + 1.
-        raised_alarms: Vec<(i32, i32, i32)>,
+        raised_alarms: Vec<FailedNodeAlarmScope>,
+        /// `(node_id, deployment_id)` whose replicas the failover has not
+        /// taken out of routing yet: it raises the alarm first.
+        in_routing: HashSet<(i32, i32)>,
         /// The `after` of each page of open alarms read.
         alarm_pages: Vec<Option<i32>>,
         /// How many of the next alarm closes fail.
@@ -563,9 +574,14 @@ mod tests {
             outcome: fn(i32) -> Result<ReturnedReplica, DeploymentError>,
             image: bool,
         ) -> Self {
-            let mut open_alarms: Vec<(i32, i32, i32)> = replicas
+            let mut open_alarms: Vec<FailedNodeAlarmScope> = replicas
                 .iter()
-                .map(|r| (r.project_id, r.environment_id, r.node_id))
+                .map(|r| FailedNodeAlarmScope {
+                    project_id: r.project_id,
+                    environment_id: r.environment_id,
+                    failed_node_id: r.node_id,
+                    deployment_id: r.deployment_id,
+                })
                 .collect();
             open_alarms.sort_unstable();
             open_alarms.dedup();
@@ -701,7 +717,7 @@ mod tests {
         ) -> Result<FailedNodeAlarmPage, AlarmError> {
             let mut recorded = self.recorded();
             recorded.alarm_pages.push(after);
-            let page: Vec<(i32, (i32, i32, i32))> = recorded
+            let page: Vec<(i32, FailedNodeAlarmScope)> = recorded
                 .raised_alarms
                 .iter()
                 .enumerate()
@@ -720,24 +736,21 @@ mod tests {
             })
         }
 
-        async fn gap_closed(
-            &self,
-            environment_id: i32,
-            failed_node_id: i32,
-        ) -> Result<bool, NodeError> {
+        async fn gap_closed(&self, scope: FailedNodeAlarmScope) -> Result<bool, NodeError> {
             let recorded = self.recorded();
-            Ok(!self.replicas.iter().any(|r| {
-                r.environment_id == environment_id
-                    && r.node_id == failed_node_id
-                    && recorded.pending.contains(&r.container_row_id)
-            }))
+            Ok(!recorded
+                .in_routing
+                .contains(&(scope.failed_node_id, scope.deployment_id))
+                && !self.replicas.iter().any(|r| {
+                    r.environment_id == scope.environment_id
+                        && r.node_id == scope.failed_node_id
+                        && recorded.pending.contains(&r.container_row_id)
+                }))
         }
 
         async fn close_capacity_alarm(
             &self,
-            project_id: i32,
-            environment_id: i32,
-            failed_node_id: i32,
+            alarm: FailedNodeAlarmScope,
         ) -> Result<usize, AlarmError> {
             let mut recorded = self.recorded();
             if recorded.close_failures > 0 {
@@ -747,7 +760,6 @@ mod tests {
                     reason: "connection lost".to_string(),
                 });
             }
-            let alarm = (project_id, environment_id, failed_node_id);
             recorded.open_alarms.retain(|open| *open != alarm);
             recorded.closed_alarms.push(alarm);
             Ok(1)
@@ -783,7 +795,7 @@ mod tests {
         assert!(recorded.settled.is_empty() && recorded.queued.is_empty());
         assert_eq!(
             recorded.closed_alarms,
-            vec![(5, 9, 3)],
+            vec![capacity_alarm(3)],
             "the replica count is back: node 3's under-replication alarm closes"
         );
     }
@@ -816,7 +828,7 @@ mod tests {
         let recorded = targets.recorded();
         assert_eq!(
             recorded.closed_alarms,
-            vec![(5, 9, 6)],
+            vec![capacity_alarm(6)],
             "only node 6 brought back everything it had"
         );
         assert!(recorded.settled.is_empty());
@@ -858,7 +870,46 @@ mod tests {
             "replica 1 is still being re-created: {:?}",
             recorded.closed_alarms
         );
-        assert_eq!(recorded.open_alarms, vec![(5, 9, 3)]);
+        assert_eq!(recorded.open_alarms, vec![capacity_alarm(3)]);
+    }
+
+    /// Failover raises the capacity alarm before it takes the node's
+    /// replicas out of routing. The node heartbeats in between and the
+    /// return check runs: nothing is pending yet, but the failover has not
+    /// recorded what the node lost, so the alarm stays open. It closes once
+    /// the replicas were recorded and came back.
+    #[tokio::test]
+    async fn a_heartbeat_before_the_failover_recorded_its_replicas_keeps_the_alarm_open() {
+        let targets = FakeTargets::new(
+            vec![replica(1, 3, 12, 12)],
+            |_| Ok(ReturnedReplica::Reinstated),
+            true,
+        );
+        {
+            let mut recorded = targets.recorded();
+            recorded.pending.clear();
+            recorded.in_routing.insert((3, 12));
+        }
+        let early = restore_with(&targets, chrono::Utc::now()).await;
+        assert_eq!(
+            early,
+            ReplicaReturnSummary::default(),
+            "nothing recorded yet"
+        );
+        assert!(
+            targets.recorded().closed_alarms.is_empty(),
+            "a heartbeat alone does not close the alarm"
+        );
+
+        // The failover records the replica, and the next pass brings it back.
+        {
+            let mut recorded = targets.recorded();
+            recorded.in_routing.clear();
+            recorded.pending.insert(1);
+        }
+        let later = restore_with(&targets, chrono::Utc::now()).await;
+        assert_eq!(later.reinstated, 1);
+        assert_eq!(targets.recorded().closed_alarms, vec![capacity_alarm(3)]);
     }
 
     /// Every replica is back, but closing the alarm fails once. Nothing is
@@ -882,7 +933,7 @@ mod tests {
             "nothing left to restore"
         );
         let recorded = targets.recorded();
-        assert_eq!(recorded.closed_alarms, vec![(5, 9, 3)]);
+        assert_eq!(recorded.closed_alarms, vec![capacity_alarm(3)]);
         assert!(recorded.open_alarms.is_empty());
     }
 
@@ -902,7 +953,7 @@ mod tests {
             })
             .collect();
         let targets = FakeTargets::new(still_out, |_| Ok(ReturnedReplica::Postponed), true);
-        let recovered = (5, 9, 4);
+        let recovered = capacity_alarm(4);
         {
             let mut recorded = targets.recorded();
             recorded.raised_alarms.push(recovered);

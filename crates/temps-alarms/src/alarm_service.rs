@@ -551,12 +551,22 @@ pub struct BulkAlarmOutcome {
     pub remaining: u64,
 }
 
+/// What an open alarm about a failed node's environment is about: the
+/// environment, the node, and the deployment whose replicas it lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FailedNodeAlarmScope {
+    pub project_id: i32,
+    pub environment_id: i32,
+    pub failed_node_id: i32,
+    pub deployment_id: i32,
+}
+
 /// One page of [`AlarmService::open_environment_alarms_of_failed_nodes`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailedNodeAlarmPage {
-    /// The page's alarms as `(project_id, environment_id, failed_node_id)`,
-    /// each once. A scope can appear again on a later page.
-    pub scopes: Vec<(i32, i32, i32)>,
+    /// The page's alarms, each scope once. A scope can appear again on a
+    /// later page.
+    pub scopes: Vec<FailedNodeAlarmScope>,
     /// Pass as `after` to read the next page; `None` when this one is the last.
     pub next_after: Option<i32>,
 }
@@ -1027,20 +1037,26 @@ impl AlarmService {
     }
 
     /// Resolve the open (firing or acknowledged) alarms of `alarm_type` about
-    /// one environment that a node's failure caused, the failed node carried
-    /// as `metadata.failed_node_id`: for a gap only that node's replicas
-    /// coming back closes. Alarms about the environment from other nodes stay
-    /// open. Returns the IDs this call closed.
+    /// one environment and deployment that a node's failure caused, the
+    /// failed node carried as `metadata.failed_node_id`: for a gap only that
+    /// node's replicas coming back closes. Alarms about the environment from
+    /// other nodes, or about another of its deployments, stay open. Returns
+    /// the IDs this call closed.
     pub async fn resolve_environment_alarms_of_failed_node(
         &self,
-        project_id: i32,
-        environment_id: i32,
-        failed_node_id: i32,
+        scope: FailedNodeAlarmScope,
         alarm_type: AlarmType,
     ) -> Result<Vec<i32>, AlarmError> {
+        let FailedNodeAlarmScope {
+            project_id,
+            environment_id,
+            failed_node_id,
+            deployment_id,
+        } = scope;
         let open_alarms = alarms::Entity::find()
             .filter(alarms::Column::ProjectId.eq(project_id))
             .filter(alarms::Column::EnvironmentId.eq(environment_id))
+            .filter(alarms::Column::DeploymentId.eq(deployment_id))
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
@@ -1082,6 +1098,7 @@ impl AlarmService {
             ]))
             .filter(alarms::Column::ProjectId.is_not_null())
             .filter(alarms::Column::EnvironmentId.is_not_null())
+            .filter(alarms::Column::DeploymentId.is_not_null())
             .filter(sea_orm::sea_query::Expr::cust(
                 "metadata->>'failed_node_id' IS NOT NULL",
             ))
@@ -1096,7 +1113,7 @@ impl AlarmService {
         } else {
             None
         };
-        let mut scopes: Vec<(i32, i32, i32)> = open
+        let mut scopes: Vec<FailedNodeAlarmScope> = open
             .iter()
             .filter_map(|alarm| {
                 let failed_node_id = alarm
@@ -1105,7 +1122,12 @@ impl AlarmService {
                     .get("failed_node_id")?
                     .as_i64()
                     .and_then(|id| i32::try_from(id).ok())?;
-                Some((alarm.project_id?, alarm.environment_id?, failed_node_id))
+                Some(FailedNodeAlarmScope {
+                    project_id: alarm.project_id?,
+                    environment_id: alarm.environment_id?,
+                    failed_node_id,
+                    deployment_id: alarm.deployment_id?,
+                })
             })
             .collect();
         scopes.sort_unstable();
@@ -3362,7 +3384,15 @@ mod tests {
         );
 
         let resolved = service
-            .resolve_environment_alarms_of_failed_node(1, 2, 7, AlarmType::NodeFailover)
+            .resolve_environment_alarms_of_failed_node(
+                FailedNodeAlarmScope {
+                    project_id: 1,
+                    environment_id: 2,
+                    failed_node_id: 7,
+                    deployment_id: 10,
+                },
+                AlarmType::NodeFailover,
+            )
             .await
             .expect("failed-node resolve succeeds");
 
@@ -3375,6 +3405,7 @@ mod tests {
         for expected in [
             r#""project_id" = "#,
             r#""environment_id" = "#,
+            r#""deployment_id" = "#,
             "metadata->>'failed_node_id' = $",
         ] {
             assert!(
@@ -4737,19 +4768,39 @@ mod tests {
         assert!(sql.contains("\"8\""), "bound to this node: {sql}");
     }
 
-    /// Each open capacity alarm is reported once per failed node and
-    /// environment, so a periodic pass can close (or retry closing) it.
+    fn capacity_scope(
+        environment_id: i32,
+        failed_node_id: i32,
+        deployment_id: i32,
+    ) -> FailedNodeAlarmScope {
+        FailedNodeAlarmScope {
+            project_id: 1,
+            environment_id,
+            failed_node_id,
+            deployment_id,
+        }
+    }
+
+    /// Each open capacity alarm is reported once per failed node,
+    /// environment and deployment, so a periodic pass can close (or retry
+    /// closing) it on proof about that deployment's replicas.
     #[tokio::test]
     async fn open_capacity_alarms_are_listed_per_failed_node_and_environment() {
-        let alarm = |id: i32, environment_id: i32, failed_node_id: i32| {
+        let alarm = |id: i32, environment_id: i32, failed_node_id: i32, deployment_id: i32| {
             let mut alarm = sample_alarm(id, "node_failover", "critical", "firing");
             alarm.environment_id = Some(environment_id);
+            alarm.deployment_id = Some(deployment_id);
             alarm.metadata = Some(serde_json::json!({"failed_node_id": failed_node_id}));
             alarm
         };
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![alarm(1, 9, 2), alarm(2, 9, 2), alarm(3, 9, 4)]])
+                .append_query_results([vec![
+                    alarm(1, 9, 2, 10),
+                    alarm(2, 9, 2, 10),
+                    alarm(3, 9, 2, 11),
+                    alarm(4, 9, 4, 10),
+                ]])
                 .into_connection(),
         );
         let service = AlarmService::new(
@@ -4763,7 +4814,11 @@ mod tests {
                 .await
                 .unwrap(),
             FailedNodeAlarmPage {
-                scopes: vec![(1, 9, 2), (1, 9, 4)],
+                scopes: vec![
+                    capacity_scope(9, 2, 10),
+                    capacity_scope(9, 2, 11),
+                    capacity_scope(9, 4, 10),
+                ],
                 next_after: None,
             }
         );
@@ -4777,6 +4832,10 @@ mod tests {
         assert!(
             sql.contains("metadata->>'failed_node_id' IS NOT NULL"),
             "{sql}"
+        );
+        assert!(
+            sql.contains(r#"\"deployment_id\" IS NOT NULL"#),
+            "every capacity alarm names its deployment: {sql}"
         );
         assert!(sql.contains("node_failover"), "{sql}");
     }
@@ -4809,7 +4868,7 @@ mod tests {
         assert_eq!(
             first,
             FailedNodeAlarmPage {
-                scopes: vec![(1, 9, 2), (1, 10, 2)],
+                scopes: vec![capacity_scope(9, 2, 10), capacity_scope(10, 2, 10)],
                 next_after: Some(7),
             }
         );
@@ -4820,7 +4879,7 @@ mod tests {
         assert_eq!(
             second,
             FailedNodeAlarmPage {
-                scopes: vec![(1, 12, 2)],
+                scopes: vec![capacity_scope(12, 2, 10)],
                 next_after: None,
             },
             "a short page is the last"

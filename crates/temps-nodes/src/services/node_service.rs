@@ -3006,17 +3006,25 @@ impl NodeService {
     }
 
     /// Whether the replicas node `failed_node_id` owed environment
-    /// `environment_id` are all accounted for: the node is active again and
-    /// none of its failed-over replicas of the deployment the environment
-    /// serves is still pending (out of routing, or dropped and waiting to be
-    /// re-created). A replica dropped in an earlier pass stays pending, so
-    /// another replica of the same node coming back later does not count as
-    /// the whole gap closing. Once the environment serves another
+    /// `environment_id` are all accounted for, for the alarm raised about
+    /// deployment `alarmed_deployment_id`: the node is active again, none of
+    /// its failed-over replicas of the deployment the environment serves is
+    /// still pending (out of routing, or dropped and waiting to be
+    /// re-created), and none of its replicas of the alarmed deployment is
+    /// still in routing. A replica dropped in an earlier pass stays pending,
+    /// so another replica of the same node coming back later does not count
+    /// as the whole gap closing. Once the environment serves another
     /// deployment, the old one's replicas owe it nothing.
+    ///
+    /// The last condition is the proof that the failover finished recording
+    /// what the node lost: the alarm is raised before the replicas are taken
+    /// out of routing, so a heartbeat between the two finds the node active
+    /// with nothing pending yet, and must not close it.
     pub async fn failed_node_gap_closed(
         &self,
         environment_id: i32,
         failed_node_id: i32,
+        alarmed_deployment_id: i32,
     ) -> Result<bool, NodeError> {
         let row = self
             .db
@@ -3027,19 +3035,25 @@ impl NodeService {
                    EXISTS (SELECT 1 FROM deployment_containers dc \
                            JOIN environments e ON e.current_deployment_id = dc.deployment_id \
                            WHERE e.id = $1 AND dc.node_id = $2 \
-                             AND dc.status IN ($3, $4)) AS pending",
+                             AND dc.status IN ($3, $4)) AS pending, \
+                   EXISTS (SELECT 1 FROM deployment_containers dc \
+                           WHERE dc.deployment_id = $5 AND dc.node_id = $2 \
+                             AND dc.deleted_at IS NULL) AS unrecorded",
                 [
                     environment_id.into(),
                     failed_node_id.into(),
                     CONTAINER_STATUS_FAILED_OVER.into(),
                     CONTAINER_STATUS_FAILED_OVER_RECOVERING.into(),
+                    alarmed_deployment_id.into(),
                 ],
             ))
             .await?;
         let Some(row) = row else {
             return Ok(false);
         };
-        Ok(row.try_get::<bool>("", "active")? && !row.try_get::<bool>("", "pending")?)
+        Ok(row.try_get::<bool>("", "active")?
+            && !row.try_get::<bool>("", "pending")?
+            && !row.try_get::<bool>("", "unrecorded")?)
     }
 
     /// Check if a draining node has completed its drain (no remaining containers).
@@ -7339,32 +7353,42 @@ mod tests {
     }
 
     /// A node's gap in an environment is closed only once the node is
-    /// active and none of its failed-over replicas of the serving
-    /// deployment is pending, whichever pass handled each.
+    /// active, none of its failed-over replicas of the serving deployment is
+    /// pending, whichever pass handled each, and none of its replicas of the
+    /// alarmed deployment is still in routing.
     #[tokio::test]
     async fn a_failed_nodes_gap_closes_only_with_no_replica_pending() {
-        let answer = |active: bool, pending: bool| {
+        let answer = |active: bool, pending: bool, unrecorded: bool| {
             vec![std::collections::BTreeMap::from([
                 ("active".to_string(), sea_orm::Value::Bool(Some(active))),
                 ("pending".to_string(), sea_orm::Value::Bool(Some(pending))),
+                (
+                    "unrecorded".to_string(),
+                    sea_orm::Value::Bool(Some(unrecorded)),
+                ),
             ])]
         };
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([answer(true, false)])
-                .append_query_results([answer(true, true)])
-                .append_query_results([answer(false, false)])
+                .append_query_results([answer(true, false, false)])
+                .append_query_results([answer(true, true, false)])
+                .append_query_results([answer(false, false, false)])
+                .append_query_results([answer(true, false, true)])
                 .into_connection(),
         );
         let service = NodeService::new(db.clone());
-        assert!(service.failed_node_gap_closed(9, 2).await.unwrap());
+        assert!(service.failed_node_gap_closed(9, 2, 61).await.unwrap());
         assert!(
-            !service.failed_node_gap_closed(9, 2).await.unwrap(),
+            !service.failed_node_gap_closed(9, 2, 61).await.unwrap(),
             "a replica of the node is still pending"
         );
         assert!(
-            !service.failed_node_gap_closed(9, 2).await.unwrap(),
+            !service.failed_node_gap_closed(9, 2, 61).await.unwrap(),
             "the node is not back"
+        );
+        assert!(
+            !service.failed_node_gap_closed(9, 2, 61).await.unwrap(),
+            "the failover has not taken the alarmed deployment's replicas out of routing yet"
         );
         drop(service);
         let log = format!(
@@ -9066,6 +9090,97 @@ mod tests {
                 .unremoved
                 .iter()
                 .all(|line| line.contains("cannot be reached")));
+        }
+
+        /// Against Postgres: failover raises a node's capacity alarm before it
+        /// takes the alarmed deployment's replicas out of routing. A
+        /// heartbeat in between finds the node active with nothing pending,
+        /// and that is not the gap closing: it closes once the failover
+        /// recorded the replicas and they were restored, here by a new
+        /// deployment that may run on the returned node again.
+        #[tokio::test]
+        async fn a_failed_nodes_gap_stays_open_until_the_failover_recorded_its_replicas() {
+            use sea_orm::ActiveModelTrait;
+            let Some(test_db) = migrated_test_db().await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let service = NodeService::new(db.clone());
+            let node = service
+                .register(register_req("worker-1", "hash", "https://10.100.0.2:3100"))
+                .await
+                .unwrap();
+            let mut active: nodes::ActiveModel = node.clone().into();
+            active.status = Set("active".to_string());
+            active.update(db.as_ref()).await.unwrap();
+            let (project, environment) = seed_placement(db.as_ref(), "gap", None, None).await;
+            let serve = |deployment_id: i32| {
+                let mut serving: environments::ActiveModel = environment.clone().into();
+                serving.current_deployment_id = Set(Some(deployment_id));
+                serving
+            };
+            let alarmed = seed_deployment(
+                db.as_ref(),
+                project.id,
+                environment.id,
+                "alarmed",
+                "completed",
+            )
+            .await;
+            serve(alarmed.id).update(db.as_ref()).await.unwrap();
+            let replica = container_row(alarmed.id, node.id, "alarmed-1", "running", false)
+                .insert(db.as_ref())
+                .await
+                .unwrap();
+
+            // The alarm is raised, the node heartbeats, the failover has not
+            // retired the replica yet.
+            assert!(
+                !service
+                    .failed_node_gap_closed(environment.id, node.id, alarmed.id)
+                    .await
+                    .unwrap(),
+                "the alarmed deployment's replica is still in routing on the node"
+            );
+
+            // The failover records it: pending until it is restored.
+            service
+                .retire_containers_on_node(
+                    node.id,
+                    alarmed.id,
+                    &HashSet::new(),
+                    RetireReason::FailoverReplica,
+                )
+                .await
+                .unwrap();
+            assert!(!service
+                .failed_node_gap_closed(environment.id, node.id, alarmed.id)
+                .await
+                .unwrap());
+
+            // A new deployment restores the replica count, with a replica on
+            // the returned node: the gap is closed.
+            let redeployed = seed_deployment(
+                db.as_ref(),
+                project.id,
+                environment.id,
+                "redeployed",
+                "completed",
+            )
+            .await;
+            serve(redeployed.id).update(db.as_ref()).await.unwrap();
+            container_row(redeployed.id, node.id, "redeployed-1", "running", false)
+                .insert(db.as_ref())
+                .await
+                .unwrap();
+            service
+                .settle_failed_over_replicas(&[replica.id])
+                .await
+                .unwrap();
+            assert!(service
+                .failed_node_gap_closed(environment.id, node.id, alarmed.id)
+                .await
+                .unwrap());
         }
     }
 
