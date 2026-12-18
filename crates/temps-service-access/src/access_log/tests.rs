@@ -1725,7 +1725,8 @@ async fn a_hung_change_holds_later_changes_to_its_alarm_only_for_a_while() {
 /// A raise that returns alarm 1 only after `delay` (storing it then, or
 /// before, as the real service does before it notifies); a resolution
 /// closes `closes`, or fails with `resolve_fails`. Records the alarms closed
-/// by ID; `close_fails` makes that fail. `open` is what is still open.
+/// by ID; `close_fails` makes that fail. `open` is what is still open; the
+/// first `open_fails` reads of it fail.
 #[derive(Default)]
 struct LateAlarms {
     delay: std::time::Duration,
@@ -1733,6 +1734,8 @@ struct LateAlarms {
     resolve_fails: bool,
     close_fails: bool,
     open: Vec<Option<i32>>,
+    open_fails: u32,
+    open_reads: Mutex<u32>,
     resolved: Mutex<u32>,
     closed_by_id: Mutex<Vec<i32>>,
     close_tries: Mutex<u32>,
@@ -1757,6 +1760,11 @@ impl AlarmSink for LateAlarms {
         Ok(self.closes.clone())
     }
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        let mut reads = self.open_reads.lock().unwrap();
+        *reads += 1;
+        if *reads <= self.open_fails {
+            return Err(unavailable());
+        }
         Ok(self.open.clone())
     }
     async fn close(&self, alarm_id: i32, _: Option<i32>) -> Result<(), AlarmError> {
@@ -1828,6 +1836,27 @@ async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id()
         .await,
         (vec![1], vec![]),
         "another alarm of it is still open: its tracking stays"
+    );
+    assert_eq!(
+        run(LateAlarms {
+            delay: late,
+            open: vec![key.1],
+            open_fails: 2,
+            ..Default::default()
+        })
+        .await,
+        (vec![1], vec![]),
+        "reading what is open failed, then showed another alarm of it open"
+    );
+    assert_eq!(
+        run(LateAlarms {
+            delay: late,
+            open_fails: u32::MAX,
+            ..Default::default()
+        })
+        .await,
+        (vec![1], vec![untracked]),
+        "what is open could never be read: untracked, so a new breach is not hidden"
     );
     assert_eq!(
         run(LateAlarms {
@@ -2154,8 +2183,9 @@ async fn rejections_are_kept_by_the_window_counting_now_even_before_it_rotates()
 }
 
 /// Flushes rejections that happened `ago` and reach the writer only now,
-/// with their grant looked up; returns the alarm raised, if any.
-async fn flush_backlog(ago: Duration) -> Option<AlertAction> {
+/// with their grant looked up, to a window that began `window_age` ago and
+/// has not closed; returns the alarm raised, if any.
+async fn flush_backlog(window_age: Duration, ago: Duration) -> Option<AlertAction> {
     let db = Arc::new(
         sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![grant_row()]])
@@ -2164,26 +2194,47 @@ async fn flush_backlog(ago: Duration) -> Option<AlertAction> {
     );
     let (mut writer, _, mut alarm_rx) = writer(db);
     let now = Utc::now();
-    // The window counting now began 10 s ago; the one before it, 310 s ago.
-    writer.window = AlertWindow::new(now - Duration::seconds(10));
+    writer.window = AlertWindow::new(now - window_age);
     writer.flush(&mut rejections(now - ago)).await;
     alarm_rx.try_recv().ok()
 }
 
 #[tokio::test]
 async fn a_backlog_counts_by_when_its_events_happened() {
+    // The window counting now began 10 s ago; the one before it, 310 s ago.
+    let current = Duration::seconds(10);
     assert!(
         matches!(
-            flush_backlog(Duration::seconds(100)).await,
+            flush_backlog(current, Duration::seconds(100)).await,
             Some(AlertAction::Fire(_))
         ),
         "a burst from the window just closed still raises its alarm"
     );
     assert!(
-        flush_backlog(Duration::seconds(ALERT_WINDOW_SECS + 60))
+        flush_backlog(current, Duration::seconds(ALERT_WINDOW_SECS + 60))
             .await
             .is_none(),
         "one older than that cannot be counted with any window"
+    );
+}
+
+#[tokio::test]
+async fn a_window_left_open_past_its_end_does_not_count_the_one_before_it() {
+    // The window began 310 s ago and has not closed: the window counting now
+    // began 10 s ago, so a burst from 320 s ago is two windows back.
+    let overdue = Duration::seconds(ALERT_WINDOW_SECS + 10);
+    assert!(
+        flush_backlog(overdue, Duration::seconds(ALERT_WINDOW_SECS + 20))
+            .await
+            .is_none(),
+        "it cannot raise an alarm, counted against the window before the open one"
+    );
+    assert!(
+        matches!(
+            flush_backlog(overdue, Duration::seconds(ALERT_WINDOW_SECS)).await,
+            Some(AlertAction::Fire(_))
+        ),
+        "the open window's own burst still raises its alarm"
     );
 }
 
