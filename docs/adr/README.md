@@ -149,6 +149,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [128](./128-dns-provider-record-scope.md) | A DNS provider can be limited to part of its zones | Accepted |  |
 | [129](./129-post-quantum-cryptography-migration.md) | Post-quantum cryptography migration | Proposed |  |
 | [130](./130-zero-downtime-self-update-socket-handoff.md) | Zero-downtime self-update through a socket handoff | Proposed |  |
+| [133](./133-chat-channels-for-the-temps-assistant.md) | Chat channels: reach the Temps assistant from Slack, GitHub and other places | Proposed |  |
 
 ## Supporting documents
 
