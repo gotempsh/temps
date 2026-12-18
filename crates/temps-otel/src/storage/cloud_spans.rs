@@ -47,6 +47,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use temps_cloud_client::CloudLink;
+use temps_core::escape::escape_like;
 
 use crate::error::{OtelError, StorageErrorKind};
 use crate::storage::cloud_routed::CloudSpanSource;
@@ -339,6 +340,20 @@ fn trace_filters(query: &TraceQuery) -> String {
     if query.root_only {
         clauses.push("parent_span_id = ''".into());
     }
+    if query.name_pattern.is_some() {
+        clauses.push("name ILIKE ?".into());
+    }
+    for _ in query.attributes.iter().flatten() {
+        clauses.push("attributes[?] = ?".into());
+    }
+    if query.attribute_path.is_some() {
+        // The path itself, or it followed by a query or a fragment
+        // (`AttributePath::matches`), as the local backends match it.
+        clauses.push(
+            "(attributes[?] = ? OR startsWith(attributes[?], ?) OR startsWith(attributes[?], ?))"
+                .into(),
+        );
+    }
     clauses.join(" AND ")
 }
 
@@ -366,6 +381,18 @@ fn bind_trace_filters(
     }
     if let Some(end) = query.end_time {
         cursor = cursor.bind(end.timestamp_millis());
+    }
+    if let Some(pattern) = &query.name_pattern {
+        cursor = cursor.bind(format!("%{}%", escape_like(pattern)));
+    }
+    for (key, value) in query.attributes.iter().flatten() {
+        cursor = cursor.bind(key.clone()).bind(value.clone());
+    }
+    if let Some(wanted) = &query.attribute_path {
+        let [query_prefix, fragment_prefix] = wanted.suffixed();
+        for value in [wanted.path.clone(), query_prefix, fragment_prefix] {
+            cursor = cursor.bind(wanted.key.clone()).bind(value);
+        }
     }
     cursor
 }
@@ -823,6 +850,7 @@ mod tests {
 
         let detail = TraceQuery {
             trace_id: Some("trace-a".into()),
+            attributes: None,
             ..query
         };
         let sql = format!("SELECT trace_id, span_id, name, ts, duration_ms, service_name, span_kind, status_code, parent_span_id, environment, attributes FROM telemetry_spans WHERE {} ORDER BY ts", trace_filters(&detail));
@@ -901,5 +929,89 @@ mod tests {
         .await
         .expect("cross-span list executes");
         assert!(mismatched_rows.is_empty());
+
+        // The span list and count apply the name and attribute filters
+        // Cloud can answer, rather than returning every span in the window.
+        let spans_where = |query: &TraceQuery| {
+            format!(
+                "SELECT trace_id, span_id, name, ts, duration_ms, service_name, span_kind, status_code, parent_span_id, environment, attributes FROM telemetry_spans WHERE {} ORDER BY ts",
+                trace_filters(query)
+            )
+        };
+        let window = TraceQuery {
+            project_id: 7,
+            start_time: DateTime::from_timestamp_millis(1_699_999_999_000),
+            end_time: DateTime::from_timestamp_millis(1_700_000_010_000),
+            ..Default::default()
+        };
+        let by_attribute = TraceQuery {
+            attributes: Some(BTreeMap::from([(
+                "gen_ai.request.model".into(),
+                "model-beta".into(),
+            )])),
+            ..window.clone()
+        };
+        let rows = bind_trace_filters(
+            client.query(&spans_where(&by_attribute)),
+            "synthetic-ref",
+            &by_attribute,
+        )
+        .fetch_all::<CloudSpanRow>()
+        .await
+        .expect("attribute-filtered Cloud spans");
+        assert_eq!(
+            rows.iter().map(|r| r.span_id.as_str()).collect::<Vec<_>>(),
+            ["span-f"]
+        );
+        let by_name = TraceQuery {
+            name_pattern: Some("ALPHA".into()),
+            ..window.clone()
+        };
+        let rows = bind_trace_filters(
+            client.query(&spans_where(&by_name)),
+            "synthetic-ref",
+            &by_name,
+        )
+        .fetch_all::<CloudSpanRow>()
+        .await
+        .expect("name-filtered Cloud spans");
+        assert_eq!(
+            rows.iter().map(|r| r.span_id.as_str()).collect::<Vec<_>>(),
+            ["span-e"],
+            "a case-insensitive substring of the span name"
+        );
+        let count_sql = format!(
+            "SELECT uniqExact(trace_id) FROM telemetry_spans WHERE {}",
+            trace_filters(&by_attribute)
+        );
+        let count = bind_trace_filters(client.query(&count_sql), "synthetic-ref", &by_attribute)
+            .fetch_one::<u64>()
+            .await
+            .expect("attribute-filtered Cloud trace count");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn name_attribute_and_path_filters_reach_the_cloud_query() {
+        let query = TraceQuery {
+            project_id: 7,
+            name_pattern: Some("checkout".into()),
+            attributes: Some(BTreeMap::from([
+                ("http.route".into(), "/cart".into()),
+                ("tier".into(), "free".into()),
+            ])),
+            attribute_path: Some(crate::types::AttributePath {
+                key: "http.target".into(),
+                path: "/cart".into(),
+            }),
+            ..Default::default()
+        };
+        let clause = trace_filters(&query);
+        assert!(clause.contains("name ILIKE ?"), "{clause}");
+        assert_eq!(clause.matches("attributes[?] = ?").count(), 3, "{clause}");
+        assert!(clause.contains("startsWith(attributes[?], ?)"), "{clause}");
+        // project_ref, name, two attributes of two binds each, and the path's
+        // three key/value pairs: the bind order must line up with these.
+        assert_eq!(clause.matches('?').count(), 1 + 1 + 4 + 6, "{clause}");
     }
 }

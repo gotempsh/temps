@@ -1370,6 +1370,12 @@ async fn span_stats_filtered_by_environment_count_only_that_environments_spans()
                 900.0,
             ),
             operation_span("f1000004", None, "staging", true, 800.0),
+            // An operation only staging runs, so the total counts one
+            // more operation if the filter is dropped.
+            SpanRecord {
+                name: "POST /staging-only".into(),
+                ..operation_span("f1000005", Some(STAGING_DEPLOYMENT), "staging", false, 30.0)
+            },
         ])
         .await
         .expect("store spans");

@@ -100,9 +100,9 @@ impl From<OtelError> for Problem {
                     .with_title("Invalid Payload")
                     .with_detail(error.to_string())
             }
-            OtelError::EnvironmentFilterUnavailableInCloud { .. } => {
+            OtelError::TraceFilterUnavailableInCloud { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Environment Filter Unavailable for Cloud Traces")
+                    .with_title("Trace Filter Unavailable for Cloud Traces")
                     .with_detail(error.to_string())
             }
             OtelError::DecompressionFailed { .. } | OtelError::UnsupportedEncoding { .. } => {

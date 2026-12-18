@@ -342,7 +342,29 @@ struct ModeCount {
     n: i64,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct EnvironmentProject {
+    project_id: i32,
+}
+
 impl TelemetryWriteModeService {
+    /// The project environment `environment_id` belongs to, or `None` when
+    /// there is no such environment. An environment's spans are its
+    /// project's, so this is whose ledger routes an environment-filtered
+    /// read.
+    pub async fn environment_project(&self, environment_id: i32) -> Result<Option<i32>, DbErr> {
+        Ok(
+            EnvironmentProject::find_by_statement(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT project_id FROM environments WHERE id = $1",
+                [environment_id.into()],
+            ))
+            .one(self.db.as_ref())
+            .await?
+            .map(|row| row.project_id),
+        )
+    }
+
     /// Two batched metadata reads, independent of the number of projects.
     pub async fn global_trace_scopes(
         &self,

@@ -3,6 +3,37 @@
 
 use thiserror::Error;
 
+/// A trace filter a window served from Temps Cloud cannot apply
+/// ([`OtelError::TraceFilterUnavailableInCloud`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudUnsupportedTraceFilter {
+    Environment { environment_id: i32 },
+    Deployment { deployment_id: i32 },
+}
+
+impl CloudUnsupportedTraceFilter {
+    /// The filter's name, as the console and the API call it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            CloudUnsupportedTraceFilter::Environment { .. } => "environment",
+            CloudUnsupportedTraceFilter::Deployment { .. } => "deployment",
+        }
+    }
+}
+
+impl std::fmt::Display for CloudUnsupportedTraceFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloudUnsupportedTraceFilter::Environment { environment_id } => {
+                write!(f, "environment {environment_id}")
+            }
+            CloudUnsupportedTraceFilter::Deployment { deployment_id } => {
+                write!(f, "deployment {deployment_id}")
+            }
+        }
+    }
+}
+
 /// Domain error type for the OTel subsystem.
 #[derive(Error, Debug)]
 pub enum OtelError {
@@ -84,19 +115,20 @@ pub enum OtelError {
     #[error("Validation error: {message}")]
     Validation { message: String },
 
-    /// A trace read filtered by environment whose window is served from
-    /// Temps Cloud. Cloud spans carry no deployment, only a free-text
-    /// environment label, so Cloud cannot apply the environment rule the
-    /// local backends use (the environment's deployments, or the label).
-    /// Refused rather than answered from the label alone, which would drop
-    /// deployed spans without one, or answered unfiltered, which would mix
-    /// environments.
+    /// A trace read whose window is served from Temps Cloud, with a filter
+    /// Cloud cannot apply. Cloud spans carry no deployment, only a
+    /// free-text environment label, so neither a deployment filter nor the
+    /// environment rule the local backends use (the environment's
+    /// deployments, or the label) can be applied there. Refused rather than
+    /// answered unfiltered, which would return other deployments' or
+    /// environments' spans as if they matched.
     #[error(
-        "Traces of project {project_id} in this time window are stored in Temps Cloud, which cannot filter them by environment {environment_id}: Cloud spans carry no deployment, so the environment's deployed spans cannot be told apart. Clear the environment filter, or choose a time window kept on this instance."
+        "Traces of project {project_id} in this time window are stored in Temps Cloud, which cannot filter them by {filter}: Cloud spans carry no deployment, so a deployment's or an environment's spans cannot be told apart. Clear the {} filter, or choose a time window kept on this instance.",
+        .filter.kind()
     )]
-    EnvironmentFilterUnavailableInCloud {
+    TraceFilterUnavailableInCloud {
         project_id: i32,
-        environment_id: i32,
+        filter: CloudUnsupportedTraceFilter,
     },
 
     #[error("Metric dashboard {dashboard_id} not found")]
@@ -303,9 +335,7 @@ impl OtelError {
             OtelError::DecompressionFailed { .. } => "decompression_failed",
             OtelError::UnsupportedEncoding { .. } => "unsupported_encoding",
             OtelError::Validation { .. } => "validation",
-            OtelError::EnvironmentFilterUnavailableInCloud { .. } => {
-                "environment_filter_unavailable"
-            }
+            OtelError::TraceFilterUnavailableInCloud { .. } => "trace_filter_unavailable",
             OtelError::AuthFailed { .. }
             | OtelError::MissingAuthToken { .. }
             | OtelError::InvalidApiKey => "auth_failed",
@@ -354,7 +384,7 @@ impl OtelError {
             | OtelError::UnsupportedEncoding { .. }
             | OtelError::S3 { .. }
             | OtelError::Validation { .. }
-            | OtelError::EnvironmentFilterUnavailableInCloud { .. }
+            | OtelError::TraceFilterUnavailableInCloud { .. }
             | OtelError::DashboardNotFound { .. }
             | OtelError::DeploymentNotFound { .. }
             | OtelError::MetricAlertNotFound { .. }

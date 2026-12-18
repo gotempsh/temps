@@ -58,7 +58,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use temps_entities::cloud_telemetry_write_mode::CloudTelemetryWriteMode;
 
-use crate::error::OtelError;
+use crate::error::{CloudUnsupportedTraceFilter, OtelError};
 use crate::services::telemetry_write_mode::{TelemetryWriteModeService, WindowResolution};
 use crate::storage::{
     BaselinePoint, DeployEvent, MinuteAggregate, OtelStorage, StorageResult, TraceRefProject,
@@ -125,19 +125,23 @@ pub trait CloudSpanSource: Send + Sync {
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64>;
 }
 
-/// Refuse an environment-filtered trace read whose window Temps Cloud
-/// serves ([`OtelError::EnvironmentFilterUnavailableInCloud`]). The span
-/// list, the trace count and the trace summaries all go through it, so the
-/// Traces page gets one clear answer instead of a failing summary request
-/// next to a list and count that mix environments.
-fn refuse_cloud_environment_filter(query: &TraceQuery) -> StorageResult<()> {
-    match query.environment_id {
-        Some(environment_id) => Err(OtelError::EnvironmentFilterUnavailableInCloud {
-            project_id: query.project_id,
-            environment_id,
-        }),
-        None => Ok(()),
-    }
+/// Refuse a trace read whose window Temps Cloud serves when it filters by
+/// what Cloud spans do not carry: an environment or a deployment
+/// ([`OtelError::TraceFilterUnavailableInCloud`]). The span list, the trace
+/// count and the trace summaries all go through it, so the Traces page gets
+/// one clear answer instead of a list and count that ignore the filter and
+/// return other environments' or deployments' spans. The other filters
+/// (name, attributes) Cloud applies itself.
+fn refuse_cloud_unsupported_filters(query: &TraceQuery) -> StorageResult<()> {
+    let filter = match (query.environment_id, query.deployment_id) {
+        (Some(environment_id), _) => CloudUnsupportedTraceFilter::Environment { environment_id },
+        (None, Some(deployment_id)) => CloudUnsupportedTraceFilter::Deployment { deployment_id },
+        (None, None) => return Ok(()),
+    };
+    Err(OtelError::TraceFilterUnavailableInCloud {
+        project_id: query.project_id,
+        filter,
+    })
 }
 
 /// The Cloud-side half of the metric read path (ADR-043 §3 Phase C1).
@@ -522,7 +526,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.query_spans(query).await,
             CloudTelemetryWriteMode::Cloud => {
-                refuse_cloud_environment_filter(&query)?;
+                refuse_cloud_unsupported_filters(&query)?;
                 self.cloud
                     .query_spans(Self::clamped(query, &resolution))
                     .await
@@ -537,7 +541,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.query_trace_summaries(query).await,
             CloudTelemetryWriteMode::Cloud => {
-                refuse_cloud_environment_filter(&query)?;
+                refuse_cloud_unsupported_filters(&query)?;
                 self.cloud
                     .query_trace_summaries(Self::clamped(query, &resolution))
                     .await
@@ -552,7 +556,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.count_traces(query).await,
             CloudTelemetryWriteMode::Cloud => {
-                refuse_cloud_environment_filter(&query)?;
+                refuse_cloud_unsupported_filters(&query)?;
                 self.cloud
                     .count_traces(Self::clamped(query, &resolution))
                     .await
@@ -643,6 +647,9 @@ impl OtelStorage for CloudRoutedOtelStorage {
     }
 
     async fn query_span_stats(&self, query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>> {
+        let Some(query) = self.scope_span_stats_to_environment(query).await? else {
+            return Ok(Vec::new());
+        };
         match self.resolve_span_stats(&query).await? {
             CloudTelemetryWriteMode::Local => self.local.query_span_stats(query).await,
             CloudTelemetryWriteMode::Cloud => self.cloud.query_span_stats(query).await,
@@ -650,6 +657,9 @@ impl OtelStorage for CloudRoutedOtelStorage {
     }
 
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64> {
+        let Some(query) = self.scope_span_stats_to_environment(query).await? else {
+            return Ok(0);
+        };
         match self.resolve_span_stats(&query).await? {
             CloudTelemetryWriteMode::Local => self.local.count_span_stats(query).await,
             CloudTelemetryWriteMode::Cloud => self.cloud.count_span_stats(query).await,
@@ -1007,6 +1017,31 @@ fn split_global_trace_query(
 }
 
 impl CloudRoutedOtelStorage {
+    /// Narrow an environment-filtered span-stats query to the environment's
+    /// project. An environment belongs to one project, and every backend
+    /// already looks for its spans there only, so the other selected
+    /// projects contribute nothing to the report; left in, they would make
+    /// a report on a local project's environment refuse as mixed-source
+    /// whenever a Cloud-primary project is also selected (or no project is
+    /// named, which selects them all). `None` when the environment does not
+    /// exist or its project is not selected: nothing matches.
+    async fn scope_span_stats_to_environment(
+        &self,
+        mut query: SpanStatsQuery,
+    ) -> StorageResult<Option<SpanStatsQuery>> {
+        let Some(environment_id) = query.environment_id else {
+            return Ok(Some(query));
+        };
+        let Some(project_id) = self.write_modes.environment_project(environment_id).await? else {
+            return Ok(None);
+        };
+        if !query.project_ids.contains(&project_id) {
+            return Ok(None);
+        }
+        query.project_ids = vec![project_id];
+        Ok(Some(query))
+    }
+
     /// Resolve a multi-project span-stats query.
     ///
     /// Span stats aggregate across several projects at once, and there is no
@@ -1097,6 +1132,7 @@ mod tests {
     #[derive(Default)]
     struct CountingCloudSource {
         query_spans: AtomicUsize,
+        span_stats: AtomicUsize,
         trace_summaries: AtomicUsize,
         count_traces: AtomicUsize,
         get_trace: AtomicUsize,
@@ -1209,9 +1245,11 @@ mod tests {
             Ok(Vec::new())
         }
         async fn query_span_stats(&self, _query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>> {
+            self.span_stats.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }
         async fn count_span_stats(&self, _query: SpanStatsQuery) -> StorageResult<u64> {
+            self.span_stats.fetch_add(1, Ordering::SeqCst);
             Ok(0)
         }
     }
@@ -1409,28 +1447,80 @@ mod tests {
             end_time: Some(now),
             ..Default::default()
         };
+        assert_every_trace_read_refuses(
+            &routed,
+            &cloud,
+            query,
+            CloudUnsupportedTraceFilter::Environment { environment_id: 3 },
+        )
+        .await;
+    }
+
+    /// The span list, the count and the summaries all refuse `query` with
+    /// the Cloud filter refusal naming `filter`, without asking Cloud.
+    async fn assert_every_trace_read_refuses(
+        routed: &CloudRoutedOtelStorage,
+        cloud: &CountingCloudSource,
+        query: TraceQuery,
+        filter: CloudUnsupportedTraceFilter,
+    ) {
         let refused = |error: OtelError| match error {
-            OtelError::EnvironmentFilterUnavailableInCloud {
-                project_id,
-                environment_id,
-            } => (project_id, environment_id),
-            other => panic!("expected the Cloud environment refusal, got {other:?}"),
+            OtelError::TraceFilterUnavailableInCloud { project_id, filter } => (project_id, filter),
+            other => panic!("expected the Cloud filter refusal, got {other:?}"),
         };
         let spans = routed
             .query_spans(query.clone())
             .await
             .expect_err("span list");
-        assert_eq!(refused(spans), (7, 3));
+        assert_eq!(refused(spans), (7, filter));
         let count = routed.count_traces(query.clone()).await.expect_err("count");
-        assert_eq!(refused(count), (7, 3));
+        assert_eq!(refused(count), (7, filter));
         let summaries = routed
             .query_trace_summaries(query)
             .await
             .expect_err("summaries");
-        assert_eq!(refused(summaries), (7, 3));
+        assert_eq!(refused(summaries), (7, filter));
         assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 0);
         assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 0);
         assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 0);
+    }
+
+    /// Cloud spans carry no deployment, so a deployment filter on a window
+    /// Cloud serves is refused the same way: before, the span list and the
+    /// count ignored it, and a page of one span could be another
+    /// deployment's.
+    #[tokio::test]
+    async fn a_deployment_filter_on_a_cloud_served_window_is_refused_by_every_trace_read() {
+        let (routed, cloud, now) = cloud_served_routed(3);
+        let query = TraceQuery {
+            project_id: 7,
+            deployment_id: Some(42),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_every_trace_read_refuses(
+            &routed,
+            &cloud,
+            query,
+            CloudUnsupportedTraceFilter::Deployment { deployment_id: 42 },
+        )
+        .await;
+    }
+
+    /// The refusal tells the operator which filter Cloud cannot apply, and
+    /// how to get an answer.
+    #[test]
+    fn the_cloud_filter_refusal_names_the_filter_and_the_way_out() {
+        let message = OtelError::TraceFilterUnavailableInCloud {
+            project_id: 7,
+            filter: CloudUnsupportedTraceFilter::Deployment { deployment_id: 42 },
+        }
+        .to_string();
+        assert!(message.contains("project 7"), "{message}");
+        assert!(message.contains("by deployment 42"), "{message}");
+        assert!(message.contains("Clear the deployment filter"), "{message}");
     }
 
     /// Without an environment filter the same Cloud-served reads still go
@@ -1453,6 +1543,165 @@ mod tests {
         assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 1);
         assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 1);
         assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 1);
+    }
+
+    /// A routed store over a database answering, per span-stats read, the
+    /// environment's project (1), then projects 1 (local) and 2 (Cloud-primary
+    /// for the whole window), `reads` times; and its Cloud source.
+    fn local_and_cloud_projects_routed(
+        reads: usize,
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        Arc<crate::test_support::MockOtelStorage>,
+    ) {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        use temps_entities::project_telemetry_write_intervals::{
+            Model, TelemetrySignalGroup, TelemetryWriteIntervalReason,
+        };
+        let now = chrono::Utc::now();
+        let cloud_interval = Model {
+            id: 1,
+            project_id: 2,
+            signal_group: TelemetrySignalGroup::Spans,
+            mode: CloudTelemetryWriteMode::Cloud,
+            effective_from: now - chrono::Duration::days(30),
+            effective_to: None,
+            reason: TelemetryWriteIntervalReason::Operator,
+        };
+        let project = |id: i32| {
+            BTreeMap::from([
+                ("id", Value::Int(Some(id))),
+                (
+                    "name",
+                    Value::String(Some(Box::new(format!("project-{id}")))),
+                ),
+                (
+                    "slug",
+                    Value::String(Some(Box::new(format!("project-{id}")))),
+                ),
+            ])
+        };
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..reads {
+            db = db
+                .append_query_results([vec![BTreeMap::from([("project_id", Value::Int(Some(1)))])]])
+                .append_query_results([vec![project(1), project(2)]])
+                .append_query_results([vec![cloud_interval.clone()]]);
+        }
+        let cloud = Arc::new(CountingCloudSource::default());
+        let local = Arc::new(crate::test_support::MockOtelStorage::default());
+        let routed = CloudRoutedOtelStorage::new(
+            local.clone(),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        (routed, cloud, local)
+    }
+
+    fn span_stats_query(project_ids: Vec<i32>, environment_id: Option<i32>) -> SpanStatsQuery {
+        let end = chrono::Utc::now();
+        SpanStatsQuery {
+            project_ids,
+            start_time: end - chrono::Duration::hours(1),
+            end_time: end,
+            service_name: None,
+            span_name: None,
+            name_pattern: None,
+            kind: None,
+            status: None,
+            environment_id,
+            deployment_id: None,
+            attributes: None,
+            min_duration_ms: None,
+            min_count: 1,
+            sort_by: Default::default(),
+            sort_order: Default::default(),
+            limit: None,
+            offset: None,
+            apdex_threshold_ms: None,
+        }
+    }
+
+    /// An operations report on local project 1's environment, with
+    /// Cloud-primary project 2 also selected (as when no project is named
+    /// and every project is), is served by the local store for project 1
+    /// alone: before, it was refused as a report spanning two sources.
+    #[tokio::test]
+    async fn an_environment_report_is_scoped_to_the_environment_project() {
+        let (routed, cloud, local) = local_and_cloud_projects_routed(2);
+        let query = span_stats_query(vec![1, 2], Some(5));
+        local.spans.lock().unwrap().extend([
+            stats_span(1, "checkout", query.start_time),
+            stats_span(2, "checkout", query.start_time),
+        ]);
+        let stats = routed
+            .query_span_stats(query.clone())
+            .await
+            .expect("an environment report over local and Cloud projects");
+        let count = routed.count_span_stats(query).await.expect("its count");
+        assert_eq!(cloud.span_stats.load(Ordering::SeqCst), 0);
+        // Only the environment's project is reported on.
+        assert_eq!(stats.iter().map(|s| s.project_id).collect::<Vec<_>>(), [1]);
+        assert_eq!(count, 1);
+    }
+
+    fn stats_span(
+        project_id: i32,
+        name: &str,
+        window_start: chrono::DateTime<chrono::Utc>,
+    ) -> SpanRecord {
+        let at = window_start + chrono::Duration::minutes(10);
+        SpanRecord {
+            ingest_identity: None,
+            project_id,
+            deployment_id: None,
+            resource: crate::types::ResourceInfo {
+                service_name: "checkout-api".to_string(),
+                service_version: None,
+                deployment_environment: None,
+                attributes: Default::default(),
+            },
+            trace_id: format!("{project_id:032x}"),
+            span_id: format!("{project_id:016x}"),
+            parent_span_id: None,
+            name: name.to_string(),
+            kind: crate::types::SpanKind::Server,
+            start_time: at,
+            end_time: at + chrono::Duration::milliseconds(20),
+            duration_ms: 20.0,
+            status_code: crate::types::SpanStatusCode::Ok,
+            status_message: String::new(),
+            attributes: Default::default(),
+            events: Vec::new(),
+        }
+    }
+
+    /// An environment whose project is not selected matches nothing, and
+    /// no store is asked.
+    #[tokio::test]
+    async fn an_environment_outside_the_selected_projects_reports_nothing() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([("project_id", Value::Int(Some(9)))])]]);
+        let cloud = Arc::new(CountingCloudSource::default());
+        let routed = CloudRoutedOtelStorage::new(
+            Arc::new(crate::test_support::MockOtelStorage::default()),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        let stats = routed
+            .query_span_stats(span_stats_query(vec![1, 2], Some(5)))
+            .await
+            .expect("an empty report");
+        assert!(stats.is_empty());
+        assert_eq!(cloud.span_stats.load(Ordering::SeqCst), 0);
     }
 
     // ── Metric routing (ADR-043 §3) ───────────────────────────────────────
