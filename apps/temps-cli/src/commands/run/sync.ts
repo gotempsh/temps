@@ -35,7 +35,11 @@ import {
 } from './workspace.js'
 
 export interface SandboxOps {
-  exec(script: string): Promise<{ exit_code: number; stdout: string; stderr: string }>
+  /**
+   * `mustFinish`: a step that runs even after the sync was cancelled (it
+   * records what was already applied, or cleans up), bounded on its own.
+   */
+  exec(script: string, mustFinish?: boolean): Promise<{ exit_code: number; stdout: string; stderr: string }>
   readFile(path: string): Promise<Buffer>
 }
 
@@ -56,6 +60,8 @@ export interface SyncOptions {
   superseded?: () => string | null
   /** Where the sandbox writes the pieces (default: a fresh dir under its home). */
   outDir?: string
+  /** Cancels the sync; checked last before anything is applied to the checkout. */
+  signal?: AbortSignal
 }
 
 /** Where a patch that did not apply is kept: one copy per sandbox, next to its pending sync point. */
@@ -128,6 +134,10 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
       }
       return false
     }
+    if (o.signal?.aborted) {
+      if (header.size > 0) o.log(`temps run: the sync of ${o.sandboxId} was cancelled before applying anything.`)
+      return false
+    }
     const conflictFile = conflictPatchFile(o.pendingFile)
     const applied = applyPatchFile(o.ws.root, patchFile, conflictFile)
     if (!(o.quiet && applied.repeated) && (!o.quiet || header.size > 0)) o.log(`temps run: ${applied.message}`)
@@ -141,7 +151,8 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
       writeFileSync(o.pendingFile, `${header.tree}\n`, { mode: 0o600 })
       let failure: string
       try {
-        const adv = await ops.exec(advanceScript(o.workDir, header.tree))
+        // Applied: recorded even if the sync is being cancelled.
+        const adv = await ops.exec(advanceScript(o.workDir, header.tree), true)
         if (adv.exit_code === 0) {
           rmSync(o.pendingFile, { force: true })
           return true
@@ -158,7 +169,7 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
     }
     return true
   } finally {
-    await ops.exec(pullCleanupScript(outDir)).catch(() => undefined)
+    await ops.exec(pullCleanupScript(outDir), true).catch(() => undefined)
     rmSync(local, { recursive: true, force: true })
   }
 }

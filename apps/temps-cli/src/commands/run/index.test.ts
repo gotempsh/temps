@@ -726,3 +726,46 @@ test('forwarded variables carry a session token the staged command checks before
     else process.env.EXTRA_VAR = saved.extra
   }
 })
+
+test('each run on a reused tab records and stops only its own process', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  launchThenDrop = true
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  try {
+    const pidFiles: string[] = []
+    for (let i = 0; i < 2; i++) {
+      writeBodies = []
+      await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo, tab: 'fixed' }))
+      const staged = writeBodies
+        .map((b) => JSON.parse(b) as { path: string; contents_b64: string })
+        .find((b) => b.path.includes('/temps-run/cmd/'))
+      const script = Buffer.from(staged?.contents_b64 ?? '', 'base64').toString()
+      const m = /\/tmp\/temps-run\/(fixed-[0-9a-f]{8})\.pid/.exec(script)
+      expect(m).not.toBeNull()
+      pidFiles.push(m?.[1] ?? '')
+    }
+    expect(pidFiles[0]).not.toBe(pidFiles[1])
+  } finally {
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+})
+
+test('an explicit sandbox not seeded from this checkout starts in its own directory', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  const unlinked = await resolveSandbox(api, ws, { sandbox: 'sbx_new' })
+  expect(unlinked.unseeded).toBe(true)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl: api.baseUrl, createdAt: '' } })
+  const linked = await resolveSandbox(api, ws, { sandbox: 'sbx_new' })
+  expect(linked.unseeded).toBe(false)
+})

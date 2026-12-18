@@ -307,6 +307,17 @@ test('a staged command runs from its file and removes it', () => {
   expect(launchCommand('/x/run-abc-n1.sh')).toBe("exec sh '/x/run-abc-n1.sh'")
 })
 
+test('a branch that shares its name with a tag is still named as the branch', () => {
+  const root = gitRepo()
+  execFileSync('git', ['-C', root, 'checkout', '-q', '-b', 'release'])
+  execFileSync('git', ['-C', root, 'tag', 'release'])
+  const ws = identifyWorkspace(root, 'u')
+  expect(ws.branch).toBe('release')
+  execFileSync('git', ['-C', root, 'tag', '-d', 'release'], { stdio: 'ignore' })
+  // Adding or removing the tag does not change which sandbox it is.
+  expect(identifyWorkspace(root, 'u').key).toBe(ws.key)
+})
+
 test('a checkout whose directory name ends in a space is not mistaken for its sibling', () => {
   const parent = scratch()
   for (const name of ['repo', 'repo ']) {
@@ -1045,6 +1056,9 @@ describe('syncOnce', () => {
       tamper?: (piece: Buffer) => Buffer
       superseded?: () => string | null
       quiet?: boolean
+      signal?: AbortSignal
+      /** Called on each piece read (lets a test act mid-transfer). */
+      onRead?: () => void
     } = {},
   ) {
     const root = gitRepo()
@@ -1064,7 +1078,10 @@ describe('syncOnce', () => {
         const r = sh('/', script)
         return { exit_code: r.code, stdout: r.stdout, stderr: r.stderr }
       },
-      readFile: async (path) => (opts.tamper ? opts.tamper(readFileSync(path)) : readFileSync(path)),
+      readFile: async (path) => {
+        opts.onRead?.()
+        return opts.tamper ? opts.tamper(readFileSync(path)) : readFileSync(path)
+      },
     }
     const logs: string[] = []
     const pendingFile = join(scratch(), 'pending', 'sbx_test.tree')
@@ -1079,9 +1096,22 @@ describe('syncOnce', () => {
         pendingFile,
         outDir,
         superseded: opts.superseded,
+        signal: opts.signal,
       })
     return { root, box, sync, logs, pendingFile }
   }
+
+  test('a sync cancelled while it transfers applies nothing and leaves the change for later', async () => {
+    const cancel = new AbortController()
+    const t = setup({ signal: cancel.signal, onRead: () => cancel.abort() })
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    expect(await t.sync()).toBe(false)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+    expect(t.logs.join('\n')).toContain('cancelled before applying anything')
+    // Not lost: the sync point did not move, so the next pull still has it.
+    expect(existsSync(t.pendingFile)).toBe(false)
+    expect(pullFrom(t.box).patch.toString()).toContain('diff --git a/a.txt')
+  })
 
   test('applies the changes, then has nothing left to apply', async () => {
     const t = setup()

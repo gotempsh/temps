@@ -152,7 +152,10 @@ export function workspaceKey(apiUrl: string, root: string, branch: string | null
 
 /** Which revision a checkout is on: its branch, or the commit of a detached HEAD. */
 function checkoutState(root: string): { branch: string | null; detachedAt: string | null } {
-  const branch = git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  // The full ref, cut at exactly `refs/heads/`: `--short` would answer
+  // `heads/release` when a tag is also called `release`.
+  const ref = git(root, ['symbolic-ref', '--quiet', 'HEAD'])
+  const branch = ref?.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : null
   return { branch, detachedAt: branch ? null : git(root, ['rev-parse', '-q', '--verify', 'HEAD']) }
 }
 

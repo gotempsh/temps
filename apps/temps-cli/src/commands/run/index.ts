@@ -147,12 +147,12 @@ async function exec(a: Api, id: string, script: string, signal?: AbortSignal): P
   return res
 }
 
-async function readFile(a: Api, id: string, path: string): Promise<Buffer> {
+async function readFile(a: Api, id: string, path: string, signal?: AbortSignal): Promise<Buffer> {
   // api-coverage: GET /v1/sandboxes/{id}/fs/read
   const res = await request<{ contents_b64: string }>(
     a,
     `/${encodeURIComponent(id)}/fs/read?path=${encodeURIComponent(path)}`,
-    {},
+    { signal },
     TRANSFER_TIMEOUT_MS,
   )
   if (!res) throw new Error(`${path} not found in sandbox ${id}`)
@@ -248,7 +248,11 @@ export async function resolveSandbox(
   if (opts.sandbox) {
     const sbx = await getSandbox(a, opts.sandbox)
     if (!sbx) throw new Error(`Sandbox ${opts.sandbox} not found`)
-    return { sbx, managed: false }
+    // Only a sandbox seeded from this checkout mirrors its directories; any
+    // other (one made with --no-upload, someone else's) starts in its own
+    // working directory.
+    const mirrors = ws.isGit && explicitSandboxMismatch(readState(), opts.sandbox, ws) === null
+    return { sbx, managed: false, unseeded: !mirrors }
   }
   // One setup per workspace at a time: a second `temps run` started while
   // the first is still uploading waits for it and reuses its sandbox.
@@ -541,10 +545,18 @@ async function pull(
   a: Api,
   sbx: SandboxInfo,
   ws: WorkspaceIdentity,
-  { quiet = false, automatic = false }: { quiet?: boolean; automatic?: boolean } = {},
+  {
+    quiet = false,
+    automatic = false,
+    signal,
+  }: { quiet?: boolean; automatic?: boolean; signal?: AbortSignal } = {},
 ): Promise<boolean> {
   try {
-    const ops: SandboxOps = { exec: (script) => exec(a, sbx.id, script), readFile: (path) => readFile(a, sbx.id, path) }
+    const ops: SandboxOps = {
+      exec: (script, mustFinish) =>
+        exec(a, sbx.id, script, !signal ? undefined : mustFinish ? AbortSignal.timeout(STOP_GRACE_MS) : signal),
+      readFile: (path) => readFile(a, sbx.id, path, signal),
+    }
     const sync = () =>
       syncOnce(ops, {
         ws,
@@ -556,6 +568,7 @@ async function pull(
         // A run whose sandbox was replaced (`--new`) stops syncing on its own:
         // two sandboxes must not both write into one checkout.
         superseded: automatic ? () => supersededBy(ws, sbx.id) : undefined,
+        signal,
       })
     return await withFileLock(pullLockFile(ws.key), sync, {
       timeoutMs: quiet ? 0 : 10 * 60 * 1000,
@@ -673,6 +686,11 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   if (sessionToken) env[SESSION_TOKEN_VAR] = sessionToken
   const { sbx, managed, unseeded } = await resolveSandbox(a, ws, opts)
   const tab = opts.tab ?? newTabId()
+  // This invocation's own name for its pid file: a stop (even one sent
+  // before the command has written its pid) can only reach the process
+  // this run started, never an earlier one on a reused tab or the program
+  // of a tab it refused to join.
+  const invocation = `${tab}-${randomBytes(4).toString('hex')}`
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
   const unsafeRoot = [ws.root, logicalRoot(cwd, ws.root), real(ws.root), sbx.cwd].find((p) => !sameInJsonString(p))
   const mapPaths = !tty && opts.pathMap !== false && ws.root !== sbx.cwd && unsafeRoot === undefined
@@ -689,7 +707,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     binary: spec.binary,
     args: agentArgs(spec, args, opts.bypass !== false),
     tty,
-    tab,
+    tab: invocation,
     sessionToken,
   })
 
@@ -705,6 +723,8 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // connection, a handshake still pending). Nothing between here and
   // `clearInterval` below throws: the session's own errors are caught.
   let syncing = false
+  // Cancels a periodic sync still running when the run ends (see below).
+  const syncCancel = new AbortController()
   let syncTimer: ReturnType<typeof setInterval> | null = null
   let launched = false
   const onLaunched = () => {
@@ -713,7 +733,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     syncTimer = setInterval(() => {
       if (syncing) return
       syncing = true
-      void pull(a, sbx, ws, { quiet: true, automatic: true })
+      void pull(a, sbx, ws, { quiet: true, automatic: true, signal: syncCancel.signal })
         .catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
         .finally(() => {
           syncing = false
@@ -740,7 +760,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     mapErr: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     stopRemote: async (signal = 'TERM') => {
-      const res = await exec(a, sbx.id, stopScript(tab, signal), AbortSignal.timeout(STOP_GRACE_MS)).catch(
+      const res = await exec(a, sbx.id, stopScript(invocation, signal), AbortSignal.timeout(STOP_GRACE_MS)).catch(
         () => null,
       )
       return res?.stdout.trim() === 'stopped'
@@ -759,10 +779,22 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // agent's exit status should not wait on a slow server.
   const waitUntil = Date.now() + FINAL_SYNC_WAIT_MS
   while (syncing && Date.now() < waitUntil) await new Promise((r) => setTimeout(r, 100))
+  const overran = syncing
+  if (overran) {
+    // Cancelled, not left behind: it would keep this process alive and
+    // could still apply changes after we reported skipping them. What it
+    // already applied is recorded, within a short bound.
+    syncCancel.abort()
+    const settleBy = Date.now() + 2 * STOP_GRACE_MS
+    while (syncing && Date.now() < settleBy) await new Promise((r) => setTimeout(r, 50))
+  }
   if (result.detached) {
     log(`temps run: detached; the agent keeps running in ${sbx.id} (tab ${tab}).`)
-  } else if (syncing) {
-    log(`temps run: a sync of ${sbx.id} is still running; skipping the final one. Run \`temps sandbox pull\` later.`)
+  } else if (overran) {
+    log(
+      `temps run: a sync of ${sbx.id} did not finish within ${FINAL_SYNC_WAIT_MS / 1000}s and was cancelled; ` +
+        'skipping the final one. Run `temps sandbox pull` later.',
+    )
   } else if (!result.launched) {
     // The agent never ran, so nothing it did needs bringing back; changes an
     // earlier run left (say with --no-pull) stay in the sandbox until a
