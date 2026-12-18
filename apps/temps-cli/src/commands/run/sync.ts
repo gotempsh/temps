@@ -41,6 +41,7 @@ import {
   blobHasher,
   branchMismatch,
   parsePullOutput,
+  patchModesInCheckout,
   pullCleanupScript,
   pullOutDir,
   pullScript,
@@ -114,14 +115,20 @@ function settleApplying(o: SyncOptions): string | null {
       cwd: o.ws.root,
       encoding: 'utf8',
     })
-    if (inCheckout.status === 0) {
+    let modes: boolean
+    try {
+      modes = inCheckout.status === 0 && patchModesInCheckout(o.ws.root, rec.patch)
+    } catch (e) {
+      return `could not check whether the last interrupted sync was applied (${(e as Error).message})`
+    }
+    if (modes) {
       renameSync(rec.tree, o.pendingFile)
       rmSync(rec.patch, { force: true })
       return null
     }
     // 1 is "does not apply": the patch is not in the checkout. Anything else
     // (git missing or killed, a broken repository) proves nothing.
-    if (inCheckout.status !== 1) {
+    if (inCheckout.status !== 0 && inCheckout.status !== 1) {
       const why = inCheckout.error?.message ?? (inCheckout.stderr.trim() || `git exited with ${inCheckout.signal ?? inCheckout.status}`)
       return `could not check whether the last interrupted sync was applied (${why})`
     }

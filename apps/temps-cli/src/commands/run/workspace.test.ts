@@ -16,6 +16,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -40,6 +41,7 @@ import {
   launchCommand,
   parsePullOutput,
   PATCH_PART_BYTES,
+  patchModesInCheckout,
   pullScript,
   READY_MARKER,
   SESSION_TOKEN_VAR,
@@ -50,6 +52,7 @@ import {
   stageForcedScript,
   stopScript,
   takeOverStale,
+  unquoteGitPath,
   updateState,
   UPLOAD_CHUNK_BYTES,
   UPLOAD_TRANSPORT_LIMIT_BYTES,
@@ -1119,6 +1122,26 @@ test('filePieces reads a file in pieces and never yields nothing', () => {
   expect([...filePieces(join(d, 'empty'), 4)].map((b) => b.length)).toEqual([0])
 })
 
+describe('patch modes', () => {
+  test('a mode change counts as in the checkout only when the file has that mode', () => {
+    const root = gitRepo()
+    chmodSync(join(root, 'a.txt'), 0o755)
+    const patch = join(scratch(), 'mode.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff']))
+    expect(patchModesInCheckout(root, patch)).toBe(true)
+    chmodSync(join(root, 'a.txt'), 0o644)
+    expect(patchModesInCheckout(root, patch)).toBe(false)
+  })
+
+  test('git-quoted paths are turned back into their bytes', () => {
+    expect(unquoteGitPath('plain name.txt').toString()).toBe('plain name.txt')
+    expect(unquoteGitPath('"tab\\there"').toString()).toBe('tab\there')
+    expect(unquoteGitPath('"q\\"uote"').toString()).toBe('q"uote')
+    expect(unquoteGitPath('"caf\\303\\251"').toString('utf8')).toBe('café')
+    expect(unquoteGitPath('"x\\377"')).toEqual(Buffer.from([0x78, 0xff]))
+  })
+})
+
 describe('syncOnce', () => {
   /** A local directory standing in for the sandbox. */
   function setup(
@@ -1288,6 +1311,15 @@ describe('syncOnce', () => {
     expect(t.logs.join('\n')).toContain('could not check whether the last interrupted sync was applied')
     expect(existsSync(applyingFiles(t.pendingFile).tree)).toBe(true)
     expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+  })
+
+  test('an interrupted sync that only made a file executable is applied, not taken as done', async () => {
+    const t = setup()
+    chmodSync(join(t.box, 'a.txt'), 0o755)
+    // Recorded but never applied: git's reverse check passes on content alone.
+    leaveApplying(t, false)
+    expect(await t.sync()).toBe(true)
+    expect(statSync(join(t.root, 'a.txt')).mode & 0o111).not.toBe(0)
   })
 
   test('a patch that does not apply leaves no apply record behind', async () => {

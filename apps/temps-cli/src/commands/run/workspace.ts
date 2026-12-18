@@ -1066,6 +1066,65 @@ function fileDigest(path: string): string {
 }
 
 /**
+ * Undo git's C-style quoting of a path in its output (`"a\\"b\\303\\251"`),
+ * to bytes; an unquoted path is returned as is.
+ */
+export function unquoteGitPath(p: string): Buffer {
+  if (!(p.length >= 2 && p.startsWith('"') && p.endsWith('"'))) return Buffer.from(p)
+  const body = p.slice(1, -1)
+  const out: number[] = []
+  const simple: Record<string, number> = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, '"': 34, '\\': 92 }
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i] as string
+    if (c !== '\\') {
+      out.push(...Buffer.from(c))
+      continue
+    }
+    const next = body[i + 1] ?? ''
+    if (/[0-7]/.test(next)) {
+      out.push(Number.parseInt(body.slice(i + 1, i + 4), 8))
+      i += 3
+    } else {
+      out.push(simple[next] ?? next.charCodeAt(0))
+      i += 1
+    }
+  }
+  return Buffer.from(out)
+}
+
+/**
+ * Whether the checkout at `root` already has the file modes `file` sets
+ * (an executable bit, a symlink). `git apply --reverse --check` only warns
+ * when they differ, so a patch whose content is in the checkout but whose
+ * mode change is not would otherwise count as applied. Throws when git
+ * cannot read the patch.
+ */
+export function patchModesInCheckout(root: string, file: string): boolean {
+  const res = spawnSync('git', ['-c', 'core.quotepath=off', 'apply', '--summary', file], { cwd: root, encoding: 'utf8' })
+  if (res.status !== 0) {
+    throw new Error(`could not read the patch ${file} (${res.error?.message ?? (res.stderr.trim() || `git exited with ${res.signal ?? res.status}`)})`)
+  }
+  for (const line of res.stdout.split('\n')) {
+    const m = /^ (?:mode change \d+ => |create mode )(\d+) (.+)$/.exec(line)
+    if (!m) continue
+    const want = m[1] as string
+    const path = Buffer.concat([Buffer.from(`${root}/`), unquoteGitPath(m[2] as string)])
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(path)
+    } catch {
+      return false
+    }
+    if (want === '120000') {
+      if (!st.isSymbolicLink()) return false
+    } else if (want === '100755' || want === '100644') {
+      if (!st.isFile() || ((st.mode & 0o111) !== 0) !== (want === '100755')) return false
+    }
+  }
+  return true
+}
+
+/**
  * Apply a patch file from `pull` to the local checkout, without loading it
  * into memory. When it does not apply, it is kept at `saveTo` (default: a
  * new file in the temp dir) for applying by hand. A patch is everything
@@ -1089,7 +1148,7 @@ export function applyPatchFile(
   // Already applied, typically by hand from the copy saved after a
   // conflict: the checkout has these changes, so the sync can move on.
   const reverse = spawnSync('git', ['apply', '--binary', '--reverse', '--check', file], { cwd: root, encoding: 'utf8' })
-  if (reverse.status === 0) {
+  if (reverse.status === 0 && patchModesInCheckout(root, file)) {
     return { ok: true, message: "The sandbox's changes are already in the checkout; recorded them as synced." }
   }
   const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)

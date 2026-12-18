@@ -206,7 +206,7 @@ export class FrameDecoder {
  *   left when it exits) always gets through, so what a cut drops comes from
  *   processes it left running, and the program's exit status is kept.
  */
-export const PIPE_HELPER = String.raw`use strict;
+const PIPE_HELPER_SOURCE = String.raw`use strict;
 use warnings;
 use POSIX ();
 use Time::HiRes ();
@@ -220,9 +220,9 @@ $SIG{PIPE} = 'IGNORE';
 binmode STDIN;
 binmode STDOUT;
 my $MAX_PENDING = 1 << 20;
-# Seconds of output relayed after the program exits; settable only so tests
-# need not wait 30 seconds.
-my $DRAIN_CAP = ($ENV{TEMPS_RUN_TEST_DRAIN_CAP} || 30) + 0;
+# Seconds of output relayed after the program exits; fixed when the helper
+# is written (see pipeHelper), never read from the environment.
+my $DRAIN_CAP = __DRAIN_CAP__;
 my $blocked = 0; # seconds spent waiting on the client in frame()
 
 pipe(my $cin_r, my $cin_w) or die "temps run: pipe: $!\n";
@@ -324,3 +324,17 @@ my $code = ($status & 127) ? 128 + ($status & 127) : ($status >> 8);
 frame('X', "$code");
 exit $code;
 `
+
+/**
+ * The helper with a given cut-off (see {@link PIPE_HELPER}); only tests
+ * pass anything but the default, so they need not wait 30 seconds.
+ */
+export function pipeHelper(drainCapSeconds = 30): string {
+  if (!Number.isInteger(drainCapSeconds) || drainCapSeconds < 1) {
+    throw new Error(`The pipe helper's cut-off must be a whole number of seconds, at least 1 (got ${drainCapSeconds})`)
+  }
+  return PIPE_HELPER_SOURCE.replace('__DRAIN_CAP__', String(drainCapSeconds))
+}
+
+/** What runs in the sandbox in piped mode. */
+export const PIPE_HELPER = pipeHelper()
