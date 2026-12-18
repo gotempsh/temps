@@ -28,7 +28,8 @@
 //! rule arrives with the code that reads them (ADR-131, phase 2).
 //!
 //! `down` drops the tables. It refuses when `up` could not rebuild what it
-//! would drop: a revision recorded after the upgrade; a recovered revision
+//! would drop: a revision or a vault membership recorded after the upgrade
+//! (a membership's `added_at` would be lost); a recovered revision
 //! whose source grant or session is gone (a sandbox deletion cascades its
 //! grants away) or no longer matches; or a vault whose membership rows no
 //! longer match its `service_ids`.
@@ -197,9 +198,15 @@ INSERT INTO access_vault_services(vault_id, service_id)
 "#;
 
 const DOWN: &str = r#"
+-- Writes to these tables (and the cascades and triggers they fire) are what
+-- the checks below read. Hold them off until the tables are dropped, so a
+-- sandbox deleted or a service edited mid-downgrade cannot slip in between
+-- a check that passed and the drop that loses what it would have refused.
+LOCK TABLE sandboxes, sandbox_access_services, sandbox_service_grants,
+ access_vaults, access_bundles, access_sessions IN SHARE ROW EXCLUSIVE MODE;
 DO $$
 DECLARE
- services_recorded bigint := 0; bundles_recorded bigint := 0;
+ services_recorded bigint := 0; bundles_recorded bigint := 0; memberships_recorded bigint := 0;
  services_lost bigint := 0; bundles_lost bigint := 0; vaults_lost bigint := 0;
 BEGIN
  IF to_regclass('access_service_revisions') IS NOT NULL THEN
@@ -239,13 +246,17 @@ BEGIN
              WHERE m.bundle_id = r.bundle_id AND m.revision = r.revision ORDER BY 1));
  END IF;
  IF to_regclass('access_vault_services') IS NOT NULL THEN
+  -- `up` cannot know when a member joined: only memberships that predate
+  -- the upgrade have no `added_at`.
+  SELECT count(*) INTO memberships_recorded FROM access_vault_services
+   WHERE added_at IS NOT NULL;
   SELECT count(*) INTO vaults_lost FROM access_vaults v
    WHERE ARRAY(SELECT DISTINCT x FROM unnest(v.service_ids) AS x ORDER BY 1)
      IS DISTINCT FROM
      ARRAY(SELECT m.service_id FROM access_vault_services m WHERE m.vault_id = v.id ORDER BY 1);
  END IF;
- IF services_recorded > 0 OR bundles_recorded > 0 THEN
-  RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service and % bundle revisions were recorded since the upgrade and cannot be rebuilt', services_recorded, bundles_recorded;
+ IF services_recorded > 0 OR bundles_recorded > 0 OR memberships_recorded > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service revisions, % bundle revisions and % vault memberships were recorded since the upgrade and cannot be rebuilt', services_recorded, bundles_recorded, memberships_recorded;
  END IF;
  IF services_lost > 0 OR bundles_lost > 0 OR vaults_lost > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service and % bundle revisions recovered at the upgrade, and the membership of % vaults, no longer match the grants, sessions and vaults they were rebuilt from', services_lost, bundles_lost, vaults_lost;
@@ -446,7 +457,9 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         // Revisions recorded since the upgrade cannot be rebuilt.
         let refused = Migration.down(&manager).await.unwrap_err().to_string();
         assert!(
-            refused.contains("1 service and 1 bundle revisions were recorded"),
+            refused.contains(
+                "1 service revisions, 1 bundle revisions and 1 vault memberships were recorded"
+            ),
             "{refused}"
         );
 
@@ -468,6 +481,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261219_000001_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261218_000001_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -511,6 +528,113 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .await
             .unwrap();
         Migration.down(&manager).await.unwrap();
+        test.cleanup().await;
+    }
+
+    /// A vault member added after the upgrade carries when it joined, which
+    /// a downgrade and a new upgrade would replace with "unknown".
+    #[tokio::test]
+    async fn a_membership_added_since_the_upgrade_is_not_dropped() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model membership downgrade: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261219_000001_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261218_000001_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        db.execute_unprepared(
+            "UPDATE access_vaults SET service_ids = ARRAY['svc_one','svc_two','svc_three'] WHERE id = 'vault_a'",
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains(
+                "0 service revisions, 0 bundle revisions and 1 vault memberships were recorded"
+            ),
+            "{refused}"
+        );
+        assert_eq!(
+            rows(&db, VAULT_SERVICES).await,
+            [
+                "vault_a svc_one false",
+                "vault_a svc_three true",
+                "vault_a svc_two false"
+            ]
+        );
+        test.cleanup().await;
+    }
+
+    /// A sandbox deleted while the downgrade runs is either seen by its
+    /// checks or waits for the downgrade to finish: never deleted between a
+    /// check that passed and the drop.
+    #[tokio::test]
+    async fn a_deletion_racing_the_downgrade_is_seen_by_its_checks() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model concurrent downgrade: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261219_000001_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261218_000001_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        // Sandbox 9942 holds grant_v2, the only source of the recovered
+        // svc_one revision 2. Its deletion is under way, not yet committed.
+        let deletion = db.begin().await.unwrap();
+        deletion
+            .execute_unprepared("DELETE FROM sandboxes WHERE id = 9942")
+            .await
+            .unwrap();
+        let downgrade = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let manager = SchemaManager::new(db.as_ref());
+                Migration.down(&manager).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!downgrade.is_finished(), "the downgrade waits for the deletion");
+        deletion.commit().await.unwrap();
+
+        let refused = downgrade.await.unwrap().unwrap_err().to_string();
+        assert!(
+            refused.contains("1 service and 0 bundle revisions recovered at the upgrade"),
+            "{refused}"
+        );
+        assert_eq!(rows(&db, SERVICE_REVISIONS).await.len(), 4, "nothing was dropped");
         test.cleanup().await;
     }
 }
