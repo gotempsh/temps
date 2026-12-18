@@ -336,47 +336,63 @@ pub struct GroupedPageMetricsResponse {
     pub grouped_by: String,
 }
 
-/// How long a sample stored before its visitor row existed stays findable
-/// by a late update: about the life of the page that measured it.
-const UNLINKED_SAMPLE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-/// At most this many such samples are remembered, about 2 MB, so a burst of
-/// first visits cannot grow the map without bound; the oldest go first.
-const UNLINKED_SAMPLE_CAPACITY: u64 = 20_000;
-
-/// Where a sample was recorded and by whom: project, environment,
-/// deployment and the visitor id the request carried (derived from the
-/// request for a cookieless project).
-type UnlinkedSampleKey = (i32, Option<i32>, Option<i32>, String);
-
-/// A sample stored before its visitor or session row existed.
-#[derive(Debug, Clone)]
-struct UnlinkedSample {
-    id: i32,
-    recorded_at: UtcDateTime,
-    /// The session id the sample was recorded with, which a late update has
-    /// to name too.
-    session_id: Option<String>,
-}
-
 pub struct PerformanceService {
     db: Arc<DatabaseConnection>,
-    /// The newest sample of each visitor stored without its visitor or
-    /// session row. A first page's sample can be stored before the page
-    /// view's ingest creates those rows, leaving a foreign key NULL; the late
-    /// CLS/INP update then finds it here by the same scope and visitor id,
-    /// provided it names the same session.
-    unlinked_samples: moka::future::Cache<UnlinkedSampleKey, UnlinkedSample>,
 }
 
 impl PerformanceService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self {
-            db,
-            unlinked_samples: moka::future::Cache::builder()
-                .max_capacity(UNLINKED_SAMPLE_CAPACITY)
-                .time_to_live(UNLINKED_SAMPLE_TTL)
-                .build(),
-        }
+        Self { db }
+    }
+
+    /// The id of the visitor row of `visitor_id` in `project_id`, creating it
+    /// when the sample arrived before the page view did. Mirrors the
+    /// placeholder session-replay init writes (same columns, same
+    /// `ON CONFLICT (visitor_id, project_id)` key): no location or
+    /// attribution, `has_activity` left `false`, which the page view's ingest
+    /// fills in and flips when it touches the row. The sample is then linked
+    /// to its visitor, so a late update finds it on any server and after a
+    /// restart, and deleting the person deletes it.
+    async fn ensure_visitor_row(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+        visitor_id: &str,
+        user_agent: Option<&str>,
+    ) -> Result<i32, PerformanceError> {
+        let now = chrono::Utc::now();
+        let stmt = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"INSERT INTO visitor (
+                visitor_id, project_id, environment_id,
+                first_seen, last_seen,
+                user_agent, ip_address_id, is_crawler, crawler_name, has_activity,
+                first_referrer, first_referrer_hostname, first_channel,
+                first_utm_source, first_utm_medium, first_utm_campaign
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, NULL, false, NULL, false,
+                NULL, NULL, NULL, NULL, NULL, NULL
+            )
+            ON CONFLICT (visitor_id, project_id) DO UPDATE SET
+                first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen)
+            RETURNING id"#,
+            [
+                visitor_id.to_string().into(),
+                project_id.into(),
+                environment_id.into(),
+                now.into(),
+                now.into(),
+                user_agent.map(str::to_string).into(),
+            ],
+        );
+        let row = self.db.query_one(stmt).await?.ok_or_else(|| {
+            PerformanceError::DatabaseError(format!(
+                "visitor upsert for a Speed sample of project {project_id} returned no row"
+            ))
+        })?;
+        row.try_get::<i32>("", "id")
+            .map_err(|e| PerformanceError::DatabaseError(e.to_string()))
     }
 
     /// The metrics of the project, environment and deployment an update is
@@ -1130,11 +1146,10 @@ impl PerformanceService {
                 (None, None, None, None, None)
             };
 
-        let session_key = config.session_id.clone();
         // Look up session_id in request_sessions table
-        let session_id_i32 = if let Some(sess_id) = config.session_id {
+        let session_id_i32 = if let Some(sess_id) = config.session_id.as_deref() {
             request_sessions::Entity::find()
-                .filter(request_sessions::Column::SessionId.eq(&sess_id))
+                .filter(request_sessions::Column::SessionId.eq(sess_id))
                 .one(self.db.as_ref())
                 .await?
                 .map(|s| s.id)
@@ -1148,22 +1163,44 @@ impl PerformanceService {
         // so an unscoped lookup would match (and, on the record path,
         // update the `last_seen`/attribution of) another project's visitor
         // row for any client-supplied visitor_id on the keyed ingest path.
-        let visitor_key = config.visitor_id.clone();
-        let visitor_row = if let Some(vis_id) = config.visitor_id {
+        let visitor_row = if let Some(vis_id) = config.visitor_id.as_deref() {
             visitor::Entity::find()
-                .filter(visitor::Column::VisitorId.eq(&vis_id))
+                .filter(visitor::Column::VisitorId.eq(vis_id))
                 .filter(visitor::Column::ProjectId.eq(config.project_id))
                 .one(self.db.as_ref())
                 .await?
         } else {
             None
         };
-        let visitor_id_i32 = visitor_row.as_ref().map(|v| v.id);
+        let visitor_found = visitor_row.as_ref().map(|v| v.id);
         // A visitor a traffic filter hid (for example by the referrer it
         // arrived from) keeps an older SDK's samples, which carry no referrer
         // to judge, out of the Speed reports too.
         let excluded = config.excluded
             || (!config.referrer_checked && visitor_row.is_some_and(|v| filter_hidden(&v)));
+        // Measured before the page view created the visitor's row: create it,
+        // so the sample is linked and its late update can find it anywhere.
+        // Excluded traffic gets no visitor row from a Speed sample.
+        let visitor_id_i32 = match (visitor_found, config.visitor_id.as_deref()) {
+            (Some(found), _) => Some(found),
+            (None, Some(vis_id)) if !excluded => Some(
+                self.ensure_visitor_row(
+                    config.project_id,
+                    config.environment_id,
+                    vis_id,
+                    config.user_agent.as_deref(),
+                )
+                .await?,
+            ),
+            (None, _) => None,
+        };
+        // The session's row does not exist yet: keep the session the request
+        // named, so the page's late update can tell this sample from the
+        // visitor's samples of earlier sessions.
+        let session_key = match session_id_i32 {
+            Some(_) => None,
+            None => config.session_id.clone(),
+        };
 
         let metric = performance_metrics::ActiveModel {
             id: sea_orm::NotSet,
@@ -1194,39 +1231,10 @@ impl PerformanceService {
             viewport_width: Set(config.viewport_width),
             viewport_height: Set(config.viewport_height),
             language: Set(config.language),
+            session_key: Set(session_key),
         };
 
-        let inserted = metric.insert(self.db.as_ref()).await?;
-
-        // Stored before the page view created the visitor's or the session's
-        // row: remember it under its scope and visitor id, so the late update
-        // can still find it. Concurrent inserts can finish out of order, so
-        // an entry is only replaced by a newer sample.
-        let session_unlinked = session_key.is_some() && session_id_i32.is_none();
-        if let (true, Some(visitor)) = (visitor_id_i32.is_none() || session_unlinked, visitor_key) {
-            let sample = UnlinkedSample {
-                id: inserted.id,
-                recorded_at: inserted.recorded_at,
-                session_id: session_key,
-            };
-            self.unlinked_samples
-                .entry((
-                    config.project_id,
-                    config.environment_id,
-                    config.deployment_id,
-                    visitor,
-                ))
-                .and_compute_with(|existing| {
-                    let op = match existing {
-                        Some(entry) if entry.value().recorded_at > sample.recorded_at => {
-                            moka::ops::compute::Op::Nop
-                        }
-                        _ => moka::ops::compute::Op::Put(sample),
-                    };
-                    std::future::ready(op)
-                })
-                .await;
-        }
+        metric.insert(self.db.as_ref()).await?;
 
         Ok(())
     }
@@ -1269,71 +1277,56 @@ impl PerformanceService {
             None
         };
 
-        // The newest sample linked to this session or visitor.
-        let linked = if session_id_i32.is_some() || visitor_id_i32.is_some() {
-            let mut query = Self::metrics_in_scope(
-                config.project_id,
-                config.environment_id,
-                config.deployment_id,
-            );
-            if let Some(sess_id) = session_id_i32 {
-                query = query.filter(performance_metrics::Column::SessionId.eq(sess_id));
-            }
-            if let Some(vis_id) = visitor_id_i32 {
-                query = query.filter(performance_metrics::Column::VisitorId.eq(vis_id));
-            }
-            query.one(self.db.as_ref()).await?
-        } else {
-            None
-        };
-
-        // The visitor's newest sample stored before its rows existed, in this
-        // scope. One recorded with a session counts only for an update that
-        // names the same session.
-        let unlinked_id = match config.visitor_id.as_deref() {
-            Some(visitor) => self
-                .unlinked_samples
-                .get(&(
-                    config.project_id,
-                    config.environment_id,
-                    config.deployment_id,
-                    visitor.to_string(),
-                ))
-                .await
-                .filter(|sample| {
-                    sample.session_id.is_none() || sample.session_id == config.session_id
-                })
-                .map(|sample| sample.id),
-            None => None,
-        };
-        let unlinked = match unlinked_id {
-            Some(sample_id) => {
-                Self::metrics_in_scope(
-                    config.project_id,
-                    config.environment_id,
-                    config.deployment_id,
-                )
-                .filter(performance_metrics::Column::Id.eq(sample_id))
-                .one(self.db.as_ref())
-                .await?
-            }
-            None => None,
-        };
-
-        // Neither identifies a sample: refuse rather than update the newest
-        // row in scope, which belongs to whoever measured last, usually
-        // another visitor on another page.
-        let metric = match (linked, unlinked) {
-            (Some(linked), Some(unlinked)) if unlinked.recorded_at > linked.recorded_at => unlinked,
-            (Some(linked), _) => linked,
-            (None, Some(unlinked)) => unlinked,
-            (None, None) => {
+        // The newest sample in scope of this session and visitor. A named
+        // session always narrows the search, also when its row does not exist
+        // yet: the sample then carries the session as `session_key`. Dropping
+        // it would land the update on the visitor's sample of an earlier
+        // session.
+        let mut query = Self::metrics_in_scope(
+            config.project_id,
+            config.environment_id,
+            config.deployment_id,
+        );
+        let mut identified = false;
+        if let Some(sess_key) = config.session_id.as_deref() {
+            let unlinked = performance_metrics::Column::SessionId
+                .is_null()
+                .and(performance_metrics::Column::SessionKey.eq(sess_key));
+            query = query.filter(match session_id_i32 {
+                Some(sess_id) => performance_metrics::Column::SessionId
+                    .eq(sess_id)
+                    .or(unlinked),
+                None => unlinked,
+            });
+            identified = true;
+        }
+        if config.visitor_id.is_some() {
+            // A visitor with no row has no sample: the Speed ingest links every
+            // sample it counts to its visitor's row, creating the row.
+            let Some(vis_id) = visitor_id_i32 else {
                 return Err(PerformanceError::UnattributableUpdate {
                     project_id: config.project_id,
                     session_id: config.session_id,
                     visitor_id: config.visitor_id,
-                })
-            }
+                });
+            };
+            query = query.filter(performance_metrics::Column::VisitorId.eq(vis_id));
+            identified = true;
+        }
+        // Neither identifies a sample: refuse rather than update the newest
+        // row in scope, which belongs to whoever measured last, usually
+        // another visitor on another page.
+        let found = if identified {
+            query.one(self.db.as_ref()).await?
+        } else {
+            None
+        };
+        let Some(metric) = found else {
+            return Err(PerformanceError::UnattributableUpdate {
+                project_id: config.project_id,
+                session_id: config.session_id,
+                visitor_id: config.visitor_id,
+            });
         };
 
         let mut metric: performance_metrics::ActiveModel = metric.into();
@@ -1486,6 +1479,7 @@ mod tests {
             viewport_width: None,
             viewport_height: None,
             language: None,
+            session_key: None,
         }
     }
 
@@ -1734,179 +1728,46 @@ mod tests {
         );
     }
 
-    fn sample(id: i32, environment_id: Option<i32>, age_secs: i64) -> performance_metrics::Model {
-        performance_metrics::Model {
-            id,
-            recorded_at: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
-            ..metric_model(environment_id, None)
-        }
-    }
-
-    fn no_sessions() -> Vec<request_sessions::Model> {
-        Vec::new()
-    }
-
-    fn no_visitors() -> Vec<visitor::Model> {
-        Vec::new()
-    }
-
-    fn unlinked_record(
-        environment_id: Option<i32>,
-        session_id: Option<&str>,
-    ) -> RecordPerformanceMetricsConfig {
-        RecordPerformanceMetricsConfig {
-            visitor_id: Some("visitor-before-page-view".to_string()),
-            session_id: session_id.map(str::to_string),
-            ..record_config(environment_id, None)
-        }
-    }
-
-    fn late_update(
-        environment_id: Option<i32>,
-        session_id: Option<&str>,
-    ) -> UpdatePerformanceMetricsConfig {
-        UpdatePerformanceMetricsConfig {
-            project_id: 7,
-            environment_id,
-            deployment_id: None,
-            session_id: session_id.map(str::to_string),
-            visitor_id: Some("visitor-before-page-view".to_string()),
-            cls: Some(0.2),
-            inp: None,
-        }
-    }
-
-    /// The metric SELECT that picks a remembered sample by its id.
-    fn sample_lookup(log: &[sea_orm::Transaction]) -> String {
-        log.iter()
-            .map(|entry| format!("{entry:?}"))
-            .find(|sql| sql.contains(r#"\"performance_metrics\".\"id\" = $"#))
-            .unwrap_or_else(|| panic!("the remembered sample must be looked up by id: {log:?}"))
-    }
-
-    /// A sample remembered in one environment is not replaced by the same
-    /// visitor's sample in another: each scope keeps its own, and an update
-    /// through the first scope still finds the first sample.
+    /// A late update naming a session whose row does not exist yet looks
+    /// only at samples kept under that session: it never drops the session
+    /// and takes the visitor's newest sample, which can be an earlier
+    /// session's.
     #[tokio::test]
-    async fn an_unlinked_sample_is_remembered_per_scope() {
+    async fn an_update_naming_an_unsaved_session_keeps_to_that_session() {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                // Record in environment 3, then in environment 4.
-                .append_query_results([no_visitors()])
-                .append_query_results([vec![sample(11, Some(3), 5)]])
-                .append_query_results([no_visitors()])
-                .append_query_results([vec![sample(12, Some(4), 0)]])
-                // Late update through environment 3.
-                .append_query_results([no_visitors()])
-                .append_query_results([vec![sample(11, Some(3), 5)]])
-                .append_query_results([vec![sample(11, Some(3), 5)]])
+                .append_query_results([Vec::<request_sessions::Model>::new()])
+                .append_query_results([vec![visitor_model(5, "returning-visitor")]])
+                .append_query_results([Vec::<performance_metrics::Model>::new()])
                 .into_connection(),
         );
         let service = PerformanceService::new(db.clone());
-        service
-            .record_performance_metrics(unlinked_record(Some(3), None))
-            .await
-            .unwrap();
-        service
-            .record_performance_metrics(unlinked_record(Some(4), None))
-            .await
-            .unwrap();
 
         let result = service
-            .update_performance_metrics(late_update(Some(3), None))
+            .update_performance_metrics(UpdatePerformanceMetricsConfig {
+                project_id: 7,
+                environment_id: None,
+                deployment_id: None,
+                session_id: Some("new-session".to_string()),
+                visitor_id: Some("returning-visitor".to_string()),
+                cls: Some(0.2),
+                inp: None,
+            })
             .await;
-        assert!(
-            result.is_ok(),
-            "the first scope's sample must be found: {result:?}"
-        );
-        let lookup = sample_lookup(&transaction_log(service, db));
-        assert!(
-            lookup.contains("Int(Some(11))") && lookup.contains("Int(Some(3))"),
-            "environment 3's sample, in environment 3: {lookup}"
-        );
-    }
 
-    /// Two samples of one visitor can finish inserting out of order. The
-    /// remembered one stays the newer, whichever finished last.
-    #[tokio::test]
-    async fn an_older_sample_finishing_last_does_not_replace_a_newer_one() {
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([no_visitors()])
-                .append_query_results([vec![sample(21, None, 0)]])
-                .append_query_results([no_visitors()])
-                .append_query_results([vec![sample(20, None, 30)]])
-                .append_query_results([no_visitors()])
-                .append_query_results([vec![sample(21, None, 0)]])
-                .append_query_results([vec![sample(21, None, 0)]])
-                .into_connection(),
-        );
-        let service = PerformanceService::new(db.clone());
-        service
-            .record_performance_metrics(unlinked_record(None, None))
-            .await
-            .unwrap();
-        service
-            .record_performance_metrics(unlinked_record(None, None))
-            .await
-            .unwrap();
-
-        service
-            .update_performance_metrics(late_update(None, None))
-            .await
-            .expect("the newer sample must be found");
-        let lookup = sample_lookup(&transaction_log(service, db));
         assert!(
-            lookup.contains("Int(Some(21))"),
-            "the newer sample: {lookup}"
+            matches!(result, Err(PerformanceError::UnattributableUpdate { .. })),
+            "no sample of the new session: refused, got {result:?}"
         );
-    }
-
-    /// A sample recorded with a session is found only by an update naming
-    /// that session, even when neither session row exists yet. It is also
-    /// remembered when only its session row was missing.
-    #[tokio::test]
-    async fn a_remembered_sample_needs_the_session_it_was_recorded_with() {
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                // Record with session S1: the session row is missing, the
-                // visitor row exists.
-                .append_query_results([no_sessions()])
-                .append_query_results([vec![visitor_model(5, "visitor-before-page-view")]])
-                .append_query_results([vec![sample(31, None, 0)]])
-                // Update naming S2: no session row, visitor row 5; the
-                // linked lookup finds nothing and the remembered sample is
-                // refused.
-                .append_query_results([no_sessions()])
-                .append_query_results([vec![visitor_model(5, "visitor-before-page-view")]])
-                .append_query_results([Vec::<performance_metrics::Model>::new()])
-                // Update naming S1: the remembered sample is accepted.
-                .append_query_results([no_sessions()])
-                .append_query_results([vec![visitor_model(5, "visitor-before-page-view")]])
-                .append_query_results([Vec::<performance_metrics::Model>::new()])
-                .append_query_results([vec![sample(31, None, 0)]])
-                .append_query_results([vec![sample(31, None, 0)]])
-                .into_connection(),
-        );
-        let service = PerformanceService::new(db.clone());
-        service
-            .record_performance_metrics(unlinked_record(None, Some("session-one")))
-            .await
-            .unwrap();
-
-        let other = service
-            .update_performance_metrics(late_update(None, Some("session-two")))
-            .await;
+        let log = transaction_log(service, db);
+        let lookup = format!("{:?}", log.get(2).expect("the metric SELECT"));
         assert!(
-            matches!(other, Err(PerformanceError::UnattributableUpdate { .. })),
-            "another session must not take the sample: {other:?}"
+            lookup.contains(r#"\"session_id\" IS NULL"#)
+                && lookup.contains(r#"\"session_key\" = $"#)
+                && lookup.contains("new-session"),
+            "the lookup keeps to the named session: {lookup}"
         );
-        service
-            .update_performance_metrics(late_update(None, Some("session-one")))
-            .await
-            .expect("the recording session finds its sample");
-        let lookup = sample_lookup(&transaction_log(service, db));
-        assert!(lookup.contains("Int(Some(31))"), "{lookup}");
+        assert_eq!(log.len(), 3, "nothing is written: {log:?}");
     }
 
     #[test]

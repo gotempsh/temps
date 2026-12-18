@@ -1474,7 +1474,9 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use axum::middleware;
-    use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+    use sea_orm::{
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    };
     use temps_analytics::ingest_keys::{AnalyticsIngestKeyService, AnalyticsIngestRateLimiter};
     use temps_test_utils::TestDatabase;
     use tower::ServiceExt;
@@ -2370,8 +2372,17 @@ mod tests {
             .await
             .expect("minting an ingest key must succeed");
         let client_ip = "203.0.113.40";
+        // The sample and its late update reach different servers (or one
+        // that restarted in between): nothing may be kept in memory.
+        let recording = state.clone();
+        let updating = build_state(db.clone());
         let send = |uri: &'static str, body: serde_json::Value| {
-            setup_public_app(state.clone()).oneshot(cookieless_speed_request(
+            let state = if uri == "/_temps/speed" {
+                recording.clone()
+            } else {
+                updating.clone()
+            };
+            setup_public_app(state).oneshot(cookieless_speed_request(
                 uri,
                 &key.public_key,
                 client_ip,
@@ -2379,7 +2390,9 @@ mod tests {
             ))
         };
 
-        // The sample wins the race: no visitor row exists yet.
+        // The sample wins the race: no visitor row exists yet. It creates a
+        // placeholder (no attribution, no activity yet) that the page view's
+        // ingest completes, and is linked to it.
         let response = send(
             "/_temps/speed",
             serde_json::json!({ "ttfb": 120.0, "pathname": "/first-page" }),
@@ -2387,15 +2400,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(stored_metrics(db.as_ref()).await[0].visitor_id, None);
-
-        // The page view's ingest lands and creates the visitor row.
         let visitor_id = state
             .cookieless_identity
             .visitor_id(project.id, client_ip, "Mozilla/5.0 (cookieless speed test)")
             .await
             .expect("deriving the cookieless visitor must succeed");
-        insert_visitor(db.as_ref(), project.id, &visitor_id).await;
+        let placeholder = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::VisitorId.eq(&visitor_id))
+            .filter(temps_entities::visitor::Column::ProjectId.eq(project.id))
+            .one(db.as_ref())
+            .await
+            .expect("visitor lookup")
+            .expect("the sample created its visitor's row");
+        assert!(!placeholder.has_activity, "{placeholder:?}");
+        assert_eq!(placeholder.first_channel, None, "{placeholder:?}");
+        assert_eq!(
+            stored_metrics(db.as_ref()).await[0].visitor_id,
+            Some(placeholder.id)
+        );
 
         let response = send(
             "/_temps/speed/update",
@@ -2431,13 +2453,116 @@ mod tests {
         assert_eq!(
             late("/first-page"),
             Some((Some(0.12), Some(210.0))),
-            "the late update finds the sample stored before the page view"
+            "another server's late update finds the sample stored before the page view"
         );
         assert_eq!(
             late("/second-page"),
             Some((Some(0.02), Some(40.0))),
             "the newest sample takes the next update"
         );
+        test_db.cleanup().await;
+    }
+
+    /// A returning visitor starts a new session whose row is not saved yet.
+    /// Its page's late update keeps to that session: it lands on that page's
+    /// sample, from any server, and an update of a session with no sample is
+    /// refused instead of overwriting the previous session's CLS/INP.
+    #[tokio::test]
+    async fn a_late_update_of_an_unsaved_session_never_lands_on_an_earlier_one() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_db_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        let visitor = "returning-visitor";
+        insert_visitor(db.as_ref(), project.id, visitor).await;
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO request_sessions (session_id, started_at, last_accessed_at, data) \
+             VALUES ('earlier-session', now(), now(), '{}')",
+            [],
+        ))
+        .await
+        .expect("earlier session row");
+        let request = |uri: String, body: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "app.not-deployed-by-temps.test")
+                .header("content-type", "application/json")
+                .header("x-temps-analytics-key", &key.public_key)
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let send = |state: Arc<AppState>, uri: &str, body: serde_json::Value| {
+            setup_public_app(state).oneshot(request(uri.to_string(), body))
+        };
+
+        for (session, pathname) in [("earlier-session", "/earlier"), ("new-session", "/new")] {
+            let response = send(
+                state.clone(),
+                "/_temps/speed",
+                serde_json::json!({
+                    "ttfb": 100.0,
+                    "pathname": pathname,
+                    "visitorId": visitor,
+                    "sessionId": session,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{pathname}");
+        }
+
+        // A session with no sample (its page's sample never arrived).
+        let response = send(
+            state.clone(),
+            "/_temps/speed/update",
+            serde_json::json!({
+                "cls": 0.9,
+                "inp": 2000.0,
+                "visitorId": visitor,
+                "sessionId": "session-without-sample",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // The new session's update, through another server.
+        let response = send(
+            build_state(db.clone()),
+            "/_temps/speed/update",
+            serde_json::json!({
+                "cls": 0.15,
+                "inp": 300.0,
+                "visitorId": visitor,
+                "sessionId": "new-session",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let late = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| (m.cls, m.inp))
+        };
+        assert_eq!(late("/earlier"), Some((None, None)), "untouched");
+        assert_eq!(late("/new"), Some((Some(0.15), Some(300.0))));
         test_db.cleanup().await;
     }
 
