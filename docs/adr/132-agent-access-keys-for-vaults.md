@@ -56,7 +56,7 @@ An agent key is a Temps API key, like a project-scoped one:
   Every other handler refuses it through the normal `permission_guard!`.
 - **Everything else is the existing API key:**
   - hash-only storage, shown once with `Cache-Control: no-store`;
-  - `expires_at`, `last_used_at`, revoke and rotate;
+  - `expires_at`, `last_used_at` and revoke (not rotate: see "Phase 2 as built");
   - `user_id` and `created_by_user_id`;
   - the normal audit log for issuing and revoking;
   - the API keys page.
@@ -387,7 +387,28 @@ Where the implementation differs from the text above, and why:
 - **Renewal** starts a replacing session at the bundle's current version and
   leaves the old one serving its open connections until it expires, so a
   streamed response is never cut. A key holds at most 4 live sessions and an
-  instance 128 (one data plane binding each, `MAX_WORKER_BINDINGS`).
+  instance 128 (one data plane binding each, `MAX_WORKER_BINDINGS`). A
+  session that another live session renewed does not count against either
+  cap, so agents sharing a full key can all renew. `temps vault run` stops
+  renewing only when the key is refused (401, 403), the session is gone (404)
+  or ended (409); any other refusal is retried until the session expires.
+- **Rotation is refused** for agent keys (409): a new secret would leave the
+  key's live sessions running on the old one's authority. Issue a new key
+  for the bundle and revoke the old one, which ends its sessions.
+- **Issuing a key needs the same MFA step-up** as creating any other API key
+  (`SensitiveAction::CreateApiKey`), since the key outlives the browser
+  session that made it.
+- **Turning the proxy off** closes the port and stops serving every session
+  at once, cutting open tunnels; the sessions themselves stay live and are
+  served again when it is turned back on.
+- **A port already taken** (the previous process during a self-update
+  handoff, for example) is reported on the settings page and bound again on
+  each reconciliation, every 10 seconds, until it is free.
+- **Unauthenticated connections** have their own budget: 64 in the TLS
+  handshake or head at once, 8 per source address, each for at most 10
+  seconds. Authorized tunnels hold separate places (256), so silent clients
+  cannot crowd them out; past the per-source or global budget a new
+  connection is closed at once and counted.
 - **The command shown with a new key** does not contain the key, so copying
   it never puts the secret in shell history; the key is shown next to it
   once, to store as `TEMPS_API_KEY`.
@@ -402,8 +423,11 @@ Where the implementation differs from the text above, and why:
 - **Console:** besides the "Agent vault access" key type on the API key page,
   a vault has an "Agent keys" tab that issues and revokes keys for its
   bundles, and the listener has its own page, Settings → Vault agent proxy.
-  A revoked agent key is never offered for reactivation; a new one is issued
-  instead.
+  The general API keys pages offer an agent key neither deactivation nor
+  reactivation, since either would revoke it for good or fail; they point to
+  the vault's tab, where revoking asks for confirmation. A vault's link list
+  leaves out agent keys' links, which can only end with their key. The issue
+  form warns about a bundle holding a GitHub repository service.
 
 ## Open questions
 
