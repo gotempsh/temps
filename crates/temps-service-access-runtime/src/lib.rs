@@ -9,7 +9,10 @@ mod control;
 pub use control::{PublicCertificate, WorkerAuthority, WorkerControl, WorkerIdentity};
 mod protocol;
 mod workload_tls;
-pub use protocol::{HostAudit, PolicyEnvelope, SessionDelivery};
+pub use protocol::{AuditSlot, HostAudit, PolicyEnvelope, SessionDelivery, UpstreamDrops};
+/// The data plane's audit types, for code that stores or inspects its events.
+pub use tokenless_core::audit::{AuditEvent, AuditOutcome};
+pub use tokenless_dataplane::{audit::AuditShipper, DataPlaneError};
 #[cfg(unix)]
 mod attachment;
 #[cfg(unix)]
@@ -27,9 +30,8 @@ use tokenless_core::{
     snapshot::{SignedSnapshot, UnmatchedHostPolicy},
 };
 use tokenless_dataplane::{
-    audit::AuditShipper, capabilities::Capability, state::NodeKeys, Binding, BindingSpec,
-    BindingStatus, BindingUpdate, CutReport, DataPlane, DataPlaneConfig, DataPlaneError,
-    SnapshotInstaller,
+    capabilities::Capability, state::NodeKeys, Binding, BindingSpec, BindingStatus, BindingUpdate,
+    CutReport, DataPlane, DataPlaneConfig, SnapshotInstaller,
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
@@ -201,6 +203,20 @@ pub struct WorkerProxy {
 }
 
 impl WorkerProxy {
+    /// A reader of how many audit events this proxy could not queue for
+    /// shipping (its queue was full or closed): the gaps an audit sink never
+    /// sees a batch for.
+    pub fn audit_dropped(&self) -> UpstreamDrops {
+        let metrics = self.plane.as_ref().map(DataPlane::metrics);
+        Arc::new(move || {
+            metrics.as_ref().map_or(0, |metrics| {
+                metrics
+                    .audit_dropped_total
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            })
+        })
+    }
+
     pub async fn start(keys: NodeKeys, audit: Arc<dyn AuditShipper>) -> Result<Self, RuntimeError> {
         Self::start_config(keys, audit, DataPlaneConfig::default()).await
     }
