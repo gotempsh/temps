@@ -44,6 +44,10 @@ import {
 import { useAnalyticsCheck } from './use-analytics-check'
 import { withCookielessTracker } from './analytics-tracker-snippets'
 import { useCookielessTracker } from './use-cookieless-tracker'
+import {
+  NEXT_PAGES_PROXY_ENV,
+  NEXT_PAGES_PROXY_ROUTE,
+} from './analytics-proxy-route'
 import { analyticsAiPrompt } from './analytics-ai-prompt'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
@@ -1529,41 +1533,8 @@ function MyApp({ Component, pageProps }: AppProps) {
 }
 
 export default MyApp;`,
-      apiRouteCode: `// pages/api/_temps/[...path].ts
-import type { NextApiRequest, NextApiResponse } from 'next';
-
-export default async function handler(
-  req: NextApiRequest,
-  res: NextApiResponse
-) {
-  if (req.method === 'POST') {
-    // Forward analytics events to Temps API
-    const response = await fetch(\`\${process.env.NEXT_PUBLIC_TEMPS_API_URL}/api/analytics/\${process.env.NEXT_PUBLIC_PROJECT_SLUG}/events\`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': \`Bearer \${process.env.TEMPS_API_KEY}\`,
-      },
-      body: JSON.stringify(req.body),
-    });
-
-    if (!response.ok) {
-      return res.status(response.status).json({ error: 'Failed to send analytics' });
-    }
-
-    return res.status(200).json({ success: true });
-  }
-
-  if (req.method === 'GET') {
-    return res.status(200).json({ status: 'ok' });
-  }
-
-  return res.status(405).json({ error: 'Method not allowed' });
-}`,
-      envExample: `# .env.local
-TEMPS_API_KEY=your_api_key_here # Get this from your Temps dashboard
-NEXT_PUBLIC_PROJECT_SLUG=${project.slug}
-NEXT_PUBLIC_TEMPS_API_URL=https://your-temps-instance.com`,
+      apiRouteCode: NEXT_PAGES_PROXY_ROUTE,
+      envExample: NEXT_PAGES_PROXY_ENV,
     },
     {
       id: 'vite',
