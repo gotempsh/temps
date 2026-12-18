@@ -41,20 +41,20 @@ pub struct Migration;
 
 /// Every relation `UP` creates a trigger on, drops one from, or points a new
 /// foreign key at, and the tables it creates (present on a rerun).
-///
-/// Plus the existing tables the next migrations of this series alter
-/// (`sandbox_service_grants`, `access_sessions`, `api_keys`,
-/// `access_vault_links`; ADR-131 phase 2 and ADR-132 phase 2). An upgrade
-/// applies every pending migration in one transaction, so those would
-/// otherwise be locked while this migration's locks are still held: a
-/// request of the previous binary holding one of them and waiting on one of
-/// these could never let them go, and the later migration would give up
-/// after its retries and roll the whole upgrade back. Taking them here, with
-/// the rest, keeps the upgrade's locks all at once or none.
 const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundles','access_vaults',\
      'access_consumers','access_service_revisions','access_bundle_revisions',\
-     'access_bundle_revision_services','access_vault_services',\
-     'sandbox_service_grants','access_sessions','api_keys','access_vault_links'";
+     'access_bundle_revision_services','access_vault_services'";
+
+/// The relations the series' later migrations in this binary take, each
+/// migration's list as it declares it. An upgrade applies every pending
+/// migration in one transaction, so a later migration would otherwise lock
+/// them while this one's locks are still held: a request of the previous
+/// binary holding one of them and waiting on one of these could never let
+/// it go, and the later migration would give up after its retries and roll
+/// the whole upgrade back. Taking them here, with the rest, keeps the
+/// upgrade's locks all at once or none. A binary with no later migration of
+/// the series takes only this one's.
+const LATER_IN_SERIES: &[&str] = &[];
 
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while
 /// the previous binary still serves; `DROP TRIGGER` takes each table in
@@ -72,6 +72,10 @@ fn up_locks() -> String {
 /// of them, held by the previous binary, fails the whole attempt.
 fn lock_up_relations(attempts_allowed: u32) -> String {
     let seconds = f64::from(attempts_allowed) / 10.0;
+    let relations = std::iter::once(UP_RELATIONS)
+        .chain(LATER_IN_SERIES.iter().copied())
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         r#"
 DO $$
@@ -79,8 +83,8 @@ DECLARE
  attempts integer := 0;
  relations text;
 BEGIN
- SELECT string_agg(quote_ident(name), ', ') INTO relations
-  FROM unnest(ARRAY[{UP_RELATIONS}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ SELECT string_agg(DISTINCT quote_ident(name), ', ') INTO relations
+  FROM unnest(ARRAY[{relations}]) AS name WHERE to_regclass(name) IS NOT NULL;
  LOOP
   BEGIN
    EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
@@ -865,10 +869,6 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "sandbox_access_services",
             "access_bundles",
             "access_vaults",
-            "sandbox_service_grants",
-            "access_sessions",
-            "api_keys",
-            "access_vault_links",
         ];
         let created = [
             "access_consumers",
@@ -886,6 +886,14 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .filter(|name| !rerun.iter().any(|held| held == name))
             .collect();
         assert!(missing.is_empty(), "not locked on a rerun: {missing:?}");
+        let later_takes_api_keys = LATER_IN_SERIES
+            .iter()
+            .any(|list| list.contains("'api_keys'"));
+        assert_eq!(
+            rerun.iter().any(|held| held == "api_keys"),
+            later_takes_api_keys,
+            "API keys are locked only for a later migration of the series in this binary: {rerun:?}"
+        );
 
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         let first = held(db.begin().await.unwrap()).await;
@@ -899,8 +907,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
     }
 
     /// A table held past the retries fails the upgrade with an error that
-    /// names it, including the tables locked for the series' later
-    /// migrations.
+    /// names every table it tried to take.
     #[tokio::test]
     async fn the_upgrade_names_the_tables_it_could_not_lock() {
         use sea_orm::TransactionTrait;
@@ -917,7 +924,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let db = test.connection_arc();
         let holder = db.begin().await.unwrap();
         holder
-            .execute_unprepared("LOCK TABLE api_keys IN ROW EXCLUSIVE MODE")
+            .execute_unprepared("LOCK TABLE access_vaults IN ROW EXCLUSIVE MODE")
             .await
             .unwrap();
 
@@ -925,13 +932,13 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let error = upgrade
             .execute_unprepared(&lock_up_relations(1))
             .await
-            .expect_err("api_keys is held, so the lock cannot be taken")
+            .expect_err("access_vaults is held, so the lock cannot be taken")
             .to_string();
         upgrade.rollback().await.unwrap();
         holder.rollback().await.unwrap();
 
         assert!(error.contains("still in use after 0.1 seconds"), "{error}");
-        for table in ["api_keys", "access_sessions", "access_vault_links", "sandboxes"] {
+        for table in ["access_vaults", "access_bundles", "sandboxes"] {
             assert!(error.contains(table), "{table} missing from: {error}");
         }
         test.cleanup().await;
