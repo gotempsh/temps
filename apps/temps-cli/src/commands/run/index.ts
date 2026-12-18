@@ -41,6 +41,7 @@ import {
   explicitSandboxMismatch,
   filePieces,
   identifyWorkspace,
+  linkSandbox,
   LockTimeoutError,
   newTabId,
   pendingSyncFile,
@@ -269,13 +270,13 @@ async function findOrCreate(
   try {
     await upload(a, sbx, ws)
     await updateState((state) => {
-      state[ws.key] = {
+      state[ws.key] = linkSandbox(state[ws.key], {
         sandboxId: sbx.id,
         root: ws.root,
         branch: ws.branch,
         apiUrl: a.baseUrl,
         createdAt: new Date().toISOString(),
-      }
+      })
     })
   } catch (err) {
     // Same call as `temps sandbox rm`.
@@ -296,11 +297,26 @@ async function findOrCreate(
  * at a time across processes (see `pullLockFile`); a periodic sync that
  * finds another one running skips this round instead of queueing.
  */
-async function pull(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet = false): Promise<boolean> {
+async function pull(
+  a: Api,
+  sbx: SandboxInfo,
+  ws: WorkspaceIdentity,
+  { quiet = false, automatic = false }: { quiet?: boolean; automatic?: boolean } = {},
+): Promise<boolean> {
   try {
     const ops: SandboxOps = { exec: (script) => exec(a, sbx.id, script), readFile: (path) => readFile(a, sbx.id, path) }
     const sync = () =>
-      syncOnce(ops, { ws, sandboxId: sbx.id, workDir: sbx.cwd, quiet, log, pendingFile: pendingSyncFile(sbx.id) })
+      syncOnce(ops, {
+        ws,
+        sandboxId: sbx.id,
+        workDir: sbx.cwd,
+        quiet,
+        log,
+        pendingFile: pendingSyncFile(sbx.id),
+        // A run whose sandbox was replaced (`--new`) stops syncing on its own:
+        // two sandboxes must not both write into one checkout.
+        superseded: automatic ? () => supersededBy(ws, sbx.id) : undefined,
+      })
     return await withFileLock(pullLockFile(ws.key), sync, {
       timeoutMs: quiet ? 0 : 10 * 60 * 1000,
       onWait: quiet ? undefined : () => log('temps run: waiting for another sync of this workspace to finish…'),
@@ -309,6 +325,12 @@ async function pull(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet = fal
     if (quiet && e instanceof LockTimeoutError) return false
     throw e
   }
+}
+
+/** The sandbox now linked to `ws` instead of `sandboxId`, or null while it is still the linked one. */
+function supersededBy(ws: WorkspaceIdentity, sandboxId: string): string | null {
+  const current = readState()[ws.key]?.sandboxId
+  return current && current !== sandboxId ? current : null
 }
 
 function real(path: string): string {
@@ -378,7 +400,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
       ? setInterval(() => {
           if (syncing) return
           syncing = true
-          void pull(a, sbx, ws, true)
+          void pull(a, sbx, ws, { quiet: true, automatic: true })
             .catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
             .finally(() => {
               syncing = false
@@ -431,7 +453,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   } else if (managed && ws.isGit && opts.pull !== false) {
     // After a lost connection too: what the agent changed so far comes back,
     // and a later pull picks up the rest.
-    await pull(a, sbx, ws).catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
+    await pull(a, sbx, ws, { automatic: true }).catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
   }
   process.exitCode = result.code
 }

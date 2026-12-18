@@ -112,6 +112,21 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     expect(r.result.code).toBe(127)
   })
 
+  test('a session whose remote command never gets ready fails after the startup deadline', async () => {
+    let stopped = false
+    const r = await session((ws) => ws.send(Buffer.from('starting slowly\n')), {
+      readyTimeoutMs: 200,
+      stopRemote: async () => {
+        stopped = true
+      },
+    })
+    expect(r.result.code).toBe(1)
+    expect(r.result.lost).toBe(false)
+    expect(stopped).toBe(true)
+    expect(r.stderr).toContain('starting slowly')
+    expect(r.logs.join('\n')).toContain('did not start in sandbox sbx_test within 0s')
+  })
+
   test('a gap in the output stops the agent and fails instead of printing corrupt output', async () => {
     let stopped = false
     const r = await session(

@@ -79,6 +79,13 @@ export class DetachDetector {
     return { forward: data, detach: false }
   }
 }
+/**
+ * How long a piped session waits, once connected, for the remote command to
+ * say it is ready. Starting a shell and the pipe helper takes seconds; past
+ * this the session fails instead of leaving a launcher waiting forever.
+ */
+export const READY_TIMEOUT_MS = 2 * 60 * 1000
+
 /** Output before the ready marker kept for an error report; past this it is dropped. */
 const MAX_PRE_READY_BYTES = 64 * 1024
 
@@ -105,6 +112,8 @@ export interface SessionOptions {
   mapErr?: StreamRewriter
   /** Override {@link STOP_GRACE_MS} (tests). */
   stopGraceMs?: number
+  /** Override {@link READY_TIMEOUT_MS} (tests). */
+  readyTimeoutMs?: number
   /** Override {@link OUTPUT_HIGH_WATER} (tests). */
   outputHighWater?: number
 }
@@ -148,6 +157,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let outputLost = false
     let exitFrameSeen = false
     let ready = !piped
+    let readyTimer: ReturnType<typeof setTimeout> | undefined
+    let startTimedOut = false
     let preReady = Buffer.alloc(0)
     const marker = opts.readyMarker ? Buffer.from(opts.readyMarker, 'utf8') : null
     const frames = new FrameDecoder()
@@ -263,6 +274,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       process.stdout.removeListener('resize', onResize)
       for (const s of signals) process.removeListener(s, onSignal)
       if (stopTimer) clearTimeout(stopTimer)
+      if (readyTimer) clearTimeout(readyTimer)
     }
     const finish = async (err?: Error) => {
       if (settled) return
@@ -276,7 +288,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         reject(err)
         return
       }
-      const lost = !programExited && !detached && !stopping && !outputLost
+      const lost = !programExited && !detached && !stopping && !outputLost && !startTimedOut
       if (lost) {
         opts.log(
           `temps run: lost the connection to sandbox ${opts.sandboxId} before the agent exited; ` +
@@ -298,7 +310,23 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       }
       // Piped mode waits for the marker: input sent earlier would reach a
       // PTY that is not raw yet, and nothing would bound it meanwhile.
-      if (ready) startStdin()
+      if (ready) {
+        startStdin()
+        return
+      }
+      const limit = opts.readyTimeoutMs ?? READY_TIMEOUT_MS
+      readyTimer = setTimeout(() => {
+        if (ready || settled) return
+        startTimedOut = true
+        code = 1
+        if (preReady.length > 0) process.stderr.write(preReady)
+        opts.log(
+          `temps run: the agent did not start in sandbox ${opts.sandboxId} within ${Math.round(limit / 1000)}s ` +
+            `(tab ${opts.tab}); stopping it.`,
+        )
+        void opts.stopRemote().catch(() => undefined)
+        socket.terminate()
+      }, limit)
     })
 
     socket.on('message', (data: Buffer, isBinary: boolean) => {
@@ -317,6 +345,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           const rest = preReady.subarray(at + (marker as Buffer).length)
           preReady = Buffer.alloc(0)
           ready = true
+          if (readyTimer) clearTimeout(readyTimer)
           startStdin()
           if (rest.length > 0) onFrames(rest)
         } else if (preReady.length > MAX_PRE_READY_BYTES) {

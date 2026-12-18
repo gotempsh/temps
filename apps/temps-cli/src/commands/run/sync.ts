@@ -48,6 +48,11 @@ export interface SyncOptions {
   log: (msg: string) => void
   /** See `pendingSyncFile`. */
   pendingFile: string
+  /**
+   * For automatic syncs: the sandbox that replaced this one as the
+   * checkout's link, or null while this one is still linked.
+   */
+  superseded?: () => string | null
   /** Where the sandbox writes the pieces (default: a fresh dir under its home). */
   outDir?: string
 }
@@ -107,8 +112,21 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
       if (header.size > 0) o.log(`temps run: not applying the sandbox's changes: ${moved}`)
       return false
     }
-    const applied = applyPatchFile(o.ws.root, patchFile)
-    if (!o.quiet || header.size > 0) o.log(`temps run: ${applied.message}`)
+    const replacement = o.superseded?.()
+    if (replacement) {
+      if (header.size > 0) {
+        o.log(
+          `temps run: not applying ${o.sandboxId}'s changes: ${replacement} replaced it as this directory's sandbox. ` +
+            `Apply them with \`temps sandbox pull --sandbox ${o.sandboxId}\`.`,
+        )
+      }
+      return false
+    }
+    // One saved copy per sandbox, next to its pending sync point.
+    const conflictFile = o.pendingFile.replace(/\.tree$/, '') + '.conflict.patch'
+    const applied = applyPatchFile(o.ws.root, patchFile, conflictFile)
+    if (!(o.quiet && applied.repeated) && (!o.quiet || header.size > 0)) o.log(`temps run: ${applied.message}`)
+    if (applied.ok) rmSync(conflictFile, { force: true })
     if (!applied.ok) return false
     if (header.size > 0) {
       // Record the pending sync point before asking the sandbox to move it,

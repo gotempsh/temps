@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { parseSyncEvery, resolveSandbox } from './index.js'
-import { explicitSandboxMismatch, identifyWorkspace, readState, stateFile } from './workspace.js'
+import { explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile } from './workspace.js'
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
@@ -132,4 +132,25 @@ test('pulling an explicit sandbox needs it to be linked to this checkout and rev
   const onOther = identifyWorkspace(repo, api.baseUrl)
   expect(explicitSandboxMismatch(state, 'sbx_main', onOther)).toContain('on branch main, not for this checkout')
   expect(explicitSandboxMismatch(state, 'sbx_unknown', onOther)).toContain('not linked to a directory')
+})
+
+test('a sandbox replaced with --new can still be pulled into its own checkout', () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  const rec = (sandboxId: string) => ({ sandboxId, root: ws.root, branch: 'main', apiUrl: api.baseUrl, createdAt: '' })
+  let linked = linkSandbox(undefined, rec('sbx_one'))
+  expect(linked.previous).toBeUndefined()
+  linked = linkSandbox(linked, rec('sbx_two'))
+  linked = linkSandbox(linked, rec('sbx_three'))
+  expect(linked.sandboxId).toBe('sbx_three')
+  expect(linked.previous).toEqual(['sbx_two', 'sbx_one'])
+  const state = { [ws.key]: linked }
+  expect(explicitSandboxMismatch(state, 'sbx_one', ws)).toBeNull()
+
+  execFileSync('git', ['-C', repo, 'checkout', '-q', '-b', 'other'])
+  expect(explicitSandboxMismatch(state, 'sbx_one', identifyWorkspace(repo, api.baseUrl))).toContain('on branch main')
+
+  for (let i = 0; i < 30; i++) linked = linkSandbox(linked, rec(`sbx_${i}`))
+  expect(linked.previous?.length).toBe(20)
 })

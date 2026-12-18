@@ -42,7 +42,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import { dirname, join, relative, sep, posix } from 'node:path'
+import { dirname, join, relative, resolve, sep, posix } from 'node:path'
 
 import { PIPE_HELPER_PATH } from './pipe.js'
 
@@ -75,7 +75,9 @@ export function explicitSandboxMismatch(
   sandboxId: string,
   ws: WorkspaceIdentity,
 ): string | null {
-  const entry = Object.entries(state).find(([, r]) => r.sandboxId === sandboxId)
+  const entry = Object.entries(state).find(
+    ([, r]) => r.sandboxId === sandboxId || (Array.isArray(r.previous) && r.previous.includes(sandboxId)),
+  )
   if (!entry) {
     return (
       `Sandbox ${sandboxId} is not linked to a directory on this machine, so there is nothing to sync from it. ` +
@@ -114,6 +116,25 @@ export interface WorkspaceRecord {
   branch: string | null
   apiUrl: string
   createdAt: string
+  /**
+   * Sandboxes this one replaced (`--new`), newest first, so their work can
+   * still be pulled explicitly into the same checkout and revision.
+   */
+  previous?: string[]
+}
+
+/** How many replaced sandboxes a record remembers. */
+export const MAX_PREVIOUS_SANDBOXES = 20
+
+/** `rec` pointing at `sandboxId`, remembering the sandbox it replaces. */
+export function linkSandbox(
+  old: WorkspaceRecord | undefined,
+  rec: Omit<WorkspaceRecord, 'previous'>,
+): WorkspaceRecord {
+  const previous = old?.previous ?? []
+  const replaced = old && old.sandboxId !== rec.sandboxId ? [old.sandboxId] : []
+  const list = [...replaced, ...previous.filter((id) => id !== rec.sandboxId)].slice(0, MAX_PREVIOUS_SANDBOXES)
+  return list.length > 0 ? { ...rec, previous: list } : { ...rec }
 }
 
 function git(cwd: string, args: string[]): string | null {
@@ -135,8 +156,38 @@ function checkoutState(root: string): { branch: string | null; detachedAt: strin
   return { branch, detachedAt: branch ? null : git(root, ['rev-parse', '-q', '--verify', 'HEAD']) }
 }
 
+/** The nearest `.git` at or above `dir`, or null. */
+function gitMarkerAbove(dir: string): string | null {
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    if (existsSync(join(d, '.git'))) return join(d, '.git')
+    if (dirname(d) === d) return null
+  }
+}
+
+/**
+ * The repository root containing `cwd`, or null when `cwd` is not in one.
+ * Outside means git found no repository and there is no `.git` above
+ * either: when git fails on a directory that has one (git not installed,
+ * dubious ownership, a corrupt HEAD) it is still a checkout, and treating
+ * it as a plain directory would upload all of it, `.git` and ignored files
+ * included.
+ */
+export function gitToplevel(cwd: string): string | null {
+  const res = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' })
+  if (res.status === 0) return res.stdout.trim()
+  const marker = gitMarkerAbove(cwd)
+  if (!marker) return null
+  const why = res.error
+    ? `git could not run (${res.error.message})`
+    : (res.stderr ?? '').trim() || `git exited ${res.status}`
+  throw new Error(
+    `Could not read the git checkout at ${dirname(marker)}: ${why}. Fix it and try again; ` +
+      'uploading it as a plain directory would include .git and ignored files.',
+  )
+}
+
 export function identifyWorkspace(cwd: string, apiUrl: string): WorkspaceIdentity {
-  const top = git(cwd, ['rev-parse', '--show-toplevel'])
+  const top = gitToplevel(cwd)
   if (!top) {
     return { root: cwd, branch: null, detachedAt: null, isGit: false, key: workspaceKey(apiUrl, cwd, null) }
   }
@@ -670,8 +721,26 @@ export function advanceScript(dir: string, tree: string): string {
   return [`cd ${shq(dir)} || exit 1`, `now=${shq(tree)}`, ...RECORD_BASELINE].join('\n')
 }
 
-/** Apply a patch file from `pull` to the local checkout, without loading it into memory. */
-export function applyPatchFile(root: string, file: string): { ok: boolean; message: string } {
+function fileDigest(path: string): string {
+  const h = createHash('sha256')
+  for (const piece of filePieces(path)) h.update(piece)
+  return h.digest('hex')
+}
+
+/**
+ * Apply a patch file from `pull` to the local checkout, without loading it
+ * into memory. When it does not apply, it is kept at `saveTo` (default: a
+ * new file in the temp dir) for applying by hand. A patch is everything
+ * since the sync point, so the latest one replaces any earlier copy, and a
+ * copy that is already there unchanged is reported as `repeated`: a
+ * periodic sync stuck on one conflict neither fills the disk nor repeats
+ * itself.
+ */
+export function applyPatchFile(
+  root: string,
+  file: string,
+  saveTo?: string,
+): { ok: boolean; message: string; repeated?: boolean } {
   if (statSync(file).size === 0) return { ok: true, message: 'No changes in the sandbox since the last sync.' }
   const res = spawnSync('git', ['apply', '--binary', '--whitespace=nowarn', file], { cwd: root, encoding: 'utf8' })
   if (res.status === 0) {
@@ -679,10 +748,18 @@ export function applyPatchFile(root: string, file: string): { ok: boolean; messa
     const files = stat.status === 0 ? stat.stdout.split('\n').filter((l) => l.trim() !== '').length : 0
     return { ok: true, message: `Applied ${files} changed file(s) from the sandbox.` }
   }
-  const saved = join(tmpdir(), `temps-run-${Date.now()}.patch`)
-  copyFileSync(file, saved)
+  const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)
+  const repeated =
+    existsSync(saved) && statSync(saved).size === statSync(file).size && fileDigest(saved) === fileDigest(file)
+  if (!repeated) {
+    mkdirSync(dirname(saved), { recursive: true, mode: 0o700 })
+    const tmp = `${saved}.${process.pid}.tmp`
+    copyFileSync(file, tmp)
+    renameSync(tmp, saved)
+  }
   return {
     ok: false,
+    repeated,
     message:
       `Could not apply the sandbox's changes cleanly (${(res.stderr ?? '').trim()}). ` +
       `The patch is saved at ${saved}; apply it by hand with \`git apply --3way ${saved}\`.`,

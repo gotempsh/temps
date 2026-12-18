@@ -9,6 +9,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -17,7 +18,7 @@ import {
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import {
   advanceScript,
@@ -534,6 +535,14 @@ describe('upload and pull round trip', () => {
   })
 })
 
+test('a checkout git cannot read is refused, not uploaded as a plain directory', () => {
+  const root = gitRepo()
+  writeFileSync(join(root, '.git', 'HEAD'), 'garbage\n')
+  expect(() => identifyWorkspace(join(root, 'src'), 'u')).toThrow(`Could not read the git checkout at ${root}`)
+  const plain = scratch()
+  expect(identifyWorkspace(plain, 'u').isGit).toBe(false)
+})
+
 test('sanitizeRemoteUrl removes credentials and keeps everything else', () => {
   expect(sanitizeRemoteUrl('https://user:tok@host.test/o/r.git')).toBe('https://host.test/o/r.git')
   expect(sanitizeRemoteUrl('https://ghp_token@host.test/o/r.git')).toBe('https://host.test/o/r.git')
@@ -557,7 +566,13 @@ test('filePieces reads a file in pieces and never yields nothing', () => {
 describe('syncOnce', () => {
   /** A local directory standing in for the sandbox. */
   function setup(
-    opts: { failAdvance?: () => boolean; throwAdvance?: () => boolean; tamper?: (piece: Buffer) => Buffer } = {},
+    opts: {
+      failAdvance?: () => boolean
+      throwAdvance?: () => boolean
+      tamper?: (piece: Buffer) => Buffer
+      superseded?: () => string | null
+      quiet?: boolean
+    } = {},
   ) {
     const root = gitRepo()
     const ws = identifyWorkspace(root, 'u')
@@ -586,12 +601,13 @@ describe('syncOnce', () => {
         ws,
         sandboxId: 'sbx_test',
         workDir: box,
-        quiet: false,
+        quiet: opts.quiet ?? false,
         log: (m) => logs.push(m),
         pendingFile,
         outDir,
+        superseded: opts.superseded,
       })
-    return { root, box, sync, logs }
+    return { root, box, sync, logs, pendingFile }
   }
 
   test('applies the changes, then has nothing left to apply', async () => {
@@ -636,6 +652,32 @@ describe('syncOnce', () => {
     throwing = false
     expect(await t.sync()).toBe(true)
     expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
+  })
+
+  test('a replaced sandbox does not apply its changes automatically', async () => {
+    const t = setup({ superseded: () => 'sbx_newer' })
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    expect(await t.sync()).toBe(false)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+    expect(t.logs.join('\n')).toContain('sbx_newer replaced it')
+    expect(t.logs.join('\n')).toContain('temps sandbox pull --sandbox sbx_test')
+  })
+
+  test('a periodic sync stuck on one conflict keeps one saved patch and says it once', async () => {
+    const t = setup({ quiet: true })
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    writeFileSync(join(t.root, 'a.txt'), 'local edit\n')
+    for (let i = 0; i < 3; i++) expect(await t.sync()).toBe(false)
+    const saved = t.pendingFile.replace(/\.tree$/, '.conflict.patch')
+    expect(readFileSync(saved, 'utf8')).toContain('+agent')
+    expect(t.logs.filter((l) => l.includes('Could not apply')).length).toBe(1)
+
+    // The sandbox moves on: the saved copy is replaced, not added to.
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\nmore\n')
+    expect(await t.sync()).toBe(false)
+    expect(readFileSync(saved, 'utf8')).toContain('+more')
+    expect(t.logs.filter((l) => l.includes('Could not apply')).length).toBe(2)
+    expect(readdirSync(dirname(saved)).filter((f) => f.endsWith('.patch'))).toEqual([basename(saved)])
   })
 
   test('a truncated piece is refused and nothing is applied', async () => {
