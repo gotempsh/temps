@@ -58,6 +58,11 @@ impl From<LogAggregatorError> for Problem {
                     .with_title("Log Operation Timed Out")
                     .with_detail(error.to_string())
             }
+            LogAggregatorError::CompactionLockLost { .. } => {
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("Log Compaction Lock Lost")
+                    .with_detail(error.to_string())
+            }
             LogAggregatorError::ChunkNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Chunk Not Found")
                 .with_detail(error.to_string()),

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod anthropic;
+pub mod anthropic_native;
 pub mod gemini;
 pub mod openai_compat;
 pub mod openai_native;
