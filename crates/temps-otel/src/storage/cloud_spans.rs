@@ -402,6 +402,36 @@ fn bind_trace_filters(
     cursor
 }
 
+/// The one-project Cloud trace summary query behind the Traces page's list
+/// and its total.
+fn summaries_query(query: TraceQuery) -> super::global_traces::GlobalTraceQuery {
+    let scope = super::global_traces::TraceReadScope {
+        project_id: query.project_id,
+        from: query.start_time.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+        to: query.end_time.unwrap_or_else(Utc::now),
+        cloud: true,
+        window_clamped_at: None,
+    };
+    super::global_traces::GlobalTraceQuery {
+        source_offset: query.offset.unwrap_or(0),
+        filter: query,
+        scopes: vec![scope],
+        summaries: true,
+        use_preaggregated_summaries: false,
+        lifetime_candidate_total: None,
+    }
+}
+
+/// The Cloud trace count behind [`CloudSpanSource::count_traces`].
+async fn count_trace_summaries(
+    client: &clickhouse::Client,
+    project_ref: String,
+    query: TraceQuery,
+) -> StorageResult<u64> {
+    let refs = BTreeMap::from([(query.project_id, project_ref)]);
+    super::global_traces::cloud_trace_count(client, &summaries_query(query), &refs).await
+}
+
 fn bounded_limit(limit: Option<u64>) -> u64 {
     limit.unwrap_or(100).clamp(1, MAX_ROWS)
 }
@@ -455,21 +485,7 @@ impl CloudSpanSource for CloudTelemetrySpanSource {
 
     async fn query_trace_summaries(&self, query: TraceQuery) -> StorageResult<Vec<TraceSummary>> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let scope = super::global_traces::TraceReadScope {
-                project_id: query.project_id,
-                from: query.start_time.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
-                to: query.end_time.unwrap_or_else(Utc::now),
-                cloud: true,
-                window_clamped_at: None,
-            };
-            let q = super::global_traces::GlobalTraceQuery {
-                source_offset: query.offset.unwrap_or(0),
-                filter: query,
-                scopes: vec![scope],
-                summaries: true,
-                use_preaggregated_summaries: false,
-                lifetime_candidate_total: None,
-            };
+            let q = summaries_query(query);
             let stream = self.global_trace_stream(q.clone()).await?;
             super::global_traces::merge(vec![stream], &q)
                 .await?
@@ -485,15 +501,13 @@ impl CloudSpanSource for CloudTelemetrySpanSource {
         })?
     }
 
+    /// The total of [`Self::query_trace_summaries`]: the same query, counted
+    /// ([`super::global_traces::cloud_trace_count`]), so a filter the page
+    /// applies per trace (status, duration) is applied to the total the same
+    /// way.
     async fn count_traces(&self, query: TraceQuery) -> StorageResult<u64> {
         let project_ref = self.project_ref(query.project_id)?;
-        let client = self.client()?;
-        let sql = format!(
-            "SELECT uniqExact(trace_id) FROM {CLOUD_SPANS_TABLE} WHERE {}",
-            trace_filters(&query)
-        );
-        let cursor = bind_trace_filters(client.query(&sql), &project_ref, &query);
-        self.run("trace count", cursor.fetch_one::<u64>()).await
+        count_trace_summaries(&self.client()?, project_ref, query).await
     }
 
     async fn has_traces(&self, project_id: i32) -> StorageResult<bool> {
@@ -760,8 +774,12 @@ mod tests {
         assert!(genai_summary_sql(&query, true).starts_with("SELECT count() FROM (SELECT trace_id"));
     }
 
-    #[tokio::test]
-    async fn clickhouse_cloud_genai_queries_decode_consent_and_page_traces() {
+    /// A ClickHouse with Cloud's `telemetry_spans` table, or `None` (and a
+    /// message) when Docker is unavailable.
+    async fn cloud_clickhouse() -> Option<(
+        testcontainers::ContainerAsync<testcontainers::GenericImage>,
+        clickhouse::Client,
+    )> {
         use testcontainers::{
             core::{wait::HttpWaitStrategy, ContainerPort, WaitFor},
             runners::AsyncRunner,
@@ -779,8 +797,8 @@ mod tests {
         let container = match image.start().await {
             Ok(container) => container,
             Err(error) => {
-                eprintln!("Skipping Cloud GenAI ClickHouse test: Docker unavailable ({error})");
-                return;
+                eprintln!("Skipping Cloud ClickHouse test: Docker unavailable ({error})");
+                return None;
             }
         };
         let port = container
@@ -793,6 +811,14 @@ mod tests {
             .with_password("test");
         client.query("CREATE TABLE telemetry_spans (project_ref String, trace_id String, span_id String, name String, ts DateTime64(3), duration_ms Float64, service_name String, span_kind String, status_code String, parent_span_id String, environment String, attributes Map(LowCardinality(String), String)) ENGINE = MergeTree ORDER BY (project_ref, ts, trace_id)")
             .execute().await.expect("create Cloud-compatible spans table");
+        Some((container, client))
+    }
+
+    #[tokio::test]
+    async fn clickhouse_cloud_genai_queries_decode_consent_and_page_traces() {
+        let Some((_container, client)) = cloud_clickhouse().await else {
+            return;
+        };
         let insert = "INSERT INTO telemetry_spans VALUES \
             ('synthetic-ref','trace-a','span-a','chat',fromUnixTimestamp64Milli(1700000000000),12,'api','client','ok','','dev',map('gen_ai.provider.name','synthetic-provider','gen_ai.request.model','synthetic-model','gen_ai.usage.input_tokens','11')), \
             ('synthetic-ref','trace-a','span-b','tool',fromUnixTimestamp64Milli(1700000001000),3,'api','internal','ok','span-a','dev',map('gen_ai.usage.output_tokens','7')), \
@@ -1059,6 +1085,114 @@ mod tests {
                 "the page and its total agree"
             );
         }
+    }
+
+    /// A trace whose root is `OK` and whose child failed, both carrying the
+    /// filtered attribute, is an `ERROR` trace: the summaries leave it out of
+    /// a status=OK list, and so does their total. Before, the total counted
+    /// spans and said 1 over an empty page.
+    #[tokio::test]
+    async fn clickhouse_cloud_trace_count_matches_the_summary_page() {
+        let Some((_container, client)) = cloud_clickhouse().await else {
+            return;
+        };
+        client
+            .query(
+                "INSERT INTO telemetry_spans VALUES \
+                 ('synthetic-ref','trace-x','span-root','GET /cart',fromUnixTimestamp64Milli(1700000000000),9,'api','server','ok','','dev',map('tier','gold')), \
+                 ('synthetic-ref','trace-x','span-child','charge',fromUnixTimestamp64Milli(1700000000100),4,'api','client','error','span-root','dev',map('tier','gold'))",
+            )
+            .execute()
+            .await
+            .expect("insert synthetic Cloud spans");
+        let query = TraceQuery {
+            project_id: 7,
+            status: Some(SpanStatusCode::Ok),
+            attributes: Some(BTreeMap::from([("tier".into(), "gold".into())])),
+            start_time: DateTime::from_timestamp_millis(1_699_999_999_000),
+            end_time: DateTime::from_timestamp_millis(1_700_000_010_000),
+            limit: Some(20),
+            offset: Some(0),
+            ..Default::default()
+        };
+        let summaries = summaries_query(query.clone());
+        let refs = BTreeMap::from([(7, "synthetic-ref".to_string())]);
+        let stream = crate::storage::global_traces::clickhouse(&client, &summaries, Some(&refs))
+            .await
+            .expect("Cloud trace summaries");
+        let page = crate::storage::global_traces::merge(vec![stream], &summaries)
+            .await
+            .expect("summary page");
+        assert!(page.data.is_empty(), "the trace failed: not an OK trace");
+        let total = count_trace_summaries(&client, "synthetic-ref".into(), query.clone())
+            .await
+            .expect("Cloud trace count");
+        assert_eq!(total, 0, "the total agrees with the page");
+        let errors = TraceQuery {
+            status: Some(SpanStatusCode::Error),
+            ..query
+        };
+        let total = count_trace_summaries(&client, "synthetic-ref".into(), errors)
+            .await
+            .expect("Cloud trace count");
+        assert_eq!(total, 1, "the failed trace is counted as one ERROR trace");
+    }
+
+    /// A global span read from Cloud returns each span's Cloud-held
+    /// attributes. Before, every row came back with `{}`, even the attribute
+    /// the read was filtered by.
+    #[tokio::test]
+    async fn clickhouse_cloud_global_spans_carry_their_attributes() {
+        let Some((_container, client)) = cloud_clickhouse().await else {
+            return;
+        };
+        client
+            .query(
+                "INSERT INTO telemetry_spans VALUES \
+                 ('synthetic-ref','trace-y','span-y','GET /cart',fromUnixTimestamp64Milli(1700000000000),9,'api','server','ok','','dev',map('http.route','/cart','tier','gold'))",
+            )
+            .execute()
+            .await
+            .expect("insert a synthetic Cloud span");
+        let q = crate::storage::global_traces::GlobalTraceQuery {
+            filter: TraceQuery {
+                attributes: Some(BTreeMap::from([("http.route".into(), "/cart".into())])),
+                limit: Some(20),
+                ..Default::default()
+            },
+            scopes: vec![crate::storage::global_traces::TraceReadScope {
+                project_id: 7,
+                from: DateTime::from_timestamp_millis(1_699_999_999_000).expect("valid millis"),
+                to: DateTime::from_timestamp_millis(1_700_000_010_000).expect("valid millis"),
+                cloud: true,
+                window_clamped_at: None,
+            }],
+            summaries: false,
+            use_preaggregated_summaries: false,
+            lifetime_candidate_total: None,
+            source_offset: 0,
+        };
+        let refs = BTreeMap::from([(7, "synthetic-ref".to_string())]);
+        let stream = crate::storage::global_traces::clickhouse(&client, &q, Some(&refs))
+            .await
+            .expect("Cloud global spans");
+        let page = crate::storage::global_traces::merge(vec![stream], &q)
+            .await
+            .expect("span page");
+        let span = page
+            .data
+            .into_iter()
+            .next()
+            .expect("the matching span")
+            .span()
+            .expect("decodes");
+        assert_eq!(
+            span.attributes,
+            BTreeMap::from([
+                ("http.route".to_string(), "/cart".to_string()),
+                ("tier".to_string(), "gold".to_string()),
+            ])
+        );
     }
 
     #[test]

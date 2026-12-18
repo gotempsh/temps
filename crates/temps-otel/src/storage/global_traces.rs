@@ -486,6 +486,32 @@ pub(crate) async fn cloud_lifetime_candidate_count(
     .map_err(storage)
 }
 
+/// How many traces the Cloud trace summaries for `q` hold: the very query
+/// the summary page reads ([`build`], with `q.summaries` set), counted, so the
+/// page and its total apply one predicate. A trace-level status or duration
+/// filter, say, keeps a trace whose root is `OK` but a child failed out of
+/// both, where a span-level count would have kept it in the total.
+pub(crate) async fn cloud_trace_count(
+    client: &clickhouse::Client,
+    q: &GlobalTraceQuery,
+    refs: &BTreeMap<i32, String>,
+) -> StorageResult<u64> {
+    if q.scopes.is_empty() {
+        return Ok(0);
+    }
+    let sql = build(q, Dialect::Cloud, refs)?;
+    let count_sql = format!("SELECT count() FROM ({})", sql.body);
+    temps_cloud_client::query::within_query_budget(
+        ch_query(client, &count_sql, &sql.binds).fetch_one::<u64>(),
+    )
+    .await
+    .map_err(|error| OtelError::Storage {
+        message: format!("Temps Cloud trace count exceeded its wall-clock budget: {error}"),
+        kind: StorageErrorKind::ClickHouseTimeout,
+    })?
+    .map_err(storage)
+}
+
 pub(crate) async fn trace_summary_rebuild_pending(db: &DatabaseConnection) -> StorageResult<bool> {
     let state_exists = db
         .query_one(Statement::from_string(
@@ -580,7 +606,17 @@ fn build(
         "deployment_environment"
     };
     let kind = if cloud { "span_kind" } else { "kind" };
-    let attrs = if cloud { "'{}'" } else { "attributes::text" };
+    // A Cloud span row carries the attributes Cloud holds (the allowlisted
+    // ones; the routing layer re-applies the current allowlist). Summary rows
+    // drop them, so they are not serialized there. Qualified, because the
+    // projection aliases this as `attributes`.
+    let attrs = if !cloud {
+        "attributes::text"
+    } else if q.summaries {
+        "'{}'"
+    } else {
+        "toJSONString(telemetry_spans.attributes)"
+    };
     let events = if cloud { "'[]'" } else { "events::text" };
     let message = if cloud { "''" } else { "status_message" };
     let table = if cloud {

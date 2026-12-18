@@ -5,10 +5,24 @@ use thiserror::Error;
 
 /// A trace filter a window served from Temps Cloud cannot apply
 /// ([`OtelError::TraceFilterUnavailableInCloud`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudUnsupportedTraceFilter {
-    Environment { environment_id: i32 },
-    Deployment { deployment_id: i32 },
+    Environment {
+        environment_id: i32,
+    },
+    Deployment {
+        deployment_id: i32,
+    },
+    /// An attribute key outside the project's Temps Cloud attribute
+    /// allowlist. Only the key is kept: the value the caller asked for is
+    /// never sent to Cloud, and never repeated in the refusal either.
+    Attribute {
+        key: String,
+    },
+    /// A request path filter whose attribute key is outside the allowlist.
+    RequestPath {
+        key: String,
+    },
 }
 
 impl CloudUnsupportedTraceFilter {
@@ -17,6 +31,25 @@ impl CloudUnsupportedTraceFilter {
         match self {
             CloudUnsupportedTraceFilter::Environment { .. } => "environment",
             CloudUnsupportedTraceFilter::Deployment { .. } => "deployment",
+            CloudUnsupportedTraceFilter::Attribute { .. } => "attribute",
+            CloudUnsupportedTraceFilter::RequestPath { .. } => "request path",
+        }
+    }
+
+    /// Why Cloud cannot apply it, and what the caller can do instead.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            CloudUnsupportedTraceFilter::Environment { .. }
+            | CloudUnsupportedTraceFilter::Deployment { .. } => {
+                "Cloud spans carry no deployment, so a deployment's or an environment's spans \
+                 cannot be told apart"
+            }
+            CloudUnsupportedTraceFilter::Attribute { .. }
+            | CloudUnsupportedTraceFilter::RequestPath { .. } => {
+                "the key is not in the project's Temps Cloud attribute allowlist, so its value \
+                 is not sent to Temps Cloud (and Cloud holds no such attribute to match). Add \
+                 the key to the allowlist to filter by it there"
+            }
         }
     }
 }
@@ -29,6 +62,10 @@ impl std::fmt::Display for CloudUnsupportedTraceFilter {
             }
             CloudUnsupportedTraceFilter::Deployment { deployment_id } => {
                 write!(f, "deployment {deployment_id}")
+            }
+            CloudUnsupportedTraceFilter::Attribute { key } => write!(f, "attribute `{key}`"),
+            CloudUnsupportedTraceFilter::RequestPath { key } => {
+                write!(f, "request path (attribute `{key}`)")
             }
         }
     }
@@ -116,14 +153,17 @@ pub enum OtelError {
     Validation { message: String },
 
     /// A trace read whose window is served from Temps Cloud, with a filter
-    /// Cloud cannot apply. Cloud spans carry no deployment, only a
+    /// Cloud cannot apply, or may not be sent (an attribute or request path
+    /// key outside the project's Cloud attribute allowlist: its value never
+    /// leaves the instance). Cloud spans carry no deployment, only a
     /// free-text environment label, so neither a deployment filter nor the
     /// environment rule the local backends use (the environment's
     /// deployments, or the label) can be applied there. Refused rather than
     /// answered unfiltered, which would return other deployments' or
     /// environments' spans as if they matched.
     #[error(
-        "Traces of project {project_id} in this time window are stored in Temps Cloud, which cannot filter them by {filter}: Cloud spans carry no deployment, so a deployment's or an environment's spans cannot be told apart. Clear the {} filter, or choose a time window kept on this instance.",
+        "Traces of project {project_id} in this time window are stored in Temps Cloud, which cannot filter them by {filter}: {}. Clear the {} filter, or choose a time window kept on this instance.",
+        .filter.reason(),
         .filter.kind()
     )]
     TraceFilterUnavailableInCloud {

@@ -365,6 +365,45 @@ impl TelemetryWriteModeService {
         )
     }
 
+    /// Each project's Temps Cloud attribute allowlist
+    /// (`projects.cloud_telemetry_attribute_allowlist`): the only attribute
+    /// keys whose values may leave this instance for it. One query for all of
+    /// `project_ids`; a project with no row is absent, and callers treat
+    /// absence as an empty allowlist, which sends nothing.
+    pub async fn cloud_attribute_allowlists(
+        &self,
+        project_ids: &[i32],
+    ) -> Result<std::collections::BTreeMap<i32, std::collections::BTreeSet<String>>, DbErr> {
+        if project_ids.is_empty() {
+            return Ok(Default::default());
+        }
+        #[derive(FromQueryResult)]
+        struct Allowlist {
+            id: i32,
+            cloud_telemetry_attribute_allowlist: Vec<String>,
+        }
+        Ok(projects::Entity::find()
+            .select_only()
+            .columns([
+                projects::Column::Id,
+                projects::Column::CloudTelemetryAttributeAllowlist,
+            ])
+            .filter(projects::Column::Id.is_in(project_ids.to_vec()))
+            .into_model::<Allowlist>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.cloud_telemetry_attribute_allowlist
+                        .into_iter()
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+
     /// Two batched metadata reads, independent of the number of projects.
     pub async fn global_trace_scopes(
         &self,
