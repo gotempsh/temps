@@ -174,7 +174,7 @@ fn fires(actions: &[AlertAction]) -> Vec<(VaultAlarm, u32)> {
         .iter()
         .filter_map(|action| match action {
             AlertAction::Fire(fire) => Some((fire.alarm, fire.count)),
-            AlertAction::Resolve { .. } => None,
+            AlertAction::Resolve { .. } | AlertAction::Recheck(_) => None,
         })
         .collect()
 }
@@ -249,7 +249,10 @@ fn a_window_still_over_the_threshold_keeps_the_open_alarm_without_raising_anothe
             actions.extend(window.observe(&refused, second));
         }
     }
-    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(actions.len(), 12);
+    assert!(actions
+        .iter()
+        .all(|action| matches!(action, AlertAction::Recheck(_))));
     assert_eq!(window.firing(), 1);
     // Nothing at all for two windows: resolved on the next tick.
     let resolved = window.rotate(second + Duration::seconds(3 * ALERT_WINDOW_SECS));
@@ -392,6 +395,80 @@ impl AlarmSink for RecordingAlarms {
 }
 
 #[tokio::test]
+async fn manual_resolution_during_a_continuing_breach_allows_a_new_alarm() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let mut alarms = RecordingAlarms::default();
+    let mut denied = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut rejected = stored(brokered("proxy.response").detail("status", "401"));
+    rejected.project_id = None;
+    for n in 0..3 {
+        let now = start + Duration::seconds(n * ALERT_WINDOW_SECS);
+        if n == 1 {
+            alarms.open = vec![
+                (AlarmType::VaultAccessDenied, Some(7)),
+                (AlarmType::VaultCredentialRejected, None),
+            ];
+        } else if n == 2 {
+            // Both alarms were resolved by hand. A different sandbox and
+            // service now reach the thresholds in the same scopes.
+            alarms.open.clear();
+            denied.consumer_id = Some("consumer_sandbox_99".into());
+            rejected.service_id = Some("svc_other".into());
+        }
+        for (event, threshold) in [(&denied, DENIED_THRESHOLD), (&rejected, REJECTED_THRESHOLD)] {
+            for _ in 0..threshold {
+                for action in window.observe(event, now) {
+                    assert_eq!(apply_alarm(&alarms, action, now).await, None);
+                }
+            }
+        }
+        assert_eq!(
+            alarms.fired.lock().unwrap().len(),
+            if n == 2 { 4 } else { 2 }
+        );
+    }
+    let fired = alarms.fired.lock().unwrap();
+    assert_eq!(
+        fired[2].metadata.as_ref().unwrap()["consumer_id"],
+        "consumer_sandbox_99"
+    );
+    assert_eq!(
+        fired[3].metadata.as_ref().unwrap()["access_service_id"],
+        "svc_other"
+    );
+    assert!(alarms.resolved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_extra_rejection_does_not_suppress_the_next_windows_recheck() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let rejected = stored(brokered("proxy.response").detail("status", "401"));
+    for _ in 0..REJECTED_THRESHOLD {
+        window.count(&rejected);
+    }
+    let next = start + Duration::seconds(ALERT_WINDOW_SECS);
+    assert!(window.rotate(next).is_empty());
+    assert!(window.observe_previous_window([&rejected]).is_empty());
+    let checks: Vec<_> = (0..REJECTED_THRESHOLD)
+        .flat_map(|_| window.count(&rejected))
+        .collect();
+    assert!(matches!(checks.as_slice(), [AlertAction::Recheck(_)]));
+    // A failed read must preserve tracking and retry on the next breach.
+    for action in checks {
+        assert_eq!(apply_alarm(&FailingAlarms, action, next).await, None);
+    }
+    assert!(window
+        .rotate(next + Duration::seconds(ALERT_WINDOW_SECS))
+        .is_empty());
+    let actions: Vec<_> = (0..REJECTED_THRESHOLD)
+        .flat_map(|_| window.count(&rejected))
+        .collect();
+    assert!(matches!(actions.as_slice(), [AlertAction::Recheck(_)]));
+}
+
+#[tokio::test]
 async fn alert_actions_fire_and_resolve_by_project_and_type() {
     let alarms = RecordingAlarms::default();
     let mut window = AlertWindow::new(Utc::now());
@@ -522,6 +599,18 @@ async fn a_change_the_alarm_queue_cannot_take_is_tried_again_later() {
         1,
         "the dropped fire can be raised again"
     );
+    let mut rejected = stored(brokered("proxy.response").detail("status", "401"));
+    rejected.project_id = Some(8);
+    let actions: Vec<_> = (0..REJECTED_THRESHOLD)
+        .flat_map(|_| writer.window.count(&rejected))
+        .collect();
+    assert!(matches!(actions.as_slice(), [AlertAction::Recheck(_)]));
+    writer.queue_alarms(actions);
+    assert_eq!(
+        writer.window.firing(),
+        1,
+        "a dropped check preserves tracking"
+    );
 }
 
 #[tokio::test]
@@ -539,7 +628,13 @@ async fn alarms_open_before_a_restart_are_tracked_closed_when_quiet_and_not_rais
     // Still refusing after the restart: no second alarm.
     let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
     for _ in 0..DENIED_THRESHOLD {
-        assert!(writer.window.observe(&refused, start).is_empty());
+        for action in writer.window.observe(&refused, start) {
+            assert!(matches!(action, AlertAction::Recheck(_)));
+            assert_eq!(
+                apply_alarm(writer.alarms.as_ref(), action, start).await,
+                None
+            );
+        }
     }
     // Quiet for a whole window: closed.
     let next = start + Duration::seconds(ALERT_WINDOW_SECS);
@@ -1465,7 +1560,15 @@ async fn held_alarms_are_raised_when_their_type_cannot_be_read_in_time() {
     let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
     writer.alarms = Arc::new(FailingAlarms);
     writer.start_open_alarms_read();
-    writer.queue_alarms(vec![fire(VaultAlarm::AccessDenied, Some(7))]);
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let start = writer.window.started();
+    for at in [start, start + Duration::seconds(ALERT_WINDOW_SECS)] {
+        let actions = (0..DENIED_THRESHOLD)
+            .flat_map(|_| writer.window.observe(&refused, at))
+            .collect();
+        writer.queue_alarms(actions);
+    }
+    assert_eq!(writer.open_alarms.held.len(), 1);
     settle().await;
     writer.retry_open_alarms().await;
     assert!(
@@ -1475,7 +1578,11 @@ async fn held_alarms_are_raised_when_their_type_cannot_be_read_in_time() {
 
     tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
     writer.retry_open_alarms().await;
-    assert!(alarm_rx.try_recv().is_ok(), "raised rather than never");
+    let Ok(AlertAction::Fire(held)) = alarm_rx.try_recv() else {
+        panic!("expected the held alarm to be raised");
+    };
+    assert_eq!(held.attempt, 2, "the current attempt owns the held raise");
+    assert!(alarm_rx.try_recv().is_err());
     // From now on alarms of that type go straight to the queue.
     writer.queue_alarms(vec![fire(VaultAlarm::AccessDenied, Some(8))]);
     assert!(alarm_rx.try_recv().is_ok());
@@ -2296,6 +2403,7 @@ async fn the_event_that_brings_a_window_to_the_threshold_counts_before_it_closes
                 .collect(),
         )
         .await;
+    assert!(matches!(alarm_rx.try_recv(), Ok(AlertAction::Recheck(_))));
     assert!(
         alarm_rx.try_recv().is_err(),
         "the window was over the threshold: its alarm is not resolved"

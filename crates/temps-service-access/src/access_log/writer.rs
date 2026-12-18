@@ -825,6 +825,20 @@ impl Writer {
     pub(super) fn queue_alarms(&mut self, actions: Vec<AlertAction>) {
         for action in actions {
             let action = match action {
+                AlertAction::Recheck(fire) if !self.open_alarms.held.is_empty() => {
+                    // The initial raise is still waiting for the restart read.
+                    // Keep the latest attempt so feedback matches the window.
+                    if let Some(held) = self
+                        .open_alarms
+                        .held
+                        .iter_mut()
+                        .find(|held| held.key() == fire.key())
+                    {
+                        *held = fire;
+                        continue;
+                    }
+                    AlertAction::Recheck(fire)
+                }
                 AlertAction::Fire(fire) if self.open_alarms.holds(fire.alarm) => {
                     self.open_alarms.held.push(fire);
                     continue;
@@ -860,6 +874,8 @@ impl Writer {
                 );
                 match action {
                     AlertAction::Fire(fire) => self.window.forget(fire.key(), fire.attempt),
+                    // A missed check says nothing about the existing alarm.
+                    AlertAction::Recheck(_) => {}
                     AlertAction::Resolve { alarm, project_id } => {
                         self.window.reopen((alarm, project_id));
                     }
@@ -961,12 +977,8 @@ pub(super) async fn run_alarms(
             // before any later one starts: a resolution closes the raises
             // before it and never one after it.
             let decided_at = Utc::now();
-            let mut action = action;
             let resolving = matches!(action, AlertAction::Resolve { .. });
-            if let AlertAction::Fire(fire) = &mut action {
-                name_sandbox(db.as_ref(), fire).await;
-            }
-            let applied = carry_out(alarms.as_ref(), action, decided_at).await;
+            let applied = carry_out(alarms.as_ref(), db.as_ref(), action, decided_at).await;
             if let Some(failed) = applied.failed {
                 feedback.report(failed);
             }
@@ -1045,7 +1057,8 @@ pub(super) async fn apply_alarm(
     action: AlertAction,
     decided_at: DateTime<Utc>,
 ) -> Option<AlarmFeedback> {
-    carry_out(alarms, action, decided_at).await.failed
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+    carry_out(alarms, &db, action, decided_at).await.failed
 }
 
 /// What one alarm change did.
@@ -1108,16 +1121,12 @@ async fn untrack_if_none_open(
 ) {
     let mut delay = LATE_CLOSE_FIRST_RETRY;
     for attempt in 1..=LATE_CLOSE_ATTEMPTS {
-        match alarms
-            .open_projects(key.0.alarm_type(), MAX_OPEN_ALARMS_READ)
-            .await
-        {
-            // A list cut at its cap cannot show that the project is absent.
-            Ok(open) if (open.len() as u64) < MAX_OPEN_ALARMS_READ && !open.contains(&key.1) => {
+        match alarms.is_open(key.1, key.0.alarm_type()).await {
+            Ok(false) => {
                 feedback.report(AlarmFeedback::FireFailed(key, 0));
                 return;
             }
-            Ok(_) => return,
+            Ok(true) => return,
             Err(error) if attempt < LATE_CLOSE_ATTEMPTS => {
                 tracing::warn!(%error, alarm = ?key.0, project_id = ?key.1, attempt, retry_in_secs = delay.as_secs(), "Cannot check whether a vault access alarm is still open after closing a late one; retrying");
                 tokio::time::sleep(delay).await;
@@ -1133,6 +1142,7 @@ async fn untrack_if_none_open(
 
 async fn carry_out(
     alarms: &dyn AlarmSink,
+    db: &DatabaseConnection,
     action: AlertAction,
     decided_at: DateTime<Utc>,
 ) -> Applied {
@@ -1140,8 +1150,26 @@ async fn carry_out(
         failed: Some(feedback),
         ..Applied::default()
     };
+    // Check after earlier changes to this scope and before looking up a
+    // sandbox. On read failure keep tracking the alarm so a quiet window
+    // can still close it and a continuing breach checks again.
+    if let AlertAction::Recheck(fire) = &action {
+        match with_deadline(alarms.is_open(fire.project_id, fire.alarm.alarm_type())).await {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => return Applied::default(),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, alarm = ?fire.alarm, project_id = ?fire.project_id, "Cannot check whether the vault alarm is still open");
+                return Applied::default();
+            }
+            Err(TimedOut) => {
+                tracing::warn!(alarm = ?fire.alarm, project_id = ?fire.project_id, "Checking whether the vault alarm is still open timed out");
+                return Applied::default();
+            }
+        }
+    }
     match action {
-        AlertAction::Fire(fire) => {
+        AlertAction::Fire(mut fire) | AlertAction::Recheck(mut fire) => {
+            name_sandbox(db, &mut fire).await;
             let alarm_type = fire.alarm.alarm_type().as_str();
             match alarms.fire(fire.request()).await {
                 Ok(Some(alarm_id)) => {

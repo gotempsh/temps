@@ -1028,6 +1028,37 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    fn open_project_alarms(alarm_type: AlarmType) -> sea_orm::Select<alarms::Entity> {
+        alarms::Entity::find()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(alarms::Column::EnvironmentId.is_null())
+            .filter(alarms::Column::DeploymentId.is_null())
+            .filter(alarms::Column::ContainerId.is_null())
+            .filter(alarms::Column::ServiceId.is_null())
+    }
+
+    /// Check one exact scope, including system alarms with no project. An
+    /// acknowledgement leaves the alarm open until it is resolved.
+    pub async fn has_open_project_alarm(
+        &self,
+        project_id: Option<i32>,
+        alarm_type: AlarmType,
+    ) -> Result<bool, AlarmError> {
+        use sea_orm::{QuerySelect, SelectColumns};
+        let id: Option<i32> = Self::open_project_alarms(alarm_type)
+            .filter(project_id_filter(project_id))
+            .select_only()
+            .select_column(alarms::Column::Id)
+            .into_tuple()
+            .one(self.db.as_ref())
+            .await?;
+        Ok(id.is_some())
+    }
+
     /// Resolve the open (firing or acknowledged) alarms of `alarm_type` raised
     /// about a project as a whole (no environment, deployment, container or
     /// service): an operator acknowledging such an alarm does not stop it
@@ -1041,18 +1072,9 @@ impl AlarmService {
         alarm_type: AlarmType,
         fired_before: chrono::DateTime<Utc>,
     ) -> Result<Vec<i32>, AlarmError> {
-        let open_alarms = alarms::Entity::find()
+        let open_alarms = Self::open_project_alarms(alarm_type)
             .filter(project_id_filter(project_id))
-            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::FiredAt.lte(fired_before))
-            .filter(alarms::Column::Status.is_in([
-                AlarmStatus::Firing.as_str(),
-                AlarmStatus::Acknowledged.as_str(),
-            ]))
-            .filter(alarms::Column::EnvironmentId.is_null())
-            .filter(alarms::Column::DeploymentId.is_null())
-            .filter(alarms::Column::ContainerId.is_null())
-            .filter(alarms::Column::ServiceId.is_null())
             .all(self.db.as_ref())
             .await?;
         self.resolve_firing_alarms(open_alarms, alarm_type).await
@@ -1067,19 +1089,10 @@ impl AlarmService {
         limit: u64,
     ) -> Result<Vec<Option<i32>>, AlarmError> {
         use sea_orm::{QuerySelect, SelectColumns};
-        let projects: Vec<Option<i32>> = alarms::Entity::find()
+        let projects: Vec<Option<i32>> = Self::open_project_alarms(alarm_type)
             .select_only()
             .select_column(alarms::Column::ProjectId)
             .distinct()
-            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
-            .filter(alarms::Column::Status.is_in([
-                AlarmStatus::Firing.as_str(),
-                AlarmStatus::Acknowledged.as_str(),
-            ]))
-            .filter(alarms::Column::EnvironmentId.is_null())
-            .filter(alarms::Column::DeploymentId.is_null())
-            .filter(alarms::Column::ContainerId.is_null())
-            .filter(alarms::Column::ServiceId.is_null())
             .limit(limit)
             .into_tuple()
             .all(self.db.as_ref())
@@ -4323,6 +4336,37 @@ mod tests {
             assert_eq!(f.status_of(id).await, "firing");
         }
         assert_eq!(f.status_of(closed).await, "resolved");
+    }
+
+    #[tokio::test]
+    async fn open_project_alarm_check_tracks_manual_resolution_in_the_exact_scope() {
+        let Some(f) = bulk_fixture().await else {
+            return;
+        };
+        let kind = AlarmType::VaultAccessDenied;
+        let project = Some(f.project_a);
+        let id = f.alarm(project, kind.as_str(), "acknowledged").await;
+        f.alarm(Some(f.project_b), kind.as_str(), "firing").await;
+        f.alarm(
+            project,
+            AlarmType::VaultCredentialRejected.as_str(),
+            "firing",
+        )
+        .await;
+        assert!(f
+            .service
+            .has_open_project_alarm(project, kind)
+            .await
+            .unwrap());
+        assert!(!f.service.has_open_project_alarm(None, kind).await.unwrap());
+        f.alarm(None, kind.as_str(), "firing").await;
+        f.service.resolve_alarm(id, project).await.unwrap();
+        assert!(!f
+            .service
+            .has_open_project_alarm(project, kind)
+            .await
+            .unwrap());
+        assert!(f.service.has_open_project_alarm(None, kind).await.unwrap());
     }
 
     #[tokio::test]
