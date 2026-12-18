@@ -80,7 +80,7 @@ pub enum AuthSource {
         key_id: i32,
         #[serde(default)]
         scope: Option<ApiKeyScope>,
-        /// The vault bundle an agent key (`tkv_`) is confined to (ADR-130).
+        /// The vault bundle an agent key (`tkv_`) is confined to (ADR-132).
         /// Such a key reaches only the agent session API of that bundle.
         #[serde(default)]
         bundle_id: Option<String>,

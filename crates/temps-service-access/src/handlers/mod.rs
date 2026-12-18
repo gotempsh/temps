@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub struct AccessAppState {
     pub coordinator: Arc<crate::coordinator::ServiceAccessCoordinator>,
     pub service: Arc<crate::service::ServiceAccessService>,
-    /// Agent keys, agent sessions and the agent proxy (ADR-130).
+    /// Agent keys, agent sessions and the agent proxy (ADR-132).
     pub agent: Arc<crate::agent::AgentAccessService>,
     /// Reads the per-request vault access log.
     pub access_log: Arc<crate::access_log::AccessLogService>,

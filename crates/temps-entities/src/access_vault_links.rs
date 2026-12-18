@@ -11,7 +11,7 @@ pub struct Model {
     pub vault_id: String,
     pub project_id: Option<i32>,
     pub sandbox_id: Option<i32>,
-    /// The API-key consumer this link admits (ADR-130). Exactly one of
+    /// The API-key consumer this link admits (ADR-132). Exactly one of
     /// `project_id`, `sandbox_id` and this is set.
     pub access_consumer_id: Option<String>,
     pub created_at: temps_core::DBDateTime,

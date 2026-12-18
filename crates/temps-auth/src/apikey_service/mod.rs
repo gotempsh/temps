@@ -27,7 +27,7 @@ use utoipa::ToSchema;
 /// How many days before its expiry an active key counts as expiring soon.
 pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
 
-/// Prefix of an agent key: an API key scoped to one vault bundle (ADR-130).
+/// Prefix of an agent key: an API key scoped to one vault bundle (ADR-132).
 pub const AGENT_KEY_PREFIX: &str = "tkv_";
 
 /// The longest an agent key may live, counted from its creation.
@@ -1370,7 +1370,7 @@ impl ApiKeyService {
         hash_secret(api_key)
     }
 
-    /// Insert an agent key (ADR-130) inside the caller's transaction, which
+    /// Insert an agent key (ADR-132) inside the caller's transaction, which
     /// also creates the key's consumer and its vault link: issuing all three
     /// commits or fails together. The caller has checked that the issuer is
     /// an admin and that the bundle is live. Returns the stored row and the

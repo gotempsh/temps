@@ -75,7 +75,7 @@ const INDEXES: &[(&str, &str, &str)] = &[
         "(created_at DESC,id DESC)",
     ),
     // ADR-131 phase 2: what a consumer holds, for consumer deletion and the
-    // per-key session reads of ADR-130.
+    // per-key session reads of ADR-132.
     (
         "access_grants_consumer",
         "access_grants",

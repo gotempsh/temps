@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! `vault_access_events`: one row per request a sandbox made through the
-//! credential proxy (ADR-130 §4).
+//! credential proxy (ADR-132 §4).
 //!
 //! The data plane emits an audit event for every brokered, refused or
 //! tunnelled request. Until now the control plane reduced each batch to one

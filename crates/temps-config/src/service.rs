@@ -2705,7 +2705,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         self.update_settings_section("kv", update_fn).await
     }
 
-    /// Change the agent proxy listener settings (ADR-130) under the
+    /// Change the agent proxy listener settings (ADR-132) under the
     /// settings-row lock and return them as saved. Generic settings saves
     /// restore this section from the locked row, so this is its only write
     /// path.

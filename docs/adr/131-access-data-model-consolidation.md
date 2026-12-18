@@ -29,7 +29,7 @@ schema working, so the current tables carry four kinds of debt:
     did this person approve" is answered from copies, not references.
 - **Sandbox-only consumers.** `sandbox_id NOT NULL` sits on sessions,
   grants, runtimes and authorizations, next to
-  `consumer_kind CHECK (= 'sandbox')`. Every new kind of consumer (ADR-130's
+  `consumer_kind CHECK (= 'sandbox')`. Every new kind of consumer (ADR-132's
   API keys, and later deployments, functions, jobs or CI identities) would
   add a nullable column to each of these tables. ADR-118 asks for the
   opposite.
@@ -191,9 +191,9 @@ be rebuilt.
   renamed tables; a binary rollback should also roll the schema back.
 - Revisions become strict: a content change without a new version is
   refused (SQLSTATE 23000), from the service code and from manual SQL alike.
-- ADR-130's API key consumers land here, as a second kind in
+- ADR-132's API key consumers land here, as a second kind in
   `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
-  issues one until ADR-130 phase 2. The downgrade refuses while one exists.
+  issues one until ADR-132 phase 2. The downgrade refuses while one exists.
   The table has a row per sandbox, so its new foreign key and checks are
   added `NOT VALID` and its `api_key_id` index is built concurrently, both
   by the post-migration maintenance. The column needs no unique index: the
@@ -269,5 +269,5 @@ be rebuilt.
   explicit consumer links.
 - [ADR-118](./118-workload-capabilities-written-once.md): workload
   capabilities written once.
-- [ADR-130](./130-agent-access-keys-for-vaults.md): vault access for
+- [ADR-132](./132-agent-access-keys-for-vaults.md): vault access for
   outside agents, the first new consumer kind.

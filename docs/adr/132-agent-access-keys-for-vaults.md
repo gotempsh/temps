@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
-# ADR-130: Vault access for outside agents through bundle-scoped API keys, with an access log and alerts
+# ADR-132: Vault access for outside agents through bundle-scoped API keys, with an access log and alerts
 
 **Status:** Draft
 **Date:** 2026-12-17
@@ -113,7 +113,7 @@ machine:
 1. starts a session with the key;
 2. opens a proxy on `127.0.0.1` with a random password made up for this run;
 3. starts the command with:
-   - `HTTPS_PROXY` and `HTTP_PROXY` pointing at that port, password included;
+   - `HTTPS_PROXY` pointing at that port, password included (HTTPS only; see "Phase 2 as built");
    - `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` pointing
      at a file of the system roots plus the Temps CA;
    - the placeholders the session returned (`ANTHROPIC_API_KEY=<placeholder>`);
@@ -351,6 +351,54 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
    - the session endpoints and the proxy listener;
    - `temps vault run` in the CLI;
    - the console flow.
+
+### Phase 2 as built
+
+Where the implementation differs from the text above, and why:
+
+- **The listener's settings** (`enabled`, `port`, default 7443, and an
+  optional `public_host`) are the `vault_agent_proxy` section of the
+  instance settings row, not a column of their own: instance settings are one
+  row whose sections are columns in all but storage. They change only through
+  `PATCH /api/vault-agent/proxy` (admin, audit-logged), and a generic settings
+  save keeps them. The listener is off until an admin turns it on, because it
+  opens a public port. Starting a session while it is off answers 503 with
+  `setup_path`.
+- **The listener's certificate** is made when the process starts and kept in
+  memory. Each session response carries it with the server name
+  `vault-agent-proxy.temps.invalid`, and the CLI pins it, so no public
+  certificate or DNS name is needed. After a Temps restart the CLI learns the
+  new certificate at its next renewal.
+- **The interception CA** belongs to the agent proxy's own worker boot, which
+  is registered when the first agent session starts. It changes when Temps
+  restarts: the CLI rewrites its CA file, but a process that already loaded
+  the old file must restart. Keeping the agent proxy's CA across restarts is
+  a follow-up.
+- **Only HTTPS is relayed.** The local proxy and the listener accept only
+  `CONNECT`, so every byte after the first head is the agent's own TLS and no
+  later request on a connection is read without its token. The CLI sets
+  `HTTPS_PROXY` (plus `NODE_USE_ENV_PROXY=1` for Node's `fetch`) and
+  `NO_PROXY` for loopback, not `HTTP_PROXY`: plain HTTP goes direct, and no
+  vault credential is ever added to it.
+- **Placeholders** are one fixed, non-secret value. A service with a known
+  provider adds that provider's variable (`ANTHROPIC_API_KEY`, ...), and
+  `temps vault run --env NAME` adds others. Names the CLI sets itself are
+  refused.
+- **Renewal** starts a replacing session at the bundle's current version and
+  leaves the old one serving its open connections until it expires, so a
+  streamed response is never cut. A key holds at most 4 live sessions and an
+  instance 128 (one data plane binding each, `MAX_WORKER_BINDINGS`).
+- **The command shown with a new key** does not contain the key, so copying
+  it never puts the secret in shell history; the key is shown next to it
+  once, to store as `TEMPS_API_KEY`.
+- **Revocation** is enforced at three levels. Deactivating or deleting the key
+  revokes its link, sessions and grants in the same transaction (triggers).
+  The agent proxy applies every start, end and revoke made through the API
+  before answering, and re-reads all live sessions every 10 seconds, so a
+  change made elsewhere (the key expiring, the issuer losing the admin role)
+  is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
+- **GitHub repository services** are refused for agents (409): they use the
+  host's GitHub connection, which an agent outside Temps cannot use yet.
 
 ## Open questions
 

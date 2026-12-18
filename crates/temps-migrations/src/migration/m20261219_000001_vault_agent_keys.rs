@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Agent keys (ADR-130 phase 2): an API key scoped to one vault bundle, and
+//! Agent keys (ADR-132 phase 2): an API key scoped to one vault bundle, and
 //! access sessions whose consumer is that key rather than a sandbox.
 //!
 //! - `api_keys.bundle_id` is the new scope. The `api_key_resource_scope`

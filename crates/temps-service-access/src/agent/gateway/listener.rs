@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The public agent proxy listener (ADR-130).
+//! The public agent proxy listener (ADR-132).
 //!
 //! It accepts TLS with a certificate made for this process, which
 //! `temps vault run` pins (it receives it with each session). Per connection

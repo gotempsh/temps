@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The per-request access log of vault credential use by sandboxes, and the
-//! two alarms counted from it (ADR-130 §4 and §5).
+//! two alarms counted from it (ADR-132 §4 and §5).
 //!
 //! The data plane on this host emits one audit event per request through the
 //! credential proxy. [`AccessLogShipper`] takes each batch off its batcher

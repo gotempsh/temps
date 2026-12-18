@@ -151,7 +151,7 @@ impl ApiKeyScope {
 }
 
 /// The only routes an agent key (`tkv_`) reaches: starting, renewing and
-/// ending sessions of its own bundle (ADR-130). Everything else, including
+/// ending sessions of its own bundle (ADR-132). Everything else, including
 /// `user/me`, is refused, whatever the key's role would allow.
 pub fn agent_key_allows_path(path: &str) -> bool {
     let path = path

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Agent vault access (ADR-130): agent keys on a vault (administrators),
+//! Agent vault access (ADR-132): agent keys on a vault (administrators),
 //! the session API an agent key calls, and the agent proxy settings.
 
 use std::sync::Arc;

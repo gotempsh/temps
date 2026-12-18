@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Agent sessions: ordinary access sessions whose consumer is an agent key
-//! (ADR-130 §2). A session pins the bundle version current when it starts,
+//! (ADR-132 §2). A session pins the bundle version current when it starts,
 //! holds one grant per service of that version, and lasts at most the
 //! bundle's lifetime, each service's cap and the key's own expiry.
 

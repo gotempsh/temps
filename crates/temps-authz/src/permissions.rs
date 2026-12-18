@@ -97,7 +97,7 @@ pub enum Permission {
     /// to the full administrator role by default.
     ClusterCaRotate,
     /// Start, renew and end access sessions from the bundle an agent key is
-    /// scoped to (ADR-130). Held only by the `vault_launcher` role.
+    /// scoped to (ADR-132). Held only by the `vault_launcher` role.
     VaultAgentSessionsWrite,
 
     // DNS provider and unattended automation permissions
@@ -814,7 +814,7 @@ pub enum Role {
     Custom, // For API keys with custom permissions
     MetricsIngest,
     /// An agent key (`tkv_`): starts and ends access sessions of its own
-    /// vault bundle, and nothing else (ADR-130).
+    /// vault bundle, and nothing else (ADR-132).
     VaultLauncher,
 }
 

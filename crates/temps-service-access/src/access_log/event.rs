@@ -55,7 +55,7 @@ pub struct AccessEvent {
     pub grant_id: Option<String>,
     /// From the binding's `sandbox_id` label, or a projectless scope.
     pub sandbox_id: Option<i32>,
-    /// An agent binding's key (ADR-130), from its `api_key_id` label or a
+    /// An agent binding's key (ADR-132), from its `api_key_id` label or a
     /// projectless scope.
     pub api_key_id: Option<i32>,
     /// From a `temps:project:<id>` scope.

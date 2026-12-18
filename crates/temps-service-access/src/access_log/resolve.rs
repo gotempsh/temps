@@ -20,7 +20,7 @@ pub const GRANT_CACHE_CAPACITY: usize = 4096;
 pub struct GrantResolution {
     pub grant_id: String,
     /// The consumer holding the grant: a sandbox, or an agent's API key,
-    /// which has no sandbox (ADR-130).
+    /// which has no sandbox (ADR-132).
     pub consumer_id: Option<String>,
     pub sandbox_id: Option<i32>,
     pub project_id: Option<i32>,

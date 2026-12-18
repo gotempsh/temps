@@ -14617,7 +14617,7 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     Ok(())
 }
 
-/// `vault_access_events` (ADR-130 §4) is a hypertable with 30-day retention,
+/// `vault_access_events` (ADR-132 §4) is a hypertable with 30-day retention,
 /// keyed for idempotent writes, with no column for headers, bodies or query
 /// strings, and `down` removes it.
 #[tokio::test]

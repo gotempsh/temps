@@ -60,7 +60,7 @@ pub struct BindingTarget {
 }
 
 /// Who a binding serves: a sandbox, or an agent's bundle-scoped API key
-/// (ADR-130), whose sessions reach the data plane through the agent proxy
+/// (ADR-132), whose sessions reach the data plane through the agent proxy
 /// listener instead of a sandbox mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindingConsumer {

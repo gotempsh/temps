@@ -3,7 +3,7 @@
 
 //! A principal that can hold vault access (ADR-131): a sandbox
 //! (`consumer_sandbox_<sandbox id>`) or an API key scoped to an access bundle
-//! (`consumer_api_key_<api key id>`, ADR-130). Exactly one target column is
+//! (`consumer_api_key_<api key id>`, ADR-132). Exactly one target column is
 //! set, matching the kind.
 use sea_orm::entity::prelude::*;
 

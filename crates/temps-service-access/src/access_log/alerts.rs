@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The two vault alarms (ADR-130 §5), counted from the events the writer is
+//! The two vault alarms (ADR-132 §5), counted from the events the writer is
 //! already storing, so there is no query loop.
 //!
 //! Counters cover a 5-minute tumbling window. An alarm fires the moment a

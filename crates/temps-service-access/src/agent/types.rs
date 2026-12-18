@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Request and response bodies of agent keys, agent sessions and the agent
-//! proxy settings (ADR-130).
+//! proxy settings (ADR-132).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

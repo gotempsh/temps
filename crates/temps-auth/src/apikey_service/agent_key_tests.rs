@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Agent keys (`tkv_`, ADR-130): scoped to one vault bundle, issued only
+//! Agent keys (`tkv_`, ADR-132): scoped to one vault bundle, issued only
 //! through `insert_agent_key`, and confined to the agent session routes.
 
 use super::*;

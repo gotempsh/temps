@@ -192,7 +192,7 @@ pub struct AppSettings {
     /// stored value.
     pub blob: BlobSettings,
 
-    /// The agent proxy listener (ADR-130). Owned by
+    /// The agent proxy listener (ADR-132). Owned by
     /// `PATCH /vault-agent/proxy-settings`; the generic settings update
     /// preserves the stored value.
     #[serde(default)]
@@ -1895,7 +1895,7 @@ pub struct BlobSettings {
 }
 
 /// The listener that lets an outside agent's `temps vault run` reach the
-/// credential proxy (ADR-130). Off until an administrator turns it on, since
+/// credential proxy (ADR-132). Off until an administrator turns it on, since
 /// it is a public port.
 ///
 /// A row-stored setting, not an environment variable: it changes at runtime

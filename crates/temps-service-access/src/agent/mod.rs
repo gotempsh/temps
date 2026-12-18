@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Vault access for outside agents (ADR-130, phase 2).
+//! Vault access for outside agents (ADR-132, phase 2).
 //!
 //! - An administrator issues an agent key (`tkv_`) for one bundle of a vault
 //!   ([`keys`]). Issuing it creates the key's consumer and its link to the

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The agent proxy (ADR-130): the same data plane a sandbox's credential
+//! The agent proxy (ADR-132): the same data plane a sandbox's credential
 //! proxy runs, in this process, with one binding per live agent session.
 //!
 //! - The reconciler reads every live agent session, signs one snapshot for

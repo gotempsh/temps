@@ -2186,7 +2186,7 @@ pub struct UpdateCapabilityResponse {
     pub restart_mode: temps_core::SelfUpdateRestartMode,
     /// How the new binary is put into service: `socket_handoff` (the public
     /// ports never close), `restart` (they close for the restart) or
-    /// `install` (nothing changes until the operator restarts). ADR-130.
+    /// `install` (nothing changes until the operator restarts). ADR-132.
     pub update_path: temps_core::SelfUpdatePath,
     /// Operator-facing explanation of `update_path`, naming the specific
     /// thing that decided it.

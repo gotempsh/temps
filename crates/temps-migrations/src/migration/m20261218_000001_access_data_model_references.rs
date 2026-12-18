@@ -27,7 +27,7 @@
 //!   the post-migration maintenance, under write-compatible locks.
 //! - Revisions become strict: a content change without a new version is
 //!   refused instead of amending the recorded revision.
-//! - `access_consumers` gains the `api_key` kind (ADR-130). Nothing issues
+//! - `access_consumers` gains the `api_key` kind (ADR-132). Nothing issues
 //!   one yet. The table holds one row per sandbox, so its new foreign key and
 //!   checks are also added `NOT VALID` and validated afterwards; the column
 //!   needs no unique index, because `access_consumer_id` derives the primary
