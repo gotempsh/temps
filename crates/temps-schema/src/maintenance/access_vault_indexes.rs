@@ -86,6 +86,19 @@ const INDEXES: &[(&str, &str, &str)] = &[
         "access_sessions",
         "(access_consumer_id,created_at DESC,id DESC)",
     ),
+    // The rows the consumer reference backfill has still to fill, and only
+    // those: every row written since phase 2 gets its reference on insert, so
+    // these stay empty once the backfill has run, and a later run stops at once.
+    (
+        "access_sessions_consumer_unfilled",
+        "access_sessions",
+        "(id) WHERE access_consumer_id IS NULL AND sandbox_id IS NOT NULL",
+    ),
+    (
+        "access_grants_consumer_unfilled",
+        "access_grants",
+        "(id) WHERE access_consumer_id IS NULL AND sandbox_id IS NOT NULL",
+    ),
     // The api_keys foreign key's cascade looks a key's consumer up here.
     (
         "access_consumers_api_key",
