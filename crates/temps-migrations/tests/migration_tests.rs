@@ -14620,6 +14620,11 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
 /// `vault_access_events` (ADR-130 §4) is a hypertable with 30-day retention,
 /// keyed for idempotent writes, with no column for headers, bodies or query
 /// strings, and `down` removes it.
+///
+/// It also runs after every migration already on `main` when it was added:
+/// a database upgraded from there applies it last, so rolling back one step
+/// reverts it and nothing else. Applying everything that sorts before it
+/// must give that database's schema, `ai_usage_logs.write_id` included.
 #[tokio::test]
 async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
 ) -> anyhow::Result<()> {
@@ -14655,7 +14660,7 @@ async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261217_000001_vault_access_events";
+    let target = "m20261218_000002_vault_access_events";
     let query = |sql: &str| {
         db.query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -14669,12 +14674,25 @@ async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
         )
     };
 
+    let has_write_id = || async {
+        query(
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'ai_usage_logs' AND column_name = 'write_id'",
+        )
+        .await
+        .map(|rows| !rows.is_empty())
+    };
+
     Migrator::up(
         &db,
         Some(Migrator::migrations().len() as u32 - steps_back_to(target)),
     )
     .await?;
     assert!(columns().await?.is_empty());
+    assert!(
+        has_write_id().await?,
+        "{target} must sort after the newest migration on main when it was added"
+    );
     Migrator::up(&db, Some(1)).await?;
 
     let names = columns()
@@ -14733,8 +14751,11 @@ async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
     }
     assert_eq!(query("SELECT 1 FROM vault_access_events").await?.len(), 1);
 
-    roll_back_through(&db, target).await?;
+    // Rolling back one step from the upgraded database reverts this
+    // migration only.
+    Migrator::down(&db, Some(1)).await?;
     assert!(columns().await?.is_empty(), "down drops the table");
+    assert!(has_write_id().await?, "and leaves the migration before it");
     Migrator::up(&db, None).await?;
     assert!(!columns().await?.is_empty());
     Ok(())
