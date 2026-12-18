@@ -358,6 +358,14 @@ pub enum SandboxError {
         reason: String,
     },
 
+    /// The git connection a seed would clone with has been deactivated, so
+    /// it authorizes no repository and its credential is not read. Mapped to
+    /// HTTP 400.
+    #[error(
+        "Git connection {connection_id} is deactivated: reactivate it, or link the project to an active connection, before seeding a sandbox with it"
+    )]
+    GitConnectionInactive { connection_id: i32 },
+
     /// An operation exceeded the per-sandbox timeout.
     #[error("Operation timed out in sandbox {sandbox_id} after {timeout_secs}s")]
     Timeout {

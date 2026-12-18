@@ -16,9 +16,10 @@ use super::{
     source_import::{
         authorize_seed_connection, clean_git_environment, clone_url_names_repository,
         connection_clone_credentials, git_source_network_options, project_clone_url,
-        sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
-        tarball_extract_command, validate_connection_clone_origin, ProjectCloneUrl,
-        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
+        provider_for_connection, sandbox_image_is_trusted_for_credentials,
+        sanitize_privileged_import_environment, tarball_extract_command,
+        validate_connection_clone_origin, ProjectCloneUrl, ProjectRepositoryGrant,
+        SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -2186,7 +2187,6 @@ fn a_clone_url_path_ignores_case_only_where_the_provider_does() {
     for provider in [
         git_provider("generic", Some("https://git.example.test")),
         git_provider("gitlab", Some("https://git.example.test")),
-        git_provider("gitea", Some("https://git.example.test")),
         git_provider("bitbucket", Some("https://git.example.test")),
     ] {
         assert!(
@@ -2226,6 +2226,296 @@ fn a_clone_url_path_ignores_case_only_where_the_provider_does() {
         "acme",
         "api"
     ));
+}
+
+#[test]
+fn a_gitea_clone_url_names_its_repository_in_any_case_beneath_an_exact_base_path() {
+    // Gitea answers with the repository's own spelling (`team/API.git`) for
+    // a project stored as `team/api`: the owner and name match without case.
+    let gitea = git_provider("gitea", Some("https://git.example.test/gitea"));
+    for url in [
+        "https://git.example.test/gitea/team/api.git",
+        "https://git.example.test/gitea/team/API.git",
+        "https://git.example.test/gitea/Team/Api",
+    ] {
+        assert!(
+            clone_url_names_repository(url, &gitea, "team", "api"),
+            "{url}"
+        );
+    }
+    // The base path it is mounted under is still matched exactly, and
+    // another repository is still another repository.
+    for url in [
+        "https://git.example.test/Gitea/team/api.git",
+        "https://git.example.test/GITEA/team/API.git",
+        "https://git.example.test/team/api.git",
+        "https://git.example.test/gitea/team/other.git",
+        "https://git.example.test/gitea/other/team/api.git",
+    ] {
+        assert!(
+            !clone_url_names_repository(url, &gitea, "team", "api"),
+            "{url}"
+        );
+    }
+
+    // A generic server at the same address stays fully case-sensitive.
+    let generic = git_provider("generic", Some("https://git.example.test/gitea"));
+    assert!(clone_url_names_repository(
+        "https://git.example.test/gitea/team/api.git",
+        &generic,
+        "team",
+        "api"
+    ));
+    assert!(!clone_url_names_repository(
+        "https://git.example.test/gitea/team/API.git",
+        &generic,
+        "team",
+        "api"
+    ));
+}
+
+/// A generic connection created with the console's default, a blank base
+/// URL, storing the clone URL it was set up with.
+fn blank_base_generic(
+    base_url: Option<&str>,
+    clone_url: &str,
+) -> (
+    temps_entities::git_providers::Model,
+    temps_entities::git_provider_connections::Model,
+) {
+    let mut provider = git_provider("generic", base_url);
+    provider.auth_config = serde_json::to_value(
+        temps_git::services::git_provider::AuthMethod::PersonalAccessToken {
+            token: "unused-constructor-token".into(),
+        },
+    )
+    .expect("auth method serializes");
+    let mut connection = git_connection(None, "connection-token");
+    connection.metadata = Some(serde_json::json!({
+        "clone_url": clone_url,
+        "token_username": "x-access-token",
+    }));
+    (provider, connection)
+}
+
+#[test]
+fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
+    for base_url in [None, Some(""), Some("   ")] {
+        let (provider, connection) =
+            blank_base_generic(base_url, "https://git.example.test/acme/api.git");
+        let provider = provider_for_connection(provider, &connection);
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://git.example.test"),
+            "{base_url:?}"
+        );
+        assert!(validate_connection_clone_origin(
+            "https://git.example.test/acme/other.git",
+            &provider
+        )
+        .is_ok());
+        assert!(clone_url_names_repository(
+            "https://git.example.test/acme/api.git",
+            &provider,
+            "acme",
+            "api"
+        ));
+        // Another host, port or scheme is not this connection's server.
+        for url in [
+            "https://elsewhere.example/acme/api.git",
+            "https://git.example.test:8443/acme/api.git",
+            "http://git.example.test/acme/api.git",
+        ] {
+            assert!(
+                validate_connection_clone_origin(url, &provider).is_err(),
+                "{url}"
+            );
+            assert!(
+                !clone_url_names_repository(url, &provider, "acme", "api"),
+                "{url}"
+            );
+        }
+    }
+
+    // A server mounted under a path keeps its port and prefix.
+    let (provider, connection) =
+        blank_base_generic(Some(""), "https://git.example.test:8443/git/team/tools.git");
+    let provider = provider_for_connection(provider, &connection);
+    assert_eq!(
+        provider.base_url.as_deref(),
+        Some("https://git.example.test:8443/git")
+    );
+    assert!(clone_url_names_repository(
+        "https://git.example.test:8443/git/acme/api.git",
+        &provider,
+        "acme",
+        "api"
+    ));
+    assert!(!clone_url_names_repository(
+        "https://git.example.test:8443/acme/api.git",
+        &provider,
+        "acme",
+        "api"
+    ));
+
+    // A configured base URL is kept, and other provider types are untouched.
+    let (provider, connection) = blank_base_generic(
+        Some("https://configured.example.test"),
+        "https://git.example.test/acme/api.git",
+    );
+    assert_eq!(
+        provider_for_connection(provider, &connection)
+            .base_url
+            .as_deref(),
+        Some("https://configured.example.test")
+    );
+    let mut github = git_provider("github", None);
+    github.base_url = None;
+    let (_, connection) = blank_base_generic(None, "https://git.example.test/acme/api.git");
+    assert_eq!(provider_for_connection(github, &connection).base_url, None);
+
+    // Without a stored clone URL nothing is derived, and nothing matches.
+    let (provider, mut connection) =
+        blank_base_generic(Some(""), "https://git.example.test/acme/api.git");
+    connection.metadata = None;
+    let provider = provider_for_connection(provider, &connection);
+    assert!(!clone_url_names_repository(
+        "https://git.example.test/acme/api.git",
+        &provider,
+        "acme",
+        "api"
+    ));
+}
+
+#[tokio::test]
+async fn a_blank_base_url_generic_connection_seeds_its_own_repository() {
+    let stored = "https://git.example.test/acme/api.git";
+    let (provider, connection) = blank_base_generic(Some(""), stored);
+    let data_root = unique_data_root("project-generic-blank-base");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![project_row(Some(stored))]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let seed = service
+        .source_from_project(12)
+        .await
+        .expect("the project's stored URL is its repository")
+        .expect("a Git project has a seed source");
+    assert_eq!(
+        seed.repository,
+        ProjectRepositoryGrant::for_project(&project_row(Some(stored)), stored),
+        "the stored URL is the project's repository at the connection's server"
+    );
+
+    // The project's own connection, owned by someone else, resolves its
+    // credential for that repository.
+    let grant = seed.repository.expect("grant");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let (_, password) = service
+        .resolve_connection_creds(1, 3, stored, Some(&grant))
+        .await
+        .expect("the project's repository through its blank-base generic connection");
+    assert_eq!(password, "connection-token");
+
+    // A project storing a URL on another host gets no grant, and the
+    // connection does not authenticate a clone from there.
+    let elsewhere = "https://elsewhere.example/acme/api.git";
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![project_row(Some(elsewhere))]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let seed = service
+        .source_from_project(12)
+        .await
+        .expect("the stored URL is still the source")
+        .expect("a Git project has a seed source");
+    assert!(seed.repository.is_none(), "another host gets no grant");
+
+    let mut owned = connection;
+    owned.user_id = Some(1);
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![owned]])
+        .append_query_results([vec![provider]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let err = service
+        .resolve_connection_creds(1, 3, elsewhere, None)
+        .await
+        .expect_err("another host, even through the caller's own connection");
+    assert!(
+        err.to_string()
+            .contains("can only authenticate clones from https://git.example.test"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+async fn a_deactivated_connection_authorizes_no_project_repository() {
+    // User 99 owns the connection; it was deactivated, and a project still
+    // links to it. Only the project and the connection are queued: the
+    // provider is never read, let alone the credential.
+    let stored = "https://git.example.test/acme/api.git";
+    let mut connection = git_connection(Some(99), "owner-token");
+    connection.is_active = false;
+    let data_root = unique_data_root("project-deactivated-connection");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![project_row(Some(stored))]])
+        .append_query_results([vec![connection]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let err = service
+        .source_from_project(12)
+        .await
+        .expect_err("a deactivated connection resolves no repository");
+    assert!(
+        matches!(
+            err,
+            SandboxError::GitConnectionInactive { connection_id: 3 }
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("Git connection 3"), "{err}");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+async fn a_deactivated_connections_credential_is_never_read() {
+    // A grant minted before the connection was deactivated, used by user 1,
+    // who does not own it: refused with only the connection read.
+    let mut connection = git_connection(Some(99), "owner-token");
+    connection.is_active = false;
+    let grant = project_grant(PROJECT_URL);
+    let data_root = unique_data_root("seed-deactivated-connection");
+    for (user_id, grant) in [(1, Some(&grant)), (99, None), (99, Some(&grant))] {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![connection.clone()]])
+            .into_connection();
+        let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+        let err = service
+            .resolve_connection_creds(user_id, 3, PROJECT_URL, grant)
+            .await
+            .expect_err("a deactivated connection");
+        assert!(
+            matches!(
+                err,
+                SandboxError::GitConnectionInactive { connection_id: 3 }
+            ),
+            "user {user_id}: {err:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 /// A Git project with no connection, cloning `git_url` if it has one.

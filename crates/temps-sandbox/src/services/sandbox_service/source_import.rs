@@ -329,20 +329,81 @@ fn default_git_provider_base_url(provider_type: &str) -> Option<&'static str> {
     }
 }
 
+/// `provider`'s base URL, unless it was left blank (the console's default for
+/// a generic git server, stored as an empty string).
+fn configured_base_url(provider: &temps_entities::git_providers::Model) -> Option<&str> {
+    provider
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+}
+
+/// The base URL repositories at `provider` are matched against: the
+/// configured one, else the provider type's public host.
+fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option<&str> {
+    configured_base_url(provider).or_else(|| default_git_provider_base_url(&provider.provider_type))
+}
+
+/// The repository root of a generic git connection, derived from the clone
+/// URL it was set up with (`metadata.clone_url`): its scheme, host and port,
+/// and the path before that repository's `<owner>/<name>`, so a server
+/// mounted under a path keeps its prefix. `None` when the connection stores
+/// no usable clone URL.
+fn generic_repository_root(
+    connection: &temps_entities::git_provider_connections::Model,
+) -> Option<String> {
+    let stored = connection
+        .metadata
+        .as_ref()?
+        .get("clone_url")?
+        .as_str()?
+        .trim();
+    let url = url::Url::parse(stored).ok()?;
+    let host = url.host_str()?;
+    let segments: Vec<&str> = url
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let prefix_len = segments.len().checked_sub(2)?;
+    let mut root = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        root.push_str(&format!(":{port}"));
+    }
+    for segment in &segments[..prefix_len] {
+        root.push('/');
+        root.push_str(segment);
+    }
+    Some(root)
+}
+
+/// `provider` as `connection` clones through it: a generic provider whose
+/// base URL was left blank takes the repository root of the clone URL the
+/// connection was set up with ([`generic_repository_root`]), so its
+/// repositories are matched at that origin and nowhere else. Every other
+/// provider is returned unchanged.
+pub(super) fn provider_for_connection(
+    mut provider: temps_entities::git_providers::Model,
+    connection: &temps_entities::git_provider_connections::Model,
+) -> temps_entities::git_providers::Model {
+    if configured_base_url(&provider).is_none()
+        && provider.provider_type.eq_ignore_ascii_case("generic")
+    {
+        provider.base_url = generic_repository_root(connection);
+    }
+    provider
+}
+
 pub(super) fn validate_connection_clone_origin(
     clone_url: &str,
     provider: &temps_entities::git_providers::Model,
 ) -> Result<(), SandboxError> {
-    let provider_url = provider
-        .base_url
-        .as_deref()
-        .or_else(|| default_git_provider_base_url(&provider.provider_type))
-        .ok_or_else(|| SandboxError::Validation {
-            message: format!(
-                "Git provider {} has no clone origin configured",
-                provider.id
-            ),
-        })?;
+    let provider_url = effective_base_url(provider).ok_or_else(|| SandboxError::Validation {
+        message: format!(
+            "Git provider {} has no clone origin configured",
+            provider.id
+        ),
+    })?;
     let clone = url::Url::parse(clone_url).map_err(|error| SandboxError::Validation {
         message: format!("git source: invalid clone URL: {error}"),
     })?;
@@ -385,19 +446,23 @@ fn repository_root_path(
     }
 }
 
-/// Does `provider` resolve repository paths without regard to case? GitHub
-/// (github.com and GitHub Enterprise Server), GitLab.com and Bitbucket Cloud
-/// treat owner and repository names as case-insensitive; Bitbucket Cloud
+/// Does `provider` resolve owner and repository names without regard to
+/// case? GitHub (github.com and GitHub Enterprise Server), GitLab.com,
+/// Bitbucket Cloud and Gitea treat them as case-insensitive; Bitbucket Cloud
 /// also lowercases every repository slug, so its clone URL differs in case
-/// from a repository name stored as `MyService`. Any other server -- a
-/// generic git server, a self-hosted GitLab, Gitea or Bitbucket Server --
-/// may serve `acme/api` and `Acme/API` as two repositories, so its paths are
-/// compared exactly.
+/// from a repository name stored as `MyService`, and Gitea answers with the
+/// repository's own spelling (`team/API.git` for a project stored as
+/// `team/api`). Any other server -- a generic git server, a self-hosted
+/// GitLab or Bitbucket Server -- may serve `acme/api` and `Acme/API` as two
+/// repositories, so its names are compared exactly. The base path a server
+/// is mounted under is always compared exactly.
 fn repository_paths_ignore_case(
     provider: &temps_entities::git_providers::Model,
     base: &url::Url,
 ) -> bool {
-    if provider.provider_type.eq_ignore_ascii_case("github") {
+    if provider.provider_type.eq_ignore_ascii_case("github")
+        || provider.provider_type.eq_ignore_ascii_case("gitea")
+    {
         return true;
     }
     let host_is = |expected: &str| {
@@ -411,9 +476,10 @@ fn repository_paths_ignore_case(
 /// Does `clone_url` address exactly the repository `owner/name` at
 /// `provider`? Same origin as the provider, path `<repository root>/<owner>/
 /// <name>` with an optional `.git` ([`repository_root_path`]), no query or
-/// fragment. The path is compared without case only on a provider that
-/// documents it as case-insensitive ([`repository_paths_ignore_case`]);
-/// elsewhere it must match exactly.
+/// fragment. The repository root is matched exactly; the `<owner>/<name>`
+/// beneath it is compared without case only on a provider that documents
+/// names as case-insensitive ([`repository_paths_ignore_case`]), and
+/// elsewhere must match exactly.
 ///
 /// It confirms an address Temps already has for the project's repository --
 /// the one its provider answered with, or the one stored on a project whose
@@ -425,11 +491,7 @@ pub(super) fn clone_url_names_repository(
     owner: &str,
     name: &str,
 ) -> bool {
-    let Some(base) = provider
-        .base_url
-        .as_deref()
-        .or_else(|| default_git_provider_base_url(&provider.provider_type))
-        .and_then(|base| url::Url::parse(base).ok())
+    let Some(base) = effective_base_url(provider).and_then(|base| url::Url::parse(base).ok())
     else {
         return false;
     };
@@ -444,16 +506,14 @@ pub(super) fn clone_url_names_repository(
     }
     let path = clone.path().trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    let expected = format!(
-        "{}/{}/{}",
-        repository_root_path(provider, &base),
-        owner.trim_matches('/'),
-        name.trim_matches('/')
-    );
+    let Some(repository) = path.strip_prefix(repository_root_path(provider, &base).as_str()) else {
+        return false;
+    };
+    let expected = format!("/{}/{}", owner.trim_matches('/'), name.trim_matches('/'));
     if repository_paths_ignore_case(provider, &base) {
-        path.eq_ignore_ascii_case(&expected)
+        repository.eq_ignore_ascii_case(&expected)
     } else {
-        path == expected
+        repository == expected
     }
 }
 
@@ -663,6 +723,19 @@ pub(super) enum ConnectionCreds {
     GrantReplaced,
 }
 
+/// Refuse a deactivated connection before its provider or credential is read.
+fn require_active_connection(
+    connection: &temps_entities::git_provider_connections::Model,
+) -> Result<(), SandboxError> {
+    if connection.is_active {
+        Ok(())
+    } else {
+        Err(SandboxError::GitConnectionInactive {
+            connection_id: connection.id,
+        })
+    }
+}
+
 fn connection_not_owned(connection_id: i32) -> SandboxError {
     SandboxError::Validation {
         message: format!("Git connection {connection_id} is not owned by the requesting user"),
@@ -790,8 +863,9 @@ impl SandboxService {
 
     /// Where `project`'s connection clones its repository `owner/name` from.
     ///
-    /// The provider is checked before the connection's token is used: an
-    /// inactive one is refused without being contacted. When the repository
+    /// The connection and its provider are checked before the connection's
+    /// token is used: a deactivated connection or an inactive provider is
+    /// refused without being contacted. When the repository
     /// cannot be looked up through the connection
     /// ([`provider_looks_up_repositories`]), the project's stored URL is
     /// cloned, with the project's grant only when it is exactly the
@@ -831,6 +905,8 @@ impl SandboxService {
             .get_connection(connection_id)
             .await
             .map_err(|error| unresolved(error.to_string()))?;
+        // A deactivated connection authorizes no repository, whoever owns it.
+        require_active_connection(&connection)?;
         let provider = self
             .git_provider_manager
             .get_provider(connection.provider_id)
@@ -844,6 +920,7 @@ impl SandboxService {
                 ),
             });
         }
+        let provider = provider_for_connection(provider, &connection);
         if !provider_looks_up_repositories(&provider) {
             return match stored {
                 Some(url) if clone_url_names_repository(url, &provider, owner, name) => {
@@ -1060,6 +1137,10 @@ impl SandboxService {
         if project_repository.is_none() && connection.user_id != Some(user_id) {
             return Err(connection_not_owned(connection_id));
         }
+        // Checked again here, not only when the project's repository was
+        // resolved: the connection may have been deactivated since, and its
+        // credential must not be read.
+        require_active_connection(&connection)?;
 
         let provider = self
             .git_provider_manager
@@ -1079,6 +1160,7 @@ impl SandboxService {
                 ),
             });
         }
+        let provider = provider_for_connection(provider, &connection);
         validate_connection_clone_origin(clone_url, &provider)?;
 
         let authority = authorize_seed_connection(

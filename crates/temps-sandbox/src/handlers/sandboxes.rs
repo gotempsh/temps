@@ -273,6 +273,11 @@ impl From<SandboxError> for Problem {
                     .with_title("Project Repository Unavailable")
                     .with_detail(error.caller_detail())
             }
+            SandboxError::GitConnectionInactive { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Git Connection Inactive")
+                    .with_detail(error.to_string())
+            }
             SandboxError::Timeout { .. } => problemdetails::new(StatusCode::GATEWAY_TIMEOUT)
                 .with_title("Sandbox Operation Timed Out")
                 .with_detail(error.to_string()),
