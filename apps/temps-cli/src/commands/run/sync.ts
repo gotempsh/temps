@@ -96,15 +96,20 @@ export function applyingFiles(pendingFile: string): { tree: string; patch: strin
  * Settle a record left by a sync that stopped while applying: its sync
  * point becomes the pending one when the patch is in the checkout, and is
  * dropped when it is not (the sync point did not move, so the next pull
- * brings the same changes again).
+ * brings the same changes again). Returns a reason when it cannot be
+ * settled yet; the record is then kept for the next sync.
  */
-function settleApplying(o: SyncOptions): void {
+function settleApplying(o: SyncOptions): string | null {
   const rec = applyingFiles(o.pendingFile)
   if (!existsSync(rec.tree)) {
     rmSync(rec.patch, { force: true })
-    return
+    return null
   }
   if (!existsSync(o.pendingFile) && existsSync(rec.patch)) {
+    // Only the checkout the patch was applied to can show whether it is
+    // there; on another revision the check would say no and lose the record.
+    const moved = branchMismatch(o.ws, o.sandboxId)
+    if (moved) return moved
     const inCheckout = spawnSync('git', ['apply', '--binary', '--reverse', '--check', rec.patch], {
       cwd: o.ws.root,
       encoding: 'utf8',
@@ -112,16 +117,27 @@ function settleApplying(o: SyncOptions): void {
     if (inCheckout.status === 0) {
       renameSync(rec.tree, o.pendingFile)
       rmSync(rec.patch, { force: true })
-      return
+      return null
+    }
+    // 1 is "does not apply": the patch is not in the checkout. Anything else
+    // (git missing or killed, a broken repository) proves nothing.
+    if (inCheckout.status !== 1) {
+      const why = inCheckout.error?.message ?? (inCheckout.stderr.trim() || `git exited with ${inCheckout.signal ?? inCheckout.status}`)
+      return `could not check whether the last interrupted sync was applied (${why})`
     }
   }
   rmSync(rec.tree, { force: true })
   rmSync(rec.patch, { force: true })
+  return null
 }
 
 /** Returns true when the checkout is in sync with the sandbox afterwards. */
 export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean> {
-  settleApplying(o)
+  const unsettled = settleApplying(o)
+  if (unsettled) {
+    o.log(`temps run: not syncing ${o.sandboxId} yet: ${unsettled}; it is retried on the next sync.`)
+    return false
+  }
   if (existsSync(o.pendingFile)) {
     const tree = readFileSync(o.pendingFile, 'utf8').trim()
     const adv = await ops.exec(advanceScript(o.workDir, tree))

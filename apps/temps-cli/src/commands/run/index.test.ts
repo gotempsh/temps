@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WebSocketServer } from 'ws'
 
+import { applyingFiles } from './sync.js'
+
 import * as contexts from '../../config/contexts.js'
 import * as workspace from './workspace.js'
 import {
@@ -29,6 +31,7 @@ import {
   explicitSandboxMismatch,
   identifyWorkspace,
   linkSandbox,
+  pendingSyncFile,
   pullLockFile,
   readState,
   stateFile,
@@ -723,6 +726,34 @@ test('--mark-synced refuses when the checkout changed branch while it waited for
     expect(r.error?.message).toContain('is now on branch other')
     expect(r.error?.message).toContain('--mark-synced')
     expect(execScripts).toEqual([])
+  } finally {
+    process.chdir(saved.cwd)
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+})
+
+test('--mark-synced drops the record of an interrupted apply, so it never comes back', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-q', '--allow-empty', '-m', 'init'])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  const rec = applyingFiles(pendingSyncFile('sbx_new'))
+  mkdirSync(dirname(rec.tree), { recursive: true })
+  writeFileSync(rec.patch, 'an older patch\n')
+  writeFileSync(rec.tree, '0123456789abcdef0123456789abcdef01234567\n')
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN, cwd: process.cwd() }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  process.chdir(repo)
+  try {
+    const r = await quietly(() => pullAction({ markSynced: true }))
+    expect(r.error).toBeUndefined()
+    expect(existsSync(rec.tree) || existsSync(rec.patch)).toBe(false)
   } finally {
     process.chdir(saved.cwd)
     process.env.TEMPS_API_URL = saved.url

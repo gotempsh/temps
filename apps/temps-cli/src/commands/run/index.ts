@@ -35,7 +35,7 @@ import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANS
 import { PathRewriter, RewriteChain, sameInJsonString } from './path-map.js'
 import { PIPE_HELPER, pipeHelperFile } from './pipe.js'
 import { runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
-import { conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
+import { applyingFiles, conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
 import {
   baselineScript,
   branchMismatch,
@@ -884,6 +884,11 @@ async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Prom
     const pending = pendingSyncFile(sbx.id)
     rmSync(pending, { force: true })
     rmSync(conflictPatchFile(pending), { force: true })
+    // A record left by an interrupted apply names an older sync point; kept,
+    // the next sync would restore it over the one just recorded.
+    const rec = applyingFiles(pending)
+    rmSync(rec.tree, { force: true })
+    rmSync(rec.patch, { force: true })
   })
   log(`temps run: recorded ${sbx.id}'s current state as synced; later changes there sync as usual.`)
 }

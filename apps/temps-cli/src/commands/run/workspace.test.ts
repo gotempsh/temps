@@ -1261,6 +1261,35 @@ describe('syncOnce', () => {
     expect(existsSync(rec.tree) || existsSync(rec.patch)).toBe(false)
   })
 
+  test('an interrupted apply is left alone while the checkout is on another branch', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\n')
+    leaveApplying(t, true)
+    execFileSync('git', ['-C', t.root, 'stash', '-q'])
+    execFileSync('git', ['-C', t.root, 'checkout', '-q', '-b', 'elsewhere'])
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('not syncing sbx_test yet')
+    expect(existsSync(applyingFiles(t.pendingFile).tree)).toBe(true)
+
+    execFileSync('git', ['-C', t.root, 'checkout', '-q', 'feature'])
+    execFileSync('git', ['-C', t.root, 'stash', 'pop', '-q'])
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\nsecond\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
+  })
+
+  test('an interrupted apply that git cannot check is kept for the next sync', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\n')
+    leaveApplying(t, false)
+    // Not a patch at all: git fails outright instead of saying it does not apply.
+    writeFileSync(applyingFiles(t.pendingFile).patch, 'not a patch\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('could not check whether the last interrupted sync was applied')
+    expect(existsSync(applyingFiles(t.pendingFile).tree)).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+  })
+
   test('a patch that does not apply leaves no apply record behind', async () => {
     const t = setup()
     writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
