@@ -509,8 +509,8 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
 
         // New sandboxes become consumers, deleted ones stop being.
         db.execute_unprepared(
-            "INSERT INTO sandboxes(id,public_id,name,user_id,project_id,status,backend) \
-             VALUES (9943,'sbx_model_three','Three',9941,9941,'running','docker'); \
+            "INSERT INTO sandboxes(id,public_id,name,user_id,project_id,status,backend,created_at) \
+             VALUES (9943,'sbx_model_three','Three',9941,9941,'running','docker','2026-01-02T03:04:05Z'); \
              DELETE FROM sandboxes WHERE id = 9942",
         )
         .await
