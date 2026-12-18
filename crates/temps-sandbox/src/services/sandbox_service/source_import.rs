@@ -386,11 +386,13 @@ fn repository_root_path(
 }
 
 /// Does `provider` resolve repository paths without regard to case? GitHub
-/// (github.com and GitHub Enterprise Server) and GitLab.com document owner
-/// and repository names as case-insensitive. Any other server -- a generic
-/// git server, a self-hosted GitLab, Gitea or Bitbucket Server -- may serve
-/// `acme/api` and `Acme/API` as two repositories, so its paths are compared
-/// exactly.
+/// (github.com and GitHub Enterprise Server), GitLab.com and Bitbucket Cloud
+/// treat owner and repository names as case-insensitive; Bitbucket Cloud
+/// also lowercases every repository slug, so its clone URL differs in case
+/// from a repository name stored as `MyService`. Any other server -- a
+/// generic git server, a self-hosted GitLab, Gitea or Bitbucket Server --
+/// may serve `acme/api` and `Acme/API` as two repositories, so its paths are
+/// compared exactly.
 fn repository_paths_ignore_case(
     provider: &temps_entities::git_providers::Model,
     base: &url::Url,
@@ -398,10 +400,12 @@ fn repository_paths_ignore_case(
     if provider.provider_type.eq_ignore_ascii_case("github") {
         return true;
     }
-    provider.provider_type.eq_ignore_ascii_case("gitlab")
-        && base
-            .host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case("gitlab.com"))
+    let host_is = |expected: &str| {
+        base.host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case(expected))
+    };
+    (provider.provider_type.eq_ignore_ascii_case("gitlab") && host_is("gitlab.com"))
+        || (provider.provider_type.eq_ignore_ascii_case("bitbucket") && host_is("bitbucket.org"))
 }
 
 /// Does `clone_url` address exactly the repository `owner/name` at

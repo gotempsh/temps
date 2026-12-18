@@ -2157,12 +2157,37 @@ fn a_clone_url_path_ignores_case_only_where_the_provider_does() {
         );
     }
 
+    // Bitbucket Cloud lowercases repository slugs: a repository stored by
+    // its display name `MyService` clones from `.../myservice.git`.
+    for bitbucket in [
+        git_provider("bitbucket", None),
+        git_provider("bitbucket", Some("https://bitbucket.org")),
+    ] {
+        assert!(
+            clone_url_names_repository(
+                "https://bitbucket.org/workspace/myservice.git",
+                &bitbucket,
+                "Workspace",
+                "MyService"
+            ),
+            "{:?}",
+            bitbucket.base_url
+        );
+        assert!(!clone_url_names_repository(
+            "https://bitbucket.org/workspace/otherservice.git",
+            &bitbucket,
+            "workspace",
+            "MyService"
+        ));
+    }
+
     // A generic or self-hosted server may serve `acme/api` and `Acme/API`
     // as two repositories: only the exact path is the project's.
     for provider in [
         git_provider("generic", Some("https://git.example.test")),
         git_provider("gitlab", Some("https://git.example.test")),
         git_provider("gitea", Some("https://git.example.test")),
+        git_provider("bitbucket", Some("https://git.example.test")),
     ] {
         assert!(
             clone_url_names_repository(
