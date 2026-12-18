@@ -109,6 +109,33 @@ export async function createE2eProject(
   return { id: p.id, name: p.name, slug: p.slug }
 }
 
+/** The analytics identity modes a project can be in (ADR 109 D3). */
+export type AnalyticsIdentityMode = 'persistent' | 'cookieless'
+
+/**
+ * Set a project's analytics identity mode. A new project starts cookieless,
+ * where the proxy sets no `_temps_visitor_id` / `_temps_sid` cookie; a
+ * scenario that exercises stored visitor ids switches its disposable project
+ * to `persistent` before the first page view. Called through the raw client:
+ * the published API package predates this endpoint.
+ */
+export async function setAnalyticsIdentityMode(
+  client: Pick<Client, 'put'>,
+  projectId: number,
+  mode: AnalyticsIdentityMode,
+): Promise<void> {
+  const res = await client.put<{ 200: { mode: AnalyticsIdentityMode } }>({
+    url: '/projects/{project_id}/analytics/identity',
+    path: { project_id: projectId },
+    body: { mode },
+    headers: { 'Content-Type': 'application/json' },
+  })
+  const settings = unwrap(res, 'updateAnalyticsIdentitySettings')
+  if (settings.mode !== mode) {
+    throw new Error(`project ${projectId} reports identity mode "${settings.mode}" after asking for "${mode}"`)
+  }
+}
+
 /**
  * Create a real Git-backed project against a public repo -- `source_type`
  * defaults to `'git'` server-side. Note: creating a Git project always
