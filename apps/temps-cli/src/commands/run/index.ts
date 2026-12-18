@@ -336,6 +336,8 @@ async function removeNewSandbox(a: Api, id: string): Promise<string> {
 
 /** How long to wait for a create whose answer was lost before giving up on removing it. */
 export const LOST_CREATE_WAIT_MS = 60_000
+/** How long to keep asking about a create the server has no record of yet. */
+export const UNSEEN_CREATE_WAIT_MS = 10_000
 const LOST_CREATE_POLL_MS = 2_000
 
 interface CreationStatus {
@@ -348,17 +350,22 @@ interface CreationStatus {
  * `creation_id` this run sent, and remove it: it was never linked, so
  * nothing would ever use or remove it otherwise. Waits (bounded) for a
  * create still running, since a sandbox cannot be removed mid-create.
- * Returns what happened, for the error report.
+ * Returns what happened, for the error report. The server's lookup cannot
+ * prove a create never happened (an unknown id and a record past its
+ * retention both read as 404, and a create may not be registered yet), so
+ * no record means an unconfirmed outcome, never "nothing was created".
  */
 export async function settleLostCreate(
   a: Api,
   creationId: string,
-  opts: { waitMs?: number; pollMs?: number } = {},
+  opts: { waitMs?: number; unseenWaitMs?: number; pollMs?: number } = {},
 ): Promise<string> {
-  const deadline = Date.now() + (opts.waitMs ?? LOST_CREATE_WAIT_MS)
+  const started = Date.now()
+  const deadline = started + (opts.waitMs ?? LOST_CREATE_WAIT_MS)
+  const unseenDeadline = started + (opts.unseenWaitMs ?? UNSEEN_CREATE_WAIT_MS)
   const unknown =
-    'The server may still have created the sandbox; if `temps sandbox list` shows one you did not expect, ' +
-    'remove it with `temps sandbox rm <id>`.'
+    `Could not confirm whether the server created the sandbox (create ${creationId}); if \`temps sandbox list\` ` +
+    'shows one you did not expect, remove it with `temps sandbox rm <id>`.'
   let last: CreationStatus | undefined
   for (;;) {
     // api-coverage: GET /v1/sandboxes/creations/{creation_id}
@@ -366,11 +373,9 @@ export async function settleLostCreate(
       (r) => r,
       () => undefined,
     )
-    // Only an answer saying so means nothing was created; a failed lookup
-    // says nothing either way.
-    if (seen === null) return `No sandbox was created (the server has no record of create ${creationId}).`
     if (seen) last = seen
-    if ((last && last.status !== 'running') || Date.now() >= deadline) break
+    if (last && last.status !== 'running') break
+    if (Date.now() >= (last ? deadline : unseenDeadline)) break
     await new Promise((r) => setTimeout(r, opts.pollMs ?? LOST_CREATE_POLL_MS))
   }
   if (!last) return unknown
@@ -718,6 +723,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     env,
     log,
     readyMarker: tty ? undefined : READY_MARKER,
+    startMarker: tty ? READY_MARKER : undefined,
     onLaunched,
     mapIn: mapPaths ? inboundPaths(ws.root, logicalRoot(cwd, ws.root), sbx.cwd) : undefined,
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
@@ -792,6 +798,11 @@ export async function pullAction(opts: { sandbox?: string; markSynced?: boolean 
  */
 async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
   await withFileLock(pullLockFile(ws.key), async () => {
+    // Checked again now that we hold the lock (we may have waited for a
+    // sync): only the checkout this sandbox works for can hold the
+    // resolution being recorded.
+    const moved = branchMismatch(ws, sbx.id)
+    if (moved) throw new Error(`${moved.replace(/ Switch back and run .*$/, '')} Switch back and run \`temps sandbox pull --mark-synced\` there.`)
     const res = await exec(a, sbx.id, baselineScript(sbx.cwd, { requireGit: true }))
     if (res.exit_code !== 0) {
       throw new Error(`Could not record the sync point in ${sbx.id} (exit ${res.exit_code}): ${res.stderr.trim()}`)

@@ -150,7 +150,7 @@ describe('workspace identity', () => {
     expect(remoteDir('/home/temps/workspace', '/u/repo', '/u')).toBe('/home/temps/workspace')
   })
 
-  test('state round-trips and a corrupt file reads as empty', () => {
+  test('state round-trips; only a missing file is empty, a corrupt one is refused and kept', async () => {
     const file = join(scratch(), 'state.json')
     expect(readState(file)).toEqual({})
     writeState(
@@ -159,7 +159,17 @@ describe('workspace identity', () => {
     )
     expect(readState(file).k?.sandboxId).toBe('sbx_1')
     writeFileSync(file, '{not json')
-    expect(readState(file)).toEqual({})
+    expect(() => readState(file)).toThrow(/Could not read .*state\.json.*not valid JSON.*Nothing was changed or synced/)
+    writeFileSync(file, '[]')
+    expect(() => readState(file)).toThrow('not a JSON object')
+    // A write that needs the old contents fails, leaving the file for repair.
+    writeFileSync(file, '{not json')
+    await expect(
+      updateState((st) => {
+        st.k2 = { sandboxId: 'sbx_2', root: '/r2', branch: null, apiUrl: 'u', createdAt: 't' }
+      }, file),
+    ).rejects.toThrow('Could not read')
+    expect(readFileSync(file, 'utf8')).toBe('{not json')
   })
 
   test('concurrent updates keep every entry', async () => {
@@ -412,14 +422,15 @@ describe('remote command', () => {
     })
     const r = sh('/', cmd)
     expect(r.code).toBe(0)
-    expect(r.stdout).toBe(`it's|$HOME|a b|"q"|`)
+    // The start marker, then the agent's own output.
+    expect(r.stdout).toBe(`${READY_MARKER}it's|$HOME|a b|"q"|`)
   })
 
   test('runs in the mapped directory and records its pid', () => {
     const d = scratch()
     const tab = `t${Date.now()}`
     const r = sh('/', buildRemoteCommand({ dir: d, binary: 'pwd', args: [], tty: true, tab }))
-    expect(r.stdout.trim()).toBe(d)
+    expect(r.stdout.replace(READY_MARKER, '').trim()).toBe(d)
     expect(existsSync(`/tmp/temps-run/${tab}.pid`)).toBe(true)
     rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
   })
@@ -455,6 +466,15 @@ describe('remote command', () => {
     const r = sh('/', buildRemoteCommand({ dir: '/no/such/dir', binary: 'echo', args: [], tty: false, tab: 't0' }))
     expect(r.code).toBe(127)
     expect(r.stdout).not.toContain(READY_MARKER)
+  })
+
+  test('an agent that is not installed fails before the start marker, in both modes', () => {
+    for (const tty of [true, false]) {
+      const r = sh('/', buildRemoteCommand({ dir: scratch(), binary: 'no-such-agent-xyz', args: [], tty, tab: 't1' }))
+      expect(r.code).toBe(127)
+      expect(r.stdout).not.toContain(READY_MARKER)
+      expect(r.stderr).toContain('no-such-agent-xyz is not installed in the sandbox')
+    }
   })
 
   test('shq survives single quotes', () => {

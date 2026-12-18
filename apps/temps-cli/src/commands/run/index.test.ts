@@ -3,17 +3,18 @@
 
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { WebSocketServer } from 'ws'
 
 import * as contexts from '../../config/contexts.js'
 import {
   api as resolveApi,
   parseSyncEvery,
+  pullAction,
   plaintextCredentialProblem,
   processControl,
   remoteAgentName,
@@ -30,6 +31,7 @@ import {
   pullLockFile,
   readState,
   stateFile,
+  READY_MARKER,
   withFileLock,
   writeState,
 } from './workspace.js'
@@ -117,17 +119,28 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
 // The terminal endpoint: by default the connection breaks during the
 // upgrade; with `launchThenDrop` the tab opens and the connection is then lost.
 let launchThenDrop = false
+/** The tab opens, its command fails before the start marker (say a missing agent) and exits 127. */
+let tabFailsBeforeStart = false
 const wss = new WebSocketServer({ noServer: true })
 server.on('upgrade', (req: IncomingMessage, socket, head) => {
   calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
   upgradeUrls.push(req.url ?? '')
-  if (!launchThenDrop) {
+  if (!launchThenDrop && !tabFailsBeforeStart) {
     socket.destroy()
     return
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
     ws.once('message', () => {
+      if (tabFailsBeforeStart) {
+        ws.send(JSON.stringify({ type: 'ready', existed: false }))
+        ws.send(Buffer.from('temps run: sh is not installed in the sandbox\r\n'))
+        ws.send(JSON.stringify({ type: 'exit', code: 127 }))
+        ws.close()
+        return
+      }
       ws.send(JSON.stringify({ type: 'ready', existed: false }))
+      // The remote command's start marker: the agent is starting.
+      ws.send(Buffer.from(READY_MARKER))
       setTimeout(() => ws.terminate(), 50)
     })
   })
@@ -148,6 +161,7 @@ beforeEach(() => {
   failWrites = false
   createDelayMs = 0
   launchThenDrop = false
+  tabFailsBeforeStart = false
   createFails = undefined
   creation = null
   createBodies = []
@@ -204,17 +218,32 @@ async function quietly<T>(fn: () => Promise<T>): Promise<{ result?: T; error?: E
   }
 }
 
-test('a sandbox whose link cannot be saved is removed', async () => {
+test.skipIf(process.getuid?.() === 0)('a sandbox whose link cannot be saved is removed', async () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
   writeFileSync(join(repo, 'a.txt'), 'one\n')
   const ws = identifyWorkspace(repo, api.baseUrl)
-  // A directory where the state file should be: saving the link fails.
-  mkdirSync(stateFile(), { recursive: true })
+  // The state's directory is read-only (its lock directory is not): the
+  // registry reads as empty, and saving the link fails.
+  mkdirSync(join(dirname(stateFile()), 'run-locks'), { recursive: true })
+  chmodSync(dirname(stateFile()), 0o500)
+  try {
+    const r = await quietly(() => resolveSandbox(api, ws, {}))
+    expect(r.error?.message).toContain('Removed the new sandbox sbx_new')
+    expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+  } finally {
+    chmodSync(dirname(stateFile()), 0o700)
+  }
+})
 
-  const r = await quietly(() => resolveSandbox(api, ws, {}))
-  expect(r.error?.message).toContain('Removed the new sandbox sbx_new')
-  expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+test('an unreadable registry stops the run before any sandbox is created', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  mkdirSync(dirname(stateFile()), { recursive: true })
+  writeFileSync(stateFile(), '{"truncated": ')
+  const r = await quietly(() => resolveSandbox(api, identifyWorkspace(repo, api.baseUrl), {}))
+  expect(r.error?.message).toContain('Could not read')
+  expect(calls).toEqual([])
 })
 
 test('--sync-every is validated as a timer delay', () => {
@@ -531,14 +560,26 @@ test('a create whose answer is lost is found by its creation id and removed', as
   expect(readState()[ws.key]).toBeUndefined()
 })
 
-test('a lost create the server never recorded is reported as creating nothing', async () => {
-  const repo = join(home, 'repo')
-  execFileSync('git', ['init', '-q', '-b', 'main', repo])
-  createFails = 'drop'
+test('a lost create with no record on the server is reported as unconfirmed, after asking again', async () => {
   creation = null
-  const r = await quietly(() => resolveSandbox(api, identifyWorkspace(repo, api.baseUrl), {}))
-  expect(r.error?.message).toContain('No sandbox was created')
+  const msg = await settleLostCreate({ ...api, baseUrl: `${api.baseUrl}/api` }, 'temps-run-0123456789ab', {
+    unseenWaitMs: 60,
+    pollMs: 10,
+  })
+  expect(msg).toContain('Could not confirm whether the server created the sandbox')
+  expect(msg).toContain('temps sandbox rm')
+  expect(calls.filter((c) => c.includes('/creations/')).length).toBeGreaterThan(1)
   expect(calls.some((c) => c.endsWith('/stop'))).toBe(false)
+})
+
+test('a lost create registered only after a first lookup is still found and removed', async () => {
+  creation = null
+  setTimeout(() => (creation = { sandbox_id: 'sbx_new', status: 'succeeded' }), 40)
+  const msg = await settleLostCreate({ ...api, baseUrl: `${api.baseUrl}/api` }, 'temps-run-0123456789ab', {
+    unseenWaitMs: 1000,
+    pollMs: 10,
+  })
+  expect(msg).toContain('Removed the new sandbox sbx_new')
 })
 
 test('a lost create still running past the wait is reported with how to remove it', async () => {
@@ -581,5 +622,62 @@ test('the server and its key come from the same context even if it switches mean
     spy.mockRestore()
     if (saved.url !== undefined) process.env.TEMPS_API_URL = saved.url
     if (saved.token !== undefined) process.env.TEMPS_TOKEN = saved.token
+  }
+})
+
+test('a tab whose command fails before starting the agent syncs nothing', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  tabFailsBeforeStart = true
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  try {
+    const r = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo }))
+    expect(r.error).toBeUndefined()
+    expect(r.stderr).toContain('the agent never started in sbx_new; nothing was synced')
+    // Only the staged command's cleanup ran, no sync.
+    expect(execScripts).toHaveLength(1)
+  } finally {
+    process.exitCode = 0
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+})
+
+test('--mark-synced refuses when the checkout changed branch while it waited for a sync', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-q', '--allow-empty', '-m', 'init'])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN, cwd: process.cwd() }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  process.chdir(repo)
+  try {
+    let marking: Promise<{ error?: Error }> | undefined
+    // A sync holds the lock; the branch changes before it lets go.
+    await withFileLock(pullLockFile(ws.key), async () => {
+      marking = quietly(() => pullAction({ markSynced: true }))
+      await new Promise((r) => setTimeout(r, 300))
+      execFileSync('git', ['-C', repo, 'checkout', '-q', '-b', 'other'])
+    })
+    const r = await (marking as Promise<{ error?: Error }>)
+    expect(r.error?.message).toContain('is now on branch other')
+    expect(r.error?.message).toContain('--mark-synced')
+    expect(execScripts).toEqual([])
+  } finally {
+    process.chdir(saved.cwd)
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
   }
 })

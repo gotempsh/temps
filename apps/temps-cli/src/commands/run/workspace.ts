@@ -201,14 +201,39 @@ export function identifyWorkspace(cwd: string, apiUrl: string): WorkspaceIdentit
   return { root: top, branch, detachedAt, isGit: true, key: workspaceKey(apiUrl, top, revision) }
 }
 
+/**
+ * The links between directories and sandboxes. Only a missing file is an
+ * empty registry: one that cannot be read or parsed throws, because taking
+ * it for empty would let the next write replace every link with one (losing
+ * the way back to work left in other sandboxes) and let a sync go ahead
+ * without knowing whether its sandbox was replaced.
+ */
 export function readState(file = stateFile()): Record<string, WorkspaceRecord> {
-  if (!existsSync(file)) return {}
+  let text: string
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, WorkspaceRecord>) : {}
-  } catch {
-    return {}
+    text = readFileSync(file, 'utf8')
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw stateError(file, (e as NodeJS.ErrnoException).code ?? (e as Error).message)
   }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch (e) {
+    throw stateError(file, `not valid JSON: ${(e as Error).message}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw stateError(file, 'not a JSON object')
+  }
+  return parsed as Record<string, WorkspaceRecord>
+}
+
+function stateError(file: string, why: string): Error {
+  return new Error(
+    `Could not read ${file}, where temps run records which sandbox belongs to which directory (${why}). ` +
+      'Nothing was changed or synced. Repair the file, or move it aside to start over ' +
+      '(sandboxes it listed stay in `temps sandbox list`).',
+  )
 }
 
 /** Replace the state file atomically (write a sibling, then rename over it). */
@@ -511,13 +536,20 @@ export function buildRemoteCommand(opts: {
   const argv = [opts.binary, ...opts.args].map(shq).join(' ')
   const pid = pidFile(opts.tab)
   const runner = opts.tty ? 'exec' : `exec perl ${shq(opts.helper ?? PIPE_HELPER_PATH)}`
+  const bin = shq(opts.binary)
+  const missing = shq(`temps run: ${opts.binary} is not installed in the sandbox`)
   return [
     `mkdir -p /tmp/temps-run && echo $$ > ${shq(pid)}; `,
     `cd ${shq(opts.dir)} || exit 127; `,
     opts.tty
       ? ''
-      : 'command -v perl >/dev/null 2>&1 || { echo "temps run: piped mode needs perl in the sandbox image" >&2; exit 127; }; ' +
-        `stty raw -echo 2>/dev/null; printf '\\033]777;temps-run-ready\\007'; `,
+      : 'command -v perl >/dev/null 2>&1 || { echo "temps run: piped mode needs perl in the sandbox image" >&2; exit 127; }; ',
+    // Found the way it will be run (a login shell sets PATH), so the marker
+    // below means the agent is really about to start.
+    `if command -v bash >/dev/null 2>&1; then bash -lc 'command -v "$1" >/dev/null 2>&1' temps-run ${bin}; else command -v ${bin} >/dev/null 2>&1; fi || { echo ${missing} >&2; exit 127; }; `,
+    // The marker: the launch, in both modes; in piped mode also the switch to frames.
+    opts.tty ? '' : 'stty raw -echo 2>/dev/null; ',
+    `printf '\\033]777;temps-run-ready\\007'; `,
     `if command -v bash >/dev/null 2>&1; then ${runner} bash -lc 'exec "$@"' temps-run ${argv}; `,
     `else ${runner} ${argv}; fi`,
   ].join('')

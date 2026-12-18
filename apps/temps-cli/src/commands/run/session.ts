@@ -120,13 +120,21 @@ export interface SessionOptions {
    * after it is frames.
    */
   readyMarker?: string
+  /**
+   * Interactive mode: the remote command prints this once its own checks
+   * passed (the directory exists, the agent is installed), just before it
+   * starts the agent. It is removed from the output and is what counts as
+   * the launch; a tab whose command fails before it never launched.
+   */
+  startMarker?: string
   /** Rewrites applied to stdin before sending, and to stdout/stderr before printing (piped mode). */
   mapIn?: StreamRewriter
   mapOut?: StreamRewriter
   mapErr?: StreamRewriter
   /**
-   * Called once the sandbox shows the agent's tab is running (its `ready`
-   * event, output, or exit status). Before that the run may never start.
+   * Called once the remote command says it is starting the agent (the
+   * ready marker in piped mode, the start marker in interactive mode); not
+   * when the tab merely opened, since its command can still fail before.
    */
   onLaunched?: () => void
   /** Override {@link STOP_GRACE_MS} (tests). */
@@ -188,6 +196,11 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     }
     let preReady = Buffer.alloc(0)
     const marker = opts.readyMarker ? Buffer.from(opts.readyMarker, 'utf8') : null
+    // Interactive output before the start marker is held back (bounded) so
+    // the marker can be cut out even when it arrives in pieces.
+    const startMark = !piped && opts.startMarker ? Buffer.from(opts.startMarker, 'utf8') : null
+    let ttyPre = Buffer.alloc(0)
+    let ttyStarted = startMark === null
     const frames = new FrameDecoder()
 
     // Backpressure: while a local reader is behind, stop reading the
@@ -397,6 +410,9 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         socketGone = true
         await stopDone
       }
+      // What a command that failed before starting the agent printed.
+      if (ttyPre.length > 0) process.stdout.write(ttyPre)
+      ttyPre = Buffer.alloc(0)
       flush(process.stdout, opts.mapOut)
       flush(process.stderr, opts.mapErr)
       cleanup()
@@ -452,10 +468,30 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       // tab's other session.
       if (rejectedReattach) return
       if (isBinary) {
-        markLaunched()
         if (!piped) {
-          // Same bound as piped output: a slow terminal pauses the socket.
-          write(process.stdout, undefined, data)
+          if (!startMark) markLaunched()
+          if (ttyStarted) {
+            // Same bound as piped output: a slow terminal pauses the socket.
+            write(process.stdout, undefined, data)
+            return
+          }
+          ttyPre = Buffer.concat([ttyPre, data])
+          const at = ttyPre.indexOf(startMark as Buffer)
+          if (at !== -1) {
+            const before = ttyPre.subarray(0, at)
+            const rest = ttyPre.subarray(at + (startMark as Buffer).length)
+            ttyPre = Buffer.alloc(0)
+            ttyStarted = true
+            markLaunched()
+            if (before.length > 0) write(process.stdout, undefined, before)
+            if (rest.length > 0) write(process.stdout, undefined, rest)
+          } else if (ttyPre.length > MAX_PRE_READY_BYTES) {
+            // Shell noise, not the marker: show it, keeping a tail that
+            // could be the marker's first bytes.
+            const keep = (startMark as Buffer).length - 1
+            write(process.stdout, undefined, ttyPre.subarray(0, ttyPre.length - keep))
+            ttyPre = Buffer.from(ttyPre.subarray(ttyPre.length - keep))
+          }
           return
         }
         if (ready) {
@@ -468,6 +504,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           const rest = preReady.subarray(at + (marker as Buffer).length)
           preReady = Buffer.alloc(0)
           ready = true
+          markLaunched()
           if (readyTimer) clearTimeout(readyTimer)
           startStdin()
           if (rest.length > 0) onFrames(rest)
@@ -498,11 +535,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           detached = true
           code = 1
           socket.close()
-        } else {
-          markLaunched()
         }
       } else if (event.type === 'exit') {
-        markLaunched()
         // Exited before the helper started (a missing directory or perl):
         // what it printed explains why.
         if (!ready && preReady.length > 0) process.stderr.write(preReady)

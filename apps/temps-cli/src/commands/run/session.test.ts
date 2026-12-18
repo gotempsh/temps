@@ -230,7 +230,7 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     expect(launches).toBe(0)
   })
 
-  test("the server's ready event reports the launch once, before any output", async () => {
+  test('the ready marker reports the launch once, before any output', async () => {
     const seen: string[] = []
     const r = await session(
       (ws) => {
@@ -273,6 +273,39 @@ describe('detach sequence', () => {
 })
 
 describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () => {
+  test('an interactive session counts the launch at the start marker and cuts it from the output', async () => {
+    let launches = 0
+    const m = Buffer.from(READY_MARKER)
+    const r = await session(
+      (ws) => {
+        // In two pieces, as the PTY may send it.
+        ws.send(Buffer.concat([Buffer.from('motd;'), m.subarray(0, 4)]))
+        ws.send(Buffer.concat([m.subarray(4), Buffer.from('agent output;')]))
+        ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+        ws.close()
+      },
+      { readyMarker: undefined, startMarker: READY_MARKER, onLaunched: () => launches++ },
+    )
+    expect(r.stdout).toBe('motd;agent output;')
+    expect(r.result.launched).toBe(true)
+    expect(launches).toBe(1)
+  })
+
+  test('an interactive command that fails before its start marker is not a launch, and its message is shown', async () => {
+    const r = await session(
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'ready', existed: false }))
+        ws.send(Buffer.from('temps run: codex is not installed in the sandbox\r\n'))
+        ws.send(JSON.stringify({ type: 'exit', code: 127 }))
+        ws.close()
+      },
+      { readyMarker: undefined, startMarker: READY_MARKER },
+    )
+    expect(r.stdout).toContain('codex is not installed')
+    expect(r.result.launched).toBe(false)
+    expect(r.result.code).toBe(127)
+  })
+
   test('an interactive session also pauses the socket for a slow terminal', async () => {
     let firstWrite = true
     let released = false
