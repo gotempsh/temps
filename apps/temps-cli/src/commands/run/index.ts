@@ -267,11 +267,24 @@ async function findOrCreate(
   // remove it: an interruption (Ctrl-C, a launcher closing) removes it
   // before exiting, even while it is still being created.
   const setup: SetupProgress = { created: undefined, creating: Promise.resolve() }
-  const guard = onInterrupt(async () => {
-    log('temps run: interrupted while setting up the sandbox; removing it…')
-    await Promise.race([setup.creating.catch(() => undefined), new Promise((r) => setTimeout(r, INTERRUPT_WAIT_MS))])
-    if (setup.created) log(`temps run: ${await removeNewSandbox(a, setup.created.id)}`)
-  })
+  const guard = onInterrupt(
+    async () => {
+      log('temps run: interrupted while setting up the sandbox; removing it…')
+      if (!setup.created) {
+        // Still being created: wait for it (bounded by the create request's
+        // own deadline), or it would be left running with nobody knowing it.
+        log('temps run: waiting for the sandbox being created, to remove it (Ctrl-C again to stop waiting)…')
+        await setup.creating.catch(() => undefined)
+      }
+      if (setup.created) log(`temps run: ${await removeNewSandbox(a, setup.created.id)}`)
+    },
+    () =>
+      log(
+        setup.created
+          ? `temps run: left without removing ${setup.created.id}; remove it with \`temps sandbox rm ${setup.created.id}\`.`
+          : 'temps run: left before the sandbox was created; if one appears in `temps sandbox list`, remove it with `temps sandbox rm`.',
+      ),
+  )
   try {
     return await createAndSeed(a, ws, opts, setup)
   } finally {
@@ -284,9 +297,6 @@ interface SetupProgress {
   created: SandboxInfo | undefined
   creating: Promise<unknown>
 }
-
-/** How long an interrupted setup waits for a create request in flight, to remove what it made. */
-const INTERRUPT_WAIT_MS = 30_000
 
 /** Remove a sandbox this run created and never linked; the same call as `temps sandbox rm`. */
 async function removeNewSandbox(a: Api, id: string): Promise<string> {
@@ -310,13 +320,20 @@ export const processControl = {
  * Run `cleanup` and exit on SIGINT, SIGTERM or SIGHUP until disposed: the
  * setup steps before the agent's session installs its own handlers.
  */
-function onInterrupt(cleanup: () => Promise<void>): { dispose(): void } {
+function onInterrupt(cleanup: () => Promise<void>, onGiveUp: () => void): { dispose(): void } {
   const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']
-  let fired = false
+  let firedAt = 0
+  let code = 1
   const handler = (signal: NodeJS.Signals) => {
-    if (fired) return
-    fired = true
-    const code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
+    if (firedAt) {
+      // The same signal delivered twice at once is not the user insisting.
+      if (Date.now() - firedAt < 1000) return
+      onGiveUp()
+      processControl.exit(code)
+      return
+    }
+    firedAt = Date.now()
+    code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
     void cleanup()
       .catch(() => undefined)
       .finally(() => processControl.exit(code))
@@ -535,7 +552,9 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // The pipe helper is written on every piped run, so a sandbox always has
   // the version this CLI speaks.
   if (!tty) await writeFile(a, sbx.id, PIPE_HELPER_PATH, Buffer.from(PIPE_HELPER))
-  await writeFile(a, sbx.id, commandFile(tab), Buffer.from(commandScript(cmd)))
+  // Per invocation, so a reattach never runs (or leaves behind) another's.
+  const staged = commandFile(tab)
+  await writeFile(a, sbx.id, staged, Buffer.from(commandScript(cmd)))
 
   // Started only now that the agent is about to run, so no sync touches the
   // checkout for a run that never started. Nothing between here and
@@ -563,7 +582,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     apiKey: a.apiKey,
     sandboxId: sbx.id,
     tab,
-    cmd: launchCommand(tab),
+    cmd: launchCommand(staged),
     env,
     log,
     readyMarker: tty ? undefined : READY_MARKER,
@@ -582,6 +601,10 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   })
 
   if (syncTimer) clearInterval(syncTimer)
+  // The command removes its file when it runs; when it never ran (a tab
+  // that already existed, a connection that failed) the file, with the
+  // agent's arguments in it, is removed here.
+  await exec(a, sbx.id, `rm -f ${shq(staged)}`, AbortSignal.timeout(STOP_GRACE_MS)).catch(() => undefined)
   // Let a periodic sync that is mid-flight finish, but not for long: the
   // agent's exit status should not wait on a slow server.
   const waitUntil = Date.now() + FINAL_SYNC_WAIT_MS

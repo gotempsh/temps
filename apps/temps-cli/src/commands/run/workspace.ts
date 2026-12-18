@@ -433,8 +433,8 @@ export function stopScript(tab: string, signal: 'TERM' | 'KILL'): string {
 }
 
 /** Where the command a tab runs is staged (see {@link launchCommand}). */
-export function commandFile(tab: string): string {
-  return `/home/temps/.cache/temps-run/cmd/${tab}.sh`
+export function commandFile(tab: string, nonce = randomBytes(4).toString('hex')): string {
+  return `/home/temps/.cache/temps-run/cmd/${tab}-${nonce}.sh`
 }
 
 /** The staged script for {@link commandFile}: it removes itself, then runs `cmd`. */
@@ -449,8 +449,8 @@ export function commandScript(cmd: string): string {
  * could exceed the server's or a proxy's URI limit. `exec`, so the tab's
  * pid stays the one the command records.
  */
-export function launchCommand(tab: string): string {
-  return `exec sh ${shq(commandFile(tab))}`
+export function launchCommand(file: string): string {
+  return `exec sh ${shq(file)}`
 }
 
 /** A fresh tab id for one `temps run` invocation. */
@@ -605,22 +605,36 @@ export function entryExists(path: string | Buffer): boolean {
 /** Inside the uploaded `.git`: the paths {@link stageForcedScript} stages. */
 const FORCED_LIST = 'temps-run-forced'
 
-/** Ignored files the index tracks but HEAD does not (new and `git add -f`), that exist. */
+/**
+ * Files staged as new although ignored (`git add -f`), that exist. Asks git
+ * only about staged additions, which are few, rather than comparing against
+ * every path in HEAD; any git failure is an error, so a forced file is never
+ * silently left out.
+ */
 function forcedFiles(root: string): string[] {
-  const listed = execFileSync('git', ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], {
+  const added = spawnSync('git', ['diff', '--cached', '--name-only', '-z', '--diff-filter=A', '--no-renames'], {
     cwd: root,
-    maxBuffer: 256 * 1024 * 1024,
+    maxBuffer: 64 * 1024 * 1024,
   })
+  if (added.status !== 0) {
+    throw new Error(`Could not list the files staged in ${root}: ${added.stderr?.toString().trim() || 'git diff failed'}`)
+  }
+  if (added.stdout.length === 0) return []
+  // --no-index: a staged file still counts as ignored when its pattern matches.
+  const ignored = spawnSync('git', ['check-ignore', '-z', '--no-index', '--stdin'], {
+    cwd: root,
+    input: added.stdout,
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  // 0: some are ignored; 1: none are.
+  if (ignored.status === 1) return []
+  if (ignored.status !== 0) {
+    throw new Error(`Could not check which staged files in ${root} are ignored: ${ignored.stderr?.toString().trim()}`)
+  }
+  return ignored.stdout
     .toString('utf8')
     .split('\0')
-    .filter((p) => p !== '')
-  if (listed.length === 0) return []
-  const head = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', 'HEAD'], {
-    cwd: root,
-    maxBuffer: 256 * 1024 * 1024,
-  })
-  const inHead = new Set(head.status === 0 ? head.stdout.toString('utf8').split('\0') : [])
-  return listed.filter((p) => !inHead.has(p) && entryExists(join(root, p)))
+    .filter((p) => p !== '' && entryExists(join(root, p)))
 }
 
 /**
@@ -778,7 +792,12 @@ const SNAPSHOT_TREE = [
   '  cp .git/index "$idx" 2>/dev/null || true',
   'fi',
   'GIT_INDEX_FILE="$idx" git add -A >/dev/null || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git add failed)" >&2; exit 4; }',
-  'git ls-files -z --cached --ignored --exclude-standard | GIT_INDEX_FILE="$idx" git update-index -z --add --remove --stdin || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git update-index failed)" >&2; exit 4; }',
+  // Listed into a file first: on the left of a pipe a failed listing would
+  // go unnoticed and the snapshot would silently miss those files.
+  'lst=$(mktemp) || { rm -f "$idx"; exit 4; }',
+  'git ls-files -z --cached --ignored --exclude-standard > "$lst" || { rm -f "$idx" "$lst"; echo "could not snapshot the sandbox working tree (git ls-files failed)" >&2; exit 4; }',
+  'GIT_INDEX_FILE="$idx" git update-index -z --add --remove --stdin < "$lst" || { rm -f "$idx" "$lst"; echo "could not snapshot the sandbox working tree (git update-index failed)" >&2; exit 4; }',
+  'rm -f "$lst"',
   'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
   'rm -f "$idx"',
 ]

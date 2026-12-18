@@ -31,6 +31,7 @@ import {
   branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
+  commandFile,
   commandScript,
   filePieces,
   identifyWorkspace,
@@ -285,7 +286,9 @@ test('a staged command runs from its file and removes it', () => {
   expect(r.status).toBe(0)
   expect(existsSync(file)).toBe(false)
   expect(readFileSync(join(d, 'out'), 'utf8')).toMatch(/^a b\|\d+\|$/)
-  expect(launchCommand('run-abc')).toBe("exec sh '/home/temps/.cache/temps-run/cmd/run-abc.sh'")
+  expect(commandFile('run-abc', 'n1')).toBe('/home/temps/.cache/temps-run/cmd/run-abc-n1.sh')
+  expect(commandFile('run-abc')).not.toBe(commandFile('run-abc'))
+  expect(launchCommand('/x/run-abc-n1.sh')).toBe("exec sh '/x/run-abc-n1.sh'")
 })
 
 describe('stopping a tab', () => {
@@ -499,6 +502,42 @@ describe('upload and pull round trip', () => {
     expect(out.code).toBe(0)
     expect(applyPatch(root, out.patch).ok).toBe(true)
     expect(readFileSync(join(root, 'node_modules', 'patched.js'), 'utf8')).toBe('v2\n')
+  })
+
+  test('a snapshot fails when listing the forced files fails, instead of leaving them out', () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    // A git whose ignored-file listing fails.
+    const bin = scratch()
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh\ncase "$*" in *--ignored*) echo "index unreadable" >&2; exit 128;; esac\nexec ${realGit} "$@"\n`,
+    )
+    chmodSync(join(bin, 'git'), 0o755)
+    const out = join(scratch(), 'pull')
+    const r = spawnSync('sh', ['-c', pullScript(box, out)], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    })
+    expect(r.status).toBe(4)
+    expect(r.stderr).toContain('git ls-files failed')
+  })
+
+  test('a forced file in a repository with no commit yet is uploaded as staged', () => {
+    const root = scratch()
+    execFileSync('git', ['init', '-q', '-b', 'main', root])
+    writeFileSync(join(root, '.gitignore'), 'secret/\n')
+    mkdirSync(join(root, 'secret'))
+    writeFileSync(join(root, 'secret', 'keep.txt'), 'kept\n')
+    execFileSync('git', ['-C', root, 'add', '-f', 'secret/keep.txt'])
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(execFileSync('git', ['-C', box, 'ls-files'], { encoding: 'utf8' })).toContain('secret/keep.txt')
   })
 
   test('a synced file the agent starts ignoring is not deleted locally', () => {

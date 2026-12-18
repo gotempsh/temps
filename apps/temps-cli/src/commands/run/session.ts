@@ -243,7 +243,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         // it carry on with nobody able to see what it does.
         opts.log(`temps run: ${(e as Error).message} Stopping the agent.`)
         outputLost = true
-        code = 1
+        // Already stopping for a signal: keep the status that reports it.
+        if (!stopping) code = 1
         stopAgent()
         return
       }
@@ -266,6 +267,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let stopTimer: ReturnType<typeof setTimeout> | undefined
     let stopRetry: ReturnType<typeof setInterval> | undefined
     let cancelledBeforeStart = false
+    let stopScheduled = false
     let stoppingSince = 0
     let rejectedReattach = false
     /**
@@ -275,6 +277,10 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
      * changing the sandbox after we report that it stopped.
      */
     const stopAgent = () => {
+      // Once: a second cause (a gap in the output while stopping for a
+      // signal) must not schedule a second set of timers.
+      if (stopScheduled) return
+      stopScheduled = true
       stopping = true
       if (!stoppingSince) stoppingSince = Date.now()
       // The deadline starts now, not when the stop request returns: a server

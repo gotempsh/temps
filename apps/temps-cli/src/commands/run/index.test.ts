@@ -29,11 +29,21 @@ const upgradeUrls: string[] = []
 let onUploadWrite: (() => void) | undefined
 /** Make every `/fs/write` fail. */
 let failWrites = false
+/** Delay before answering a sandbox create. */
+let createDelayMs = 0
+/** The scripts run through `/exec`. */
+const execScripts: string[] = []
 const server = createServer((req: IncomingMessage, res) => {
+  // Read the whole body before answering: a response sent first can cut it off.
+  let body = ''
+  req.on('data', (c: Buffer) => (body += c.toString()))
+  req.on('end', () => route(req, res, body))
+})
+function route(req: IncomingMessage, res: import('node:http').ServerResponse, body: string): void {
   // The CLI talks to `<server>/api`; record paths without that prefix.
   req.url = req.url?.replace(/^\/api(?=\/)/, '')
   calls.push(`${req.method} ${req.url}`)
-  req.resume()
+  if (req.url?.endsWith('/exec')) execScripts.push((JSON.parse(body) as { cmd: string[] }).cmd.at(-1) ?? '')
   if (req.url?.endsWith('/fs/write')) onUploadWrite?.()
   if (failWrites && req.url?.endsWith('/fs/write')) {
     res.writeHead(500)
@@ -55,6 +65,13 @@ const server = createServer((req: IncomingMessage, res) => {
     res.end(JSON.stringify({ exit_code: 0, stdout: '', stderr: '' }))
     return
   }
+  if (req.method === 'POST' && req.url === '/v1/sandboxes' && createDelayMs > 0) {
+    setTimeout(() => {
+      res.writeHead(201, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
+    }, createDelayMs)
+    return
+  }
   if (req.method === 'POST' && req.url === '/v1/sandboxes') {
     res.writeHead(201, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
@@ -62,7 +79,7 @@ const server = createServer((req: IncomingMessage, res) => {
   }
   res.writeHead(500)
   res.end()
-})
+}
 // The terminal endpoint: the connection breaks during the upgrade.
 server.on('upgrade', (req: IncomingMessage, socket) => {
   calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
@@ -80,8 +97,10 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'temps-run-home-'))
   process.env.HOME = home
   calls.length = 0
+  execScripts.length = 0
   onUploadWrite = undefined
   failWrites = false
+  createDelayMs = 0
 })
 afterEach(() => {
   process.env.HOME = savedHome
@@ -233,6 +252,8 @@ test('a connection error during the session still runs the final sync, then repo
     const url = upgradeUrls.at(-1) ?? ''
     expect(url.length).toBeLessThan(2000)
     expect(decodeURIComponent(url)).toContain('/home/temps/.cache/temps-run/cmd/')
+    // The command never ran, so its file is removed for it.
+    expect(execScripts.some((sc) => /^rm -f '\/home\/temps\/\.cache\/temps-run\/cmd\/run-[^']+\.sh'$/.test(sc))).toBe(true)
     const upgrade = calls.indexOf('UPGRADE /v1/sandboxes/sbx_new/terminal')
     expect(upgrade).toBeGreaterThan(-1)
     // The final sync ran after the session broke.
@@ -350,6 +371,29 @@ test('an interruption while the new sandbox is uploading removes it before exiti
     expect(await exitCode).toBe(143)
     await run
     expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+  } finally {
+    processControl.exit = realExit
+  }
+})
+
+test('an interruption while the sandbox is still being created waits for it and removes it', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  createDelayMs = 1500
+  const realExit = processControl.exit
+  let exited: (code: number) => void = () => undefined
+  const exitCode = new Promise<number>((r) => {
+    exited = r
+  })
+  processControl.exit = (code: number) => exited(code)
+  try {
+    const run = quietly(() => resolveSandbox(api, ws, {}))
+    setTimeout(() => process.emit('SIGINT', 'SIGINT'), 100)
+    expect(await exitCode).toBe(130)
+    expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+    await run
   } finally {
     processControl.exit = realExit
   }

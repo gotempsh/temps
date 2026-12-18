@@ -396,6 +396,32 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     expect(signals).not.toContain('KILL')
   })
 
+  test('a gap in the output while already stopping schedules nothing more', async () => {
+    let stops = 0
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => {
+          process.emit('SIGTERM')
+          // A malformed frame arrives during the grace period.
+          setTimeout(() => ws.send(encodeOutputFrame(FRAME_STDOUT, 5, Buffer.from('gap'))), 30)
+        }, 50)
+      },
+      {
+        stopGraceMs: 400,
+        stopRemote: async (signal = 'TERM') => {
+          stops++
+          return signal === 'KILL'
+        },
+      },
+    )
+    expect(r.result.code).toBe(143)
+    const after = stops
+    await new Promise((res) => setTimeout(res, 600))
+    // No timer left behind asking the sandbox to stop the agent again.
+    expect(stops).toBe(after)
+  })
+
   test('a kill that cannot be confirmed is reported', async () => {
     const r = await session(
       (ws) => {
