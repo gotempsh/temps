@@ -551,6 +551,47 @@ pub struct BulkAlarmOutcome {
     pub remaining: u64,
 }
 
+/// Alarm metadata key listing every severity an alarm's notifications were
+/// routed at (a JSON array such as `["warning","critical"]`). A source that
+/// records it gets one recovery per listed severity, reaching every route
+/// its failure reached; the leading underscore keeps it out of rendered
+/// notifications.
+pub const ANNOUNCED_SEVERITIES: &str = "_announced_severities";
+
+impl AlarmSeverity {
+    /// The severity an alarm row stores, `None` for one this server cannot read.
+    pub fn parse(severity: &str) -> Option<Self> {
+        match severity {
+            "info" => Some(Self::Info),
+            "warning" => Some(Self::Warning),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// The readable severities `alarm` records under [`ANNOUNCED_SEVERITIES`],
+/// least severe first and without repeats; empty when it records none.
+fn announced_severities(alarm: &alarms::Model) -> Vec<AlarmSeverity> {
+    let mut announced: Vec<AlarmSeverity> = alarm
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(ANNOUNCED_SEVERITIES))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(AlarmSeverity::parse)
+        .collect();
+    announced.sort_by_key(|severity| match severity {
+        AlarmSeverity::Info => 0,
+        AlarmSeverity::Warning => 1,
+        AlarmSeverity::Critical => 2,
+    });
+    announced.dedup();
+    announced
+}
+
 /// How [`AlarmService`] delivers a fired alarm's individual notification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Notify {
@@ -830,29 +871,6 @@ impl AlarmService {
         alarm_id: i32,
         project_id: Option<i32>,
     ) -> Result<(), AlarmError> {
-        self.resolve_alarm_internal(alarm_id, project_id, false)
-            .await
-    }
-
-    /// Resolve an alarm like [`Self::resolve_alarm`], but route its recovery
-    /// notification at the alarm's own severity, so it reaches the routes
-    /// its failure notification did. [`Self::resolve_alarm`] routes every
-    /// recovery as `warning`.
-    pub async fn resolve_alarm_at_its_severity(
-        &self,
-        alarm_id: i32,
-        project_id: Option<i32>,
-    ) -> Result<(), AlarmError> {
-        self.resolve_alarm_internal(alarm_id, project_id, true)
-            .await
-    }
-
-    async fn resolve_alarm_internal(
-        &self,
-        alarm_id: i32,
-        project_id: Option<i32>,
-        route_at_alarm_severity: bool,
-    ) -> Result<(), AlarmError> {
         use sea_orm::sea_query::Expr;
 
         let alarm = alarms::Entity::find_by_id(alarm_id)
@@ -910,12 +928,7 @@ impl AlarmService {
         }
 
         // Send recovery notification
-        if route_at_alarm_severity {
-            self.send_resolved_notification_routed(&alarm, None, true)
-                .await;
-        } else {
-            self.send_resolved_notification(&alarm, None).await;
-        }
+        self.send_resolved_notification(&alarm, None).await;
 
         Ok(())
     }
@@ -2284,18 +2297,29 @@ impl AlarmService {
 
     /// Send recovery notification when an alarm resolves (failure is logged, not propagated)
     /// `detail`, when given, says why it resolved (an automatic recovery).
+    ///
+    /// An alarm that records the severities it was announced at (see
+    /// [`ANNOUNCED_SEVERITIES`]) recovers once at each of them, so every route
+    /// that received its failure receives its recovery. Any other alarm
+    /// recovers once, routed as its normal priority implies (`warning`).
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
-        self.send_resolved_notification_routed(alarm, detail, false)
-            .await;
+        let announced = announced_severities(alarm);
+        if announced.is_empty() {
+            self.send_resolved_notification_at(alarm, detail, None)
+                .await;
+        }
+        for severity in announced {
+            self.send_resolved_notification_at(alarm, detail, Some(severity))
+                .await;
+        }
     }
 
-    /// `route_at_alarm_severity` routes the recovery at the alarm's severity
-    /// instead of the `warning` its normal priority implies.
-    async fn send_resolved_notification_routed(
+    /// One recovery notification, routed at `severity` when given.
+    async fn send_resolved_notification_at(
         &self,
         alarm: &alarms::Model,
         detail: Option<&str>,
-        route_at_alarm_severity: bool,
+        severity: Option<AlarmSeverity>,
     ) {
         let mut metadata = self
             .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
@@ -2314,7 +2338,7 @@ impl AlarmService {
             ),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
-            severity: route_at_alarm_severity.then(|| alarm.severity.clone()),
+            severity: severity.map(|severity| severity.as_str().to_string()),
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
@@ -3106,37 +3130,78 @@ mod tests {
         assert_eq!(jobs.send_count(), 0);
     }
 
-    /// A recovery routed at the alarm's severity reaches the routes its
-    /// failure did; `resolve_alarm` keeps routing every recovery as warning.
+    /// An alarm that records the severities it was announced at recovers
+    /// once at each, so every route its failure reached hears the recovery;
+    /// an alarm that records none keeps one recovery routed as warning.
     #[tokio::test]
-    async fn a_recovery_can_be_routed_at_the_alarm_severity() {
-        async fn resolve(at_its_severity: bool) -> NotificationData {
-            let alarm = sample_alarm(1, "cron_job_failed", "critical", "firing");
+    async fn a_recovery_reaches_every_severity_its_alarm_was_announced_at() {
+        async fn resolve(metadata: Option<serde_json::Value>) -> Vec<NotificationData> {
+            let alarm = alarms::Model {
+                metadata,
+                ..sample_alarm(1, "cron_job_failed", "critical", "firing")
+            };
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![alarm.clone()]])
                 .append_query_results(vec![vec![alarm]])
                 .into_connection();
-            let notifications = Arc::new(TrackingNotificationService::new());
+            let notifications = Arc::new(RecordingNotificationService::default());
             let service = AlarmService::new(
                 Arc::new(db),
                 notifications.clone(),
                 Arc::new(TrackingJobQueue::new()),
             );
-            let resolved = if at_its_severity {
-                service.resolve_alarm_at_its_severity(1, Some(1)).await
-            } else {
-                service.resolve_alarm(1, Some(1)).await
-            };
-            resolved.expect("resolve");
-            assert_eq!(notifications.send_count(), 1);
-            last_sent(&notifications)
+            service.resolve_alarm(1, Some(1)).await.expect("resolve");
+            notifications.all()
         }
 
-        let routed = resolve(true).await;
-        assert_eq!(routed.severity.as_deref(), Some("critical"));
-        assert!(routed.title.starts_with("Resolved: "));
-        assert!(!routed.bypass_throttling);
-        assert_eq!(resolve(false).await.severity, None);
+        let escalated = resolve(Some(serde_json::json!({
+            "cron_monitor_id": 3,
+            ANNOUNCED_SEVERITIES: ["critical", "warning", "critical", "unknown"],
+        })))
+        .await;
+        let severities: Vec<_> = escalated.iter().map(|sent| sent.severity.clone()).collect();
+        assert_eq!(
+            severities,
+            vec![Some("warning".to_string()), Some("critical".to_string())]
+        );
+        for sent in &escalated {
+            assert!(sent.title.starts_with("Resolved: "), "{sent:?}");
+            assert!(!sent.bypass_throttling);
+        }
+
+        let legacy = resolve(Some(serde_json::json!({"cron_monitor_id": 3}))).await;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].severity, None);
+    }
+
+    /// Records every notification sent, in order.
+    #[derive(Default)]
+    struct RecordingNotificationService(std::sync::Mutex<Vec<NotificationData>>);
+
+    impl RecordingNotificationService {
+        fn all(&self) -> Vec<NotificationData> {
+            self.0.lock().expect("notification mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait]
+    impl NotificationService for RecordingNotificationService {
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.0
+                .lock()
+                .expect("notification mutex poisoned")
+                .push(notification);
+            Ok(())
+        }
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
     }
 
     #[tokio::test]

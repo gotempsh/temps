@@ -949,28 +949,30 @@ impl CronMonitorService {
                     // recovers and fails again within minutes, and each
                     // relapse must not page the same route inside it.
                     alarm_id=alarms.fire_alarm_with_backoff(request).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
-                } else if let Some(id) = alarm_id {
+                } else if let (Some(id), Some(active)) = (alarm_id, active_severity.as_deref()) {
                     // An SDK check-in rewrites an unmanaged monitor's config
                     // without resetting it, so its open alarm outlives a
-                    // severity change: carry the configured severity onto it,
-                    // which notification routes and the console read.
-                    if active_severity.as_deref() != Some(severity.as_str()) {
-                        let changed=tx.execute(sql("UPDATE alarms SET severity=$3,updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity<>$3",vec![id.into(),monitor.project_id.into(),severity.as_str().into()])).await?.rows_affected();
-                        // Routes that match only the raised severity never
-                        // heard of this failure; a lowered one needs no news.
-                        let raised = active_severity
-                            .as_deref()
-                            .and_then(MonitorSeverity::of_alarm)
-                            .is_none_or(|previous| configured > previous);
-                        if changed > 0 && raised {
+                    // severity change. A raised severity is carried onto the
+                    // open alarm and announced, since routes that match only
+                    // the new severity never heard of this failure. A lowered
+                    // one waits for the next alarm: the routes that heard of
+                    // this failure must still hear of its recovery.
+                    let raised = MonitorSeverity::of_alarm(active)
+                        .is_none_or(|previous| configured > previous);
+                    if raised && active != severity.as_str() {
+                        // Guarded by the severity read, so a concurrent change
+                        // is not announced twice. The announced list starts
+                        // with the old severity for an alarm that predates it.
+                        let changed=tx.execute(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array(severity))||to_jsonb($3::text)),updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4",key=crate::ANNOUNCED_SEVERITIES),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?.rows_affected();
+                        if changed > 0 {
                             escalated.push((id, self.failure_alarm_request(&monitor, severity).await?));
                         }
                     }
                 }
             } else if monitor.status == "ok" || monitor.status == "unknown" || !monitor.enabled {
                 if let Some(id) = alarm_id {
-                    // Recover on the routes the failure reached, at its severity.
-                    alarms.resolve_alarm_at_its_severity(id, Some(monitor.project_id)).await.map_err(|source| CronMonitorError::from(source).with_context("resolve cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
+                    // Recovers at every severity the alarm was announced at.
+                    alarms.resolve_alarm(id, Some(monitor.project_id)).await.map_err(|source| CronMonitorError::from(source).with_context("resolve cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
                 }
                 alarm_id = None;
             }
@@ -999,13 +1001,19 @@ impl CronMonitorService {
         severity: crate::AlarmSeverity,
     ) -> Result<crate::FireAlarmRequest, CronMonitorError> {
         let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
+        let mut metadata = serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures});
+        // Its recovery is routed at every severity it is announced at.
+        metadata[crate::ANNOUNCED_SEVERITIES] = serde_json::json!([severity.as_str()]);
         Ok(crate::FireAlarmRequest {
             project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
             deployment_id:None,container_id:None,service_id:None,
             alarm_type:crate::AlarmType::CronJobFailed,severity,
-            title:format!("Cron monitor {} is failing", monitor.slug),
+            // Notifications are throttled by title: the monitor ID keeps a
+            // slug shared by another project or environment from throttling
+            // this monitor's alarms.
+            title:format!("Cron monitor {} (#{}) is failing", monitor.slug, monitor.id),
             message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
-            metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
+            metadata:Some(metadata),
         })
     }
     pub fn start(self: &Arc<Self>, alarms: Arc<crate::AlarmService>) {
@@ -1463,7 +1471,7 @@ mod tests {
         assert_eq!(open[0].severity, "critical");
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn raising_an_open_alarm_notifies_at_the_new_severity_and_lowering_it_does_not() {
+    async fn raising_an_open_alarm_notifies_and_its_recovery_reaches_every_announced_severity() {
         let Some((db, project)) = severity_project("Synthetic escalation").await else {
             return;
         };
@@ -1495,12 +1503,11 @@ mod tests {
         let notices = sent.all();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert_eq!(notices[1].severity.as_deref(), Some("critical"));
-        assert_eq!(
-            notices[1].title,
-            "Cron monitor synthetic-escalation is failing"
-        );
+        assert_eq!(notices[1].title, notices[0].title);
         assert!(!notices[1].bypass_throttling);
 
+        // Lowering it waits for the next alarm: the critical route that was
+        // paged must still hear of this failure's recovery.
         fail('c', Some("info"), 10).await;
         service.sync_alarms(&alarms).await.unwrap();
         assert_eq!(sent.all().len(), 2, "lowering the severity notifies no one");
@@ -1509,7 +1516,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total, 1, "the open alarm is kept, not re-fired");
-        assert_eq!(open[0].severity, "info");
+        assert_eq!(open[0].severity, "critical");
+
+        // The recovery reaches the warning route that heard of the failure
+        // and the critical route that heard of its escalation.
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-escalation",
+                    'd',
+                    "ok",
+                    Some("info"),
+                )],
+                now + Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let recoveries: Vec<_> = sent.all().into_iter().skip(2).collect();
+        assert!(
+            recoveries
+                .iter()
+                .all(|sent| sent.title.starts_with("Resolved: ")),
+            "{recoveries:?}"
+        );
+        assert_eq!(
+            recoveries
+                .iter()
+                .map(|sent| sent.severity.clone())
+                .collect::<Vec<_>>(),
+            vec![Some("warning".to_string()), Some("critical".to_string())]
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_critical_cron_alarm_by_hand_recovers_on_its_critical_routes() {
+        let Some((db, project)) = severity_project("Synthetic manual recovery").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-manual",
+                    'a',
+                    "error",
+                    Some("critical"),
+                )],
+                severity_epoch(),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (open, _) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        // The path an operator's resolve and a monitor deletion take.
+        alarms
+            .resolve_alarm(open[0].id, Some(project))
+            .await
+            .unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[1].title.starts_with("Resolved: "));
+        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn monitors_sharing_a_slug_notify_under_their_own_titles() {
+        let Some((db, project)) = severity_project("Synthetic shared slug").await else {
+            return;
+        };
+        let other = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic shared slug elsewhere".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap()
+        .id;
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        for (owner, id) in [(project, 'a'), (other, 'b')] {
+            service
+                .ingest_at(
+                    owner,
+                    None,
+                    None,
+                    vec![sdk_check_in(
+                        "nightly-synthetic",
+                        id,
+                        "error",
+                        Some("critical"),
+                    )],
+                    severity_epoch(),
+                )
+                .await
+                .unwrap();
+        }
+        service.sync_alarms(&alarms).await.unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        // Notifications are throttled by title, so equal titles would let
+        // the first project's page hold back the second's.
+        assert_ne!(notices[0].title, notices[1].title);
+        for notice in &notices {
+            assert!(
+                notice
+                    .title
+                    .starts_with("Cron monitor nightly-synthetic (#"),
+                "{notice:?}"
+            );
+        }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_critical_monitor_keeps_the_backoff_and_recovers_on_its_routes() {
