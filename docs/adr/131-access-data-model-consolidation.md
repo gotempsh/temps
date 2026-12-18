@@ -145,7 +145,8 @@ binary and existing tests behave exactly as before. `down` refuses when
 `up` could not rebuild what it would drop: a revision or a vault membership
 recorded since the upgrade (a membership's `added_at` cannot be rebuilt); a
 recovered revision whose source grant or session has gone (a sandbox
-deletion cascades its grants away) or changed; or a vault whose membership
+deletion cascades its grants away) or changed, including when a later one
+with the same content remains, which would rebuild it with a later date; or a vault whose membership
 rows no longer match its `service_ids`. It locks the tables its checks read
 against writes first, so nothing changes between a check and the drop. It
 takes those locks all at once or not at all, retrying for up to 30 seconds,
