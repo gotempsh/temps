@@ -26,6 +26,11 @@ use crate::services::compactor::{decoded_to_log_line, read_all_lines};
 use crate::storage::LogStorage;
 use crate::store::manifest::ManifestRepo;
 
+/// Longest one chunk's write to the line index may take before it is given
+/// up, well inside the deadline its write intent holds a forget off for
+/// ([`crate::store::manifest::INDEX_WRITE_DEADLINE`]).
+const INDEX_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Chunks examined per [`ReindexService::run_once`] call.
 pub const DEFAULT_REINDEX_BATCH: u32 = 32;
 
@@ -122,30 +127,44 @@ impl ReindexService {
             .map(|l| decoded_to_log_line(&m.labels, l))
             .collect();
         let segments = [Arc::new(lines)];
-        match self
-            .line_index
-            .index_chunk(m.seq, &m.labels, &segments)
+        // Durable before any row is written: if the chunk is withdrawn
+        // while they are, the obligation to forget them outlives a failed
+        // liveness check below, or a stop.
+        self.manifests.record_index_intent(m.seq).await?;
+        let outcome = match tokio::time::timeout(
+            INDEX_WRITE_TIMEOUT,
+            self.line_index.index_chunk(m.seq, &m.labels, &segments),
+        )
+        .await
+        {
+            Ok(outcome) => outcome?,
+            Err(_) => {
+                return Err(LogAggregatorError::OperationTimedOut {
+                    operation: "write a log chunk's rows to the line index",
+                    target: format!("chunk {}", m.seq),
+                })
+            }
+        };
+        let rows_written = matches!(outcome, IndexOutcome::Indexed);
+        if self
+            .manifests
+            .finish_index_write(m.seq, rows_written)
             .await?
         {
-            IndexOutcome::Indexed => {
-                if self.manifests.mark_indexed_if_live(m.seq).await? {
-                    return Ok(Some(count));
-                }
-                // Withdrawn or purged while its rows were written: they may
-                // have landed after its forget did, so forget it again now
-                // (already queued for the forget sweeper if this fails).
-                info!(
-                    seq = m.seq,
-                    storage_key = %m.storage_key,
-                    "reindex: chunk was deleted while it was indexed; forgetting its rows again"
-                );
-                self.forget_again(m.seq).await;
-                Ok(None)
-            }
-            // Withdrawn: the chunk is no longer live, so it is not listed
-            // again and there is nothing to mark.
-            IndexOutcome::Skipped | IndexOutcome::Withdrawn => Ok(None),
+            return Ok(rows_written.then_some(count));
         }
+        if rows_written {
+            // Withdrawn or purged while its rows were written: they may have
+            // landed after its forget did, so forget it again now (queued for
+            // the forget sweeper if this fails).
+            info!(
+                seq = m.seq,
+                storage_key = %m.storage_key,
+                "reindex: chunk was deleted while it was indexed; forgetting its rows again"
+            );
+            self.forget_again(m.seq).await;
+        }
+        Ok(None)
     }
 
     /// The immediate attempt at forgetting `seq`, already queued in
@@ -328,6 +347,117 @@ mod tests {
         assert!(
             manifests.pending_forgets(10).await.unwrap().is_empty(),
             "the confirmed forget leaves nothing queued"
+        );
+    }
+
+    /// Writes a chunk's rows while it is withdrawn, then leaves the database
+    /// refusing every update of `log_chunks`, so the reindexer's check of
+    /// the chunk after its write fails.
+    struct WithdrawnThenDatabaseFails {
+        db: Arc<sea_orm::DatabaseConnection>,
+    }
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for WithdrawnThenDatabaseFails {
+        async fn index_chunk(
+            &self,
+            seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            use sea_orm::ConnectionTrait;
+            self.db
+                .execute(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE log_chunks SET deleted_at = now() WHERE seq = $1",
+                    [seq.into()],
+                ))
+                .await
+                .unwrap();
+            self.db
+                .execute_unprepared(
+                    "CREATE FUNCTION test_refuse_chunk_update() RETURNS trigger \
+                     LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'test: log_chunks unavailable'; END $$; \
+                     CREATE TRIGGER test_refuse_chunk_update BEFORE UPDATE ON log_chunks \
+                     FOR EACH STATEMENT EXECUTE FUNCTION test_refuse_chunk_update()",
+                )
+                .await
+                .unwrap();
+            Ok(IndexOutcome::Indexed)
+        }
+
+        async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            Ok(())
+        }
+    }
+
+    /// Rows written for a chunk withdrawn meanwhile must be forgotten even
+    /// when the check after the write fails: the intent recorded before the
+    /// write stays queued, and once its deadline passes the forget sweeper
+    /// sees it, since the chunk is not live.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_check_after_the_write_keeps_the_forget_owed() {
+        use sea_orm::ConnectionTrait;
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping reindex test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("reindex test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        write_chunks(
+            storage.clone(),
+            manifests.clone(),
+            tmp.path().join("wal"),
+            "reindex-check-fails-00001",
+            1,
+        )
+        .await;
+        let seq = manifests.unindexed_before_seq(i64::MAX, 10).await.unwrap()[0].seq;
+
+        let report = ReindexService::new(
+            manifests.clone(),
+            storage,
+            Arc::new(WithdrawnThenDatabaseFails {
+                db: db.connection_arc(),
+            }),
+        )
+        .run_once(DEFAULT_REINDEX_BATCH)
+        .await;
+        let conn = db.connection_arc();
+        conn.execute_unprepared(
+            "DROP TRIGGER test_refuse_chunk_update ON log_chunks; \
+             DROP FUNCTION test_refuse_chunk_update()",
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.indexed, report.failed), (0, 1), "{report:?}");
+        assert!(
+            !manifests.pending_forgets(10).await.unwrap().contains(&seq),
+            "not due while a write may still land"
+        );
+
+        // The write's deadline passes.
+        conn.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "UPDATE log_line_forget_backlog \
+             SET requested_at = now() - interval '1 minute' WHERE chunk_seq = $1",
+            [seq.into()],
+        ))
+        .await
+        .unwrap();
+        assert!(
+            manifests.pending_forgets(10).await.unwrap().contains(&seq),
+            "the withdrawn chunk's late rows are still owed a forget"
         );
     }
 
