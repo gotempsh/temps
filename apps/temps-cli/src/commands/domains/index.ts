@@ -74,6 +74,16 @@ export function pendingProvisionHint(domain: string, txtRecordCount: number): st
   return `The HTTP-01 challenge is started. Once port 80 of ${domain} reaches your server, run "temps domains orders finalize --domain-id <id>"`
 }
 
+/**
+ * The name the server stored for a domain just created: it lowercases the
+ * submitted name and drops a trailing dot, and every follow-up (`verify
+ * --domain`, the challenge record name, provider lookups) matches the stored
+ * name exactly. Falls back to the submitted name when the response has none.
+ */
+export function storedDomainName(submitted: string, created?: { domain?: string } | null): string {
+  return created?.domain || submitted
+}
+
 export function isProvisionedStatus(status: string): boolean {
   return status === 'active' || status === 'provisioned'
 }
@@ -342,22 +352,23 @@ async function addDomain(options: AddOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const domain = options.domain
-
   newline()
-  info(`Adding domain ${colors.bold(domain)}`)
+  info(`Adding domain ${colors.bold(options.domain)}`)
 
   const result = await withSpinner('Adding domain...', async () => {
     const { data, error } = await createDomain({
       client,
       body: {
-        domain,
+        domain: options.domain,
         challenge_type: options.challenge || 'http-01',
       },
     })
     if (error) throw new Error(getErrorMessage(error))
     return data
   })
+
+  // Everything after this refers to the row the server stored.
+  const domain = storedDomainName(options.domain, result)
 
   newline()
   success(`Domain ${domain} added`)

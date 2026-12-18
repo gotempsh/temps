@@ -1111,8 +1111,15 @@ impl CertificateProvider for FailingProvisionProvider {
 #[tokio::test]
 async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-        return;
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!(
+                "Docker unavailable; skipping create-domain normalization router test: {error}"
+            );
+            return;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
     };
     let db = test_db.db.clone();
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));

@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
+use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
@@ -617,16 +618,17 @@ impl DomainService {
             }
         };
 
-        // Check if domain already exists
+        // Check if domain already exists. Compare case-insensitively: rows
+        // written before names were normalized may still be stored with
+        // their original spelling (`Example.COM`), and a new lowercase row
+        // next to one would start a second certificate lifecycle for the
+        // same DNS name.
         if let Some(_existing) = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
+            .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(domain_name))
             .one(self.db.as_ref())
             .await?
         {
-            return Err(DomainServiceError::InvalidDomain(format!(
-                "Domain {} already exists",
-                domain_name
-            )));
+            return Err(duplicate_domain_error(domain_name));
         }
 
         // Create new domain record with specified challenge type
@@ -648,7 +650,13 @@ impl DomainService {
             ..Default::default()
         };
 
-        let domain = new_domain.insert(self.db.as_ref()).await?;
+        // A concurrent create of the same canonical name can pass the check
+        // above too; the unique index refuses the second insert, which is
+        // reported as the same duplicate, not as a database failure.
+        let domain = new_domain
+            .insert(self.db.as_ref())
+            .await
+            .map_err(|e| domain_insert_error(domain_name, e))?;
 
         debug!(
             "Domain created successfully: {} with ID: {} using {} challenge",
@@ -2654,6 +2662,22 @@ impl DomainService {
         }
 
         true
+    }
+}
+
+/// The error `create_domain` returns when a row for `domain_name` exists.
+fn duplicate_domain_error(domain_name: &str) -> DomainServiceError {
+    DomainServiceError::InvalidDomain(format!("Domain {} already exists", domain_name))
+}
+
+/// Map the error of inserting the row for `domain_name`: a unique violation
+/// means another request created the same name first, so it is the same
+/// duplicate `create_domain` reports for an existing row. Any other database
+/// error is returned unchanged.
+fn domain_insert_error(domain_name: &str, error: sea_orm::DbErr) -> DomainServiceError {
+    match error.sql_err() {
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => duplicate_domain_error(domain_name),
+        _ => DomainServiceError::Database(error),
     }
 }
 
@@ -5402,10 +5426,22 @@ mod tests {
         assert!(!service.is_valid_domain("example-.com"));
     }
 
-    #[tokio::test]
-    async fn test_create_domain_normalizes_and_deduplicates() {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            return;
+    /// A migrated database and a `DomainService` over it for the
+    /// create-domain normalization tests. `None` (with the reason printed)
+    /// only when no container runtime is available; any other setup failure
+    /// (migration, schema, image) fails the test.
+    async fn normalization_test_service(
+        test_name: &str,
+    ) -> Option<(temps_test_utils::TestDatabase, DomainService)> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping {test_name} test: {error}");
+                return None;
+            }
+            Err(error) => panic!("failed to create test database for {test_name}: {error}"),
         };
         let encryption_service = Arc::new(
             EncryptionService::new(
@@ -5423,6 +5459,109 @@ mod tests {
             repository,
             encryption_service,
         );
+        Some((test_db, service))
+    }
+
+    /// A row stored before names were normalized keeps its original
+    /// spelling. Creating that name again, in any case, must report the
+    /// duplicate instead of inserting a second (lowercase) row that would
+    /// start a parallel certificate lifecycle for the same DNS name.
+    #[tokio::test]
+    async fn test_create_domain_rejects_legacy_mixed_case_row() {
+        let Some((test_db, service)) =
+            normalization_test_service("legacy mixed-case duplicate").await
+        else {
+            return;
+        };
+
+        // Seed the legacy row directly, bypassing create_domain.
+        let legacy = domains::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        for spelling in [
+            "Legacy.Example.TEST",
+            "legacy.example.test",
+            "LEGACY.EXAMPLE.TEST.",
+        ] {
+            let err = service
+                .create_domain(spelling, "http-01")
+                .await
+                .unwrap_err();
+            match err {
+                DomainServiceError::InvalidDomain(message) => {
+                    assert_eq!(message, "Domain legacy.example.test already exists");
+                }
+                other => panic!("expected the duplicate error for {spelling:?}, got: {other:?}"),
+            }
+        }
+
+        let rows = domains::Entity::find()
+            .all(test_db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "no second row was inserted: {rows:?}");
+        assert_eq!(rows[0].id, legacy.id);
+        assert_eq!(rows[0].domain, "Legacy.Example.TEST");
+
+        // A different name next to the legacy row is still created.
+        let other = service
+            .create_domain("Other.Example.TEST", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(other.domain, "other.example.test");
+    }
+
+    /// Two concurrent creates of one canonical name can both pass the
+    /// existence check; the unique index refuses the second insert. That
+    /// refusal is the same duplicate error, while any other database error
+    /// stays a database error.
+    #[tokio::test]
+    async fn test_domain_insert_error_maps_unique_violation_to_duplicate() {
+        let Some((test_db, _service)) =
+            normalization_test_service("insert unique-violation mapping").await
+        else {
+            return;
+        };
+        let row = || domains::ActiveModel {
+            domain: Set("race.example.test".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        row().insert(test_db.db.as_ref()).await.unwrap();
+        // The insert the losing request makes, after its check passed.
+        let conflict = row().insert(test_db.db.as_ref()).await.unwrap_err();
+
+        match domain_insert_error("race.example.test", conflict) {
+            DomainServiceError::InvalidDomain(message) => {
+                assert_eq!(message, "Domain race.example.test already exists");
+            }
+            other => panic!("expected the duplicate error, got: {other:?}"),
+        }
+
+        let unrelated = sea_orm::DbErr::Custom("connection reset".to_string());
+        assert!(matches!(
+            domain_insert_error("race.example.test", unrelated),
+            DomainServiceError::Database(sea_orm::DbErr::Custom(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_create_domain_normalizes_and_deduplicates() {
+        let Some((_test_db, service)) =
+            normalization_test_service("create-domain normalization").await
+        else {
+            return;
+        };
 
         // Mixed-case input is stored normalized and not marked wildcard.
         let created = service
