@@ -1913,25 +1913,48 @@ async fn expired_rejections_do_not_take_the_room_of_new_ones() {
         .all(|e| e.at > long_ago));
 }
 
-#[tokio::test(start_paused = true)]
-async fn rejections_from_before_the_current_window_are_not_counted_in_it() {
+/// Replays, after a failed grant lookup, rejections from the window before
+/// the one counting now (`before`) and from this one (`now`); returns the
+/// alarm raised, if any.
+async fn replay_across_windows(before: u32, now: u32) -> Option<AlertAction> {
     let db = Arc::new(
         sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
             .append_query_results([vec![grant_row()]])
-            .append_exec_results([inserted(REJECTED_THRESHOLD as u64)])
+            .append_exec_results([inserted((before + now) as u64)])
             .into_connection(),
     );
     let (mut writer, _, mut alarm_rx) = writer(db);
-    // Within the last five minutes, but before the window counting now.
-    let before_window = writer.window.started() - Duration::seconds(10);
+    let previous_window = writer.window.started() - Duration::seconds(10);
+    let mut batch: Vec<AccessEvent> = rejections(previous_window)
+        .into_iter()
+        .cycle()
+        .take(before as usize)
+        .collect();
+    batch.extend(rejections(Utc::now()).into_iter().take(now as usize));
 
-    writer.flush(&mut rejections(before_window)).await;
+    writer.flush(&mut batch).await;
     tokio::time::advance(super::writer::UNRESOLVED_FIRST_RETRY).await;
     writer.retry_unresolved_rejections().await;
-    assert!(
-        alarm_rx.try_recv().is_err(),
-        "with this window's own they could span more than five minutes"
-    );
     assert!(writer.unresolved_rejections.events.is_empty());
+    alarm_rx.try_recv().ok()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_burst_from_the_window_before_raises_its_alarm_on_its_own() {
+    let Some(AlertAction::Fire(fire)) = replay_across_windows(REJECTED_THRESHOLD, 0).await else {
+        panic!("a burst over the threshold within the window before is not lost");
+    };
+    assert_eq!(fire.alarm, VaultAlarm::CredentialRejected);
+    assert_eq!(fire.count, REJECTED_THRESHOLD);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_rejections_from_the_window_before_never_count_with_this_one() {
+    assert!(
+        replay_across_windows(REJECTED_THRESHOLD - 1, 1)
+            .await
+            .is_none(),
+        "together they could span more than five minutes"
+    );
 }

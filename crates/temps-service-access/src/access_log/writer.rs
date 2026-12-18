@@ -377,12 +377,10 @@ pub(super) struct UnresolvedRejections {
 
 impl UnresolvedRejections {
     /// Keeps the credential rejections of a batch whose grants could not be
-    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`] that can still count,
-    /// without what counting them does not need.
-    fn keep(&mut self, batch: &[AccessEvent]) {
-        let now = Utc::now();
-        self.drop_older_than_a_window(now);
-        let oldest = now - chrono::Duration::seconds(ALERT_WINDOW_SECS);
+    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`] that can still count
+    /// (from `oldest` on), without what counting them does not need.
+    fn keep(&mut self, batch: &[AccessEvent], oldest: DateTime<Utc>) {
+        self.drop_older_than(oldest);
         let mut lost = 0usize;
         for event in batch
             .iter()
@@ -412,10 +410,8 @@ impl UnresolvedRejections {
         }
     }
 
-    /// Drops those too old to count: an alarm says how many happened within
-    /// one window.
-    fn drop_older_than_a_window(&mut self, now: DateTime<Utc>) {
-        let oldest = now - chrono::Duration::seconds(ALERT_WINDOW_SECS);
+    /// Drops those too old to count, from before `oldest`.
+    fn drop_older_than(&mut self, oldest: DateTime<Utc>) {
         self.events.retain(|event| event.at >= oldest);
         if self.events.is_empty() {
             self.retry_at = None;
@@ -620,12 +616,14 @@ impl Writer {
             Ok(Err(error)) => {
                 // Stored anyway, with what the event itself says.
                 tracing::warn!(%error, events = events.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
-                self.unresolved_rejections.keep(&events);
+                self.unresolved_rejections
+                    .keep(&events, self.oldest_countable());
                 Default::default()
             }
             Err(TimedOut) => {
                 tracing::warn!(events = events.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
-                self.unresolved_rejections.keep(&events);
+                self.unresolved_rejections
+                    .keep(&events, self.oldest_countable());
                 Default::default()
             }
         };
@@ -670,8 +668,8 @@ impl Writer {
     /// the rejection alarm. Only a grant names the service the alarm is
     /// about. A failed lookup is retried with backoff.
     pub(super) async fn retry_unresolved_rejections(&mut self) {
-        self.unresolved_rejections
-            .drop_older_than_a_window(Utc::now());
+        let oldest = self.oldest_countable();
+        self.unresolved_rejections.drop_older_than(oldest);
         if !self.unresolved_rejections.due() {
             return;
         }
@@ -698,17 +696,40 @@ impl Writer {
             }
         };
         let retrying = std::mem::take(&mut self.unresolved_rejections);
-        // Counted late, in the window open once the lookup is done, and only
-        // those that happened since it began: with the window's live events
-        // they span less than a window, as the alarm says.
+        // Counted late, by the window they happened in, as of when the
+        // lookup is done: those of the window open now with its live events,
+        // those of the window before among themselves, so the rejections an
+        // alarm reports span less than a window.
         let now = Utc::now();
         let mut actions = self.window.rotate(now);
         let since = self.window.started();
-        for event in retrying.events.into_iter().filter(|e| e.at >= since) {
-            let event = StoredEvent::resolve(event, &grants);
-            actions.extend(self.window.observe(&event, now));
+        let previous_since = since - chrono::Duration::seconds(ALERT_WINDOW_SECS);
+        let mut previous = Vec::new();
+        let mut too_old = 0usize;
+        for event in retrying.events {
+            if event.at >= since {
+                let event = StoredEvent::resolve(event, &grants);
+                actions.extend(self.window.observe(&event, now));
+            } else if event.at >= previous_since {
+                previous.push(StoredEvent::resolve(event, &grants));
+            } else {
+                too_old += 1;
+            }
+        }
+        actions.extend(self.window.observe_previous_window(&previous));
+        if too_old > 0 {
+            tracing::warn!(
+                too_old,
+                "Vault credential rejections waited for their grants longer than a window; they are stored but not counted toward the rejection alarm"
+            );
         }
         self.queue_alarms(actions);
+    }
+
+    /// The start of the window before the one counting now: rejections
+    /// from before it can no longer count.
+    fn oldest_countable(&self) -> DateTime<Utc> {
+        self.window.started() - chrono::Duration::seconds(ALERT_WINDOW_SECS)
     }
 
     /// Raises the held alarms once [`OPEN_ALARMS_HOLD`] has passed without a

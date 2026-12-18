@@ -223,10 +223,9 @@ impl AlertWindow {
         Duration::seconds(ALERT_WINDOW_SECS)
     }
 
-    /// Counts one stored event, closing the window first if it has ended.
-    pub fn observe(&mut self, event: &StoredEvent, now: DateTime<Utc>) -> Vec<AlertAction> {
-        let mut actions = self.rotate(now);
-        let counted = if event.event.is_refusal() {
+    /// The alarm and key an event counts toward, if any.
+    fn counted(event: &StoredEvent) -> Option<(VaultAlarm, AlertKey)> {
+        if event.event.is_refusal() {
             event.consumer_id.clone().map(|consumer| {
                 (
                     VaultAlarm::AccessDenied,
@@ -248,8 +247,13 @@ impl AlertWindow {
             })
         } else {
             None
-        };
-        let Some((alarm, key)) = counted else {
+        }
+    }
+
+    /// Counts one stored event, closing the window first if it has ended.
+    pub fn observe(&mut self, event: &StoredEvent, now: DateTime<Utc>) -> Vec<AlertAction> {
+        let mut actions = self.rotate(now);
+        let Some((alarm, key)) = Self::counted(event) else {
             return actions;
         };
         if !self.counts.contains_key(&(alarm, key.clone())) && self.counts.len() >= MAX_ALERT_KEYS {
@@ -265,32 +269,65 @@ impl AlertWindow {
         }
         let count = self.counts.entry((alarm, key.clone())).or_insert(0);
         *count = count.saturating_add(1);
-        if *count == alarm.threshold() {
+        let count = *count;
+        if count == alarm.threshold() {
             self.over.insert((alarm, key.project_id));
-            // Already open: the alarm stays as it is until a quiet window
-            // resolves it, rather than a new alarm every window.
-            if let std::collections::hash_map::Entry::Vacant(open) =
-                self.firing.entry((alarm, key.project_id))
-            {
-                self.attempts += 1;
-                open.insert(self.attempts);
-                actions.push(AlertAction::Fire(FireVaultAlarm {
-                    alarm,
-                    project_id: key.project_id,
-                    subject: key.subject,
-                    sandbox_id: event.sandbox_id,
-                    sandbox: None,
-                    service_name: event.service_name.clone(),
-                    vault_id: match alarm {
-                        VaultAlarm::AccessDenied => None,
-                        VaultAlarm::CredentialRejected => event.vault_id.clone(),
-                    },
-                    count: *count,
-                    attempt: self.attempts,
-                }));
+            actions.extend(self.raise(alarm, key, event, count));
+        }
+        actions
+    }
+
+    /// Counts events from the window before this one, found only now (their
+    /// grant could not be looked up in time), among themselves: that window
+    /// has closed, and counted with this one's they could span more than a
+    /// window. Raises the alarms they reach the threshold of on their own.
+    pub fn observe_previous_window(&mut self, events: &[StoredEvent]) -> Vec<AlertAction> {
+        let mut counts: HashMap<(VaultAlarm, AlertKey), (u32, &StoredEvent)> = HashMap::new();
+        for event in events {
+            if let Some(counted) = Self::counted(event) {
+                let entry = counts.entry(counted).or_insert((0, event));
+                entry.0 = entry.0.saturating_add(1);
+            }
+        }
+        let mut actions = Vec::new();
+        for ((alarm, key), (count, event)) in counts {
+            if count >= alarm.threshold() {
+                actions.extend(self.raise(alarm, key, event, count));
             }
         }
         actions
+    }
+
+    /// Raises an alarm unless it is already open: it then stays as it is
+    /// until a quiet window resolves it, rather than a new alarm every window.
+    fn raise(
+        &mut self,
+        alarm: VaultAlarm,
+        key: AlertKey,
+        event: &StoredEvent,
+        count: u32,
+    ) -> Option<AlertAction> {
+        let std::collections::hash_map::Entry::Vacant(open) =
+            self.firing.entry((alarm, key.project_id))
+        else {
+            return None;
+        };
+        self.attempts += 1;
+        open.insert(self.attempts);
+        Some(AlertAction::Fire(FireVaultAlarm {
+            alarm,
+            project_id: key.project_id,
+            subject: key.subject,
+            sandbox_id: event.sandbox_id,
+            sandbox: None,
+            service_name: event.service_name.clone(),
+            vault_id: match alarm {
+                VaultAlarm::AccessDenied => None,
+                VaultAlarm::CredentialRejected => event.vault_id.clone(),
+            },
+            count,
+            attempt: self.attempts,
+        }))
     }
 
     /// Ends the window if it is over: resolves the alarms this writer fired
