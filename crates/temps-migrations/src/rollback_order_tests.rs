@@ -16,7 +16,16 @@ use crate::Migrator;
 
 /// The migrations this branch adds that `main` does not have yet, in the
 /// order they run. Drop a name once its pull request has merged.
-const NOT_ON_MAIN: &[&str] = &["m20261221_000001_access_data_model_foundation"];
+const ADDED_HERE: &[&str] = &["m20261221_000001_access_data_model_foundation"];
+
+/// Migrations of other unmerged branches that this branch has merged in.
+/// They are not on `main` either, but where they sort is their branch's to
+/// check, not this one's.
+const MERGED_FROM_OPEN_BRANCHES: &[&str] = &[];
+
+fn not_on_main(name: &str) -> bool {
+    ADDED_HERE.contains(&name) || MERGED_FROM_OPEN_BRANCHES.contains(&name)
+}
 
 async fn applied(db: &impl ConnectionTrait) -> Vec<String> {
     db.query_all(Statement::from_string(
@@ -36,7 +45,7 @@ fn this_branch_migrations_run_after_every_migration_on_main() {
         .iter()
         .map(|migration| migration.name().to_string())
         .collect();
-    let positions: Vec<usize> = NOT_ON_MAIN
+    let positions: Vec<usize> = ADDED_HERE
         .iter()
         .map(|name| {
             names
@@ -47,15 +56,15 @@ fn this_branch_migrations_run_after_every_migration_on_main() {
         .collect();
     assert!(
         positions.windows(2).all(|pair| pair[0] < pair[1]),
-        "{NOT_ON_MAIN:?} must run in that order"
+        "{ADDED_HERE:?} must run in that order"
     );
     let main_after: Vec<&String> = names[positions[0]..]
         .iter()
-        .filter(|name| !NOT_ON_MAIN.contains(&name.as_str()))
+        .filter(|name| !not_on_main(name))
         .collect();
     assert!(
         main_after.is_empty(),
-        "{main_after:?} from main run after this branch's {NOT_ON_MAIN:?}: rename this \
+        "{main_after:?} from main run after this branch's {ADDED_HERE:?}: rename this \
          branch's migrations so their stamps sort after them"
     );
 }
@@ -75,43 +84,41 @@ async fn rolling_back_one_step_after_upgrading_from_main_reverts_this_branch_las
     let manager = SchemaManager::new(db.as_ref());
     let migrations = Migrator::migrations();
 
-    // Main's schema: this branch's migrations undone, newest first.
-    for name in NOT_ON_MAIN.iter().rev() {
-        let migration = migrations
-            .iter()
-            .find(|migration| migration.name() == *name)
-            .unwrap_or_else(|| panic!("{name} is not a registered migration"));
+    // Main's schema: every migration main lacks undone, newest first.
+    let mut unmerged = 0;
+    for migration in migrations.iter().rev() {
+        let name = migration.name().to_string();
+        if !not_on_main(&name) {
+            continue;
+        }
         migration.down(&manager).await.unwrap();
         db.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "DELETE FROM seaql_migrations WHERE version = $1",
-            [(*name).into()],
+            [name.into()],
         ))
         .await
         .unwrap();
+        unmerged += 1;
     }
+    assert_eq!(unmerged, ADDED_HERE.len() + MERGED_FROM_OPEN_BRANCHES.len());
     let on_main = applied(db.as_ref()).await;
 
     Migrator::up(db.as_ref(), None).await.unwrap();
+    let upgraded = applied(db.as_ref()).await;
     assert_eq!(
-        applied(db.as_ref()).await.len(),
-        on_main.len() + NOT_ON_MAIN.len(),
-        "the upgrade applies exactly this branch's migrations"
+        upgraded.len(),
+        on_main.len() + unmerged,
+        "the upgrade applies exactly what main lacks"
     );
     Migrator::down(db.as_ref(), Some(1)).await.unwrap();
 
-    let after = applied(db.as_ref()).await;
-    let mut expected = on_main.clone();
-    expected.extend(
-        NOT_ON_MAIN[..NOT_ON_MAIN.len() - 1]
-            .iter()
-            .map(|name| name.to_string()),
-    );
-    expected.sort();
+    let last = ADDED_HERE[ADDED_HERE.len() - 1];
+    let expected: Vec<String> = upgraded.into_iter().filter(|name| name != last).collect();
     assert_eq!(
-        after, expected,
-        "one step back reverts {:?} and nothing from main",
-        NOT_ON_MAIN.last()
+        applied(db.as_ref()).await,
+        expected,
+        "one step back reverts {last} and nothing else"
     );
     test.cleanup().await;
 }
