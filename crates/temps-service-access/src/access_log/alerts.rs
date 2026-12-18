@@ -188,6 +188,9 @@ impl FireVaultAlarm {
 pub struct AlertWindow {
     started: DateTime<Utc>,
     counts: HashMap<(VaultAlarm, AlertKey), u32>,
+    /// The counts of the window just closed, which events found late (their
+    /// grant could not be looked up in time) still add to.
+    previous: HashMap<(VaultAlarm, AlertKey), u32>,
     /// (alarm, project) that reached a threshold in the current window.
     over: HashSet<(VaultAlarm, Option<i32>)>,
     /// Alarms this writer fired, or found open, and has not resolved, with
@@ -207,6 +210,7 @@ impl AlertWindow {
         Self {
             started: now,
             counts: HashMap::new(),
+            previous: HashMap::new(),
             over: HashSet::new(),
             firing: HashMap::new(),
             attempts: 0,
@@ -217,6 +221,20 @@ impl AlertWindow {
     /// When the window counting now began.
     pub fn started(&self) -> DateTime<Utc> {
         self.started
+    }
+
+    /// When the window counting at `now` begins, as [`Self::rotate`] would
+    /// set it: rotation runs on the writer's tick, so this can be ahead of
+    /// [`Self::started`].
+    pub fn current_start(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let elapsed = now - self.started;
+        if elapsed < Self::window() {
+            self.started
+        } else if elapsed >= Self::window() * 2 {
+            now
+        } else {
+            self.started + Self::window()
+        }
     }
 
     fn window() -> Duration {
@@ -278,20 +296,26 @@ impl AlertWindow {
     }
 
     /// Counts events from the window before this one, found only now (their
-    /// grant could not be looked up in time), among themselves: that window
-    /// has closed, and counted with this one's they could span more than a
-    /// window. Raises the alarms they reach the threshold of on their own.
-    pub fn observe_previous_window(&mut self, events: &[StoredEvent]) -> Vec<AlertAction> {
-        let mut counts: HashMap<(VaultAlarm, AlertKey), (u32, &StoredEvent)> = HashMap::new();
-        for event in events {
-            if let Some(counted) = Self::counted(event) {
-                let entry = counts.entry(counted).or_insert((0, event));
-                entry.0 = entry.0.saturating_add(1);
-            }
-        }
+    /// grant could not be looked up in time), with that window's own counts:
+    /// counted with this one's they could span more than a window. Raises the
+    /// alarms they bring to the threshold.
+    pub fn observe_previous_window<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = &'a StoredEvent>,
+    ) -> Vec<AlertAction> {
         let mut actions = Vec::new();
-        for ((alarm, key), (count, event)) in counts {
-            if count >= alarm.threshold() {
+        for event in events {
+            let Some((alarm, key)) = Self::counted(event) else {
+                continue;
+            };
+            let counter = (alarm, key.clone());
+            if !self.previous.contains_key(&counter) && self.previous.len() >= MAX_ALERT_KEYS {
+                continue;
+            }
+            let count = self.previous.entry(counter).or_insert(0);
+            *count = count.saturating_add(1);
+            let count = *count;
+            if count == alarm.threshold() {
                 actions.extend(self.raise(alarm, key, event, count));
             }
         }
@@ -355,7 +379,12 @@ impl AlertWindow {
         } else {
             self.started + Self::window()
         };
-        self.counts.clear();
+        // The window just closed is the one before this, unless a whole idle
+        // window passed: then it counted nothing.
+        self.previous = std::mem::take(&mut self.counts);
+        if idle_window_passed {
+            self.previous.clear();
+        }
         self.over.clear();
         self.uncounted = 0;
         resolved

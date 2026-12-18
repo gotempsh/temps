@@ -1672,12 +1672,15 @@ async fn a_hung_change_holds_later_changes_to_its_alarm_only_for_a_while() {
 
 /// A raise that returns alarm 1 only after `delay` (storing it then, or
 /// before, as the real service does before it notifies); a resolution
-/// closes `closes`. Records the alarms closed by ID; `close_fails` makes
-/// that fail.
+/// closes `closes`, or fails with `resolve_fails`. Records the alarms closed
+/// by ID; `close_fails` makes that fail. `open` is what is still open.
+#[derive(Default)]
 struct LateAlarms {
     delay: std::time::Duration,
     closes: Vec<i32>,
+    resolve_fails: bool,
     close_fails: bool,
+    open: Vec<Option<i32>>,
     resolved: Mutex<u32>,
     closed_by_id: Mutex<Vec<i32>>,
     close_tries: Mutex<u32>,
@@ -1696,10 +1699,13 @@ impl AlarmSink for LateAlarms {
         _: chrono::DateTime<Utc>,
     ) -> Result<Vec<i32>, AlarmError> {
         *self.resolved.lock().unwrap() += 1;
+        if self.resolve_fails {
+            return Err(unavailable());
+        }
         Ok(self.closes.clone())
     }
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
-        Ok(Vec::new())
+        Ok(self.open.clone())
     }
     async fn close(&self, alarm_id: i32, _: Option<i32>) -> Result<(), AlarmError> {
         *self.close_tries.lock().unwrap() += 1;
@@ -1711,29 +1717,32 @@ impl AlarmSink for LateAlarms {
     }
 }
 
+const LATE_KEY: (VaultAlarm, Option<i32>) = (VaultAlarm::CredentialRejected, Some(7));
+
+/// Sends a raise and its resolution through the alarm loop.
+async fn raise_then_resolve(alarms: Arc<LateAlarms>, feedback: Arc<AlarmFeedbackBox>) {
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(fire(LATE_KEY.0, LATE_KEY.1)).await.unwrap();
+    tx.send(AlertAction::Resolve {
+        alarm: LATE_KEY.0,
+        project_id: LATE_KEY.1,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    run_alarms(rx, alarms, mock_db(), feedback).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id() {
-    let key = (VaultAlarm::CredentialRejected, Some(7));
-    let run = |delay, closes, close_fails| async move {
-        let alarms = Arc::new(LateAlarms {
-            delay,
-            closes,
-            close_fails,
-            resolved: Mutex::new(0),
-            closed_by_id: Mutex::new(Vec::new()),
-            close_tries: Mutex::new(0),
-        });
+    let key = LATE_KEY;
+    let untracked = AlarmFeedback::FireFailed(key, 0);
+    let run = |alarms: LateAlarms| async move {
+        let delay = alarms.delay;
+        let close_fails = alarms.close_fails;
+        let alarms = Arc::new(alarms);
         let feedback = Arc::new(AlarmFeedbackBox::default());
-        let (tx, rx) = mpsc::channel(4);
-        tx.send(fire(key.0, key.1)).await.unwrap();
-        tx.send(AlertAction::Resolve {
-            alarm: key.0,
-            project_id: key.1,
-        })
-        .await
-        .unwrap();
-        drop(tx);
-        run_alarms(rx, alarms.clone(), mock_db(), feedback.clone()).await;
+        raise_then_resolve(alarms.clone(), feedback.clone()).await;
         // Long enough for every try at closing the late alarm.
         tokio::time::sleep(delay * 2 + std::time::Duration::from_secs(3600)).await;
         assert_eq!(*alarms.resolved.lock().unwrap(), 1);
@@ -1746,34 +1755,102 @@ async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id()
         let closed = alarms.closed_by_id.lock().unwrap().clone();
         (closed, feedback.take())
     };
-
     let late = super::writer::EARLIER_CHANGE_DEADLINE * 2;
+
     assert_eq!(
-        run(late, Vec::new(), false).await,
-        (vec![1], vec![]),
-        "the raise stored its alarm after the resolution ran: closed by its ID, not tracked"
+        run(LateAlarms {
+            delay: late,
+            ..Default::default()
+        })
+        .await,
+        (vec![1], vec![untracked]),
+        "the raise stored its alarm after the resolution ran: closed by its ID, and \
+         untracked once none of it is open"
     );
     assert_eq!(
-        run(late, vec![2], false).await,
+        run(LateAlarms {
+            delay: late,
+            open: vec![key.1],
+            ..Default::default()
+        })
+        .await,
         (vec![1], vec![]),
+        "another alarm of it is still open: its tracking stays"
+    );
+    assert_eq!(
+        run(LateAlarms {
+            delay: late,
+            closes: vec![2],
+            ..Default::default()
+        })
+        .await,
+        (vec![1], vec![untracked]),
         "the resolution closed another alarm, not the raise's"
     );
     assert_eq!(
-        run(late, vec![1], false).await,
+        run(LateAlarms {
+            delay: late,
+            closes: vec![1],
+            ..Default::default()
+        })
+        .await,
         (vec![], vec![]),
         "the raise had stored its alarm and was still notifying: the resolution closed it"
     );
     assert_eq!(
-        run(late, Vec::new(), true).await,
+        run(LateAlarms {
+            delay: late,
+            close_fails: true,
+            ..Default::default()
+        })
+        .await,
         (vec![], vec![]),
         "failing to close it (an operator may have) never marks it open, which would hide a new breach"
     );
-    let in_time = super::writer::EARLIER_CHANGE_DEADLINE / 2;
     assert_eq!(
-        run(in_time, vec![1], false).await,
+        run(LateAlarms {
+            delay: super::writer::EARLIER_CHANGE_DEADLINE / 2,
+            closes: vec![1],
+            ..Default::default()
+        })
+        .await,
         (vec![], vec![]),
         "the resolution waited for the raise"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_resolution_does_not_keep_an_alarm_tracked_once_its_late_alarm_is_closed() {
+    let alarms = Arc::new(LateAlarms {
+        delay: super::writer::EARLIER_CHANGE_DEADLINE * 2,
+        resolve_fails: true,
+        ..Default::default()
+    });
+    let feedback = Arc::new(AlarmFeedbackBox::default());
+    raise_then_resolve(alarms.clone(), feedback.clone()).await;
+
+    // The resolution gives up waiting for the raise, and fails: the writer
+    // tracks the alarm as open.
+    tokio::time::sleep(super::writer::EARLIER_CHANGE_DEADLINE + std::time::Duration::from_secs(5))
+        .await;
+    let mut window = AlertWindow::new(Utc::now());
+    for failed in feedback.take() {
+        assert_eq!(failed, AlarmFeedback::ResolveFailed(LATE_KEY));
+        window.reopen(LATE_KEY);
+    }
+    assert!(window.is_firing(LATE_KEY));
+
+    // The raise stores its alarm; it is closed by its ID, and nothing of it
+    // is open, so the window stops tracking it and a new breach raises one.
+    tokio::time::sleep(super::writer::EARLIER_CHANGE_DEADLINE * 2).await;
+    assert_eq!(*alarms.closed_by_id.lock().unwrap(), [1]);
+    for feedback in feedback.take() {
+        let AlarmFeedback::FireFailed(key, attempt) = feedback else {
+            panic!("unexpected {feedback:?}");
+        };
+        window.forget(key, attempt);
+    }
+    assert!(!window.is_firing(LATE_KEY));
 }
 
 fn grant_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
@@ -1970,4 +2047,89 @@ fn rejections_too_old_to_count_are_dropped_and_counted_for_the_log() {
         REJECTED_THRESHOLD as usize
     );
     assert_eq!(kept.events.len(), 3);
+}
+
+#[test]
+fn late_rejections_add_to_the_counts_of_the_window_they_happened_in() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let rejected = stored(brokered("proxy.response").detail("status", "401"));
+    for _ in 0..4 {
+        assert!(window.observe(&rejected, start).is_empty());
+    }
+    window.rotate(start + Duration::seconds(ALERT_WINDOW_SECS));
+    for _ in 0..REJECTED_THRESHOLD - 1 {
+        assert!(
+            fires(&window.observe(&rejected, start + Duration::seconds(ALERT_WINDOW_SECS)))
+                .is_empty(),
+            "the window open now counts on its own"
+        );
+    }
+
+    // Two late groups from the closed window, looked up apart: with its four
+    // live ones they reach the threshold.
+    assert!(fires(&window.observe_previous_window([&rejected, &rejected, &rejected])).is_empty());
+    assert_eq!(
+        fires(&window.observe_previous_window([&rejected, &rejected, &rejected])),
+        [(VaultAlarm::CredentialRejected, REJECTED_THRESHOLD)]
+    );
+}
+
+#[tokio::test]
+async fn rejections_are_kept_by_the_window_counting_now_even_before_it_rotates() {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_exec_results([inserted(REJECTED_THRESHOLD as u64)])
+            .into_connection(),
+    );
+    let (mut writer, _, _alarms) = writer(db);
+    let now = Utc::now();
+    // Not rotated yet: the window counting now began 10 s ago, so the window
+    // before it began 310 s ago, and nothing earlier can count.
+    writer.window = AlertWindow::new(now - Duration::seconds(ALERT_WINDOW_SECS + 10));
+    let too_old = now - Duration::seconds(ALERT_WINDOW_SECS + 15);
+    writer.unresolved_rejections.events = (0..super::writer::MAX_UNRESOLVED_REJECTIONS)
+        .map(|_| rejections(too_old).remove(0))
+        .collect();
+
+    writer.flush(&mut rejections(now)).await;
+    assert_eq!(
+        writer.unresolved_rejections.events.len(),
+        REJECTED_THRESHOLD as usize,
+        "the ones too old for it make room for new ones"
+    );
+}
+
+/// Flushes rejections that happened `ago` and reach the writer only now,
+/// with their grant looked up; returns the alarm raised, if any.
+async fn flush_backlog(ago: Duration) -> Option<AlertAction> {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![grant_row()]])
+            .append_exec_results([inserted(REJECTED_THRESHOLD as u64)])
+            .into_connection(),
+    );
+    let (mut writer, _, mut alarm_rx) = writer(db);
+    let now = Utc::now();
+    writer.window = AlertWindow::new(now - Duration::seconds(ALERT_WINDOW_SECS + 10));
+    writer.flush(&mut rejections(now - ago)).await;
+    alarm_rx.try_recv().ok()
+}
+
+#[tokio::test]
+async fn a_backlog_counts_by_when_its_events_happened() {
+    assert!(
+        matches!(
+            flush_backlog(Duration::seconds(100)).await,
+            Some(AlertAction::Fire(_))
+        ),
+        "a burst from the window just closed still raises its alarm"
+    );
+    assert!(
+        flush_backlog(Duration::seconds(ALERT_WINDOW_SECS + 60))
+            .await
+            .is_none(),
+        "one older than that cannot be counted with any window"
+    );
 }

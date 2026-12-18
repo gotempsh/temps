@@ -239,7 +239,8 @@ pub enum AlarmFeedback {
     /// Never raised (an error, or suppressed by the alarm cooldown): forget
     /// it, so the next window over the threshold raises it again. Carries the
     /// raise's attempt, so a late failure leaves a newer raise of the same
-    /// alarm tracked.
+    /// alarm tracked. Attempt 0 forgets an alarm tracked only as known open
+    /// once none is open any more.
     FireFailed((VaultAlarm, Option<i32>), u64),
     /// Not closed: keep it open, so the next quiet window closes it again.
     ResolveFailed((VaultAlarm, Option<i32>)),
@@ -416,7 +417,7 @@ impl UnresolvedRejections {
         let kept = self.events.len();
         self.events.retain(|event| event.at >= oldest);
         let dropped = kept - self.events.len();
-        log_uncounted_rejections(dropped);
+        log_uncounted(dropped);
         if self.events.is_empty() {
             self.retry_at = None;
         }
@@ -637,10 +638,7 @@ impl Writer {
             .map(|event| StoredEvent::resolve(event, &grants))
             .collect();
         let now = Utc::now();
-        let mut actions = Vec::new();
-        for event in &stored {
-            actions.extend(self.window.observe(event, now));
-        }
+        let actions = self.count_by_window(&stored, now);
         self.queue_alarms(actions);
 
         let lost = stored.len() as u64;
@@ -700,36 +698,46 @@ impl Writer {
                 return;
             }
         };
-        let retrying = std::mem::take(&mut self.unresolved_rejections);
-        // Counted late, by the window they happened in, as of when the
-        // lookup is done: those of the window open now with its live events,
-        // those of the window before among themselves, so the rejections an
-        // alarm reports span less than a window.
-        let now = Utc::now();
+        let retrying: Vec<StoredEvent> = std::mem::take(&mut self.unresolved_rejections)
+            .events
+            .into_iter()
+            .map(|event| StoredEvent::resolve(event, &grants))
+            .collect();
+        // Counted late, as of when the lookup is done.
+        let actions = self.count_by_window(&retrying, Utc::now());
+        self.queue_alarms(actions);
+    }
+
+    /// Counts events toward the alarms by the window they happened in, not
+    /// the one open when they reach the writer (a backlog behind a slow
+    /// database, or a grant lookup that failed, can hold them for minutes):
+    /// those of the window open now with it, those of the window just closed
+    /// with that window's counts, so the events an alarm reports span less
+    /// than a window. Older ones are stored but not counted, and logged.
+    fn count_by_window(&mut self, events: &[StoredEvent], now: DateTime<Utc>) -> Vec<AlertAction> {
         let mut actions = self.window.rotate(now);
         let since = self.window.started();
         let previous_since = since - chrono::Duration::seconds(ALERT_WINDOW_SECS);
         let mut previous = Vec::new();
         let mut too_old = 0usize;
-        for event in retrying.events {
-            if event.at >= since {
-                let event = StoredEvent::resolve(event, &grants);
-                actions.extend(self.window.observe(&event, now));
-            } else if event.at >= previous_since {
-                previous.push(StoredEvent::resolve(event, &grants));
+        for event in events {
+            if event.event.at >= since {
+                actions.extend(self.window.observe(event, now));
+            } else if event.event.at >= previous_since {
+                previous.push(event);
             } else {
                 too_old += 1;
             }
         }
-        actions.extend(self.window.observe_previous_window(&previous));
-        log_uncounted_rejections(too_old);
-        self.queue_alarms(actions);
+        actions.extend(self.window.observe_previous_window(previous));
+        log_uncounted(too_old);
+        actions
     }
 
     /// The start of the window before the one counting now: rejections
     /// from before it can no longer count.
     fn oldest_countable(&self) -> DateTime<Utc> {
-        self.window.started() - chrono::Duration::seconds(ALERT_WINDOW_SECS)
+        self.window.current_start(Utc::now()) - chrono::Duration::seconds(ALERT_WINDOW_SECS)
     }
 
     /// Raises the held alarms once [`OPEN_ALARMS_HOLD`] has passed without a
@@ -813,13 +821,13 @@ impl Writer {
     }
 }
 
-/// Says how many credential rejections waited for their grants too long to
-/// count toward the rejection alarm, if any.
-fn log_uncounted_rejections(too_old: usize) {
+/// Says how many access events came too late to count toward the alarms,
+/// if any.
+fn log_uncounted(too_old: usize) {
     if too_old > 0 {
         tracing::warn!(
             too_old,
-            "Vault credential rejections waited for their grants longer than a window; they are stored but not counted toward the rejection alarm"
+            "Vault access events reached the alerts more than a window after they happened (a slow database, or grants that could not be looked up); they are stored but not counted toward the alarms"
         );
     }
 }
@@ -907,8 +915,10 @@ pub(super) async fn run_alarms(
                     let Ok(Some(alarm_id)) = earlier.await else {
                         return;
                     };
-                    if !applied.closed.contains(&alarm_id) {
-                        close_late_alarm(alarms.as_ref(), key, alarm_id).await;
+                    if !applied.closed.contains(&alarm_id)
+                        && close_late_alarm(alarms.as_ref(), key, alarm_id).await
+                    {
+                        untrack_if_none_open(alarms.as_ref(), &feedback, key).await;
                     }
                 });
             }
@@ -987,7 +997,12 @@ pub(super) struct Applied {
 /// in the window: a database error does not show that it is (an operator
 /// may have closed it), and tracking it would keep a new breach from raising
 /// a new alarm. If every try fails, the error says which alarm to close.
-async fn close_late_alarm(alarms: &dyn AlarmSink, key: (VaultAlarm, Option<i32>), alarm_id: i32) {
+/// Returns whether it is closed.
+async fn close_late_alarm(
+    alarms: &dyn AlarmSink,
+    key: (VaultAlarm, Option<i32>),
+    alarm_id: i32,
+) -> bool {
     let mut delay = LATE_CLOSE_FIRST_RETRY;
     for attempt in 1..=LATE_CLOSE_ATTEMPTS {
         match alarms.close(alarm_id, key.1).await {
@@ -998,7 +1013,7 @@ async fn close_late_alarm(alarms: &dyn AlarmSink, key: (VaultAlarm, Option<i32>)
                     project_id = ?key.1,
                     "Closed a vault access alarm a slow raise stored after its condition ended"
                 );
-                return;
+                return true;
             }
             Err(error) if attempt < LATE_CLOSE_ATTEMPTS => {
                 tracing::warn!(%error, alarm_id, attempt, retry_in_secs = delay.as_secs(), "Cannot close a vault access alarm stored after its condition ended; retrying");
@@ -1008,6 +1023,31 @@ async fn close_late_alarm(alarms: &dyn AlarmSink, key: (VaultAlarm, Option<i32>)
             Err(error) => {
                 tracing::error!(%error, alarm_id, alarm = ?key.0, project_id = ?key.1, attempts = LATE_CLOSE_ATTEMPTS, "Cannot close a vault access alarm stored after its condition ended; close it by hand if it is still open");
             }
+        }
+    }
+    false
+}
+
+/// After a late alarm is closed: the window may track its alarm as known
+/// open (a resolution that failed, or the restart read, found the late
+/// alarm). If none of it is open any more, stop tracking it, so a new breach
+/// raises a new alarm. Tracking left by a newer raise is kept.
+async fn untrack_if_none_open(
+    alarms: &dyn AlarmSink,
+    feedback: &AlarmFeedbackBox,
+    key: (VaultAlarm, Option<i32>),
+) {
+    match alarms
+        .open_projects(key.0.alarm_type(), MAX_OPEN_ALARMS_READ)
+        .await
+    {
+        // A list cut at its cap cannot show that the project is absent.
+        Ok(open) if (open.len() as u64) < MAX_OPEN_ALARMS_READ && !open.contains(&key.1) => {
+            feedback.report(AlarmFeedback::FireFailed(key, 0));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, alarm = ?key.0, project_id = ?key.1, "Cannot check whether a vault access alarm is still open after closing a late one; a quiet window clears its tracking");
         }
     }
 }
