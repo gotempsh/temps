@@ -54,7 +54,10 @@ const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundle
 /// the whole upgrade back. Taking them here, with the rest, keeps the
 /// upgrade's locks all at once or none. A binary with no later migration of
 /// the series takes only this one's.
-const LATER_IN_SERIES: &[&str] = &[super::m20261221_000002_access_data_model_references::UP_RELATIONS];
+const LATER_IN_SERIES: &[&str] = &[
+    super::m20261221_000002_access_data_model_references::UP_RELATIONS,
+    super::m20261221_000003_vault_agent_keys::UP_RELATIONS,
+];
 
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while
 /// the previous binary still serves; `DROP TRIGGER` takes each table in
@@ -457,7 +460,11 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
 
         // Start from the schema before this migration, with existing data.
-        // Phase 2 references these tables, so it comes off first.
+        // Agent keys and phase 2 reference these tables, so they come off first.
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -584,6 +591,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -645,6 +656,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -694,6 +709,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -745,6 +764,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -787,6 +810,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -838,6 +865,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .await
             .unwrap();
         let db = test.connection_arc();
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&SchemaManager::new(db.as_ref()))
             .await
@@ -933,6 +964,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "API keys are locked only for a later migration of the series in this binary: {rerun:?}"
         );
 
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&SchemaManager::new(db.as_ref()))
             .await
@@ -1001,6 +1036,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await
@@ -1053,6 +1092,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261221_000002_access_data_model_references::Migration
             .down(&manager)
             .await

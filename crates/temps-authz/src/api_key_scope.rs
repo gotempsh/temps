@@ -150,11 +150,48 @@ impl ApiKeyScope {
     }
 }
 
+/// The only routes an agent key (`tkv_`) reaches: starting, renewing and
+/// ending sessions of its own bundle (ADR-132). Everything else, including
+/// `user/me`, is refused, whatever the key's role would allow.
+pub fn agent_key_allows_path(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/api/")
+        .unwrap_or_else(|| path.strip_prefix('/').unwrap_or(path));
+    let mut segments = path.split('/');
+    if segments.next() != Some("vault-agent") || segments.next() != Some("sessions") {
+        return false;
+    }
+    match segments.next() {
+        None => true,
+        Some(id) if !id.is_empty() => match segments.next() {
+            None => true,
+            Some("renew") => segments.next().is_none(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Shared by both middleware adapters and extractors used by in-process API callers.
 pub fn enforce_api_key_path(
     auth: &crate::AuthContext,
     path: &str,
 ) -> Result<(), temps_core::problemdetails::Problem> {
+    if let Some(bundle_id) = auth.api_key_bundle() {
+        if !agent_key_allows_path(path) {
+            return Err(temps_core::error_builder::ErrorBuilder::new(
+                axum::http::StatusCode::FORBIDDEN,
+            )
+            .type_("https://temps.sh/probs/api-key-scope-denied")
+            .title("API Key Scope Denied")
+            .detail(format!(
+                "This agent key is confined to the sessions of vault bundle {bundle_id}; \
+                 it can only start, renew and end those sessions under /api/vault-agent/sessions"
+            ))
+            .build());
+        }
+        return Ok(());
+    }
     if let Some(scope) = auth.api_key_scope() {
         if !scope.allows_path(path) {
             return Err(temps_core::error_builder::ErrorBuilder::new(
@@ -179,6 +216,31 @@ pub fn enforce_api_key_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_key_reaches_only_its_session_routes() {
+        for allowed in [
+            "/api/vault-agent/sessions",
+            "/api/vault-agent/sessions/session_abc",
+            "/api/vault-agent/sessions/session_abc/renew",
+            "vault-agent/sessions",
+        ] {
+            assert!(agent_key_allows_path(allowed), "{allowed}");
+        }
+        for refused in [
+            "/api/user/me",
+            "/api/platform/version",
+            "/api/api-keys",
+            "/api/vaults",
+            "/api/vault-agent",
+            "/api/vault-agent/sessions/",
+            "/api/vault-agent/sessions/session_abc/grants",
+            "/api/vault-agent/sessions/session_abc/renew/again",
+            "/api/projects/1/deployments",
+        ] {
+            assert!(!agent_key_allows_path(refused), "{refused}");
+        }
+    }
 
     #[test]
     fn scope_errors_say_what_is_wrong_in_plain_words() {

@@ -43,7 +43,7 @@ fn input(node: Uuid, incarnation: Uuid, origins: &[&str]) -> AuthorizedBinding {
         .map(|(index, origin)| PrepareSession {
             target: BindingTarget {
                 project_id: Some(1),
-                sandbox_id: 1,
+                consumer: crate::tokenless::BindingConsumer::Sandbox(1),
                 incarnation_id: incarnation,
                 node_id: node,
             },
@@ -735,7 +735,7 @@ async fn credential_formats_and_fixed_headers_are_sealed_and_stripped_from_the_s
         .map(|(index, (origin, delivery, _))| PrepareSession {
             target: BindingTarget {
                 project_id: Some(1),
-                sandbox_id: 1,
+                consumer: crate::tokenless::BindingConsumer::Sandbox(1),
                 incarnation_id: incarnation,
                 node_id: row.sdk_node_id,
             },

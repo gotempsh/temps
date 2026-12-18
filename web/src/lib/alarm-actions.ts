@@ -34,6 +34,12 @@ const CONTAINER_RUNTIME_ALARMS = new Set([
   'container_oom_killed',
 ])
 
+/** Alarm types counted from the vault access log (ADR-132). */
+const VAULT_ALARMS = new Set([
+  'vault_access_denied',
+  'vault_credential_rejected',
+])
+
 /** Alarm types raised by a deployment that failed to go live. */
 const DEPLOYMENT_ALARMS = new Set(['deployment_failed', 'health_check_failed'])
 
@@ -99,6 +105,23 @@ export function alarmScopeLinks(
     links.push({
       label: metadataString(alarm, 'short_id') ?? `error group #${groupId}`,
       href: projectBase ? `${projectBase}/errors/${groupId}` : undefined,
+    })
+  }
+  // Vault alarms are counted from the access log; it shows the requests.
+  // Refusals are about one sandbox and often match no vault, so they open
+  // that sandbox's log of refused requests; a rejected credential belongs to
+  // one vault's service.
+  const sandboxId = metadataString(alarm, 'sandbox_id')
+  const vaultId = metadataString(alarm, 'vault_id')
+  if (alarm.alarm_type === 'vault_access_denied' && sandboxId) {
+    links.push({
+      label: 'access log',
+      href: `/sandboxes/${encodeURIComponent(sandboxId)}?tab=access-log&log_outcome=denied`,
+    })
+  } else if (VAULT_ALARMS.has(alarm.alarm_type) && vaultId) {
+    links.push({
+      label: 'access log',
+      href: `/vault/vaults/${encodeURIComponent(vaultId)}?tab=access-log`,
     })
   }
   return links.length > 0 ? links : [{ label: 'project-wide' }]

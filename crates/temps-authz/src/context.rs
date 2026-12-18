@@ -80,6 +80,10 @@ pub enum AuthSource {
         key_id: i32,
         #[serde(default)]
         scope: Option<ApiKeyScope>,
+        /// The vault bundle an agent key (`tkv_`) is confined to (ADR-132).
+        /// Such a key reaches only the agent session API of that bundle.
+        #[serde(default)]
+        bundle_id: Option<String>,
     },
     /// Deployment token for machine-to-machine API access
     /// Used by deployed applications to access Temps APIs
@@ -204,6 +208,7 @@ impl AuthContext {
                 key_name,
                 key_id,
                 scope: None,
+                bundle_id: None,
             },
             effective_role: role.unwrap_or(Role::Custom),
             custom_permissions: permissions,
@@ -246,6 +251,34 @@ impl AuthContext {
             *scope = resource_scope;
         }
         self
+    }
+
+    /// Confines an API-key context to one vault bundle (an agent key).
+    pub fn with_api_key_bundle(mut self, bundle: Option<String>) -> Self {
+        if let AuthSource::ApiKey { bundle_id, .. } = &mut self.source {
+            *bundle_id = bundle;
+        }
+        self
+    }
+
+    /// The vault bundle an agent key is confined to, if this is one.
+    pub fn api_key_bundle(&self) -> Option<&str> {
+        match &self.source {
+            AuthSource::ApiKey { bundle_id, .. } => bundle_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The key ID and bundle of an agent key (`tkv_`), if this is one.
+    pub fn agent_key(&self) -> Option<(i32, &str)> {
+        match &self.source {
+            AuthSource::ApiKey {
+                key_id,
+                bundle_id: Some(bundle_id),
+                ..
+            } => Some((*key_id, bundle_id.as_str())),
+            _ => None,
+        }
     }
 
     pub fn api_key_scope(&self) -> Option<&ApiKeyScope> {

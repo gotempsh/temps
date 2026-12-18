@@ -713,7 +713,7 @@ async fn assert_batched_session_query_budget(
         .await
         .unwrap()
         .unwrap();
-    let sandbox = sandboxes::Entity::find_by_id(session.sandbox_id)
+    let sandbox = sandboxes::Entity::find_by_id(session.sandbox_id.unwrap())
         .one(db)
         .await
         .unwrap()
@@ -783,6 +783,7 @@ async fn assert_batched_session_query_budget(
                 vault_id: vault.id.clone(),
                 project_id: sandbox.project_id,
                 sandbox_id: None,
+                access_consumer_id: None,
                 created_at: Utc::now(),
                 revoked_at: None,
             }]])

@@ -513,6 +513,7 @@ pub async fn activate_api_key(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
+        (status = 409, description = "An agent key: issue a new one and revoke it instead"),
         (status = 428, description = "Recent MFA verification required"),
         (status = 500, description = "Internal server error")
     ),
@@ -542,6 +543,14 @@ pub async fn rotate_api_key(
         .get_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    // Said before the ceiling check, which no caller passes for an agent
+    // key's role and would answer with a misleading 403.
+    if temps_authz::Role::from_str(&target.role_type) == Some(temps_authz::Role::VaultLauncher) {
+        return Err(
+            crate::apikey_service::ApiKeyServiceError::AgentKeyNotRotatable { api_key_id }
+                .to_problem(),
+        );
+    }
     enforce_permission_ceiling_for_role(&auth, &target.role_type, target.permissions.as_deref())?;
 
     let rotated = state
@@ -802,6 +811,74 @@ mod tests {
             error.body.get("action"),
             Some(&serde_json::json!("rotate_api_key"))
         );
+    }
+
+    struct AllowAuthorizer;
+
+    #[async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AllowAuthorizer {
+        async fn authorize(
+            &self,
+            _action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<SensitiveActionDecision, SensitiveActionAuthorizationError> {
+            Ok(SensitiveActionDecision::Allow)
+        }
+    }
+
+    /// An agent key cannot be rotated: an administrator is told so with a
+    /// 409, not the 403 the permission ceiling would give for its role.
+    #[tokio::test]
+    async fn rotating_an_agent_key_is_a_409_naming_the_key() {
+        let now = Utc::now();
+        let agent_key = temps_entities::api_keys::Model {
+            id: 123,
+            name: "laptop agent".to_string(),
+            key_hash: "hash".to_string(),
+            key_prefix: "tkv_abcd".to_string(),
+            user_id: 42,
+            created_by_user_id: Some(42),
+            role_type: "vault_launcher".to_string(),
+            permissions: None,
+            is_active: true,
+            expires_at: Some(now + chrono::Duration::days(30)),
+            last_used_at: None,
+            created_at: now,
+            updated_at: now,
+            service_id: None,
+            project_id: None,
+            environment_id: None,
+            bundle_id: Some("bundle_fixture".to_string()),
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![agent_key]])
+                .into_connection(),
+        );
+        let state = Arc::new(ApiKeyState {
+            api_key_service: Arc::new(ApiKeyService::new(db)),
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            audit_service: Arc::new(NoopAuditLogger),
+            sensitive_action_authorizer: Arc::new(AllowAuthorizer),
+        });
+        let error = match rotate_api_key(
+            RequireAuth(persisted_admin_auth()),
+            State(state),
+            Extension(request_metadata()),
+            Path(123),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an agent key must not be rotated"),
+        };
+        assert_eq!(error.status_code, StatusCode::CONFLICT);
+        let detail = error
+            .body
+            .get("detail")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("123"), "{detail}");
     }
 
     fn custom_request(permissions: Vec<&str>) -> CreateApiKeyRequest {
@@ -1238,6 +1315,7 @@ mod tests {
             service_id: None,
             project_id: None,
             environment_id: None,
+            bundle_id: None,
         }
     }
 

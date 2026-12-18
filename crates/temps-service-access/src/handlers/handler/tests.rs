@@ -15,6 +15,7 @@ use temps_authz::{
 };
 use temps_entities::users;
 use tower::ServiceExt;
+mod agent_access;
 mod session_success;
 #[derive(Default)]
 struct Audit(Mutex<Vec<String>>);
@@ -69,8 +70,35 @@ fn test_metadata() -> RequestMetadata {
 fn state(db: MockDatabase, audit: Arc<Audit>) -> Arc<AccessAppState> {
     state_with_db(Arc::new(db.into_connection()), audit)
 }
+/// Decides every sensitive action the same way.
+struct StepUp(temps_core::SensitiveActionDecision);
+#[async_trait::async_trait]
+impl temps_core::SensitiveActionAuthorizer for StepUp {
+    async fn authorize(
+        &self,
+        _action: &temps_core::SensitiveAction,
+        _principal: &temps_core::SensitiveActionPrincipal,
+    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+    {
+        Ok(self.0.clone())
+    }
+}
 fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc<AccessAppState> {
     let encryption = Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap());
+    let db_for_log = db.clone();
+    let agent = Arc::new(crate::agent::AgentAccessService::new(
+        db.clone(),
+        crate::agent::test_config(db.clone()),
+        Arc::new(
+            crate::agent::AgentGateway::new(
+                db.clone(),
+                encryption.clone(),
+                audit.clone(),
+                Arc::new(temps_service_access_runtime::AuditSlot::default()),
+            )
+            .unwrap(),
+        ),
+    ));
     let service = Arc::new(ServiceAccessService::new(
         db.clone(),
         encryption.clone(),
@@ -89,8 +117,11 @@ fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc
     ));
     Arc::new(AccessAppState {
         coordinator,
+        access_log: Arc::new(crate::access_log::AccessLogService::new(db_for_log)),
+        agent,
         service,
         audit_service: audit,
+        sensitive_action_authorizer: Arc::new(StepUp(temps_core::SensitiveActionDecision::Allow)),
         project_access_checker: None,
     })
 }
@@ -198,6 +229,7 @@ fn routes() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         ("DELETE", "/access-vaults/vault_test/links/link_test", ""),
         ("DELETE", "/access-vaults/vault_test", ""),
+        ("GET", "/vault-access-events", ""),
         (
             "DELETE",
             "/access-vaults/vault_test/bundles/bundle_test",
@@ -451,7 +483,7 @@ fn grant() -> grants::Model {
         id: "grant_test".into(),
         project_id: Some(7),
         service_id: "svc_test".into(),
-        sandbox_id: 42,
+        sandbox_id: Some(42),
         service_version: 1,
         policy_snapshot: serde_json::to_value(policy()).unwrap(),
         created_by: Some(1),
@@ -1546,4 +1578,139 @@ async fn service_catalog_returns_sdk_entries_without_credentials() {
         .iter()
         .any(|row| row["id"] == "deepseek" && row["supported"] == true));
     assert!(!body.to_string().contains("credential_encrypted"));
+}
+
+#[tokio::test]
+async fn vault_access_log_is_admin_only() {
+    for role in [Role::User, Role::Reader, Role::PlatformAdmin] {
+        let response = send(
+            "GET",
+            "/vault-access-events",
+            "",
+            Some(AuthContext::new_session(test_user(), role.clone())),
+            state(
+                MockDatabase::new(DatabaseBackend::Postgres),
+                Arc::new(Audit::default()),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{role:?}");
+        let body = to_bytes(response.into_body(), 8192).await.unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("instance administrator"));
+    }
+}
+
+#[tokio::test]
+async fn vault_access_log_lists_events_for_admins() {
+    use std::collections::BTreeMap;
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let text = |value: &str| sea_orm::Value::String(Some(Box::new(value.to_owned())));
+    let row = BTreeMap::from([
+        (
+            "event_id".to_owned(),
+            text("6f9c0a4e-1b2d-4c3e-8f7a-5b6c7d8e9f01"),
+        ),
+        (
+            "at".to_owned(),
+            sea_orm::Value::ChronoDateTimeUtc(Some(Box::new(at))),
+        ),
+        ("action".to_owned(), text("proxy.response")),
+        ("outcome".to_owned(), text("success")),
+        ("consumer_id".to_owned(), text("consumer_sandbox_42")),
+        ("project_id".to_owned(), sea_orm::Value::Int(Some(7))),
+        ("sandbox_public_id".to_owned(), text("sbx_test")),
+        ("sandbox_name".to_owned(), text("Test sandbox")),
+        ("session_id".to_owned(), text("session_test")),
+        ("grant_id".to_owned(), text("grant_test")),
+        ("service_id".to_owned(), text("svc_test")),
+        ("service_name".to_owned(), text("API")),
+        ("vault_id".to_owned(), text("vault_test")),
+        ("vault_name".to_owned(), text("Vault")),
+        ("method".to_owned(), text("GET")),
+        ("host".to_owned(), text("api.example.com:443")),
+        ("path".to_owned(), text("/v1/models")),
+        ("status".to_owned(), sea_orm::Value::SmallInt(Some(200))),
+        ("duration_ms".to_owned(), sea_orm::Value::BigInt(Some(12))),
+        (
+            "detail".to_owned(),
+            sea_orm::Value::Json(Some(Box::new(serde_json::json!({"request_id": "req-1"})))),
+        ),
+    ]);
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![BTreeMap::from([(
+            "total".to_owned(),
+            sea_orm::Value::BigInt(Some(1)),
+        )])]])
+        .append_query_results([vec![row]]);
+    let response = send(
+        "GET",
+        "/vault-access-events?vault_id=vault_test&outcome=success",
+        "",
+        Some(AuthContext::new_session(test_user(), Role::Admin)),
+        state(db, Arc::new(Audit::default())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(body["total"], 1);
+    assert_eq!(
+        (body["page"].clone(), body["page_size"].clone()),
+        (1.into(), 20.into())
+    );
+    let item = &body["items"][0];
+    assert_eq!(item["at"], "2026-12-17T10:00:00Z");
+    assert_eq!(item["sandbox_id"], "sbx_test");
+    assert_eq!(item["vault_name"], "Vault");
+    assert_eq!(item["status"], 200);
+    assert_eq!(item["detail"]["request_id"], "req-1");
+}
+
+#[tokio::test]
+async fn vault_access_log_rejects_bad_filters_as_problem_details() {
+    let response = send(
+        "GET",
+        "/vault-access-events?outcome=maybe",
+        "",
+        Some(AuthContext::new_session(test_user(), Role::Admin)),
+        state(
+            MockDatabase::new(DatabaseBackend::Postgres),
+            Arc::new(Audit::default()),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .contains("application/problem+json"));
+    let problem: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(problem["title"], "Invalid access log filter");
+    assert!(problem["detail"].as_str().unwrap().contains("outcome"));
+}
+
+#[tokio::test]
+async fn vault_access_log_storage_failures_do_not_leak_driver_text() {
+    let problem: Problem = crate::access_log::AccessLogError::List {
+        filter: "vault vault_test".into(),
+        source: sea_orm::DbErr::Custom("secret-driver-payload".into()),
+    }
+    .into();
+    assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    let encoded = String::from_utf8(
+        to_bytes(problem.into_response().into_body(), 8192)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(encoded.contains("vault vault_test"));
+    assert!(!encoded.contains("secret-driver-payload"));
 }

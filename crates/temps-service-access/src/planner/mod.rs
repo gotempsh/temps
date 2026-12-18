@@ -9,7 +9,9 @@ mod read;
 
 use crate::{
     authority::AuthorizedBinding,
-    tokenless::{BindingTarget, PreparationError, PrepareSession, PreparedBinding},
+    tokenless::{
+        BindingConsumer, BindingTarget, PreparationError, PrepareSession, PreparedBinding,
+    },
     types::SandboxAccessPolicy,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -299,7 +301,7 @@ impl PolicyPlanner {
                 requests.push(PrepareSession {
                     target: BindingTarget {
                         project_id: runtime.project_id,
-                        sandbox_id: runtime.sandbox_id,
+                        consumer: BindingConsumer::Sandbox(runtime.sandbox_id),
                         incarnation_id: runtime.id,
                         node_id: authority.sdk_node_id,
                     },

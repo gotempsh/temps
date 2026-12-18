@@ -1,0 +1,922 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+use super::*;
+use crate::agent::types::{AgentKeyQuery, IssueAgentKeyRequest, PatchAgentProxySettings};
+use crate::agent::{test_config, AgentGateway};
+use crate::broker::UnavailableTokenlessBroker;
+use crate::service::ServiceAccessService;
+use crate::types::{AccessMethod, AccessPageQuery, SaveAccessService};
+use crate::vault_types::*;
+use base64::engine::general_purpose::STANDARD;
+use sea_orm::PaginatorTrait;
+use temps_core::{secret_string::SecretString, EncryptionService, NoopAuditLogger};
+use temps_service_access_runtime::AuditSlot;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[test]
+fn requested_variables_are_validated_and_reserved_ones_refused() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let valid = requested_env(&names(&["MY_TOKEN", "_X", "MY_TOKEN"])).unwrap();
+    assert_eq!(valid.into_iter().collect::<Vec<_>>(), ["MY_TOKEN", "_X"]);
+    for bad in [
+        "",
+        "lower",
+        "1ST",
+        "A-B",
+        "TEMPS_API_KEY",
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+    ] {
+        let error = requested_env(&names(&[bad])).unwrap_err();
+        assert!(
+            matches!(error, AgentAccessError::Validation { field: "env", .. }),
+            "{bad}: {error}"
+        );
+    }
+    let many: Vec<String> = (0..=MAX_ENV_NAMES).map(|i| format!("V{i}")).collect();
+    assert!(requested_env(&many).is_err());
+}
+
+#[test]
+fn placeholders_cover_requested_and_provider_variables_with_a_fixed_value() {
+    let names = ["CUSTOM".to_owned()].into_iter().collect();
+    let placeholders = placeholders(names, &[AccessServiceProvider::Anthropic]);
+    let pairs: Vec<_> = placeholders
+        .iter()
+        .map(|p| (p.name.as_str(), p.value.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("ANTHROPIC_API_KEY", PLACEHOLDER_VALUE),
+            ("CUSTOM", PLACEHOLDER_VALUE)
+        ]
+    );
+}
+
+#[test]
+fn session_tokens_are_prefixed_and_random() {
+    let (a, b) = (new_token(), new_token());
+    assert!(a.starts_with(SESSION_TOKEN_PREFIX));
+    assert_eq!(a.len(), SESSION_TOKEN_PREFIX.len() + 43);
+    assert_ne!(a, b);
+}
+
+const ADMIN: i32 = 9901;
+
+struct Fixture {
+    _test: temps_test_utils::TestDatabase,
+    db: Arc<sea_orm::DatabaseConnection>,
+    access: ServiceAccessService,
+    agent: Arc<AgentAccessService>,
+    vault_id: String,
+    bundle: AccessBundleResponse,
+    other_bundle: AccessBundleResponse,
+    service_ids: Vec<String>,
+    key_id: i32,
+}
+
+async fn fixture(name: &str) -> Option<Fixture> {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping {name}: Docker unavailable");
+        return None;
+    }
+    let test = temps_test_utils::TestDatabase::with_migrations()
+        .await
+        .unwrap();
+    let db = test.connection_arc();
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id,name,email) VALUES ({ADMIN},'Admin','agent-admin@example.com'); \
+         INSERT INTO roles (name,created_at,updated_at) SELECT 'admin',now(),now() WHERE NOT EXISTS (SELECT 1 FROM roles WHERE name='admin'); \
+         INSERT INTO user_roles (user_id,role_id,created_at,updated_at) SELECT {ADMIN},id,now(),now() FROM roles WHERE name='admin'; \
+         INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at) VALUES (9901,'Agents','repo','owner','/','main','nodejs','agent-tests',now(),now())"
+    ))
+    .await
+    .unwrap();
+    let encryption = Arc::new(EncryptionService::new(&"ab".repeat(32)).unwrap());
+    let access = ServiceAccessService::new(
+        db.clone(),
+        encryption.clone(),
+        Arc::new(UnavailableTokenlessBroker),
+    );
+    let vault = access
+        .save_vault(
+            9901,
+            None,
+            SaveAccessVault {
+                name: "Agents".into(),
+                service_ids: vec![],
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut service_ids = Vec::new();
+    for (index, provider) in [Some(AccessServiceProvider::Anthropic), None]
+        .into_iter()
+        .enumerate()
+    {
+        let saved = access
+            .save_service(
+                9901,
+                None,
+                SaveAccessService {
+                    vault_id: Some(vault.id.clone()),
+                    name: format!("API {index}"),
+                    policy: SandboxAccessPolicy {
+                        provider,
+                        origin: format!("https://api{index}.example.com"),
+                        path_prefixes: vec!["/v1".into()],
+                        methods: vec![AccessMethod::Get],
+                        github_repository: None,
+                        delivery: None,
+                    },
+                    max_ttl_seconds: 900,
+                    enabled: true,
+                    credential: Some(SecretString::new("fixture-token")),
+                    clear_credential: false,
+                    expected_version: None,
+                },
+            )
+            .await
+            .unwrap();
+        service_ids.push(saved.id);
+    }
+    let bundle = |name: &str, ids: Vec<String>| SaveAccessBundle {
+        name: name.into(),
+        service_ids: ids,
+        ttl_seconds: 600,
+        expected_version: None,
+    };
+    let first = access
+        .save_bundle(9901, &vault.id, None, bundle("Coding", service_ids.clone()))
+        .await
+        .unwrap();
+    let other = access
+        .save_bundle(
+            9901,
+            &vault.id,
+            None,
+            bundle("Other", vec![service_ids[1].clone()]),
+        )
+        .await
+        .unwrap();
+    let gateway = Arc::new(
+        AgentGateway::new(
+            db.clone(),
+            encryption,
+            Arc::new(NoopAuditLogger),
+            Arc::new(AuditSlot::default()),
+        )
+        .unwrap(),
+    );
+    let agent = Arc::new(AgentAccessService::new(
+        db.clone(),
+        test_config(db.clone()),
+        gateway,
+    ));
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    agent
+        .update_proxy_settings(PatchAgentProxySettings {
+            enabled: Some(true),
+            port: Some(port),
+            public_host: Some("127.0.0.1".into()),
+        })
+        .await
+        .unwrap();
+    let (key, _secret) = agent
+        .issue_key(
+            &vault.id,
+            ADMIN,
+            IssueAgentKeyRequest {
+                name: "Laptop agent".into(),
+                bundle_id: first.id.clone(),
+                expires_at: Utc::now() + Duration::days(30),
+            },
+        )
+        .await
+        .unwrap();
+    Some(Fixture {
+        _test: test,
+        db,
+        access,
+        agent,
+        vault_id: vault.id,
+        bundle: first,
+        other_bundle: other,
+        service_ids,
+        key_id: key.id,
+    })
+}
+
+fn no_env() -> StartAgentSessionRequest {
+    StartAgentSessionRequest { env: vec![] }
+}
+
+/// Sends a CONNECT through the agent listener with `token`, trusting only
+/// the certificate the session response pinned, and returns the reply head.
+async fn connect_through(session: &AgentSessionResponse, token: &str, host: &str) -> String {
+    let body: String = session
+        .proxy
+        .certificate_pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            base64::Engine::decode(&STANDARD, body).unwrap(),
+        ))
+        .unwrap();
+    let config =
+        rustls::ClientConfig::builder_with_provider(temps_core::tls_provider::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect((session.proxy.host.as_str(), session.proxy.port))
+        .await
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from(session.proxy.server_name.clone()).unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    tls.write_all(
+        format!(
+            "CONNECT {host} HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Bearer {token}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+            match tls.read(&mut byte).await {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    })
+    .await
+    .expect("the proxy answers a CONNECT within ten seconds")
+}
+
+fn refused(reply: &str) -> bool {
+    reply.starts_with("HTTP/1.1 407")
+}
+
+#[tokio::test]
+async fn an_agent_session_pins_its_bundle_and_is_served_until_it_ends() {
+    let Some(f) = fixture("agent session lifecycle").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(
+            f.key_id,
+            &f.bundle.id,
+            StartAgentSessionRequest {
+                env: vec!["EXTRA_TOKEN".into()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(session.token.starts_with(SESSION_TOKEN_PREFIX));
+    assert_eq!(session.bundle_version, f.bundle.version);
+    assert_eq!(session.services.len(), 2);
+    assert_eq!(session.proxy.host, "127.0.0.1");
+    assert!(session
+        .ca_certificate_pem
+        .starts_with("-----BEGIN CERTIFICATE-----"));
+    let lifetime = session.expires_at - Utc::now();
+    assert!(lifetime <= Duration::seconds(600) && lifetime > Duration::seconds(590));
+    let names: Vec<_> = session
+        .placeholders
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(names, ["ANTHROPIC_API_KEY", "EXTRA_TOKEN"]);
+
+    // Stored: only the token's hash, the key's consumer, no sandbox.
+    let row = sessions::Entity::find_by_id(&session.session_id)
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.agent_token_hash.as_deref(),
+        Some(token_hash(&session.token).as_str())
+    );
+    assert_eq!(row.consumer_kind, "api_key");
+    assert_eq!(
+        row.access_consumer_id.as_deref(),
+        Some(AgentAccessService::consumer_id(f.key_id).as_str())
+    );
+    assert_eq!(row.sandbox_id, None);
+    assert_eq!(row.grant_ids.len(), 2);
+
+    // The listener hands the connection to the session's binding: the data
+    // plane answers the CONNECT (200 for a host of the bundle), not the
+    // listener's 407.
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+    let served = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+    let outside = connect_through(&session, &session.token, "elsewhere.example.com:443").await;
+    assert!(
+        outside.starts_with("HTTP/1.1 403"),
+        "the session's policy, not the listener, refuses other hosts: {outside}"
+    );
+    let forged = connect_through(&session, "tvs_not-a-session", "api0.example.com:443").await;
+    assert!(refused(&forged), "{forged}");
+
+    // Changing the bundle does not change a running session's version.
+    let edited = f
+        .access
+        .save_bundle(
+            9901,
+            &f.vault_id,
+            Some(f.bundle.id.clone()),
+            SaveAccessBundle {
+                name: "Coding".into(),
+                service_ids: vec![f.service_ids[1].clone()],
+                ttl_seconds: 600,
+                expected_version: Some(f.bundle.version),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(edited.version > f.bundle.version);
+    let row = sessions::Entity::find_by_id(&session.session_id)
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.bundle_version, f.bundle.version);
+
+    // Renewal starts a session at the current version; the old one keeps
+    // serving what it has until it expires.
+    let renewed = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap();
+    assert_ne!(renewed.session_id, session.session_id);
+    assert_ne!(renewed.token, session.token);
+    assert_eq!(renewed.bundle_version, edited.version);
+    assert_eq!(renewed.services.len(), 1);
+    assert_eq!(f.agent.gateway().live_sessions(), 2);
+
+    // Ending is idempotent and cuts the session at once.
+    f.agent
+        .end_session(f.key_id, &session.session_id)
+        .await
+        .unwrap();
+    f.agent
+        .end_session(f.key_id, &session.session_id)
+        .await
+        .unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+    let ended = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&ended), "{ended}");
+    let revoked_grants = grants::Entity::find()
+        .filter(grants::Column::Id.is_in(row.grant_ids.clone()))
+        .filter(grants::Column::RevokedAt.is_not_null())
+        .count(f.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(revoked_grants, 2);
+    // An ended session cannot be renewed.
+    let error = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::SessionEnded { .. }),
+        "{error}"
+    );
+    // Another key cannot end this key's session.
+    let error = f
+        .agent
+        .end_session(f.key_id + 1000, &renewed.session_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::SessionNotFound { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn revoking_the_key_ends_its_sessions_and_refuses_renewal() {
+    let Some(f) = fixture("agent key revocation").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    // The key works only for its own bundle.
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.other_bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::KeyInactive { .. }),
+        "{error}"
+    );
+
+    // The key's vault link is not a project or sandbox link: the vault's
+    // links list leaves it out, and it cannot be unlinked on its own, which
+    // would leave an active key that can never start a session.
+    let links = f
+        .access
+        .list_vault_links(
+            &f.vault_id,
+            AccessPageQuery {
+                page: None,
+                page_size: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        links
+            .items
+            .iter()
+            .all(|l| l.project_id.is_some() || l.sandbox_id.is_some()),
+        "{:?}",
+        links.items
+    );
+    assert_eq!(links.total, links.items.len() as u64);
+    let agent_link = temps_entities::access_vault_links::Entity::find()
+        .filter(temps_entities::access_vault_links::Column::VaultId.eq(f.vault_id.clone()))
+        .filter(temps_entities::access_vault_links::Column::AccessConsumerId.is_not_null())
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let unlink_error = f
+        .access
+        .unlink_vault(&f.vault_id, &agent_link.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            unlink_error,
+            crate::error::AccessError::Validation {
+                field: "link_id",
+                ..
+            }
+        ),
+        "{unlink_error}"
+    );
+    assert!(f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .is_ok());
+
+    let revoked = f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap();
+    assert!(!revoked.active);
+    assert_eq!(revoked.live_sessions, 0);
+    let row = sessions::Entity::find_by_id(&session.session_id)
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.revoked_at.is_some(),
+        "the database ends the key's sessions"
+    );
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+    let reply = connect_through(&session, &session.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+    for error in [
+        f.agent
+            .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+            .await
+            .unwrap_err(),
+        f.agent
+            .start_session(f.key_id, &f.bundle.id, no_env())
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, AgentAccessError::KeyInactive { .. }),
+            "{error}"
+        );
+    }
+    // Revoking again changes nothing.
+    assert!(
+        !f.agent
+            .revoke_key(&f.vault_id, f.key_id)
+            .await
+            .unwrap()
+            .active
+    );
+}
+
+#[tokio::test]
+async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
+    let Some(f) = fixture("agent session caps").await else {
+        return;
+    };
+    let mut started = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_KEY {
+        started.push(
+            f.agent
+                .start_session(f.key_id, &f.bundle.id, no_env())
+                .await
+                .unwrap(),
+        );
+    }
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::TooManyKeySessions { live, .. } if live == MAX_SESSIONS_PER_KEY),
+        "{error}"
+    );
+    assert_eq!(f.agent.gateway().live_sessions(), started.len());
+
+    // Agents sharing a full key each renew while their old session still
+    // runs, twice over: a session that was renewed no longer counts.
+    let mut generation: Vec<String> = started.iter().map(|s| s.session_id.clone()).collect();
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for session_id in &generation {
+            let renewed = f
+                .agent
+                .renew_session(f.key_id, &f.bundle.id, session_id, no_env())
+                .await
+                .unwrap();
+            next.push(renewed.session_id);
+        }
+        generation = next;
+    }
+    // The first generation ended when the second was renewed: the key
+    // holds its cap's worth of sessions and their replacements, no more.
+    assert_eq!(
+        live_agent_sessions(f.db.as_ref()).await,
+        2 * MAX_SESSIONS_PER_KEY
+    );
+    // The cap still holds for a new session.
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::TooManyKeySessions { live, .. } if live == MAX_SESSIONS_PER_KEY),
+        "{error}"
+    );
+
+    // The key acts with its issuer's authority: once they are no longer an
+    // administrator, the proxy stops serving it on the next reconciliation.
+    f.db.execute_unprepared(&format!("DELETE FROM user_roles WHERE user_id = {ADMIN}"))
+        .await
+        .unwrap();
+    f.agent.gateway().reconcile().await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+    let reply = connect_through(&started[0], &started[0].token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+}
+
+async fn live_agent_sessions(db: &sea_orm::DatabaseConnection) -> i64 {
+    sessions::Entity::find()
+        .filter(sessions::Column::ConsumerKind.eq("api_key"))
+        .filter(sessions::Column::RevokedAt.is_null())
+        .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
+        .count(db)
+        .await
+        .unwrap() as i64
+}
+
+/// Renewing over and over, however fast, never holds more than the
+/// session being renewed and its replacement: each renewal ends the
+/// session the renewed one had replaced, and the proxy stops serving it.
+#[tokio::test]
+async fn a_chain_of_renewals_holds_at_most_two_live_sessions() {
+    let Some(f) = fixture("agent session renewal chain").await else {
+        return;
+    };
+    let first = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let mut current = first.session_id.clone();
+    for _ in 0..(MAX_SESSIONS_PER_KEY * 3) {
+        current = f
+            .agent
+            .renew_session(f.key_id, &f.bundle.id, &current, no_env())
+            .await
+            .unwrap()
+            .session_id;
+        assert!(live_agent_sessions(f.db.as_ref()).await <= 2);
+    }
+    assert_eq!(live_agent_sessions(f.db.as_ref()).await, 2);
+    assert_eq!(f.agent.gateway().live_sessions(), 2);
+    // The first session, and its grants, ended along the way.
+    let ended = sessions::Entity::find_by_id(&first.session_id)
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.revoked_at.is_some());
+    let live_grants = grants::Entity::find()
+        .filter(grants::Column::Id.is_in(ended.grant_ids.clone()))
+        .filter(grants::Column::RevokedAt.is_null())
+        .count(f.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(live_grants, 0);
+    let reply = connect_through(&first, &first.token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+}
+
+/// The instance cap counts every live session, renewed or not, so the
+/// proxy can serve each one it issued: at the cap, a renewal is refused too.
+#[tokio::test]
+async fn the_instance_cap_counts_every_live_session_renewals_included() {
+    let Some(f) = fixture("agent instance cap").await else {
+        return;
+    };
+    // Another key fills the proxy to one place short of the cap.
+    let (other, _) = f
+        .agent
+        .issue_key(
+            &f.vault_id,
+            ADMIN,
+            IssueAgentKeyRequest {
+                name: "Second agent".into(),
+                bundle_id: f.bundle.id.clone(),
+                expires_at: Utc::now() + Duration::days(30),
+            },
+        )
+        .await
+        .unwrap();
+    let seed = f
+        .agent
+        .start_session(other.id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "INSERT INTO access_sessions SELECT (jsonb_populate_record(NULL::access_sessions, \
+           to_jsonb(s) || jsonb_build_object('id', 'session_fill_' || g, \
+             'agent_token_hash', encode(sha256(('fill' || g)::bytea), 'hex'), 'consent', '{}'::jsonb))).* \
+         FROM access_sessions s, generate_series(1, $1) g WHERE s.id = $2",
+        [
+            (MAX_LIVE_SESSIONS - 2).into(),
+            seed.session_id.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        live_agent_sessions(f.db.as_ref()).await,
+        MAX_LIVE_SESSIONS - 1
+    );
+
+    let last = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let full = |error: AgentAccessError| {
+        assert!(
+            matches!(error, AgentAccessError::ProxyFull { live } if live == MAX_LIVE_SESSIONS),
+            "{error}"
+        );
+    };
+    full(
+        f.agent
+            .start_session(f.key_id, &f.bundle.id, no_env())
+            .await
+            .unwrap_err(),
+    );
+    // Its replacement would be one more session for the proxy to serve.
+    full(
+        f.agent
+            .renew_session(f.key_id, &f.bundle.id, &last.session_id, no_env())
+            .await
+            .unwrap_err(),
+    );
+}
+
+/// An agent key's link has no project, and agents never use GitHub
+/// repository services: it must not block saving a vault that holds one.
+#[tokio::test]
+async fn an_agent_key_does_not_block_a_vault_holding_a_github_service() {
+    let Some(f) = fixture("agent key beside a GitHub service").await else {
+        return;
+    };
+    let policy = SandboxAccessPolicy {
+        provider: None,
+        origin: "https://api.github.com".into(),
+        path_prefixes: vec!["/repos/example/repository".into()],
+        methods: vec![AccessMethod::Get],
+        github_repository: Some(crate::types::GithubRepositoryAccess {
+            connection_id: 1,
+            owner: "example".into(),
+            repository: "repository".into(),
+            protocol: crate::types::GithubAccessProtocol::Api,
+        }),
+        delivery: None,
+    };
+    f.db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO sandbox_access_services(id,project_id,name,policy,max_ttl_seconds,enabled) \
+         VALUES('svc_git_agent',9901,'Repository',$1,60,true)",
+        [serde_json::to_value(policy).unwrap().into()],
+    ))
+    .await
+    .unwrap();
+    let current = f.access.get_vault(9901, &f.vault_id).await.unwrap();
+    let mut service_ids = f.service_ids.clone();
+    service_ids.push("svc_git_agent".into());
+    let saved = f
+        .access
+        .save_vault(
+            9901,
+            Some(f.vault_id.clone()),
+            SaveAccessVault {
+                name: "Agents and repository".into(),
+                service_ids,
+                expected_version: Some(current.vault.version),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(saved.service_ids.iter().any(|id| id == "svc_git_agent"));
+}
+
+#[tokio::test]
+async fn turning_the_proxy_off_stops_serving_live_sessions() {
+    let Some(f) = fixture("agent proxy turned off").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+    let switch = |enabled| PatchAgentProxySettings {
+        enabled: Some(enabled),
+        port: None,
+        public_host: None,
+    };
+    f.agent.update_proxy_settings(switch(false)).await.unwrap();
+    // Its binding is revoked at once, and the reconciler does not bring it
+    // back while the proxy stays off.
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+    assert!(f
+        .agent
+        .gateway()
+        .route(&token_hash(&session.token))
+        .is_none());
+    f.agent.gateway().reconcile().await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+
+    // The session itself still runs: turning the proxy on serves it again.
+    f.agent.update_proxy_settings(switch(true)).await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+}
+
+#[tokio::test]
+async fn no_session_starts_while_the_agent_proxy_is_off() {
+    let Some(f) = fixture("agent proxy off").await else {
+        return;
+    };
+    f.agent
+        .update_proxy_settings(PatchAgentProxySettings {
+            enabled: Some(false),
+            port: None,
+            public_host: None,
+        })
+        .await
+        .unwrap();
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AgentAccessError::ProxyDisabled), "{error}");
+    let written = sessions::Entity::find()
+        .filter(sessions::Column::ConsumerKind.eq("api_key"))
+        .count(f.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        written, 0,
+        "nothing is written before the proxy can serve it"
+    );
+}
+
+#[tokio::test]
+async fn a_session_never_outlives_its_key() {
+    let Some(f) = fixture("session capped at key expiry").await else {
+        return;
+    };
+    // The bundle allows ten minutes; the key expires in five.
+    let key_expiry = Utc::now() + Duration::seconds(300);
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE api_keys SET expires_at = $1 WHERE id = $2",
+        [key_expiry.into(), f.key_id.into()],
+    ))
+    .await
+    .unwrap();
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert!(
+        (session.expires_at - key_expiry).num_milliseconds().abs() < 1_000,
+        "session ends at {}, key at {key_expiry}",
+        session.expires_at
+    );
+    let renewed = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap();
+    assert!(renewed.expires_at <= key_expiry + Duration::seconds(1));
+
+    // A key about to expire cannot start a session that would last no time.
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE api_keys SET expires_at = $1 WHERE id = $2",
+        [(Utc::now() + Duration::seconds(20)).into(), f.key_id.into()],
+    ))
+    .await
+    .unwrap();
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentAccessError::Validation {
+                field: "expires_at",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn listing_keys_past_the_last_page_is_empty_not_a_failure() {
+    let Some(f) = fixture("agent key list paging").await else {
+        return;
+    };
+    let first = f
+        .agent
+        .list_keys(&f.vault_id, AgentKeyQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.total, first.items.len(), first.page_size),
+        (1, 1, 20)
+    );
+    // A page number far past the end (or one whose offset would overflow)
+    // is an empty page.
+    let past = f
+        .agent
+        .list_keys(
+            &f.vault_id,
+            AgentKeyQuery {
+                page: Some(u64::MAX),
+                page_size: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(past.items.is_empty());
+    assert_eq!(past.page_size, 1);
+}

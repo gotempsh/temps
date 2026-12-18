@@ -14616,3 +14616,126 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
     Ok(())
 }
+
+/// `vault_access_events` (ADR-132 §4) is a hypertable with 30-day retention,
+/// keyed for idempotent writes, with no column for headers, bodies or query
+/// strings, and `down` removes it.
+#[tokio::test]
+async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping vault access events migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping vault access events migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261217_000001_vault_access_events";
+    let query = |sql: &str| {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            sql.to_string(),
+        ))
+    };
+    let columns = || {
+        query(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'vault_access_events' ORDER BY column_name",
+        )
+    };
+
+    Migrator::up(
+        &db,
+        Some(Migrator::migrations().len() as u32 - steps_back_to(target)),
+    )
+    .await?;
+    assert!(columns().await?.is_empty());
+    Migrator::up(&db, Some(1)).await?;
+
+    let names = columns()
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "column_name"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for forbidden in [
+        "headers",
+        "body",
+        "query",
+        "credential",
+        "secret",
+        "authorization",
+    ] {
+        assert!(
+            names.iter().all(|name| !name.contains(forbidden)),
+            "no column may hold {forbidden}: {names:?}"
+        );
+    }
+    let hypertable = query(
+        "SELECT 1 FROM timescaledb_information.hypertables \
+         WHERE hypertable_name = 'vault_access_events'",
+    )
+    .await?;
+    assert_eq!(hypertable.len(), 1, "a hypertable on `at`");
+    let retention = query(
+        "SELECT config::text AS config FROM timescaledb_information.jobs \
+         WHERE proc_name = 'policy_retention' AND hypertable_name = 'vault_access_events'",
+    )
+    .await?;
+    assert_eq!(retention.len(), 1, "a retention policy");
+    assert!(retention[0]
+        .try_get::<String>("", "config")?
+        .contains("30 days"));
+    let indexes = query("SELECT indexdef FROM pg_indexes WHERE tablename = 'vault_access_events'")
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "indexdef"))
+        .collect::<Result<Vec<_>, _>>()?;
+    for needle in ["(vault_id, at DESC)", "(consumer_id, at DESC)"] {
+        assert!(
+            indexes.iter().any(|index| index.contains(needle)),
+            "no index on {needle}: {indexes:?}"
+        );
+    }
+
+    // A retried event is stored once.
+    for _ in 0..2 {
+        db.execute_unprepared(
+            "INSERT INTO vault_access_events (at, event_id, action, outcome) \
+             VALUES ('2026-12-17T10:00:00Z', 'evt-1', 'proxy.inject', 'success') \
+             ON CONFLICT (event_id, at) DO NOTHING",
+        )
+        .await?;
+    }
+    assert_eq!(query("SELECT 1 FROM vault_access_events").await?.len(), 1);
+
+    roll_back_through(&db, target).await?;
+    assert!(columns().await?.is_empty(), "down drops the table");
+    Migrator::up(&db, None).await?;
+    assert!(!columns().await?.is_empty());
+    Ok(())
+}

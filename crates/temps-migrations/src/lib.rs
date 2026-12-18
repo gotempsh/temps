@@ -124,3 +124,4 @@ pub use migration::m20261113_000002_general_access_vaults::{
 /// Constraints the access data model references migration adds `NOT VALID`;
 /// `temps_schema`'s post-migration maintenance validates them.
 pub use migration::m20261221_000002_access_data_model_references::ACCESS_REFERENCE_CONSTRAINTS;
+pub use migration::m20261221_000003_vault_agent_keys::VAULT_AGENT_CONSTRAINTS;

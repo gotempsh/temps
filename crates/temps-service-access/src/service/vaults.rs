@@ -299,6 +299,7 @@ impl ServiceAccessService {
                     vault_id: Set(row.id.clone()),
                     project_id: Set(Some(project_id)),
                     sandbox_id: Set(None),
+                    access_consumer_id: Set(None),
                     created_at: Set(Utc::now()),
                     revoked_at: Set(None),
                 }

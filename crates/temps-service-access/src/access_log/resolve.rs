@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Grant → who and what. An event names a grant (through its rule); the
+//! grant names the sandbox, project and service, and the access session that
+//! holds it names the vault. One query per batch, and a bounded cache, since
+//! a grant's resolution never changes.
+
+use std::collections::{HashMap, HashSet};
+
+use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
+
+use super::error::AccessLogError;
+
+/// Grants remembered before the cache is cleared. A grant ID is ~40 bytes
+/// and its resolution under 200, so this stays well under 2 MB.
+pub const GRANT_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
+pub struct GrantResolution {
+    pub grant_id: String,
+    /// The consumer holding the grant: a sandbox, or an agent's API key,
+    /// which has no sandbox (ADR-132).
+    pub consumer_id: Option<String>,
+    pub sandbox_id: Option<i32>,
+    pub project_id: Option<i32>,
+    pub service_id: String,
+    pub service_name: Option<String>,
+    pub session_id: Option<String>,
+    pub vault_id: Option<String>,
+}
+
+/// One row per grant. `access_sessions.grant_ids` has no index, which is why
+/// the writer caches what this returns; a grant held by no session (a
+/// project assignment) still resolves, without a vault.
+const RESOLVE_GRANTS: &str = "SELECT DISTINCT ON (g.id) g.id AS grant_id, \
+     COALESCE(g.access_consumer_id, 'consumer_sandbox_' || g.sandbox_id) AS consumer_id, \
+     g.sandbox_id, COALESCE(g.project_id, s.project_id) AS project_id, g.service_id, \
+     svc.name AS service_name, s.id AS session_id, s.vault_id \
+     FROM access_grants g \
+     LEFT JOIN access_sessions s ON g.id = ANY(s.grant_ids) \
+     LEFT JOIN access_services svc ON svc.id = g.service_id \
+     WHERE g.id = ANY($1) \
+     ORDER BY g.id, s.created_at DESC NULLS LAST";
+
+#[derive(Default)]
+pub struct GrantCache {
+    entries: HashMap<String, GrantResolution>,
+}
+
+impl GrantCache {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Resolves `grant_ids`, querying only those not cached. A grant the
+    /// database does not know is absent from the result and is not cached,
+    /// so it is looked up again next time.
+    pub async fn resolve<C: ConnectionTrait>(
+        &mut self,
+        db: &C,
+        grant_ids: impl IntoIterator<Item = String>,
+    ) -> Result<HashMap<String, GrantResolution>, AccessLogError> {
+        let wanted: HashSet<String> = grant_ids.into_iter().collect();
+        let mut resolved = HashMap::with_capacity(wanted.len());
+        let mut missing = Vec::new();
+        for id in wanted {
+            match self.entries.get(&id) {
+                Some(row) => {
+                    resolved.insert(id, row.clone());
+                }
+                None => missing.push(id),
+            }
+        }
+        if missing.is_empty() {
+            return Ok(resolved);
+        }
+        let count = missing.len();
+        let rows = GrantResolution::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            RESOLVE_GRANTS,
+            [missing.into()],
+        ))
+        .all(db)
+        .await
+        .map_err(|source| AccessLogError::ResolveGrants { count, source })?;
+        for row in rows {
+            // Answered from the query, not the cache, which may be cleared
+            // while this batch is added to it.
+            resolved.insert(row.grant_id.clone(), row.clone());
+            self.insert(row);
+        }
+        Ok(resolved)
+    }
+
+    fn insert(&mut self, row: GrantResolution) {
+        if self.entries.len() >= GRANT_CACHE_CAPACITY {
+            tracing::debug!(
+                capacity = GRANT_CACHE_CAPACITY,
+                "Vault access log grant cache is full; clearing it"
+            );
+            self.entries.clear();
+        }
+        self.entries.insert(row.grant_id.clone(), row);
+    }
+}

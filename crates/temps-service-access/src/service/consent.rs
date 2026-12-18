@@ -390,7 +390,7 @@ impl ServiceAccessService {
                 id: Set(grant_id.clone()),
                 project_id: Set(project_id),
                 service_id: Set(service.id),
-                sandbox_id: Set(sandbox.id),
+                sandbox_id: Set(Some(sandbox.id)),
                 service_version: Set(service.version),
                 policy_snapshot: Set(service.policy),
                 created_by: Set(Some(user_id)),

@@ -1173,6 +1173,92 @@ export type AgentConfigResponse = {
     webhook_url?: string | null;
 };
 
+export type AgentKeyList = {
+    items: Array<AgentKeyResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * An agent key as listed on its vault. The secret is never included.
+ */
+export type AgentKeyResponse = {
+    /**
+     * False once the key is revoked; it then cannot be used again.
+     */
+    active: boolean;
+    bundle_id: string;
+    bundle_name: string;
+    created_at: string;
+    expires_at?: string | null;
+    id: number;
+    /**
+     * The first characters of the key, to tell keys apart.
+     */
+    key_prefix: string;
+    last_used_at?: string | null;
+    /**
+     * Sessions this key holds that have not ended or expired.
+     */
+    live_sessions: number;
+    name: string;
+    vault_id: string;
+};
+
+export type AgentPlaceholder = {
+    name: string;
+    /**
+     * Not a secret: the proxy replaces it with the real credential.
+     */
+    value: string;
+};
+
+/**
+ * Where `temps vault run` relays the agent's connections.
+ */
+export type AgentProxyEndpoint = {
+    /**
+     * The listener's own certificate (PEM). Trust exactly this certificate.
+     */
+    certificate_pem: string;
+    host: string;
+    port: number;
+    /**
+     * The name the listener's certificate is issued for; connect with it as
+     * the TLS server name.
+     */
+    server_name: string;
+};
+
+/**
+ * The agent proxy listener: its settings and whether it runs.
+ */
+export type AgentProxyStatus = {
+    /**
+     * The host agents are told to connect to, when one is known.
+     */
+    effective_host?: string | null;
+    enabled: boolean;
+    /**
+     * Whether the listener is accepting connections now.
+     */
+    listening: boolean;
+    port: number;
+    /**
+     * The host name configured for agents; empty uses the external URL's.
+     */
+    public_host: string;
+    /**
+     * Why agents cannot connect yet, when they cannot.
+     */
+    reason?: string | null;
+    /**
+     * Where an administrator fixes it.
+     */
+    setup_path?: string | null;
+};
+
 export type AgentRunLogResponse = {
     created_at: string;
     id: number;
@@ -1424,6 +1510,40 @@ export type AgentSandboxSettingsMasked = {
      * Workspace sandboxes are never destroyed by this.
      */
     stopped_sandbox_retention_days?: number | null;
+};
+
+/**
+ * A started or renewed agent session. `token` is shown here once.
+ */
+export type AgentSessionResponse = {
+    bundle_id: string;
+    /**
+     * The bundle version this session is pinned to.
+     */
+    bundle_version: number;
+    /**
+     * The certificate authority the proxy signs intercepted connections
+     * with (PEM). The agent must trust it, on top of the system roots.
+     */
+    ca_certificate_pem: string;
+    expires_at: string;
+    placeholders: Array<AgentPlaceholder>;
+    proxy: AgentProxyEndpoint;
+    services: Array<AgentSessionService>;
+    session_id: string;
+    /**
+     * Sent as `Proxy-Authorization: Bearer <token>` on each connection to
+     * the proxy listener. Never give it to the agent process.
+     */
+    token: string;
+    vault_id: string;
+};
+
+export type AgentSessionService = {
+    id: string;
+    name: string;
+    origin: string;
+    provider?: AccessServiceProvider | null;
 };
 
 export type AggregateResponse = {
@@ -3418,6 +3538,12 @@ export type AppSettings = {
      * answers: a 404, or the console for the hosts listed here.
      */
     unrouted_hosts?: UnroutedHostSettings;
+    /**
+     * The agent proxy listener (ADR-132). Owned by
+     * `PATCH /vault-agent/proxy-settings`; the generic settings update
+     * preserves the stored value.
+     */
+    vault_agent_proxy?: VaultAgentProxySettings;
 };
 
 /**
@@ -24517,6 +24643,24 @@ export type IpAccessMode = 'disabled' | 'allow' | 'deny';
 export type IpAccessPolicyScope = 'project' | 'environment';
 
 /**
+ * Issue an agent key for one bundle of a vault.
+ */
+export type IssueAgentKeyRequest = {
+    /**
+     * The bundle of this vault the key may start sessions for.
+     */
+    bundle_id: string;
+    /**
+     * When the key stops working: required, at most 90 days ahead.
+     */
+    expires_at: string;
+    /**
+     * A name to recognise the key by, such as the machine or agent using it.
+     */
+    name: string;
+};
+
+/**
  * The issues of a group.
  */
 export type IssueLinkList = {
@@ -24555,6 +24699,22 @@ export type IssueLinkView = {
     state_checked_at?: string | null;
     title: string;
     url: string;
+};
+
+/**
+ * A newly issued agent key. `api_key` is shown here once and never again.
+ */
+export type IssuedAgentKeyResponse = {
+    /**
+     * The key itself. Store it where the agent runs; Temps keeps only a hash.
+     */
+    api_key: string;
+    /**
+     * The command that runs an agent with this key, once the key is in
+     * `TEMPS_API_KEY`. It does not contain the key.
+     */
+    command: string;
+    key: AgentKeyResponse;
 };
 
 /**
@@ -30596,6 +30756,12 @@ export type PasswordProtectionConfig = {
      * The bcrypt-hashed password (never stored or returned in plaintext)
      */
     passwordHash: string;
+};
+
+export type PatchAgentProxySettings = {
+    enabled?: boolean | null;
+    port?: number | null;
+    public_host?: string | null;
 };
 
 export type PatchSettingsRequest = {
@@ -43119,6 +43285,19 @@ export type StaleSlot = {
     slot_name: string;
 };
 
+/**
+ * Start a session for the calling agent key's bundle.
+ */
+export type StartAgentSessionRequest = {
+    /**
+     * Environment variable names the agent reads its credentials from, such
+     * as `ANTHROPIC_API_KEY`. Each gets a placeholder value: the proxy
+     * replaces whatever the agent sends with the real credential. Names for
+     * the bundle's known providers are added without asking.
+     */
+    env?: Array<string>;
+};
+
 export type StartAnalysisRequest = {
     /**
      * Branch to clone instead of the project's main branch.
@@ -46818,7 +46997,7 @@ export type UpdateCapabilityResponse = {
     /**
      * How the new binary is put into service: `socket_handoff` (the public
      * ports never close), `restart` (they close for the restart) or
-     * `install` (nothing changes until the operator restarts). ADR-130.
+     * `install` (nothing changes until the operator restarts). ADR-132.
      */
     update_path: SelfUpdatePath;
     /**
@@ -49249,6 +49428,100 @@ export type VariantWeight = {
     weight: number;
 };
 
+export type VaultAccessEventList = {
+    items: Array<VaultAccessEventResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One request a sandbox made through the credential proxy. Never carries
+ * headers, bodies, query strings or credentials.
+ */
+export type VaultAccessEventResponse = {
+    /**
+     * e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or
+     * `access_log.dropped` where events could not be recorded.
+     */
+    action: string;
+    /**
+     * For an agent key's events: who issued the key.
+     */
+    api_key_issuer_name?: string | null;
+    /**
+     * For an agent key's events: the key's name, kept after it is deleted.
+     */
+    api_key_name?: string | null;
+    at: string;
+    consumer_id?: string | null;
+    /**
+     * Why a request was refused or failed, its request and credential IDs,
+     * and rate-limit figures.
+     */
+    detail: {
+        [key: string]: string;
+    };
+    duration_ms?: number | null;
+    event_id: string;
+    grant_id?: string | null;
+    /**
+     * `host:port` of the upstream.
+     */
+    host?: string | null;
+    method?: string | null;
+    /**
+     * `success`, `denied` or `failure`.
+     */
+    outcome: string;
+    /**
+     * The request path, without its query string.
+     */
+    path?: string | null;
+    project_id?: number | null;
+    /**
+     * The sandbox's public ID, when it still exists.
+     */
+    sandbox_id?: string | null;
+    sandbox_name?: string | null;
+    service_id?: string | null;
+    service_name?: string | null;
+    /**
+     * The Temps access session the request was granted by.
+     */
+    session_id?: string | null;
+    /**
+     * The upstream's HTTP status, on `proxy.response`.
+     */
+    status?: number | null;
+    vault_id?: string | null;
+    vault_name?: string | null;
+};
+
+/**
+ * The listener that lets an outside agent's `temps vault run` reach the
+ * credential proxy (ADR-132). Off until an administrator turns it on, since
+ * it is a public port.
+ *
+ * A row-stored setting, not an environment variable: it changes at runtime
+ * through `PATCH /vault-agent/proxy-settings`, which audits it and restarts
+ * the listener; the generic settings update preserves the stored value.
+ */
+export type VaultAgentProxySettings = {
+    /**
+     * Whether the listener accepts connections.
+     */
+    enabled?: boolean;
+    /**
+     * TCP port the listener binds on every interface.
+     */
+    port?: number;
+    /**
+     * Host name agents connect to. Empty means the host of the external URL.
+     */
+    public_host?: string;
+};
+
 export type VaultLinkList = {
     items: Array<VaultLinkResponse>;
     page: number;
@@ -51386,6 +51659,12 @@ export type AppSettingsWritable = {
      * answers: a 404, or the console for the hosts listed here.
      */
     unrouted_hosts?: UnroutedHostSettings;
+    /**
+     * The agent proxy listener (ADR-132). Owned by
+     * `PATCH /vault-agent/proxy-settings`; the generic settings update
+     * preserves the stored value.
+     */
+    vault_agent_proxy?: VaultAgentProxySettings;
 };
 
 export type CiExecutorSettingsWritable = {
@@ -52892,6 +53171,139 @@ export type UpdateAccessVaultGeneralResponses = {
 };
 
 export type UpdateAccessVaultGeneralResponse = UpdateAccessVaultGeneralResponses[keyof UpdateAccessVaultGeneralResponses];
+
+export type ListAgentKeysData = {
+    body?: never;
+    path: {
+        vault_id: string;
+    };
+    query?: {
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Keys per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/access-vaults/{vault_id}/agent-keys';
+};
+
+export type ListAgentKeysErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Vault not found
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListAgentKeysResponses = {
+    /**
+     * The vault's agent keys, newest first
+     */
+    200: AgentKeyList;
+};
+
+export type ListAgentKeysResponse = ListAgentKeysResponses[keyof ListAgentKeysResponses];
+
+export type IssueAgentKeyData = {
+    body: IssueAgentKeyRequest;
+    path: {
+        vault_id: string;
+    };
+    query?: never;
+    url: '/access-vaults/{vault_id}/agent-keys';
+};
+
+export type IssueAgentKeyErrors = {
+    /**
+     * Invalid name or expiry (required, at most 90 days)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Vault or bundle not found
+     */
+    404: unknown;
+    /**
+     * A key with this name exists
+     */
+    409: unknown;
+    /**
+     * Recent MFA verification is required first
+     */
+    428: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type IssueAgentKeyResponses = {
+    /**
+     * Issued; the key is shown once
+     */
+    201: IssuedAgentKeyResponse;
+};
+
+export type IssueAgentKeyResponse = IssueAgentKeyResponses[keyof IssueAgentKeyResponses];
+
+export type RevokeAgentKeyData = {
+    body?: never;
+    path: {
+        vault_id: string;
+        key_id: number;
+    };
+    query?: never;
+    url: '/access-vaults/{vault_id}/agent-keys/{key_id}';
+};
+
+export type RevokeAgentKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * No such key on this vault
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type RevokeAgentKeyResponses = {
+    /**
+     * Revoked, with its link and sessions
+     */
+    200: AgentKeyResponse;
+};
+
+export type RevokeAgentKeyResponse = RevokeAgentKeyResponses[keyof RevokeAgentKeyResponses];
 
 export type ListAccessBundlesGeneralData = {
     body?: never;
@@ -61015,6 +61427,10 @@ export type RotateApiKeyErrors = {
      * Not found
      */
     404: unknown;
+    /**
+     * An agent key: issue a new one and revoke it instead
+     */
+    409: unknown;
     /**
      * Recent MFA verification required
      */
@@ -122973,6 +123389,269 @@ export type CmdKillResponses = {
 };
 
 export type CmdKillResponse = CmdKillResponses[keyof CmdKillResponses];
+
+export type ListVaultAccessEventsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only events that used this vault's credentials.
+         */
+        vault_id?: string;
+        /**
+         * Only events from this sandbox (its public ID, as in `/sandboxes/{id}`).
+         */
+        sandbox_id?: string;
+        /**
+         * Only events from this consumer (`consumer_sandbox_<id>`).
+         */
+        consumer_id?: string;
+        /**
+         * `success`, `denied` or `failure`.
+         */
+        outcome?: string;
+        /**
+         * Events at or after this time (ISO 8601).
+         */
+        since?: string;
+        /**
+         * Events before this time (ISO 8601).
+         */
+        until?: string;
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Events per page: 20 by default, at most 100.
+         */
+        page_size?: number;
+    };
+    url: '/vault-access-events';
+};
+
+export type ListVaultAccessEventsErrors = {
+    /**
+     * Invalid filter
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Requires an instance administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type ListVaultAccessEventsResponses = {
+    /**
+     * Access events, newest first
+     */
+    200: VaultAccessEventList;
+};
+
+export type ListVaultAccessEventsResponse = ListVaultAccessEventsResponses[keyof ListVaultAccessEventsResponses];
+
+export type GetAgentProxyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/proxy';
+};
+
+export type GetAgentProxyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type GetAgentProxyResponses = {
+    /**
+     * Whether agents can connect, and why not
+     */
+    200: AgentProxyStatus;
+};
+
+export type GetAgentProxyResponse = GetAgentProxyResponses[keyof GetAgentProxyResponses];
+
+export type UpdateAgentProxyData = {
+    body: PatchAgentProxySettings;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/proxy';
+};
+
+export type UpdateAgentProxyErrors = {
+    /**
+     * Invalid port or host
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an administrator
+     */
+    403: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type UpdateAgentProxyResponses = {
+    /**
+     * Saved and applied to the listener
+     */
+    200: AgentProxyStatus;
+};
+
+export type UpdateAgentProxyResponse = UpdateAgentProxyResponses[keyof UpdateAgentProxyResponses];
+
+export type StartAgentSessionData = {
+    body: StartAgentSessionRequest;
+    path?: never;
+    query?: never;
+    url: '/vault-agent/sessions';
+};
+
+export type StartAgentSessionErrors = {
+    /**
+     * Invalid variable names, or the key expires within a minute
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key, or the key or its link is revoked
+     */
+    403: unknown;
+    /**
+     * The key's bundle is retired
+     */
+    404: unknown;
+    /**
+     * The bundle holds a service agents cannot use, or the key holds too many sessions
+     */
+    409: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * The agent proxy is off, not listening or full
+     */
+    503: unknown;
+};
+
+export type StartAgentSessionResponses = {
+    /**
+     * Started; the session token is shown once
+     */
+    201: AgentSessionResponse;
+};
+
+export type StartAgentSessionResponse = StartAgentSessionResponses[keyof StartAgentSessionResponses];
+
+export type EndAgentSessionData = {
+    body?: never;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/vault-agent/sessions/{session_id}';
+};
+
+export type EndAgentSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key
+     */
+    403: unknown;
+    /**
+     * No such session of this key
+     */
+    404: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+};
+
+export type EndAgentSessionResponses = {
+    /**
+     * Ended; its connections are closed
+     */
+    204: void;
+};
+
+export type EndAgentSessionResponse = EndAgentSessionResponses[keyof EndAgentSessionResponses];
+
+export type RenewAgentSessionData = {
+    body: StartAgentSessionRequest;
+    path: {
+        session_id: string;
+    };
+    query?: never;
+    url: '/vault-agent/sessions/{session_id}/renew';
+};
+
+export type RenewAgentSessionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an agent key, or the key or its link is revoked
+     */
+    403: unknown;
+    /**
+     * No such session of this key
+     */
+    404: unknown;
+    /**
+     * The session has ended
+     */
+    409: unknown;
+    /**
+     * Storage failure
+     */
+    500: unknown;
+    /**
+     * The agent proxy is off, not listening or full
+     */
+    503: unknown;
+};
+
+export type RenewAgentSessionResponses = {
+    /**
+     * The replacing session; the old one serves its open connections until it expires
+     */
+    201: AgentSessionResponse;
+};
+
+export type RenewAgentSessionResponse = RenewAgentSessionResponses[keyof RenewAgentSessionResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

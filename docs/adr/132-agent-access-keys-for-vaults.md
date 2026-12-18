@@ -56,7 +56,7 @@ An agent key is a Temps API key, like a project-scoped one:
   Every other handler refuses it through the normal `permission_guard!`.
 - **Everything else is the existing API key:**
   - hash-only storage, shown once with `Cache-Control: no-store`;
-  - `expires_at`, `last_used_at`, revoke and rotate;
+  - `expires_at`, `last_used_at` and revoke (not rotate: see "Phase 2 as built");
   - `user_id` and `created_by_user_id`;
   - the normal audit log for issuing and revoking;
   - the API keys page.
@@ -116,7 +116,7 @@ machine:
 1. starts a session with the key;
 2. opens a proxy on `127.0.0.1` with a random password made up for this run;
 3. starts the command with:
-   - `HTTPS_PROXY` and `HTTP_PROXY` pointing at that port, password included;
+   - `HTTPS_PROXY` pointing at that port, password included (HTTPS only; see "Phase 2 as built");
    - `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE` pointing
      at a file of the system roots plus the Temps CA;
    - the placeholders the session returned (`ANTHROPIC_API_KEY=<placeholder>`);
@@ -375,7 +375,15 @@ The access log reads the live key first and this row when the key is gone.
 
 **Rollback:** each migration's `down` refuses to run while rows use the new
 values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
-`api_keys` scope and `access_sessions` migrations already do.
+`api_keys` scope and `access_sessions` migrations already do. Before any
+step it takes ACCESS EXCLUSIVE locks on every relation it checks, alters or
+drops, including the views it recreates and the tables its foreign keys point
+at. It takes them all at once or not at all, retrying for up to 30 seconds,
+so it cannot deadlock with a write or a read under way. The upgrade does
+the same before its first step, because it runs while the previous binary
+still serves. Each migration is
+stamped after every migration on `main` when it merges: Sea-ORM rolls back
+in registry order, so a one-step rollback must find it last.
 
 ## Consequences
 
@@ -416,6 +424,97 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
    - the session endpoints and the proxy listener;
    - `temps vault run` in the CLI;
    - the console flow.
+
+### Phase 2 as built
+
+Where the implementation differs from the text above, and why:
+
+- **The listener's settings** (`enabled`, `port`, default 7443, and an
+  optional `public_host`) are the `vault_agent_proxy` section of the
+  instance settings row, not a column of their own: instance settings are one
+  row whose sections are columns in all but storage. They change only through
+  `PATCH /api/vault-agent/proxy` (admin, audit-logged), and a generic settings
+  save keeps them. The listener is off until an admin turns it on, because it
+  opens a public port. Starting a session while it is off answers 503 with
+  `setup_path`.
+- **The listener's certificate** is made when the process starts and kept in
+  memory. Each session response carries it with the server name
+  `vault-agent-proxy.temps.invalid`, and the CLI pins it, so no public
+  certificate or DNS name is needed. After a Temps restart the CLI learns the
+  new certificate at its next renewal.
+- **The interception CA** belongs to the agent proxy's own worker boot, which
+  is registered when the first agent session starts. It changes when Temps
+  restarts: the CLI rewrites its CA file, but a process that already loaded
+  the old file must restart. Keeping the agent proxy's CA across restarts is
+  a follow-up.
+- **Only HTTPS is relayed.** The local proxy and the listener accept only
+  `CONNECT`, so every byte after the first head is the agent's own TLS and no
+  later request on a connection is read without its token. The CLI sets
+  `HTTPS_PROXY` (plus `NODE_USE_ENV_PROXY=1` for Node's `fetch`) and
+  `NO_PROXY` for loopback, not `HTTP_PROXY`: plain HTTP goes direct, and no
+  vault credential is ever added to it.
+- **Placeholders** are one fixed, non-secret value. A service with a known
+  provider adds that provider's variable (`ANTHROPIC_API_KEY`, ...), and
+  `temps vault run --env NAME` adds others. Names the CLI sets itself are
+  refused.
+- **Renewal** starts a replacing session at the bundle's current version and
+  leaves the old one serving its open connections until it expires, so a
+  streamed response is never cut, or until the replacement is renewed in
+  turn: renewing a session ends the one it replaced, so a chain of
+  renewals, however fast, holds at most two live sessions. A key holds at
+  most 4 sessions that have not been renewed; one that another live session
+  renewed does not count, so agents sharing a full key can all renew, and a
+  key has at most 8 live sessions. The instance cap, 128, counts every live
+  session, renewed or not: each takes one data plane binding
+  (`MAX_WORKER_BINDINGS`), so a session the proxy could not serve is never
+  issued. `temps vault run` stops
+  renewing only when the key is refused (401, 403), the session is gone (404)
+  or ended (409); any other refusal is retried until the session expires.
+- **Rotation is refused** for agent keys (409): a new secret would leave the
+  key's live sessions running on the old one's authority. Issue a new key
+  for the bundle and revoke the old one, which ends its sessions.
+- **Issuing a key needs the same MFA step-up** as creating any other API key
+  (`SensitiveAction::CreateApiKey`), since the key outlives the browser
+  session that made it.
+- **Turning the proxy off** closes the port and stops serving every session
+  at once, cutting open tunnels; the sessions themselves stay live and are
+  served again when it is turned back on.
+- **A port already taken** (the previous process during a self-update
+  handoff, for example) is reported on the settings page and bound again on
+  each reconciliation, every 10 seconds, until it is free.
+- **Unauthenticated connections** have their own budget: 64 in the TLS
+  handshake or head at once, 8 per source address, each for at most 10
+  seconds. Authorized tunnels hold separate places (256), so silent clients
+  cannot crowd them out; past the per-source or global budget a new
+  connection is closed at once and counted. `temps vault run` keeps at most 8
+  of its own connections in the handshake at once and queues the rest, so
+  a burst of parallel requests only waits, up to the 32 tunnels a session's
+  binding holds at once. A connection gives its place back at Temps' first
+  reply, or one second after sending its head when the reply waits on DNS
+  (a host with no rule), and a request still queued after 15 seconds gets a
+  502, so a stalled listener never builds a growing queue. One closed anyway (several agents
+  behind one address) is tried again up to four times, with jittered
+  backoff from 100 ms, before the agent gets a 502: nothing has been sent
+  before the handshake, so trying again is safe.
+- **The command shown with a new key** does not contain the key, so copying
+  it never puts the secret in shell history; the key is shown next to it
+  once, to store as `TEMPS_API_KEY`.
+- **Revocation** is enforced at three levels. Deactivating or deleting the key
+  revokes its link, sessions and grants in the same transaction (triggers).
+  The agent proxy applies every start, end and revoke made through the API
+  before answering, and re-reads all live sessions every 10 seconds, so a
+  change made elsewhere (the key expiring, the issuer losing the admin role)
+  is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
+- **GitHub repository services** are refused for agents (409): they use the
+  host's GitHub connection, which an agent outside Temps cannot use yet.
+- **Console:** besides the "Agent vault access" key type on the API key page,
+  a vault has an "Agent keys" tab that issues and revokes keys for its
+  bundles, and the listener has its own page, Settings → Vault agent proxy.
+  The general API keys pages offer an agent key neither deactivation nor
+  reactivation, since either would revoke it for good or fail; they point to
+  the vault's tab, where revoking asks for confirmation. A vault's link list
+  leaves out agent keys' links, which can only end with their key. The issue
+  form warns about a bundle holding a GitHub repository service.
 
 ## Open questions
 

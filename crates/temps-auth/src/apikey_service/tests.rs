@@ -1254,6 +1254,7 @@ async fn failed_last_used_write_is_retried_on_the_next_request() {
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     };
 
     service.record_last_used(&key).await;
@@ -1683,8 +1684,14 @@ fn admin_role_holds_every_other_predefined_role_permission() {
     // The cap keeps a predefined role intact only while the owner's role
     // covers it. Admin-owned keys of any predefined role must therefore
     // survive the cap unchanged, or every admin's restricted keys would
-    // silently degrade to custom grants.
+    // silently degrade to custom grants. An agent key's role is the
+    // exception: it is never capped, and its key works only while its
+    // issuer is an admin (`agent_key_tests`), so Admin need not hold its
+    // session permission, which no person uses.
     for role in Role::all() {
+        if role == Role::VaultLauncher {
+            continue;
+        }
         for permission in role.permissions() {
             assert!(
                 Role::Admin.has_permission(permission),
@@ -2302,6 +2309,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)

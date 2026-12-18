@@ -214,6 +214,14 @@
       "entries": [
         "PUT /settings/private-ingress body.create_only"
       ]
+    },
+    {
+      "reason": "Agent session lifecycle, called with an agent key (tkv_) by `temps vault run`, which starts, renews and ends the session itself; the session token must never be printed.",
+      "entries": [
+        "DELETE /vault-agent/sessions/{session_id}",
+        "POST /vault-agent/sessions",
+        "POST /vault-agent/sessions/{session_id}/renew"
+      ]
     }
   ]
 }

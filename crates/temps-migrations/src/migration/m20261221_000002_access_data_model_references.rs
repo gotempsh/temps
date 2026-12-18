@@ -79,6 +79,14 @@ pub(super) const UP_RELATIONS: &str = "'access_consumers','api_keys','access_ses
      'access_service_revisions','access_bundle_revisions','sandbox_service_grants',\
      'sandbox_access_services','access_grants','access_services'";
 
+/// The relations the series' later migrations in this binary take. An
+/// upgrade applies every pending migration in one transaction, so without
+/// them a request of the previous binary holding one and waiting on one of
+/// this migration's would make the later migration give up and roll the
+/// whole upgrade back. The foundation takes these as well, for an upgrade
+/// that starts there.
+const LATER_IN_SERIES: &[&str] = &[super::m20261221_000003_vault_agent_keys::UP_RELATIONS];
+
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while
 /// the previous binary still serves: an approval there locks a service, then
 /// reads and writes grants. An upgrade that renamed the grants table and then
@@ -87,6 +95,10 @@ pub(super) const UP_RELATIONS: &str = "'access_consumers','api_keys','access_ses
 /// and a failed attempt rolls back to the savepoint, releasing what it took,
 /// and is retried.
 fn up_locks() -> String {
+    let relations = std::iter::once(UP_RELATIONS)
+        .chain(LATER_IN_SERIES.iter().copied())
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         r#"
 DO $$
@@ -94,8 +106,8 @@ DECLARE
  attempts integer := 0;
  relations text;
 BEGIN
- SELECT string_agg(quote_ident(name), ', ') INTO relations
-  FROM unnest(ARRAY[{UP_RELATIONS}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ SELECT string_agg(DISTINCT quote_ident(name), ', ') INTO relations
+  FROM unnest(ARRAY[{relations}]) AS name WHERE to_regclass(name) IS NOT NULL;
  LOOP
   BEGIN
    EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
@@ -103,7 +115,7 @@ BEGIN
   EXCEPTION WHEN lock_not_available THEN
    attempts := attempts + 1;
    IF attempts >= 300 THEN
-    RAISE EXCEPTION 'cannot upgrade the access data model references: access consumers, sessions, grants, services or API keys were still in use after 30 seconds; run the upgrade again when the previous Temps process is idle or stopped';
+    RAISE EXCEPTION 'cannot upgrade the access data model references: one of the tables % was still in use after 30 seconds; run the upgrade again when the previous Temps process is idle or stopped', relations;
    END IF;
    PERFORM pg_sleep(0.1);
   END;
@@ -442,6 +454,11 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         let manager = SchemaManager::new(db.as_ref());
 
         // Start from the schema before this migration, with existing history.
+        // Agent keys build on it, so they come off first.
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -679,6 +696,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         Migration.up(&manager).await.unwrap();
@@ -742,6 +763,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .await
             .unwrap();
         let db = test.connection_arc();
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
 
@@ -825,6 +850,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         assert!(missing.is_empty(), "not locked on a rerun: {missing:?}");
 
         // A first run: the old tables, before the rename.
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
         let first = held(db.begin().await.unwrap()).await;
         let missing: Vec<&str> = common
@@ -836,8 +865,8 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         test.cleanup().await;
     }
 
-    /// `temps serve` applies every pending migration in one transaction. A
-    /// request of the previous binary that has read the grants and then reads
+    /// `temps serve` applies every pending migration in one transaction (here
+    /// all three of this series). A request of the previous binary that has read the grants and then reads
     /// a service must finish, not hold the grants while it waits on the
     /// foundation's lock until this migration gives up on them.
     #[tokio::test]
@@ -856,6 +885,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         foundation::Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
@@ -872,6 +905,9 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
                 let manager = SchemaManager::new(&tx);
                 foundation::Migration.up(&manager).await?;
                 Migration.up(&manager).await?;
+                super::super::m20261221_000003_vault_agent_keys::Migration
+                    .up(&manager)
+                    .await?;
                 tx.commit().await
             }
         });
@@ -880,6 +916,65 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             request.execute_unprepared("SELECT count(*) FROM sandbox_access_services"),
+        )
+        .await
+        .expect("the request is not held up by a lock the upgrade took")
+        .unwrap();
+        request.commit().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(60), upgrade)
+            .await
+            .expect("the upgrade completes once the request has finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "v");
+        test.cleanup().await;
+    }
+
+    /// A release after the foundation's applies this migration and the agent
+    /// keys one in one transaction. A request of the previous binary that has
+    /// read the vault links and then reads the sessions must finish, not hold
+    /// the links while it waits on this migration's lock until the agent keys
+    /// migration gives up on them.
+    #[tokio::test]
+    async fn a_batched_upgrade_after_the_foundation_lets_a_previous_binary_request_finish() {
+        use sea_orm::TransactionTrait;
+        use super::super::m20261221_000003_vault_agent_keys as agent_keys;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model batched upgrade after the foundation: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        agent_keys::Migration.down(&manager).await.unwrap();
+        Migration.down(&manager).await.unwrap();
+
+        let request = db.begin().await.unwrap();
+        request
+            .execute_unprepared("SELECT count(*) FROM access_vault_links")
+            .await
+            .unwrap();
+        let upgrade = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let tx = db.begin().await?;
+                let manager = SchemaManager::new(&tx);
+                Migration.up(&manager).await?;
+                agent_keys::Migration.up(&manager).await?;
+                tx.commit().await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!upgrade.is_finished(), "the upgrade waits for the request");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request.execute_unprepared("SELECT count(*) FROM access_sessions"),
         )
         .await
         .expect("the request is not held up by a lock the upgrade took")
@@ -909,6 +1004,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .await
             .unwrap();
         let db = test.connection_arc();
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
 
         // An approval writes its session, then its grants. The downgrade
         // alters the grants before the sessions.
@@ -987,6 +1086,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .await
             .unwrap();
         let db = test.connection_arc();
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
 
         // The downgrade drops a foreign key to api_keys, which needs a lock
         // on api_keys too. A writer that share-locked a key and then writes

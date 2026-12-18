@@ -75,7 +75,7 @@ const INDEXES: &[(&str, &str, &str)] = &[
         "(created_at DESC,id DESC)",
     ),
     // ADR-131 phase 2: what a consumer holds, for consumer deletion and the
-    // per-key session reads of ADR-130.
+    // per-key session reads of ADR-132.
     (
         "access_grants_consumer",
         "access_grants",
@@ -151,6 +151,7 @@ where
     for &(constraint, table) in CONSTRAINTS
         .iter()
         .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
+        .chain(temps_migrations::VAULT_AGENT_CONSTRAINTS)
     {
         sqlx::query(&format!(
             "ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
@@ -322,6 +323,7 @@ mod tests {
         let constraints: Vec<&str> = CONSTRAINTS
             .iter()
             .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
+            .chain(temps_migrations::VAULT_AGENT_CONSTRAINTS)
             .map(|c| c.0)
             .collect();
         let unvalidated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND NOT c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();
