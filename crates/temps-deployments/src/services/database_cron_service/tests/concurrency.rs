@@ -621,3 +621,134 @@ async fn a_skip_is_not_committed_once_the_cron_changed_or_was_removed() {
     assert!(executions_of(db.as_ref(), cron.id).await.is_empty());
     assert_eq!(next_run_of(db.as_ref(), cron.id).await, read.next_run);
 }
+
+/// Run the task of `cron`'s occurrence as read (`read`), with a free slot,
+/// swept at `swept_at`; returns whether it counted itself as started.
+async fn run_task(
+    service: Arc<DatabaseCronConfigService>,
+    read: crons::Model,
+    swept_at: UtcDateTime,
+) -> bool {
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        service.run_when_a_slot_is_free(
+            read,
+            swept_at,
+            Arc::new(Semaphore::new(1)),
+            started.clone(),
+        ),
+    )
+    .await
+    .expect("the run ends");
+    started.load(Ordering::SeqCst)
+}
+
+/// A run counts as started only once it has claimed an occurrence, never
+/// on getting its slot. A sweep reading a rescheduled due time before the
+/// claim then sees a reschedule, which skips nothing; counted as started on
+/// the slot, the sweep recorded that occurrence as skipped and moved the
+/// due time on, and the run then found nothing due: the occurrence was lost.
+#[tokio::test]
+async fn a_run_counts_as_started_only_once_it_has_claimed_its_occurrence() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (_, _, cron) = cron_fixture_on_port(&db, endpoint.port).await;
+    let service = Arc::new(cron_service(&db));
+
+    // Read as due; rescheduled to later before the run got its slot.
+    set_next_run(
+        db.as_ref(),
+        cron.id,
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let rescheduled = Utc::now() + chrono::Duration::hours(1);
+    set_next_run(db.as_ref(), cron.id, rescheduled).await;
+    let rescheduled = next_run_of(db.as_ref(), cron.id).await;
+
+    assert!(
+        !run_task(service.clone(), read.clone(), Utc::now()).await,
+        "nothing was due, so nothing was claimed"
+    );
+    assert!(executions_of(db.as_ref(), cron.id).await.is_empty());
+    assert_eq!(next_run_of(db.as_ref(), cron.id).await, rescheduled);
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 0);
+
+    // Rescheduled to an occurrence that is due: the run claims and runs it.
+    let due = Utc::now() - chrono::Duration::seconds(30);
+    set_next_run(db.as_ref(), cron.id, due).await;
+    let due = next_run_of(db.as_ref(), cron.id).await;
+    assert!(
+        run_task(service, read, Utc::now()).await,
+        "the claimed occurrence counts as started"
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [run] = history.as_slice() else {
+        panic!("one run of the rescheduled occurrence: {history:?}");
+    };
+    assert_eq!(run.status_code, 200, "{run:?}");
+    assert!(
+        next_run_of(db.as_ref(), cron.id)
+            .await
+            .is_some_and(|next| Some(next) > due),
+        "the due time moved past the claimed occurrence"
+    );
+}
+
+/// A run that waited for a slot past its starting deadline is recorded as
+/// having missed it: the deadline counts to when the run could start, not
+/// to the sweep that found it due.
+#[tokio::test]
+async fn a_run_that_waited_past_its_starting_deadline_misses_it() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    assert_eq!(cron.starting_deadline_seconds, Some(300));
+    // Found due on time, ten minutes ago, by a sweep; the slot came now.
+    let due = Utc::now() - chrono::Duration::minutes(10);
+    set_next_run(db.as_ref(), cron.id, due).await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let swept_at = read.next_run.expect("due");
+    let service = cron_service(&db);
+    let plane = nodeless_plane(&db);
+    service.set_workload_plane(plane.clone());
+
+    run_task(Arc::new(service), read, swept_at).await;
+
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    assert!(
+        plane.list_active(&owner).await.expect("active").is_empty(),
+        "no run started after its deadline"
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [missed] = history.as_slice() else {
+        panic!("one record of the missed occurrence: {history:?}");
+    };
+    assert_eq!(
+        missed.state.as_deref(),
+        Some(cron_executions::STATE_SKIPPED),
+        "{missed:?}"
+    );
+    assert!(
+        missed
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("MissedStartingDeadline")),
+        "{missed:?}"
+    );
+}

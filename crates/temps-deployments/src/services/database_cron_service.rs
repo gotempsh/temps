@@ -219,10 +219,11 @@ enum Admission {
     /// A later occurrence came due while the previous run is still going:
     /// skip it, as the `forbid` policy says.
     Overlaps,
-    /// The cron was rescheduled (a redeploy) while its run still waits for
-    /// a slot. Nothing has run, so nothing is skipped: the waiting run reads
-    /// the cron again once it has a slot, and the next sweep after it ends
-    /// starts whatever is due then.
+    /// The cron was rescheduled (a redeploy) while its run has not yet
+    /// claimed an occurrence (it waits for a slot, or is reading the cron
+    /// again). Nothing has run, so nothing is skipped: the run reads the
+    /// cron once it has a slot and runs what is due then, or the next sweep
+    /// after it ends starts it.
     Rescheduled,
     /// The run of this very occurrence ended after the due crons were read,
     /// before it advanced `next_run`: a stale read, not a new occurrence.
@@ -233,7 +234,8 @@ enum Admission {
 struct HeldRun {
     /// Its due time (`None`: a never-scheduled cron being seeded).
     due_at: Option<UtcDateTime>,
-    /// Set once the task has a slot and runs; until then it only waits.
+    /// Set once the task has claimed an occurrence (moved `next_run` past
+    /// it) and runs it; until then it waits for a slot or reads the cron.
     started: Arc<AtomicBool>,
 }
 
@@ -891,51 +893,78 @@ impl DatabaseCronConfigService {
 
             let cron_id = cron.id;
             let due_at = cron.next_run;
-            let service = Arc::clone(self);
+            let service: Arc<Self> = Arc::clone(self);
             let permits = Arc::clone(&runs.permits);
             let started = Arc::new(AtomicBool::new(false));
             let started_in_task = Arc::clone(&started);
-            let handle = runs.tasks.spawn(async move {
-                // The semaphore is never closed, so this only waits.
-                let Ok(_permit) = permits.acquire_owned().await else {
-                    return;
-                };
-                started_in_task.store(true, Ordering::Release);
-                // The wait for a slot can be long: run what the cron is now,
-                // and nothing if it was removed meanwhile.
-                let cron = match crons::Entity::find_by_id(cron.id)
-                    .one(service.db.as_ref())
-                    .await
-                {
-                    Ok(Some(current)) if current.deleted_at.is_none() => current,
-                    Ok(_) => {
-                        debug!(
-                            cron_id = cron.id,
-                            "Cron was removed while its run waited for a slot; not running it"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        error!(
-                            cron_id = cron.id,
-                            project_id = cron.project_id,
-                            "Failed to read cron {} again once a slot was free; the next \
-                             sweep retries it: {e}",
-                            cron.id
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) = service.process_cron(&cron, now).await {
-                    error!(
-                        cron_id = cron.id,
-                        project_id = cron.project_id,
-                        environment_id = cron.environment_id,
-                        "Error processing cron: {e}"
-                    );
-                }
-            });
+            let handle = runs.tasks.spawn(service.run_when_a_slot_is_free(
+                cron,
+                now,
+                permits,
+                started_in_task,
+            ));
             runs.hold(handle.id(), cron_id, due_at, started);
+        }
+    }
+
+    /// The task of one cron run: wait for a slot, read the cron again, and
+    /// run whatever of it is due then.
+    ///
+    /// `started` is set only once the run has claimed its occurrence (moved
+    /// `next_run` past it), never while it waits or reads the cron. Until
+    /// then a sweep treats a later due time as a reschedule, which skips
+    /// nothing: were it set earlier, a sweep landing between the slot and
+    /// the read would record the rescheduled occurrence as skipped and move
+    /// `next_run` on, and the read would then find nothing due, losing that
+    /// occurrence.
+    ///
+    /// The run's clock is the time it got its slot (or the sweep's, if
+    /// later), so a run that waited past its starting deadline is recorded
+    /// as having missed it rather than started late.
+    async fn run_when_a_slot_is_free(
+        self: Arc<Self>,
+        cron: crons::Model,
+        swept_at: DateTime<Utc>,
+        permits: Arc<Semaphore>,
+        started: Arc<AtomicBool>,
+    ) {
+        // The semaphore is never closed, so this only waits.
+        let Ok(_permit) = permits.acquire_owned().await else {
+            return;
+        };
+        let now = swept_at.max(Utc::now());
+        // The wait for a slot can be long: run what the cron is now, and
+        // nothing if it was removed meanwhile.
+        let cron = match crons::Entity::find_by_id(cron.id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(current)) if current.deleted_at.is_none() => current,
+            Ok(_) => {
+                debug!(
+                    cron_id = cron.id,
+                    "Cron was removed while its run waited for a slot; not running it"
+                );
+                return;
+            }
+            Err(e) => {
+                error!(
+                    cron_id = cron.id,
+                    project_id = cron.project_id,
+                    "Failed to read cron {} again once a slot was free; the next \
+                     sweep retries it: {e}",
+                    cron.id
+                );
+                return;
+            }
+        };
+        if let Err(e) = self.run_cron(&cron, now, Some(&started)).await {
+            error!(
+                cron_id = cron.id,
+                project_id = cron.project_id,
+                environment_id = cron.environment_id,
+                "Error processing cron: {e}"
+            );
         }
     }
 
@@ -1025,11 +1054,30 @@ impl DatabaseCronConfigService {
         Ok(())
     }
 
+    /// [`Self::run_cron`] outside the scheduler, with no run to mark.
+    #[cfg(test)]
     async fn process_cron(
         &self,
         cron: &crons::Model,
         now: DateTime<Utc>,
     ) -> Result<(), CronServiceError> {
+        self.run_cron(cron, now, None).await
+    }
+
+    /// Run `cron`'s due occurrence, if any, setting `claimed` once
+    /// `next_run` has moved past it: the point from which it runs and a
+    /// sweep may count it as running.
+    async fn run_cron(
+        &self,
+        cron: &crons::Model,
+        now: DateTime<Utc>,
+        claimed: Option<&AtomicBool>,
+    ) -> Result<(), CronServiceError> {
+        let claim = || {
+            if let Some(claimed) = claimed {
+                claimed.store(true, Ordering::Release);
+            }
+        };
         // Skip if cron is deleted
         if cron.deleted_at.is_some() {
             return Ok(());
@@ -1086,6 +1134,7 @@ impl DatabaseCronConfigService {
                 if claimed.rows_affected == 0 {
                     return Ok(());
                 }
+                claim();
                 return super::cron_workflows::dispatch_workflow(
                     self.db.as_ref(),
                     self.workflows.get(),
@@ -1107,6 +1156,7 @@ impl DatabaseCronConfigService {
                 // below must not replay it every minute forever.
                 None => self.retire_cron(cron).await?,
             }
+            claim();
 
             // A `job` cron runs on the workload plane; everything below is
             // the `http` path, unchanged.
