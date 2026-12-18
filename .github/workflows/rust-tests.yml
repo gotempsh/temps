@@ -902,12 +902,15 @@ jobs:
       # A migration added by this change must sort after every migration the
       # base branch has: Sea-ORM rolls back in file-name order, so one that
       # sorts earlier makes a one-step `migrate down` revert the base's
-      # migration instead. Checked against the base as it is now, so it holds
-      # however far the base has moved. Here because this job is required.
+      # migration instead. A pull request is checked against its base when the
+      # job runs, and a later merge to the base does not rerun it, so a push
+      # to `main` checks again against the commit before it: that cannot stop
+      # the merge, but it fails the run on `main` before a release ships it.
+      # Here because this job is required.
       - name: New migrations sort after the base branch's
-        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000') }}
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           python3 scripts/test_check_migration_order.py
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
