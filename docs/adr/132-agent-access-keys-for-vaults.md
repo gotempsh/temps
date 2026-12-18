@@ -473,10 +473,13 @@ Where the implementation differs from the text above, and why:
   handshake or head at once, 8 per source address, each for at most 10
   seconds. Authorized tunnels hold separate places (256), so silent clients
   cannot crowd them out; past the per-source or global budget a new
-  connection is closed at once and counted. `temps vault run` tries such a
-  connection again up to three times, 100, 200 and 400 ms apart, before it
-  answers its agent with a 502: nothing has been sent before the handshake,
-  so a burst of parallel requests from one address only waits.
+  connection is closed at once and counted. `temps vault run` keeps at most 8
+  of its own connections in the handshake at once and queues the rest, so
+  a burst of parallel requests only waits, up to the 32 tunnels a session's
+  binding holds at once. One closed anyway (several agents
+  behind one address) is tried again up to four times, with jittered
+  backoff from 100 ms, before the agent gets a 502: nothing has been sent
+  before the handshake, so trying again is safe.
 - **The command shown with a new key** does not contain the key, so copying
   it never puts the secret in shell history; the key is shown next to it
   once, to store as `TEMPS_API_KEY`.
