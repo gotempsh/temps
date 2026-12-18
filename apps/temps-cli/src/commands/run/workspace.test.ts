@@ -42,7 +42,7 @@ import {
   launchCommand,
   parsePullOutput,
   PATCH_PART_BYTES,
-  patchModesInCheckout,
+  patchInCheckout,
   pullScript,
   READY_MARKER,
   SESSION_TOKEN_VAR,
@@ -1136,9 +1136,9 @@ describe('patch modes', () => {
     chmodSync(join(root, 'a.txt'), 0o755)
     const patch = join(scratch(), 'mode.patch')
     writeFileSync(patch, execFileSync('git', ['-C', root, 'diff']))
-    expect(patchModesInCheckout(root, patch)).toBe(true)
+    expect(patchInCheckout(root, patch)).toBe(true)
     chmodSync(join(root, 'a.txt'), 0o644)
-    expect(patchModesInCheckout(root, patch)).toBe(false)
+    expect(patchInCheckout(root, patch)).toBe(false)
   })
 
   test('a renamed file is checked for its mode under its new name', () => {
@@ -1149,9 +1149,9 @@ describe('patch modes', () => {
     const patch = join(scratch(), 'rename.patch')
     writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '-M', '--binary', '--full-index']))
     expect(readFileSync(patch, 'utf8')).toContain('rename to c.txt')
-    expect(patchModesInCheckout(root, patch)).toBe(true)
+    expect(patchInCheckout(root, patch)).toBe(true)
     chmodSync(join(root, 'c.txt'), 0o644)
-    expect(patchModesInCheckout(root, patch)).toBe(false)
+    expect(patchInCheckout(root, patch)).toBe(false)
   })
 
   test('names git quotes in a patch are checked as the files they name', () => {
@@ -1163,9 +1163,9 @@ describe('patch modes', () => {
     const patch = join(scratch(), 'quoted.patch')
     writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '--binary', '--full-index']))
     expect(readFileSync(patch, 'utf8')).toContain('new file mode 100755')
-    expect(patchModesInCheckout(root, patch)).toBe(true)
+    expect(patchInCheckout(root, patch)).toBe(true)
     chmodSync(join(root, name), 0o644)
-    expect(patchModesInCheckout(root, patch)).toBe(false)
+    expect(patchInCheckout(root, patch)).toBe(false)
   })
 
   test('a patch creating more files than fit in a pipe buffer is checked without buffering it', () => {
@@ -1181,7 +1181,53 @@ describe('patch modes', () => {
     const patch = join(scratch(), 'many.patch')
     writeFileSync(patch, lines.join('\n'))
     expect(statSync(patch).size).toBeGreaterThan(4 * 1024 * 1024)
-    expect(patchModesInCheckout(root, patch)).toBe(true)
+    expect(patchInCheckout(root, patch)).toBe(true)
+  })
+
+  test('a patch that applies both ways counts as applied only when the checkout holds its result', () => {
+    const root = gitRepo()
+    const same = Array.from({ length: 20 }, () => 'same\n').join('')
+    writeFileSync(join(root, 'r.txt'), same)
+    execFileSync('git', ['-C', root, 'add', 'r.txt'])
+    execFileSync('git', ['-C', root, 'commit', '-qm', 'r'])
+    writeFileSync(join(root, 'r.txt'), same.slice('same\n'.length))
+    const patch = join(scratch(), 'repeat.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--binary', '--full-index']))
+    expect(patchInCheckout(root, patch)).toBe(true)
+    // Not applied, yet git's reverse check passes on the original file.
+    writeFileSync(join(root, 'r.txt'), same)
+    expect(spawnSync('git', ['apply', '--reverse', '--check', patch], { cwd: root }).status).toBe(0)
+    expect(patchInCheckout(root, patch)).toBe(false)
+  })
+
+  test('only the owner execute bit makes a file executable', () => {
+    const root = gitRepo()
+    chmodSync(join(root, 'a.txt'), 0o755)
+    const patch = join(scratch(), 'mode.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff']))
+    chmodSync(join(root, 'a.txt'), 0o655)
+    expect(patchInCheckout(root, patch)).toBe(false)
+  })
+
+  test('a patch with a very long line is read with bounded memory', () => {
+    const root = gitRepo()
+    writeFileSync(join(root, 'min.js'), `${'x'.repeat(8 * 1024 * 1024)}\n`)
+    execFileSync('git', ['-C', root, 'add', 'min.js'])
+    const patch = join(scratch(), 'long.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '--binary', '--full-index'], { maxBuffer: 64 * 1024 * 1024 }))
+    expect(patchInCheckout(root, patch)).toBe(true)
+    writeFileSync(join(root, 'min.js'), 'changed\n')
+    expect(patchInCheckout(root, patch)).toBe(false)
+  })
+
+  test('a deleted file counts as applied only once it is gone', () => {
+    const root = gitRepo()
+    rmSync(join(root, 'a.txt'))
+    const patch = join(scratch(), 'delete.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--binary', '--full-index']))
+    expect(patchInCheckout(root, patch)).toBe(true)
+    writeFileSync(join(root, 'a.txt'), 'one\n')
+    expect(patchInCheckout(root, patch)).toBe(false)
   })
 
   test('git-quoted paths are turned back into their bytes', () => {
@@ -1371,6 +1417,19 @@ describe('syncOnce', () => {
     leaveApplying(t, false)
     expect(await t.sync()).toBe(true)
     expect(statSync(join(t.root, 'a.txt')).mode & 0o111).not.toBe(0)
+  })
+
+  test('an interrupted sync whose patch also applies in reverse is applied, not taken as done', async () => {
+    const t = setup()
+    const same = Array.from({ length: 20 }, () => 'same\n').join('')
+    for (const dir of [t.root, t.box]) writeFileSync(join(dir, 'r.txt'), same)
+    execFileSync('git', ['-C', t.root, 'add', 'r.txt'])
+    execFileSync('git', ['-C', t.root, 'commit', '-qm', 'r'])
+    expect(sh(t.box, baselineScript(t.box)).code).toBe(0)
+    writeFileSync(join(t.box, 'r.txt'), same.slice('same\n'.length))
+    leaveApplying(t, false)
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'r.txt'), 'utf8')).toBe(same.slice('same\n'.length))
   })
 
   test('a patch that does not apply leaves no apply record behind', async () => {

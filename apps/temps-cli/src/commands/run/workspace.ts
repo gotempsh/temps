@@ -33,9 +33,11 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   renameSync,
   rmSync,
+  type Stats,
   statSync,
   writeFileSync,
   writeSync,
@@ -1138,70 +1140,153 @@ function headerPath(raw: string, withSide: boolean): Buffer | null {
   return withSide ? stripSide(name) : name
 }
 
+/** Longest patch header line read; longer ones (a name past any OS limit) make the patch unreadable. */
+const MAX_HEADER_LINE = 64 * 1024
+
 /**
- * Whether the checkout at `root` already has the file modes `file` (a
- * `git diff --binary` patch) sets: an executable bit, a symlink.
- * `git apply --reverse --check` only warns when they differ, so a patch
- * whose content is in the checkout but whose mode change is not would
- * otherwise count as applied. Reads the patch line by line (memory stays
- * at one line plus one file's header whatever its size), and takes names
- * as bytes, renamed files under their new name. A header it cannot read
- * counts as not applied, so the change is pulled again and any conflict
- * is reported rather than the change dropped.
+ * Call `onLine` with each line of `file` (latin1: one char per byte), with
+ * bounded memory whatever the line lengths: a line longer than
+ * `MAX_HEADER_LINE` is passed cut there, with `cut` set. Stops when
+ * `onLine` returns false.
  */
-export function patchModesInCheckout(root: string, file: string): boolean {
+function scanLines(file: string, onLine: (line: string, cut: boolean) => boolean): void {
+  let head: Buffer[] = []
+  let kept = 0
+  let cut = false
+  const take = (part: Buffer) => {
+    const room = MAX_HEADER_LINE - kept
+    if (part.length > room) cut = true
+    if (room > 0) {
+      const used = part.subarray(0, room)
+      head.push(Buffer.from(used))
+      kept += used.length
+    }
+  }
+  for (const piece of filePieces(file, 1024 * 1024)) {
+    let start = 0
+    for (let end = piece.indexOf(0x0a); end !== -1; end = piece.indexOf(0x0a, start)) {
+      take(piece.subarray(start, end))
+      if (!onLine(Buffer.concat(head).toString('latin1'), cut)) return
+      head = []
+      kept = 0
+      cut = false
+      start = end + 1
+    }
+    take(piece.subarray(start))
+  }
+  if (kept > 0 || cut) onLine(Buffer.concat(head).toString('latin1'), cut)
+}
+
+/** Git's blob id of the entry at `path` (a symlink: of its target), as git hashes a file without filters. */
+function entryBlobId(path: Buffer, st: Stats, algorithm: 'sha1' | 'sha256'): string {
+  if (st.isSymbolicLink()) {
+    const target = readlinkSync(path, { encoding: 'buffer' })
+    return createHash(algorithm).update(`blob ${target.length}\0`).update(target).digest('hex')
+  }
+  const h = createHash(algorithm).update(`blob ${st.size}\0`)
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(1024 * 1024)
+    for (let n = readSync(fd, buf, 0, buf.length, null); n > 0; n = readSync(fd, buf, 0, buf.length, null)) {
+      h.update(buf.subarray(0, n))
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return h.digest('hex')
+}
+
+/**
+ * The blob id git would store for `rel` (bytes, relative to `root`) after
+ * its clean filters (line endings, attributes), or null when the name
+ * cannot be passed to git on a line.
+ */
+function filteredBlobId(root: string, rel: Buffer): string | null {
+  if (rel.includes(0x0a)) return null
+  const res = spawnSync('git', ['hash-object', '--stdin-paths'], { cwd: root, input: Buffer.concat([rel, Buffer.from('\n')]) })
+  return res.status === 0 ? res.stdout.toString().trim() : null
+}
+
+/**
+ * Whether the checkout at `root` holds exactly what `file` (a
+ * `git diff --binary --full-index` patch) leads to: every file it writes
+ * has the content (the blob id on its `index` line) and the mode it sets,
+ * and every file it deletes is gone. Unlike `git apply --reverse --check`
+ * this is proof: a patch can apply both ways (repeated lines), and modes
+ * only draw a warning there. Reads the patch line by line with bounded
+ * memory, names as bytes, renamed files under their new name. A header it
+ * cannot read counts as not applied, so the change is pulled again and any
+ * conflict is reported instead of the change dropped. Throws when `file`
+ * holds no file changes at all, or a file cannot be read.
+ */
+export function patchInCheckout(root: string, file: string): boolean {
+  const prefix = Buffer.from(`${root}/`)
+  let sections = 0
+  let result = true
+  let inHeader = false
   let target: Buffer | null = null
   let mode: string | null = null
-  let inHeader = false
-  const prefix = Buffer.from(`${root}/`)
+  let blob: string | null = null
+  let deleted = false
   const settle = (): boolean => {
-    if (!inHeader || mode === null) return true
+    if (!inHeader) return true
+    inHeader = false
     if (target === null) return false
-    let st: ReturnType<typeof lstatSync>
+    const path = Buffer.concat([prefix, target])
+    let st: Stats | null
     try {
-      st = lstatSync(Buffer.concat([prefix, target]))
-    } catch {
+      st = lstatSync(path)
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e
+      st = null
+    }
+    if (deleted || (blob !== null && /^0+$/.test(blob))) return st === null
+    if (st === null) return false
+    if (mode === '120000' && !st.isSymbolicLink()) return false
+    // Git reads only the owner's execute bit.
+    if ((mode === '100755' || mode === '100644') && (!st.isFile() || ((st.mode & 0o100) !== 0) !== (mode === '100755'))) {
       return false
     }
-    if (mode === '120000') return st.isSymbolicLink()
-    if (mode === '100755' || mode === '100644') return st.isFile() && ((st.mode & 0o111) !== 0) === (mode === '100755')
+    if (blob !== null) {
+      const algorithm = blob.length === 64 ? 'sha256' : 'sha1'
+      if (entryBlobId(path, st, algorithm).startsWith(blob)) return true
+      // Written through a filter (autocrlf, attributes): compare as git stores it.
+      return st.isFile() && (filteredBlobId(root, target)?.startsWith(blob) ?? false)
+    }
     return true
   }
-  const line = (l: string): boolean => {
+  scanLines(file, (l, cut) => {
     if (l.startsWith('diff --git ')) {
-      if (!settle()) return false
+      if (!settle()) return (result = false)
+      sections++
       inHeader = true
+      target = cut ? null : diffGitTarget(l.slice('diff --git '.length))
       mode = null
-      target = diffGitTarget(l.slice('diff --git '.length))
+      blob = null
+      deleted = false
       return true
     }
     if (!inHeader) return true
     if (l.startsWith('@@') || l.startsWith('GIT binary patch') || l.startsWith('Binary files ')) {
-      if (!settle()) return false
-      inHeader = false
+      if (!settle()) return (result = false)
+    } else if (cut) {
+      target = null
     } else if (l.startsWith('new mode ')) mode = l.slice('new mode '.length).trim()
     else if (l.startsWith('new file mode ')) mode = l.slice('new file mode '.length).trim()
-    else if (l.startsWith('deleted file mode ')) mode = null
+    else if (l.startsWith('deleted file mode ')) deleted = true
+    else if (l.startsWith('index ')) blob = /^index [0-9a-f]+\.\.([0-9a-f]+)/.exec(l)?.[1] ?? null
     else if (l.startsWith('rename to ')) target = headerPath(l.slice('rename to '.length), false)
     else if (l.startsWith('copy to ')) target = headerPath(l.slice('copy to '.length), false)
     // git ends this line with a tab when the name has a space; a name that
     // really ends in a tab is quoted, so the tab is never part of it.
     else if (l.startsWith('+++ ') && !l.startsWith('+++ /dev/null')) target = headerPath(l.slice(4).replace(/\t$/, ''), true)
     return true
-  }
-  let rest = Buffer.alloc(0)
-  for (const piece of filePieces(file, 1024 * 1024)) {
-    const buf = rest.length > 0 ? Buffer.concat([rest, piece]) : piece
-    let start = 0
-    for (let end = buf.indexOf(0x0a); end !== -1; end = buf.indexOf(0x0a, start)) {
-      // latin1: one char per byte, so names keep their bytes.
-      if (!line(buf.toString('latin1', start, end))) return false
-      start = end + 1
-    }
-    rest = Buffer.from(buf.subarray(start))
-  }
-  if (rest.length > 0 && !line(rest.toString('latin1'))) return false
-  return settle()
+  })
+  if (!result) return false
+  if (!settle()) return false
+  if (sections === 0) throw new Error(`${file} holds no file changes`)
+  return true
 }
 
 /**
@@ -1228,7 +1313,15 @@ export function applyPatchFile(
   // Already applied, typically by hand from the copy saved after a
   // conflict: the checkout has these changes, so the sync can move on.
   const reverse = spawnSync('git', ['apply', '--binary', '--reverse', '--check', file], { cwd: root, encoding: 'utf8' })
-  if (reverse.status === 0 && patchModesInCheckout(root, file)) {
+  let inCheckout = false
+  if (reverse.status === 0) {
+    try {
+      inCheckout = patchInCheckout(root, file)
+    } catch {
+      inCheckout = false
+    }
+  }
+  if (inCheckout) {
     return { ok: true, message: "The sandbox's changes are already in the checkout; recorded them as synced." }
   }
   const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)

@@ -19,7 +19,6 @@
  * runs in tests against a local directory.
  */
 
-import { spawnSync } from 'node:child_process'
 import {
   closeSync,
   copyFileSync,
@@ -41,7 +40,7 @@ import {
   blobHasher,
   branchMismatch,
   parsePullOutput,
-  patchModesInCheckout,
+  patchInCheckout,
   pullCleanupScript,
   pullOutDir,
   pullScript,
@@ -111,26 +110,19 @@ function settleApplying(o: SyncOptions): string | null {
     // there; on another revision the check would say no and lose the record.
     const moved = branchMismatch(o.ws, o.sandboxId)
     if (moved) return moved
-    const inCheckout = spawnSync('git', ['apply', '--binary', '--reverse', '--check', rec.patch], {
-      cwd: o.ws.root,
-      encoding: 'utf8',
-    })
-    let modes: boolean
+    // Proof, not a guess: the checkout must hold exactly what the patch
+    // writes; a patch that also applies forwards (repeated lines) or a mode
+    // change git only warns about would fool a reverse check.
+    let applied: boolean
     try {
-      modes = inCheckout.status === 0 && patchModesInCheckout(o.ws.root, rec.patch)
+      applied = patchInCheckout(o.ws.root, rec.patch)
     } catch (e) {
       return `could not check whether the last interrupted sync was applied (${(e as Error).message})`
     }
-    if (modes) {
+    if (applied) {
       renameSync(rec.tree, o.pendingFile)
       rmSync(rec.patch, { force: true })
       return null
-    }
-    // 1 is "does not apply": the patch is not in the checkout. Anything else
-    // (git missing or killed, a broken repository) proves nothing.
-    if (inCheckout.status !== 0 && inCheckout.status !== 1) {
-      const why = inCheckout.error?.message ?? (inCheckout.stderr.trim() || `git exited with ${inCheckout.signal ?? inCheckout.status}`)
-      return `could not check whether the last interrupted sync was applied (${why})`
     }
   }
   rmSync(rec.tree, { force: true })
