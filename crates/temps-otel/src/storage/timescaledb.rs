@@ -32,8 +32,11 @@ use crate::error::{OtelError, StorageErrorKind};
 use crate::types::*;
 
 /// The SQL predicate selecting rows of one environment, for a span or trace
-/// summary table aliased `alias` (`""`, `"s."`, `"ts."`), with the
-/// environment id bound at `$param_idx` (used three times).
+/// summary table qualified by `alias` (`"otel_spans."`, `"s."`, `"ts."`), with
+/// the environment id bound at `$param_idx` (used three times). The alias must
+/// not be empty: the subquery reads `environments`, which has its own
+/// `project_id`, so an unqualified column would compare the environment's
+/// project with itself.
 ///
 /// A row Temps deployed carries its `deployment_id`, and the deployment
 /// names the environment. A row with no deployment (an External project's
@@ -1688,7 +1691,8 @@ impl OtelStorage for TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(environment_filter_sql("", param_idx));
+            // Qualified: unqualified, project_id resolves to environments.project_id.
+            where_clauses.push(environment_filter_sql("otel_spans.", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
