@@ -95,11 +95,52 @@ const DOWN_TOUCHES: &[&str] = &[
     "sandbox_service_grants",
 ];
 
+/// Every relation `up` alters, replaces or points a new foreign key at.
+/// `access_consumer_attributions` exists only on a rerun.
+const UP_RELATIONS: &str = "'api_keys','access_bundles','access_vault_links','access_consumers',\
+     'access_sessions','access_grants','sandbox_service_grants','access_consumer_attributions'";
+
+/// The upgrade's locks, taken before any of its steps. The upgrade runs while
+/// the previous binary still serves, and its requests lock sessions, grants,
+/// links and keys in their own order. An upgrade that held one of them while
+/// waiting for the next could deadlock with such a request, and Postgres
+/// would fail one of the two. So every relation is taken at once or not at
+/// all, and a failed attempt rolls back to the savepoint, releasing what it
+/// took, and is retried.
+fn up_locks() -> String {
+    format!(
+        r#"
+DO $$
+DECLARE
+ attempts integer := 0;
+ relations text;
+BEGIN
+ SELECT string_agg(quote_ident(name), ', ') INTO relations
+  FROM unnest(ARRAY[{UP_RELATIONS}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ LOOP
+  BEGIN
+   EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+   RETURN;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'cannot upgrade to vault agent keys: API keys, bundles, vault links, consumers, sessions or grants were still in use after 30 seconds; run the upgrade again when the previous Temps process is idle or stopped';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
+END $$;
+"#
+    )
+}
+
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let up_locks = up_locks();
         let sql = format!(
             r#"
+{up_locks}
 -- The key: an API key scoped to one bundle.
 ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS bundle_id text REFERENCES access_bundles(id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS api_keys_bundle_scope_idx ON api_keys(bundle_id) WHERE bundle_id IS NOT NULL;
@@ -457,6 +498,111 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
         // And up applies again over the restored schema.
         Migration.up(&manager).await.unwrap();
         db.execute_unprepared(&agent_key(9965)).await.unwrap();
+        test.cleanup().await;
+    }
+
+    /// The upgrade runs while the previous binary serves. A write there holds
+    /// the grants, which the upgrade alters late, and then touches an API key,
+    /// which it alters first.
+    #[tokio::test]
+    async fn the_upgrade_never_deadlocks_with_a_write_in_the_previous_binary() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping vault agent keys upgrade lock order: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+
+        let writer = db.begin().await.unwrap();
+        writer
+            .execute_unprepared("UPDATE access_grants SET id = id WHERE false")
+            .await
+            .unwrap();
+        let upgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.up(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!upgrade.is_finished(), "the upgrade waits for the writer");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.execute_unprepared("UPDATE api_keys SET id = id WHERE false"),
+        )
+        .await
+        .expect("the writer is not held up by a lock the upgrade took")
+        .unwrap();
+        writer.commit().await.unwrap();
+
+        upgrade.await.unwrap().unwrap();
+        test.cleanup().await;
+    }
+
+    /// Before its first step the upgrade holds every relation it touches, on a
+    /// first run and on a rerun.
+    #[tokio::test]
+    async fn the_upgrade_locks_every_relation_it_touches_before_any_step() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping vault agent keys upgrade lock list: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let held = |tx: sea_orm::DatabaseTransaction| async move {
+            tx.execute_unprepared(&up_locks()).await.unwrap();
+            let names = tx
+                .query_all(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT c.relname::text AS name FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                     WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND l.granted",
+                ))
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get::<String>("", "name").unwrap())
+                .collect::<Vec<_>>();
+            tx.rollback().await.unwrap();
+            names
+        };
+        let first_run = [
+            "api_keys",
+            "access_bundles",
+            "access_vault_links",
+            "access_consumers",
+            "access_sessions",
+            "access_grants",
+            "sandbox_service_grants",
+        ];
+
+        let rerun = held(db.begin().await.unwrap()).await;
+        let missing: Vec<&str> = first_run
+            .iter()
+            .chain(["access_consumer_attributions"].iter())
+            .copied()
+            .filter(|name| !rerun.iter().any(|held| held == name))
+            .collect();
+        assert!(missing.is_empty(), "not locked on a rerun: {missing:?}");
+
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+        let first = held(db.begin().await.unwrap()).await;
+        let missing: Vec<&str> = first_run
+            .iter()
+            .copied()
+            .filter(|name| !first.iter().any(|held| held == name))
+            .collect();
+        assert!(missing.is_empty(), "not locked on a first run: {missing:?}");
         test.cleanup().await;
     }
 
