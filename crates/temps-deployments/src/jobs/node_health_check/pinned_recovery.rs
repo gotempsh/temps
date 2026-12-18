@@ -268,20 +268,21 @@ pub(crate) fn under_replicated_alarm(
         deployment_id: Some(short.deployment_id),
         container_id: None,
         service_id: None,
-        // Not closed by the node's recovery heartbeat (the failed node is
+        // Not closed by the node's recovery (the failed node is
         // `failed_node_id`, not `node_id`): a node that comes back does not
-        // mean its replicas did. It closes when the environment deploys
-        // successfully, or when the node returns with every lost replica
-        // still running (`replica_return`). Its cooldown is per deployment.
+        // mean its replicas did. It closes only when a deployment of the
+        // environment succeeds with its full replica count
+        // (`FailoverRecoveryAlarms::on_deployment_succeeded`), or when an
+        // operator resolves it.
         alarm_type: AlarmType::NodeFailover,
         severity: AlarmSeverity::Critical,
         title,
         message: format!(
             "Node '{node_name}' (id {node_id}) went offline with {lost} replica(s) of deployment \
              {deployment_id} of {label}. {serving} The lost replicas cannot be re-created \
-             automatically: {reason}. Deploy {label} again to restore its replica count, or bring \
-             '{node_name}' back online with those replicas still running. This alarm stays open \
-             until one of them happens.",
+             automatically: {reason}. Deploy {label} again to restore its replica count. This \
+             alarm stays open, even if '{node_name}' comes back, until a deployment of {label} \
+             succeeds with its full replica count or you resolve it.",
             lost = short.lost,
             deployment_id = short.deployment_id,
             reason = short.reason,

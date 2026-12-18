@@ -6,37 +6,6 @@
 
 use super::*;
 
-/// Every minute, restore the replicas a failover took out of routing on
-/// nodes that send heartbeats again, closing the under-replication alarm of
-/// an environment whose replicas all came back.
-fn spawn_replica_return(
-    node_service: Arc<NodeService>,
-    deployment_service: Arc<temps_deployments::DeploymentService>,
-    alarm_service: Option<Arc<AlarmService>>,
-) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            interval.tick().await;
-            let restored = restore_recovered_replicas(
-                &node_service,
-                &deployment_service,
-                alarm_service.as_ref(),
-            )
-            .await;
-            if restored != Default::default() {
-                tracing::info!(
-                    reinstated = restored.reinstated,
-                    dropped = restored.dropped,
-                    redeployed = restored.redeployed,
-                    "Reconciled the failed-over replicas of recovered node(s)"
-                );
-            }
-        }
-    });
-}
-
 /// Build the node registration and state routes and start the node health
 /// check. Returns the routes for the public router.
 pub(super) fn start_node_control(
@@ -273,11 +242,24 @@ pub(super) fn start_node_control(
     if let Some(deployment_service) =
         service_context.get_service::<temps_deployments::DeploymentService>()
     {
-        spawn_replica_return(
-            node_service.clone(),
-            deployment_service,
-            service_context.get_service::<AlarmService>(),
-        );
+        let return_node_service = node_service.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let restored =
+                    restore_recovered_replicas(&return_node_service, &deployment_service).await;
+                if restored != Default::default() {
+                    tracing::info!(
+                        reinstated = restored.reinstated,
+                        dropped = restored.dropped,
+                        redeployed = restored.redeployed,
+                        "Reconciled the failed-over replicas of recovered node(s)"
+                    );
+                }
+            }
+        });
         debug!("Failed-over replica return started (every 60s)");
     }
 
