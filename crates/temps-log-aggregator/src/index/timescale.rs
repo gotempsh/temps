@@ -760,6 +760,33 @@ impl LineIndexSink for TimescaleLineIndex {
         // `ON CONFLICT DO NOTHING` this makes `index_chunk` idempotent under
         // any interleaving of failure and retry.
         let txn = self.db.begin().await.map_err(db_err)?;
+        // Write only for a live chunk, and hold its manifest row against a
+        // tombstone until the rows are committed. Withdrawing, retiring or
+        // purging a chunk is an UPDATE of that row, which waits for this
+        // lock; each queues the chunk's forget with the tombstone, and the
+        // forget runs after it commits. So rows written here either commit
+        // before the tombstone, and that forget removes them, or this
+        // transaction sees the tombstone and writes nothing. Checking
+        // liveness before an unlocked insert would leave a window for a
+        // late write (a reindexer holding a manifest it read while the
+        // chunk was live) to land after the forget.
+        let live = txn
+            .query_one(Self::stmt(
+                "SELECT 1 AS live FROM log_chunks \
+                 WHERE seq = $1 AND deleted_at IS NULL FOR SHARE"
+                    .into(),
+                vec![seq.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        if live.is_none() {
+            let _ = txn.rollback().await;
+            info!(
+                seq,
+                "not indexing log chunk {seq}: it was withdrawn, compacted away or purged"
+            );
+            return Ok(IndexOutcome::Withdrawn);
+        }
         let mut first_index = 0u32;
         for segment in segments {
             if let Err(e) = self
@@ -1371,6 +1398,140 @@ mod live_tests {
         }
     }
 
+    /// A live manifest row under `seq`, as the seal or the compactor commits
+    /// before indexing: the index writes only for a live chunk.
+    async fn live_chunk(db: &Arc<DatabaseConnection>, seq: i64) -> uuid::Uuid {
+        let now = Utc::now();
+        let meta = crate::types::ChunkMeta {
+            id: uuid::Uuid::new_v4(),
+            project_id: 0,
+            external_service_id: None,
+            env: "prod".to_string(),
+            service: "api".to_string(),
+            container_id: "c-timescale-index".to_string(),
+            deploy_id: None,
+            node_id: None,
+            node_name: None,
+            started_at: now,
+            ended_at: now,
+            storage_key: format!("test/timescale-index/{seq}"),
+            line_count: 0,
+            compressed_size_bytes: 0,
+            has_errors: false,
+            line_offsets: vec![],
+            format_version: 2,
+            level_mask: 0,
+            level_counts: vec![],
+            footer_offset: None,
+            footer_len: None,
+            bloom_len: 0,
+        };
+        crate::store::manifest::ManifestRepo::new(db.clone())
+            .insert(&meta)
+            .await
+            .expect("insert manifest");
+        db.execute(TimescaleLineIndex::stmt(
+            "UPDATE log_chunks SET seq = $1 WHERE id = $2".into(),
+            vec![seq.into(), meta.id.into()],
+        ))
+        .await
+        .expect("pin the manifest's seq");
+        meta.id
+    }
+
+    async fn rows_of(db: &DatabaseConnection, seq: i64) -> i64 {
+        db.query_one(TimescaleLineIndex::stmt(
+            "SELECT count(*)::int8 AS n FROM log_lines_index WHERE chunk_seq = $1".into(),
+            vec![seq.into()],
+        ))
+        .await
+        .expect("count rows")
+        .expect("a count row")
+        .try_get::<i64>("", "n")
+        .expect("count")
+    }
+
+    /// The reindexer can read a chunk while it is live and write its rows
+    /// after the chunk was withdrawn and its rows forgotten. That late write
+    /// must not land: nothing is queued to remove its rows again, so the
+    /// withdrawn lines would stay in facets and histograms.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_late_index_write_for_a_withdrawn_chunk_writes_nothing() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker/DB not available, skipping test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let idx = TimescaleLineIndex::new(conn.clone());
+        let seq = 910_001i64;
+        let id = live_chunk(&conn, seq).await;
+        let lines = Arc::new(vec![line(Utc::now(), LogLevel::Info, None)]);
+
+        // Withdrawn and forgotten, as the compactor does it; then the
+        // reindexer's write from the manifest it read before.
+        let manifests = crate::store::manifest::ManifestRepo::new(conn.clone());
+        assert_eq!(manifests.withdraw(id).await.expect("withdraw"), Some(seq));
+        idx.forget_chunks(&[seq]).await.expect("forget");
+        let outcome = idx
+            .index_chunk(seq, &labels(0), &[lines])
+            .await
+            .expect("late index write");
+        assert_eq!(outcome, IndexOutcome::Withdrawn);
+        assert_eq!(rows_of(&conn, seq).await, 0, "no row outlives the forget");
+    }
+
+    /// A tombstone being committed while the index writes is waited for,
+    /// not read past: a plain liveness check would read the row as live
+    /// and insert after the forget.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_index_write_waits_for_a_tombstone_in_progress() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker/DB not available, skipping test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let idx = TimescaleLineIndex::new(conn.clone());
+        let seq = 910_002i64;
+        live_chunk(&conn, seq).await;
+        let lines = Arc::new(vec![line(Utc::now(), LogLevel::Info, None)]);
+
+        let tombstone = conn.begin().await.expect("begin");
+        tombstone
+            .execute(TimescaleLineIndex::stmt(
+                "UPDATE log_chunks SET deleted_at = now() WHERE seq = $1".into(),
+                vec![seq.into()],
+            ))
+            .await
+            .expect("tombstone");
+        let write = tokio::spawn({
+            let idx = idx.clone();
+            let lines = lines.clone();
+            async move { idx.index_chunk(seq, &labels(0), &[lines]).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !write.is_finished(),
+            "the index write waits for the tombstone"
+        );
+        tombstone.commit().await.expect("commit tombstone");
+        let outcome = write.await.expect("join").expect("index write");
+        assert_eq!(outcome, IndexOutcome::Withdrawn);
+        assert_eq!(rows_of(&conn, seq).await, 0);
+
+        // A live chunk is still indexed.
+        let live = 910_003i64;
+        live_chunk(&conn, live).await;
+        assert_eq!(
+            idx.index_chunk(live, &labels(0), &[lines])
+                .await
+                .expect("index"),
+            IndexOutcome::Indexed
+        );
+        assert_eq!(rows_of(&conn, live).await, 1);
+    }
+
     /// A serialized row carries every column of the INSERT exactly once, and
     /// the SQL text does not depend on how many lines a chunk has.
     #[test]
@@ -1415,6 +1576,9 @@ mod live_tests {
             }
         };
         let idx = TimescaleLineIndex::new(db.connection_arc());
+        for seq in [900_001, 900_002, 900_003] {
+            live_chunk(&db.connection_arc(), seq).await;
+        }
         let project_id = 991_047;
         let labels = labels(project_id);
         // Relative to now, never a calendar date: `set_retention_days(14)`

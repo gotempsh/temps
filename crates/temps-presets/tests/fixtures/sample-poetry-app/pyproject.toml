@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[tool.poetry]
+name = "sample-poetry-app"
+version = "0.1.0"
+description = ""
+authors = ["Temps Contributors <noreply@example.com>"]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+flask = "^3.0"
+gunicorn = "^22.0"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

@@ -22,6 +22,8 @@ pub(crate) mod histogram_window;
 pub(crate) mod label_aliases;
 pub mod receipts;
 pub mod timescaledb;
+/// Retention for `otel_trace_summaries`, following the `otel_spans` retention policy.
+pub mod trace_summary_retention;
 
 pub use cloud_metrics::{
     project_cloud_metric_row, run_metric_outbox_worker, CloudMetricRow, CloudTelemetryMetricSource,

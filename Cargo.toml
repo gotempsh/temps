@@ -482,9 +482,9 @@ woothee = "0.13.0"
 testcontainers =  "0.28.0"
 
 # Centralised from per-crate pins (P1.7). Keep them here, not in member crates.
-autopack-core = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.6" }
-autopack-dockerfile = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.6" }
-autopack-providers = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.6" }
+autopack-core = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.7" }
+autopack-dockerfile = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.7" }
+autopack-providers = { git = "https://github.com/gotempsh/autopack", tag = "v0.1.7" }
 aws-credential-types = "1.2"
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 # SES v1: receipt rules and rule sets (inbound mail) exist only in the v1 API.

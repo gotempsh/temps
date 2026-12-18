@@ -126,10 +126,14 @@ instead (see the `add-session-recording` skill and the `temps` skill's [React an
 
 Every snippet below reads the DSN from an env var — do not hardcode it.
 
+The Sentry wizard edits the project, so its version is pinned instead of
+following `@latest`. It appears in the Next.js, SvelteKit and React Native
+commands below: change all three together, after trying the new version.
+
 ### Next.js
 
 ```bash
-npx @sentry/wizard@latest -i nextjs
+npx @sentry/wizard@9.1.0 -i nextjs
 ```
 
 Or manually:
@@ -202,7 +206,7 @@ app.mount('#app');
 ### Svelte / SvelteKit
 
 ```bash
-npx @sentry/wizard@latest -i sveltekit
+npx @sentry/wizard@9.1.0 -i sveltekit
 ```
 
 ```ts
@@ -286,7 +290,7 @@ Sentry.setupExpressErrorHandler(app);
 ### React Native
 
 ```bash
-npx @sentry/wizard@latest -s -i reactNative
+npx @sentry/wizard@9.1.0 -s -i reactNative
 ```
 
 ```ts

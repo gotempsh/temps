@@ -758,3 +758,32 @@ describe('cron execution history', () => {
     expect(formatCronRunStatus({ state: 'failed', status_code: 0, response_time_ms: 0 })).toBe('failed')
   })
 })
+
+// #2538: a numeric --project is the project ID for every environments
+// subcommand, as the help text says, not a slug lookup for "4".
+describe('numeric --project on environments subcommands', () => {
+  const environment = { id: 7, slug: 'production', name: 'Production', deployment_config: {} }
+  const routes = {
+    'GET /projects/4/environments': [environment],
+    'GET /projects/4/env-vars': [],
+    'POST /projects/4/environments': environment,
+    'DELETE /projects/4/environments/7': {},
+    'GET /projects/4/environments/7/crons': [],
+  }
+
+  test.each([
+    ['list', ['environments', 'list', '--project', '4', '--json']],
+    ['create', ['environments', 'create', '--project', '4', '--name', 'staging', '--branch', 'staging']],
+    ['vars list', ['environments', 'vars', '--project', '4', 'list', '--json']],
+    ['vars export', ['environments', 'vars', '--project', '4', 'export']],
+    ['resources', ['environments', 'resources', 'production', '--project', '4']],
+    ['timeouts', ['environments', 'timeouts', 'production', '--project', '4']],
+    ['force-https', ['environments', 'force-https', 'production', '--project', '4']],
+    ['scale', ['environments', 'scale', '--project', '4', '--json']],
+    ['crons list', ['environments', 'crons', '--project', '4', '-e', 'production', 'list', '--json']],
+  ])('%s resolves --project 4 without a slug lookup', async (_name, argv) => {
+    const run = await runWithApi(registerEnvironmentsCommands, argv, routes)
+    expect(run.requests.some(r => r.startsWith('GET /projects/by-slug/'))).toBe(false)
+    expect(run.requests.some(r => r.startsWith('GET /projects/4/') || r.startsWith('POST /projects/4/'))).toBe(true)
+  })
+})
