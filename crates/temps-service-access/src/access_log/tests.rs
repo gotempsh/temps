@@ -1347,6 +1347,48 @@ fn the_feedback_box_keeps_the_newest_failed_raise_of_an_alarm() {
     assert_eq!(feedback.take(), [AlarmFeedback::FireFailed(key, 2)]);
 }
 
+#[test]
+fn a_report_that_none_of_an_alarm_is_open_replaces_its_failed_resolution() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let feedback = AlarmFeedbackBox::default();
+    feedback.report(AlarmFeedback::ResolveFailed(key));
+    feedback.report(AlarmFeedback::FireFailed(key, 3));
+    assert_eq!(
+        feedback.take(),
+        [AlarmFeedback::ResolveFailed(key)],
+        "a failed raise does not hide an alarm left open"
+    );
+    feedback.report(AlarmFeedback::ResolveFailed(key));
+    feedback.report(AlarmFeedback::FireFailed(key, 0));
+    assert_eq!(
+        feedback.take(),
+        [AlarmFeedback::FireFailed(key, 0)],
+        "checked after it, so it is newer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_read_does_not_track_again_an_alarm_found_closed_while_it_ran() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let (mut writer, _, _alarm_rx, feedback) = writer_with_queue(mock_db(), 4);
+    // Its snapshot, taken before the late alarm was closed, lists project 7.
+    writer.alarms = Arc::new(SlowReadAlarms);
+    writer.open_alarms.unread = vec![VaultAlarm::AccessDenied];
+    writer.open_alarms.next_at = Some(tokio::time::Instant::now());
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.running.is_some());
+    feedback.report(AlarmFeedback::FireFailed(key, 0));
+    writer.apply_feedback();
+
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.running.is_none(), "the read is done");
+    assert!(
+        !writer.window.is_firing(key),
+        "a new breach can raise it again"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_retry_read_does_not_bring_back_an_alarm_resolved_while_it_ran() {
     let key = (VaultAlarm::AccessDenied, Some(7));

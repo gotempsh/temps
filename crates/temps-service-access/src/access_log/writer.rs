@@ -271,7 +271,10 @@ impl AlarmFeedbackBox {
         // A failed resolution means an alarm is still open: it wins over a
         // failed raise, which it would otherwise be lost behind. Between two
         // failed raises, the newer is what the writer may still be tracking.
+        // A report that none is open (attempt 0) was checked after whatever
+        // came before it, so it wins.
         let newer = match (*entry, feedback) {
+            (_, AlarmFeedback::FireFailed(_, 0)) => true,
             (AlarmFeedback::FireFailed(_, kept), AlarmFeedback::FireFailed(_, new)) => new > kept,
             (AlarmFeedback::ResolveFailed(_), AlarmFeedback::FireFailed(..)) => false,
             _ => true,
@@ -812,6 +815,14 @@ impl Writer {
     pub(super) fn apply_feedback(&mut self) {
         for feedback in self.feedback.take() {
             match feedback {
+                AlarmFeedback::FireFailed(key, 0) => {
+                    // None of it is open: a restart read that ran before it
+                    // was closed must not track it again.
+                    if self.open_alarms.running.is_some() {
+                        self.open_alarms.resolved_meanwhile.insert(key);
+                    }
+                    self.window.forget(key, 0);
+                }
                 AlarmFeedback::FireFailed(key, attempt) => self.window.forget(key, attempt),
                 AlarmFeedback::ResolveFailed(key) => {
                     self.window.reopen(key);
