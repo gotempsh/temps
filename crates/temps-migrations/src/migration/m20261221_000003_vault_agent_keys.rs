@@ -164,8 +164,25 @@ INSERT INTO access_consumer_attributions(consumer_id, name, issued_by)
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let sql = format!(
             r#"
-DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; named bigint := 0; BEGIN
- LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants IN ACCESS EXCLUSIVE MODE;
+DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; named bigint := 0;
+ attempts integer := 0;
+BEGIN
+ -- All at once or not at all: holding one of these while waiting for another
+ -- could deadlock with a write under way, and Postgres would fail one of the
+ -- two. A failed attempt rolls back to the savepoint, releasing what it took.
+ LOOP
+  BEGIN
+   LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants
+    IN ACCESS EXCLUSIVE MODE NOWAIT;
+   EXIT;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'Cannot downgrade vault agent keys: API keys, vault links, access sessions or grants were still in use after 30 seconds; stop every Temps process using this database and run the downgrade again';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
  IF to_regclass('access_consumer_attributions') IS NOT NULL THEN
   SELECT count(*) INTO named FROM access_consumer_attributions;
  END IF;
@@ -416,6 +433,47 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
         // And up applies again over the restored schema.
         Migration.up(&manager).await.unwrap();
         db.execute_unprepared(&agent_key(9965)).await.unwrap();
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_never_deadlocks_with_a_key_revocation_under_way() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping vault agent keys downgrade lock order: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+
+        // A write under way holds the grants, the last table the downgrade
+        // locks, and then touches an API key, the first.
+        let writer = db.begin().await.unwrap();
+        writer
+            .execute_unprepared("UPDATE access_grants SET id = id WHERE false")
+            .await
+            .unwrap();
+        let downgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.down(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!downgrade.is_finished(), "the downgrade waits for the writer");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.execute_unprepared("UPDATE api_keys SET id = id WHERE false"),
+        )
+        .await
+        .expect("the writer is not held up by a lock the downgrade took")
+        .unwrap();
+        writer.commit().await.unwrap();
+
+        downgrade.await.unwrap().unwrap();
         test.cleanup().await;
     }
 }
