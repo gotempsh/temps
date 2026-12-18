@@ -25,6 +25,11 @@ pub struct GrantResolution {
     pub service_name: Option<String>,
     pub session_id: Option<String>,
     pub vault_id: Option<String>,
+    /// The session holding the grant came through a vault linked to the
+    /// sandbox itself, not to its project. Project members may not be able
+    /// to see that vault or sandbox, so its alarms are not raised on the
+    /// project.
+    pub sandbox_link: bool,
 }
 
 /// One row per grant. `access_sessions.grant_ids` has no index, which is why
@@ -32,9 +37,10 @@ pub struct GrantResolution {
 /// project assignment) still resolves, without a vault.
 const RESOLVE_GRANTS: &str = "SELECT DISTINCT ON (g.id) g.id AS grant_id, g.sandbox_id, \
      COALESCE(g.project_id, s.project_id) AS project_id, g.service_id, svc.name AS service_name, \
-     s.id AS session_id, s.vault_id \
+     s.id AS session_id, s.vault_id, l.sandbox_id IS NOT NULL AS sandbox_link \
      FROM sandbox_service_grants g \
      LEFT JOIN access_sessions s ON g.id = ANY(s.grant_ids) \
+     LEFT JOIN access_vault_links l ON l.id = s.link_id \
      LEFT JOIN sandbox_access_services svc ON svc.id = g.service_id \
      WHERE g.id = ANY($1) \
      ORDER BY g.id, s.created_at DESC NULLS LAST";

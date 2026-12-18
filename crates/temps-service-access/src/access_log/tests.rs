@@ -139,6 +139,7 @@ fn resolution() -> GrantResolution {
         service_name: Some("Model API".into()),
         session_id: Some("session_1".into()),
         vault_id: Some("vault_1".into()),
+        sandbox_link: false,
     }
 }
 
@@ -2050,6 +2051,7 @@ fn grant_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
         ("service_name", Some("Model API".to_owned()).into()),
         ("session_id", Some("session_1".to_owned()).into()),
         ("vault_id", Some("vault_1".to_owned()).into()),
+        ("sandbox_link", false.into()),
     ])
 }
 
@@ -2409,4 +2411,85 @@ async fn the_event_that_brings_a_window_to_the_threshold_counts_before_it_closes
         "the window was over the threshold: its alarm is not resolved"
     );
     assert!(writer.window.is_firing(key));
+}
+
+#[test]
+fn alarms_about_a_vault_linked_to_the_sandbox_itself_are_system_alarms() {
+    let raised = |sandbox_link: bool| {
+        let grants = HashMap::from([(
+            grant_of_rule(),
+            GrantResolution {
+                sandbox_link,
+                ..resolution()
+            },
+        )]);
+        let resolve =
+            |event: AuditEvent| StoredEvent::resolve(AccessEvent::from_audit(&event), &grants);
+        let refused =
+            resolve(proxy_event("proxy.deny", AuditOutcome::Denied).target(format!("rule:{RULE}")));
+        let rejected = resolve(brokered("proxy.response").detail("status", "401"));
+        let mut window = AlertWindow::new(Utc::now());
+        let mut requests = Vec::new();
+        for (event, threshold) in [
+            (&refused, DENIED_THRESHOLD),
+            (&rejected, REJECTED_THRESHOLD),
+        ] {
+            for _ in 0..threshold {
+                for action in window.count(event) {
+                    let AlertAction::Fire(fire) = action else {
+                        panic!("unexpected {action:?}");
+                    };
+                    requests.push(fire.request());
+                }
+            }
+        }
+        // The access log rows keep the sandbox's project either way.
+        assert_eq!(
+            (refused.project_id, rejected.project_id),
+            (Some(7), Some(7))
+        );
+        requests
+    };
+
+    let linked = raised(true);
+    assert_eq!(linked.len(), 2);
+    assert!(
+        linked.iter().all(|request| request.project_id.is_none()),
+        "only an administrator can read them: {linked:?}"
+    );
+    let shared = raised(false);
+    assert_eq!(shared.len(), 2);
+    assert!(
+        shared.iter().all(|request| request.project_id == Some(7)),
+        "a vault linked to the project alarms the project: {shared:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_through_a_vault_linked_to_its_sandbox_is_resolved_as_such() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    // `seed` links the vault to sandbox 42 itself.
+    seed(db.as_ref()).await;
+    db.execute_unprepared(
+        "INSERT INTO sandbox_service_grants(id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at) \
+         VALUES('grant_unsessioned','svc_model',42,1,'{}',9701,now()+interval '60 seconds')",
+    )
+    .await
+    .unwrap();
+    let grants = GrantCache::default()
+        .resolve(
+            db.as_ref(),
+            [grant_of_rule(), "grant_unsessioned".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert!(grants[&grant_of_rule()].sandbox_link);
+    assert!(
+        !grants["grant_unsessioned"].sandbox_link,
+        "a grant held by no session came through no vault link"
+    );
+    test.cleanup().await;
 }

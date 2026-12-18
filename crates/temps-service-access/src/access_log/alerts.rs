@@ -253,13 +253,25 @@ impl AlertWindow {
     }
 
     /// The alarm and key an event counts toward, if any.
+    /// The project an event's alarm is raised on. One about a vault linked
+    /// to the sandbox itself is a system alarm, which only an administrator
+    /// can read: project members may not see that sandbox or vault, and the
+    /// alarm names both.
+    fn alarm_scope(event: &StoredEvent) -> Option<i32> {
+        if event.sandbox_link {
+            None
+        } else {
+            event.project_id
+        }
+    }
+
     fn counted(event: &StoredEvent) -> Option<(VaultAlarm, AlertKey)> {
         if event.event.is_refusal() {
             event.consumer_id.clone().map(|consumer| {
                 (
                     VaultAlarm::AccessDenied,
                     AlertKey {
-                        project_id: event.project_id,
+                        project_id: Self::alarm_scope(event),
                         subject: consumer,
                     },
                 )
@@ -269,7 +281,7 @@ impl AlertWindow {
                 (
                     VaultAlarm::CredentialRejected,
                     AlertKey {
-                        project_id: event.project_id,
+                        project_id: Self::alarm_scope(event),
                         subject: service,
                     },
                 )
