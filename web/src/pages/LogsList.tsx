@@ -293,10 +293,15 @@ export default function LogsList({ project }: LogsListProps) {
       service && `service "${service}"`,
       search && `search "${search}"`,
     ].filter(Boolean)
-    const environment =
-      logsEnvironmentId === undefined
-        ? 'Environment: all environments.'
-        : `Environment: "${environmentName ?? 'unknown'}" (environment id: ${logsEnvironmentId}).`
+    // Until the bar resolves the URL's environment no logs are shown; the
+    // page must not claim every environment meanwhile.
+    const environment = environmentPending
+      ? 'Environment: the selected environment is still loading; no logs are shown yet.'
+      : environmentFailed
+        ? 'Environment: the selected environment could not be loaded; no logs are shown.'
+        : logsEnvironmentId === undefined
+          ? 'Environment: all environments.'
+          : `Environment: "${environmentName ?? 'unknown'}" (environment id: ${logsEnvironmentId}).`
     return [
       'The user is in the OpenTelemetry Logs explorer in the Temps console.',
       `Service: "${project.name}" (project slug: ${project.slug}, project id: ${project.id}).`,
@@ -314,6 +319,8 @@ export default function LogsList({ project }: LogsListProps) {
     workload,
     logsEnvironmentId,
     environmentName,
+    environmentPending,
+    environmentFailed,
   ])
   useAssistantPageContext(assistantContext, 'these logs')
 

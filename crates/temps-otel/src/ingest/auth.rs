@@ -208,6 +208,9 @@ pub struct OtelAuthService {
     /// deployment_id)` exist and belong together, so a batch costs no query
     /// while the answer is fresh. Answers expire like `auth_cache`'s.
     path_target_cache: Cache<(i32, i32, Option<i32>), bool>,
+    /// The name of a live environment, by `(project_id, environment_id)`,
+    /// or `None` when it is not one of that project's, or was deleted.
+    environment_name_cache: Cache<(i32, i32), Option<String>>,
     last_used_tracker: LastUsedTracker,
     /// ADR-028 team-based project access checker, injected after plugin
     /// registration (see `set_project_access_checker`). `tk_` keys carry a
@@ -231,47 +234,80 @@ impl OtelAuthService {
                 .max_capacity(AUTH_CACHE_CAPACITY)
                 .time_to_live(AUTH_CACHE_TTL)
                 .build(),
+            environment_name_cache: Cache::builder()
+                .max_capacity(AUTH_CACHE_CAPACITY)
+                .time_to_live(AUTH_CACHE_TTL)
+                .build(),
             last_used_tracker: LastUsedTracker::default(),
             project_access_checker: std::sync::OnceLock::new(),
         }
     }
 
-    /// Whether environment `environment_id` belongs to project `project_id`
-    /// and, when given, deployment `deployment_id` to both: what a
-    /// path-based ingest route names must exist where it says, or the
-    /// telemetry would be filed under another environment's deployment.
+    /// Whether environment `environment_id` is a live (not deleted)
+    /// environment of project `project_id` and, when given, deployment
+    /// `deployment_id` one of its deployments: what a path-based ingest
+    /// route names must exist where it says, or the telemetry would be
+    /// filed under another environment's deployment, or under an
+    /// environment nobody can see any more. Answers are cached like
+    /// authentication, so a deletion takes effect within [`AUTH_CACHE_TTL`].
     pub async fn path_target_exists(
         &self,
         project_id: i32,
         environment_id: i32,
         deployment_id: Option<i32>,
     ) -> Result<bool, OtelError> {
-        let key = (project_id, environment_id, deployment_id);
+        let Some(deployment_id) = deployment_id else {
+            return Ok(self
+                .live_environment_name(project_id, environment_id)
+                .await?
+                .is_some());
+        };
+        let key = (project_id, environment_id, Some(deployment_id));
         if let Some(exists) = self.path_target_cache.get(&key).await {
             return Ok(exists);
         }
-        let statement = match deployment_id {
-            Some(deployment_id) => Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT 1 AS present FROM deployments d \
-                 JOIN environments e ON e.id = d.environment_id \
-                 WHERE d.id = $1 AND d.environment_id = $2 \
-                   AND d.project_id = $3 AND e.project_id = $3",
-                [
-                    deployment_id.into(),
-                    environment_id.into(),
-                    project_id.into(),
-                ],
-            ),
-            None => Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT 1 AS present FROM environments WHERE id = $1 AND project_id = $2",
-                [environment_id.into(), project_id.into()],
-            ),
-        };
+        let statement = Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 AS present FROM deployments d \
+             JOIN environments e ON e.id = d.environment_id \
+             WHERE d.id = $1 AND d.environment_id = $2 \
+               AND d.project_id = $3 AND e.project_id = $3 AND e.deleted_at IS NULL",
+            [
+                deployment_id.into(),
+                environment_id.into(),
+                project_id.into(),
+            ],
+        );
         let exists = self.db.query_one(statement).await?.is_some();
         self.path_target_cache.insert(key, exists).await;
         Ok(exists)
+    }
+
+    /// The name of environment `environment_id` if it is a live environment
+    /// of project `project_id`, `None` otherwise. Cached like
+    /// [`Self::path_target_exists`].
+    pub async fn live_environment_name(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Option<String>, OtelError> {
+        let key = (project_id, environment_id);
+        if let Some(name) = self.environment_name_cache.get(&key).await {
+            return Ok(name);
+        }
+        let name = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT name FROM environments \
+                 WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+                [environment_id.into(), project_id.into()],
+            ))
+            .await?
+            .map(|row| row.try_get::<String>("", "name"))
+            .transpose()?;
+        self.environment_name_cache.insert(key, name.clone()).await;
+        Ok(name)
     }
 
     /// Inject the ADR-028 project access checker once plugins have registered.

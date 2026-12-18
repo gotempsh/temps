@@ -332,6 +332,28 @@ test('the assistant is told which environment the logs show', async () => {
   )
 })
 
+test('the assistant is not told every environment while a named one loads', async () => {
+  renderWithBar(
+    {
+      environment: undefined,
+      all: false,
+      source: 'fallback',
+    } as unknown as ProjectEnvironmentContextValue['selection'],
+    '/logs?env=staging',
+    () => logsResponse(1),
+    { isPending: true }
+  )
+
+  await waitFor(() =>
+    expect(screen.getByTestId('page-context').textContent).toContain(
+      'Environment: the selected environment is still loading'
+    )
+  )
+  expect(screen.getByTestId('page-context').textContent).not.toContain(
+    'all environments'
+  )
+})
+
 test('the assistant is told when the logs show every environment', async () => {
   renderWithBar(
     {

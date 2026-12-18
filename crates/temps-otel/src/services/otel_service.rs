@@ -467,6 +467,18 @@ impl OtelService {
             .await
     }
 
+    /// The name of a live environment of `project_id`, or `None` when
+    /// `environment_id` is not one (another project's, or deleted).
+    pub async fn live_environment_name(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Option<String>, OtelError> {
+        self.auth_service
+            .live_environment_name(project_id, environment_id)
+            .await
+    }
+
     /// Authenticate any ingest token — project (`tk_`/`dt_`) or service (`si_`).
     ///
     /// Routes `si_` tokens to the service auth path; all others fall through

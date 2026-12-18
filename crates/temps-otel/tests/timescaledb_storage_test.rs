@@ -628,6 +628,104 @@ async fn environment_filter_finds_logs_without_a_deployment_by_environment_name(
     );
 }
 
+/// Path-based ingest stored the `0` of `/{project}/{environment}/0/...` as
+/// the deployment id before it read it as "no deployment". Those logs,
+/// spans and trace summaries are still found by their environment label.
+#[tokio::test]
+async fn environment_filter_reads_a_stored_deployment_id_of_zero_as_none() {
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "path-zero-app").await;
+
+    let log = |body: &str, environment: &str| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.deployment_id = Some(0);
+        log.resource.deployment_environment = Some(environment.to_string());
+        log
+    };
+    storage
+        .store_logs(vec![
+            log("stored staging line", "staging"),
+            log("stored production line", "production"),
+        ])
+        .await
+        .unwrap();
+    let span = |trace: &str, environment: &str| {
+        let mut span = sample_span(
+            project_id,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            &format!("{trace}-op"),
+            SpanKind::Server,
+            SpanStatusCode::Ok,
+            10.0,
+        );
+        span.deployment_id = Some(0);
+        span.resource.deployment_environment = Some(environment.to_string());
+        span
+    };
+    storage
+        .store_spans(vec![
+            span("trace_zero_staging", "staging"),
+            span("trace_zero_production", "production"),
+        ])
+        .await
+        .unwrap();
+
+    let start = Utc::now() - Duration::hours(1);
+    let end = Utc::now() + Duration::minutes(1);
+    for (environment_id, line, trace) in [
+        (staging_id, "stored staging line", "trace_zero_staging"),
+        (
+            production_id,
+            "stored production line",
+            "trace_zero_production",
+        ),
+    ] {
+        let logs = storage
+            .query_logs(LogQuery {
+                project_id,
+                environment_id: Some(environment_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            logs.into_iter().map(|l| l.body).collect::<Vec<_>>(),
+            vec![line.to_string()],
+            "logs of environment {environment_id}"
+        );
+        let query = TraceQuery {
+            project_id,
+            environment_id: Some(environment_id),
+            start_time: Some(start),
+            end_time: Some(end),
+            ..Default::default()
+        };
+        let spans = storage.query_spans(query.clone()).await.unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![trace],
+            "spans of environment {environment_id}"
+        );
+        let summaries = storage.query_trace_summaries(query).await.unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|s| s.trace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![trace],
+            "trace summaries of environment {environment_id}"
+        );
+    }
+}
+
 /// A log sent through a Sentry DSN created for an environment belongs to
 /// that environment, whatever environment label the SDK sent, or none.
 #[tokio::test]

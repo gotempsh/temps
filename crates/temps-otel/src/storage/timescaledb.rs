@@ -46,10 +46,16 @@ use crate::types::*;
 /// console already shows in its Environment column. It belongs to the
 /// environment when that matches the environment's name or slug in the same
 /// project, ignoring case.
+///
+/// A `deployment_id` of `0` is no deployment too: the path-based ingest
+/// routes stored the `0` of `/{project}/{environment}/0/...` as it came
+/// before they read it as "none", and those rows are read as they are
+/// rather than rewritten.
 fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
     format!(
         "({alias}deployment_id IN (SELECT id FROM deployments WHERE environment_id = ${param_idx}) \
-         OR ({alias}deployment_id IS NULL AND lower({alias}deployment_environment) IN (\
+         OR (({alias}deployment_id IS NULL OR {alias}deployment_id = 0) \
+         AND lower({alias}deployment_environment) IN (\
          SELECT lower(name) FROM environments \
          WHERE id = ${param_idx} AND project_id = {alias}project_id \
          UNION ALL SELECT lower(slug) FROM environments \
@@ -74,7 +80,8 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
 /// - Any other log with no deployment (an External project's OTLP export)
 ///   matches when its `deployment_environment` equals the environment's
 ///   name or slug, ignoring case, as [`environment_filter_sql`] does for
-///   spans.
+///   spans. A `deployment_id` of `0`, what path-based ingest stored before
+///   it read the path's `0` as "none", counts as no deployment.
 /// - A platform record (recorded connections) of the environment has no
 ///   deployment and the environment's id as its `deployment` workload id.
 ///
@@ -86,7 +93,7 @@ fn log_environment_filter_sql(param_idx: u32) -> String {
     format!(
         "((otel_log_events.project_id, otel_log_events.deployment_id) IN \
          (SELECT project_id, id FROM deployments WHERE environment_id = ${param_idx}) \
-         OR (otel_log_events.deployment_id IS NULL \
+         OR ((otel_log_events.deployment_id IS NULL OR otel_log_events.deployment_id = 0) \
          AND otel_log_events.project_id = (SELECT project_id {environment}) \
          AND COALESCE(COALESCE(\
          otel_log_events.attributes ->> '{INGEST_ENVIRONMENT_ATTRIBUTE}', \

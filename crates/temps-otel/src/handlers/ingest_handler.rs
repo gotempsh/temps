@@ -499,14 +499,19 @@ async fn resolve_ingest_context(
 
 /// The ingest context of an authenticated project token, every route's one
 /// rule: the token's scope ([`resolve_authenticated_ingest_context`]), and
-/// for a path-based route, the path's environment in its project and its
-/// deployment in that environment.
+/// for a path-based route, the path's environment, live, in its project and
+/// its deployment in that environment.
+///
+/// The project's rate limit is spent before the path is looked up, so a
+/// sender naming paths it may not write to is throttled like any other,
+/// and costs at most one (cached) query per allowed request.
 async fn resolve_scoped_ingest_context(
     state: &OtelAppState,
     auth: ProjectAuth,
     path_ids: Option<(i32, i32, i32)>,
 ) -> Result<IngestContext, OtelError> {
     let context = resolve_authenticated_ingest_context(auth, path_ids)?;
+    state.otel_service.check_rate_limit(context.project_id)?;
     if path_ids.is_some() {
         if let Some(environment_id) = context.environment_id {
             if !state
@@ -539,7 +544,8 @@ fn path_target_outside_project(
                  {environment_id} in project {project_id}"
             ),
             None => format!(
-                "path environment {environment_id} is not an environment of project {project_id}"
+                "path environment {environment_id} is not a live environment of project \
+                 {project_id}: it belongs to another project, or was deleted"
             ),
         },
     }
@@ -716,7 +722,6 @@ async fn do_ingest_metrics(
     };
 
     let ctx = resolve_scoped_ingest_context(state, project_auth, path_ids).await?;
-    state.otel_service.check_rate_limit(ctx.project_id)?;
     state.otel_service.check_quota(ctx.project_id).await?;
 
     let data = decode::decompress(body, content_encoding(headers))?;
@@ -826,11 +831,24 @@ async fn do_ingest_traces(
     body: &Bytes,
 ) -> Result<(StatusCode, [(&'static str, &'static str); 1], Vec<u8>), Problem> {
     let ctx = resolve_ingest_context(state, token, path_ids, headers).await?;
-    state.otel_service.check_rate_limit(ctx.project_id)?;
     state.otel_service.check_quota(ctx.project_id).await?;
+    // A span without a deployment is filed under an environment by its
+    // `deployment.environment` label. When the request authenticated for an
+    // environment (its path, or an environment-scoped token), that one is
+    // the label, whatever the sender wrote, as logs carry it.
+    let environment = match (ctx.environment_id, ctx.deployment_id) {
+        (Some(environment_id), None) => {
+            state
+                .otel_service
+                .live_environment_name(ctx.project_id, environment_id)
+                .await?
+        }
+        _ => None,
+    };
 
     let data = decode::decompress(body, content_encoding(headers))?;
-    let spans = decode::decode_traces_request(&data, ctx.project_id, ctx.deployment_id)?;
+    let mut spans = decode::decode_traces_request(&data, ctx.project_id, ctx.deployment_id)?;
+    decode::stamp_span_environment(&mut spans, environment.as_deref());
     let count = spans.len();
 
     // Fire decoded batch at the relay extension point (non-blocking).
@@ -942,7 +960,6 @@ async fn do_ingest_logs(
     body: &Bytes,
 ) -> Result<(StatusCode, [(&'static str, &'static str); 1], Vec<u8>), Problem> {
     let ctx = resolve_ingest_context(state, token, path_ids, headers).await?;
-    state.otel_service.check_rate_limit(ctx.project_id)?;
     state.otel_service.check_quota(ctx.project_id).await?;
 
     let data = decode::decompress(body, content_encoding(headers))?;

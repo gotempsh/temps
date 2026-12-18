@@ -149,6 +149,19 @@ pub fn decode_traces_request(
     Ok(spans)
 }
 
+/// Files every span of a request that authenticated for an environment
+/// (and names no deployment) under that environment: `environment` becomes
+/// each span's `deployment.environment`, replacing the sender's label, so a
+/// span sent to staging is never shown as production's.
+pub fn stamp_span_environment(spans: &mut [SpanRecord], environment: Option<&str>) {
+    let Some(environment) = environment else {
+        return;
+    };
+    for span in spans {
+        span.resource.deployment_environment = Some(environment.to_string());
+    }
+}
+
 /// Decode an OTLP logs export request from protobuf bytes.
 /// The log attribute ingest sets to the id of the environment the request
 /// authenticated for (an environment-scoped token, or the environment in
