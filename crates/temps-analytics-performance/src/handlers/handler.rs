@@ -1529,6 +1529,7 @@ mod tests {
         Arc::new(AppState {
             performance_service: Arc::new(crate::services::service::PerformanceService::new(
                 db.clone(),
+                Arc::default(),
             )),
             route_table: Arc::new(temps_routes::CachedPeerTable::new(db.clone())),
             ip_address_service: Arc::new(temps_geo::IpAddressService::new(

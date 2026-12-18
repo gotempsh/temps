@@ -8,6 +8,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use temps_analytics_events::VisitorCreationCap;
 use temps_core::UtcDateTime;
 use temps_entities::{performance_metrics, request_sessions, visitor};
 use tracing::info;
@@ -338,17 +339,42 @@ pub struct GroupedPageMetricsResponse {
 
 pub struct PerformanceService {
     db: Arc<DatabaseConnection>,
+    /// The per-project budget for new visitor rows, shared with event
+    /// ingest, so a Speed sample is no way around it.
+    visitor_creation_cap: Arc<VisitorCreationCap>,
 }
 
 impl PerformanceService {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+    pub fn new(db: Arc<DatabaseConnection>, visitor_creation_cap: Arc<VisitorCreationCap>) -> Self {
+        Self {
+            db,
+            visitor_creation_cap,
+        }
+    }
+
+    /// The row id of session `session_id` if it belongs to `project_id`.
+    /// `request_sessions` carries no project, so it is proven through the
+    /// session's visitor row: a session of another project, or one not yet
+    /// linked to a visitor, is not this project's and links nothing.
+    async fn session_row_in_project(
+        &self,
+        project_id: i32,
+        session_id: &str,
+    ) -> Result<Option<i32>, PerformanceError> {
+        Ok(request_sessions::Entity::find()
+            .inner_join(visitor::Entity)
+            .filter(request_sessions::Column::SessionId.eq(session_id))
+            .filter(visitor::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await?
+            .map(|s| s.id))
     }
 
     /// The id of the visitor row of `visitor_id` in `project_id`, creating it
     /// when the sample arrived before the page view did. Mirrors the
     /// placeholder session-replay init writes (same columns, same
-    /// `ON CONFLICT (visitor_id, project_id)` key): no location or
+    /// `ON CONFLICT (visitor_id, project_id)` key) plus the request's
+    /// location, as event ingest records it (`None` without GeoIP): no
     /// attribution, `has_activity` left `false`, which the page view's ingest
     /// fills in and flips when it touches the row. The sample is then linked
     /// to its visitor, so a late update finds it on any server and after a
@@ -359,6 +385,7 @@ impl PerformanceService {
         environment_id: Option<i32>,
         visitor_id: &str,
         user_agent: Option<&str>,
+        ip_address_id: Option<i32>,
     ) -> Result<i32, PerformanceError> {
         let now = chrono::Utc::now();
         let stmt = Statement::from_sql_and_values(
@@ -370,12 +397,13 @@ impl PerformanceService {
                 first_referrer, first_referrer_hostname, first_channel,
                 first_utm_source, first_utm_medium, first_utm_campaign
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, NULL, false, NULL, false,
+                $1, $2, $3, $4, $5, $6, $7, false, NULL, false,
                 NULL, NULL, NULL, NULL, NULL, NULL
             )
             ON CONFLICT (visitor_id, project_id) DO UPDATE SET
                 first_seen = LEAST(visitor.first_seen, EXCLUDED.first_seen),
-                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen)
+                last_seen = GREATEST(visitor.last_seen, EXCLUDED.last_seen),
+                ip_address_id = COALESCE(visitor.ip_address_id, EXCLUDED.ip_address_id)
             RETURNING id"#,
             [
                 visitor_id.to_string().into(),
@@ -384,6 +412,7 @@ impl PerformanceService {
                 now.into(),
                 now.into(),
                 user_agent.map(str::to_string).into(),
+                ip_address_id.into(),
             ],
         );
         let row = self.db.query_one(stmt).await?.ok_or_else(|| {
@@ -1146,15 +1175,13 @@ impl PerformanceService {
                 (None, None, None, None, None)
             };
 
-        // Look up session_id in request_sessions table
-        let session_id_i32 = if let Some(sess_id) = config.session_id.as_deref() {
-            request_sessions::Entity::find()
-                .filter(request_sessions::Column::SessionId.eq(sess_id))
-                .one(self.db.as_ref())
-                .await?
-                .map(|s| s.id)
-        } else {
-            None
+        // The session's row, only if it is this project's.
+        let session_id_i32 = match config.session_id.as_deref() {
+            Some(sess_id) => {
+                self.session_row_in_project(config.project_id, sess_id)
+                    .await?
+            }
+            None => None,
         };
 
         // Look up visitor_id in visitor table, scoped to this project.
@@ -1181,17 +1208,31 @@ impl PerformanceService {
         // Measured before the page view created the visitor's row: create it,
         // so the sample is linked and its late update can find it anywhere.
         // Excluded traffic gets no visitor row from a Speed sample.
+        // A new row counts against the project's visitor-creation budget,
+        // shared with event ingest; over it, the sample records unlinked.
         let visitor_id_i32 = match (visitor_found, config.visitor_id.as_deref()) {
             (Some(found), _) => Some(found),
-            (None, Some(vis_id)) if !excluded => Some(
-                self.ensure_visitor_row(
-                    config.project_id,
-                    config.environment_id,
-                    vis_id,
-                    config.user_agent.as_deref(),
-                )
-                .await?,
-            ),
+            (None, Some(vis_id)) if !excluded => {
+                if self.visitor_creation_cap.allow(config.project_id).await {
+                    Some(
+                        self.ensure_visitor_row(
+                            config.project_id,
+                            config.environment_id,
+                            vis_id,
+                            config.user_agent.as_deref(),
+                            config.ip_address_id,
+                        )
+                        .await?,
+                    )
+                } else {
+                    tracing::warn!(
+                        project_id = config.project_id,
+                        "Refusing to create a visitor row for a Speed sample: project is over \
+                         its per-minute visitor-creation cap; the sample records with no visitor"
+                    );
+                    None
+                }
+            }
             (None, _) => None,
         };
         // The session's row does not exist yet: keep the session the request
@@ -1249,15 +1290,13 @@ impl PerformanceService {
             config.project_id, config.session_id, config.visitor_id
         );
 
-        // Look up session_id in request_sessions table
-        let session_id_i32 = if let Some(sess_id) = config.session_id.as_deref() {
-            request_sessions::Entity::find()
-                .filter(request_sessions::Column::SessionId.eq(sess_id))
-                .one(self.db.as_ref())
-                .await?
-                .map(|s| s.id)
-        } else {
-            None
+        // The session's row, only if it is this project's.
+        let session_id_i32 = match config.session_id.as_deref() {
+            Some(sess_id) => {
+                self.session_row_in_project(config.project_id, sess_id)
+                    .await?
+            }
+            None => None,
         };
 
         // Look up visitor_id in visitor table, scoped to this project.
@@ -1361,6 +1400,10 @@ impl PerformanceService {
 }
 
 #[cfg(test)]
+#[path = "service_db_tests.rs"]
+mod db_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1395,7 +1438,7 @@ mod tests {
             }]])
             .into_connection();
 
-        let service = PerformanceService::new(Arc::new(db));
+        let service = PerformanceService::new(Arc::new(db), Arc::default());
         let result = service.has_metrics(1).await;
 
         assert!(result.is_ok());
@@ -1411,7 +1454,7 @@ mod tests {
             }]])
             .into_connection();
 
-        let service = PerformanceService::new(Arc::new(db));
+        let service = PerformanceService::new(Arc::new(db), Arc::default());
         let result = service.has_metrics(1).await;
 
         assert!(result.is_ok());
@@ -1538,7 +1581,7 @@ mod tests {
                 .append_query_results([vec![metric_model(None, None)]])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
 
         let result = service
             .record_performance_metrics(record_config(None, None))
@@ -1578,7 +1621,7 @@ mod tests {
                 .append_query_results([vec![metric_model(None, None)]])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
 
         let result = service
             .update_performance_metrics(UpdatePerformanceMetricsConfig {
@@ -1618,7 +1661,7 @@ mod tests {
                 .append_query_results([vec![metric_model(Some(3), Some(11))]])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
 
         let result = service
             .update_performance_metrics(UpdatePerformanceMetricsConfig {
@@ -1661,7 +1704,7 @@ mod tests {
                 .append_query_results([vec![metric_model(Some(3), Some(11))]])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
 
         let result = service
             .update_performance_metrics(UpdatePerformanceMetricsConfig {
@@ -1702,7 +1745,7 @@ mod tests {
                 .append_query_results([vec![metric_model(Some(3), Some(11))]])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
 
         let result = service
             .update_performance_metrics(UpdatePerformanceMetricsConfig {
@@ -1741,7 +1784,7 @@ mod tests {
                 .append_query_results([Vec::<performance_metrics::Model>::new()])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
 
         let result = service
             .update_performance_metrics(UpdatePerformanceMetricsConfig {
@@ -1883,7 +1926,7 @@ mod tests {
                 .append_query_results([[grouped_row("/compare/vs-other", 45)]])
                 .into_connection(),
         );
-        let service = PerformanceService::new(db.clone());
+        let service = PerformanceService::new(db.clone(), Arc::default());
         let filters = SpeedSegmentFilters {
             filter_path: Some("/compare/vs-other".to_string()),
             ..Default::default()

@@ -28,17 +28,9 @@ pub enum EventsError {
     Validation(String),
 }
 
-/// Cap on new `visitor` rows created per project per minute via the
-/// lookup-miss fallback below. Before ADR-040, `visitor_id` only ever came
-/// from a server-issued cookie, so row creation was bounded by real traffic.
-/// On the keyed path it's a client-supplied string, so an attacker within
-/// their ingest key's own request-rate budget can still mint one new
-/// `visitor` row per request forever by varying it — this bounds that
-/// growth independent of, and in addition to, the ingest key's rate limit.
-/// Keyed by `project_id` (bounded cardinality) rather than by key/IP, so it
-/// caps total storage growth per project regardless of how many ingest keys
-/// target it.
-const MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE: i32 = 120;
+use super::visitor_creation_cap::VisitorCreationCap;
+#[cfg(test)]
+use super::visitor_creation_cap::MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE;
 
 /// `crawler_name` recorded on events excluded because their IP belongs to a
 /// hosting/cloud/VPS network. A fixed value (never the ASN organization) so the
@@ -62,7 +54,8 @@ pub struct ClientNetwork {
 
 pub struct AnalyticsEventsService {
     db: Arc<DatabaseConnection>,
-    visitor_creation_limiter: temps_analytics::AnalyticsIngestRateLimiter,
+    /// Shared with Speed ingest, which also creates visitor rows.
+    visitor_creation_cap: VisitorCreationCap,
     traffic_settings: Arc<crate::traffic_settings::ProjectAnalyticsSettingsService>,
     traffic_filters: Arc<crate::traffic_settings::TrafficFilterService>,
     referrer_excluded_page_views: Arc<crate::traffic_settings::ReferrerExcludedPageViews>,
@@ -97,12 +90,19 @@ impl AnalyticsEventsService {
     ) -> Self {
         Self {
             db,
-            visitor_creation_limiter: temps_analytics::AnalyticsIngestRateLimiter::new(),
+            visitor_creation_cap: VisitorCreationCap::new(),
             traffic_settings,
             traffic_filters,
             referrer_excluded_page_views,
             exposure_sink: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Count new visitor rows against `cap`, the budget the other ingest
+    /// paths that create visitor rows share, instead of a private one.
+    pub fn with_visitor_creation_cap(mut self, cap: VisitorCreationCap) -> Self {
+        self.visitor_creation_cap = cap;
+        self
     }
 
     /// Hand `flag_exposure` events to `sink` from now on. A second call is
@@ -1735,11 +1735,7 @@ WHERE project_id = $1
 
             match touched {
                 Some(id) => Some(id),
-                None if !self
-                    .visitor_creation_limiter
-                    .check(project_id, Some(MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE))
-                    .await =>
-                {
+                None if !self.visitor_creation_cap.allow(project_id).await => {
                     tracing::warn!(
                         visitor_id = %visitor_id,
                         project_id,
