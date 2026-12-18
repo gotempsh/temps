@@ -376,7 +376,9 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
 step it takes ACCESS EXCLUSIVE locks on every relation it checks, alters or
 drops, including the views it recreates and the tables its foreign keys point
 at. It takes them all at once or not at all, retrying for up to 30 seconds,
-so it cannot deadlock with a write or a read under way. Each migration is
+so it cannot deadlock with a write or a read under way. The upgrade does
+the same before its first step, because it runs while the previous binary
+still serves. Each migration is
 stamped after every migration on `main` when it merges: Sea-ORM rolls back
 in registry order, so a one-step rollback must find it last.
 
