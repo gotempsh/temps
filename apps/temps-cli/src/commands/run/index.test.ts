@@ -3,7 +3,7 @@
 
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -341,7 +341,11 @@ test('a connection that never launches the agent syncs nothing, removes the stag
     expect(url.length).toBeLessThan(2000)
     expect(decodeURIComponent(url)).toContain('/home/temps/.cache/temps-run/cmd/')
     // The command never ran, so its file is removed for it.
-    expect(execScripts.some((sc) => /^rm -f '\/home\/temps\/\.cache\/temps-run\/cmd\/run-[^']+\.sh'$/.test(sc))).toBe(true)
+    expect(
+      execScripts.some((sc) =>
+        /^rm -f '\/home\/temps\/\.cache\/temps-run\/cmd\/run-[^']+\.sh' '\/home\/temps\/\.cache\/temps-run\/pipe-v2-run-[^']+\.pl'$/.test(sc),
+      ),
+    ).toBe(true)
     expect(calls).toContain('UPGRADE /v1/sandboxes/sbx_new/terminal')
     // The agent never ran: the only command is the cleanup, no sync that
     // could bring an earlier run's changes into the checkout.
@@ -440,7 +444,7 @@ test('a new sandbox is seeded only after a sync of the same checkout has finishe
   expect(r.stderr).toContain('waiting for a sync of this workspace')
 })
 
-test('an interruption while the new sandbox is uploading removes it before exiting', async () => {
+test('an interruption while the new sandbox is uploading removes it and the local archives before exiting', async () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
   writeFileSync(join(repo, 'a.txt'), 'one\n')
@@ -450,7 +454,13 @@ test('an interruption while the new sandbox is uploading removes it before exiti
   const exitCode = new Promise<number>((r) => {
     exited = r
   })
-  processControl.exit = (code: number) => exited(code)
+  const archives = () => readdirSync(tmpdir()).filter((n) => n.startsWith('temps-run-') && !n.startsWith('temps-run-home-'))
+  const before = new Set(archives())
+  let leftAtExit: string[] = []
+  processControl.exit = (code: number) => {
+    leftAtExit = archives().filter((n) => !before.has(n))
+    exited(code)
+  }
   onUploadWrite = () => {
     onUploadWrite = undefined
     process.emit('SIGTERM')
@@ -458,6 +468,8 @@ test('an interruption while the new sandbox is uploading removes it before exiti
   try {
     const run = quietly(() => resolveSandbox(api, ws, {}))
     expect(await exitCode).toBe(143)
+    // Gone by the time the process exits, not whenever the upload unwinds.
+    expect(leftAtExit).toEqual([])
     await run
     expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
   } finally {

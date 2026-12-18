@@ -33,7 +33,7 @@ import { readApiError, SandboxApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
 import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
 import { PathRewriter, RewriteChain, sameInJsonString } from './path-map.js'
-import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
+import { PIPE_HELPER, pipeHelperFile } from './pipe.js'
 import { runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
 import { conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
 import {
@@ -176,9 +176,12 @@ function sandboxName(ws: WorkspaceIdentity): string {
 }
 
 /** Send the working tree and a one-commit `.git`, unpack them, record the baseline. */
-async function upload(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
+async function upload(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, setup?: SetupProgress): Promise<void> {
   const started = Date.now()
   const bundle = buildUploadBundle(ws)
+  // An interruption exits without waiting for this function: it removes
+  // the local copy of the checkout itself.
+  if (setup) setup.disposeLocal = bundle.dispose
   try {
     // Under the sandbox user's home: `/fs/write` gives files there to that
     // user, while elsewhere they belong to root and `exec` (which runs as the
@@ -206,6 +209,7 @@ async function upload(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<
     log(`temps run: workspace ready in ${((Date.now() - started) / 1000).toFixed(1)}s`)
   } finally {
     bundle.dispose()
+    if (setup) setup.disposeLocal = undefined
   }
 }
 
@@ -283,6 +287,8 @@ async function findOrCreate(
       // First, so the setup still running alongside stops at its next step
       // and never links this directory to the sandbox being removed.
       setup.cancelled = true
+      // The archives hold a copy of the checkout; gone before we exit.
+      setup.disposeLocal?.()
       log('temps run: interrupted while setting up the sandbox; removing it…')
       if (!setup.created) {
         // Still being created: wait for it (bounded by the create request's
@@ -320,6 +326,8 @@ interface SetupProgress {
   creating: Promise<unknown>
   /** Set by the interrupt handler: setup stops and publishes nothing. */
   cancelled: boolean
+  /** Removes the local upload archives while an upload is in progress. */
+  disposeLocal?: () => void
 }
 
 /** Thrown inside setup once it was interrupted; the interrupt handler removes the sandbox. */
@@ -506,7 +514,7 @@ async function createAndSeed(
       async () => {
         notCancelled()
         stillOnRevision()
-        await upload(a, sbx, ws)
+        await upload(a, sbx, ws, setup)
         notCancelled()
         stillOnRevision()
         await updateState((state) => {
@@ -700,6 +708,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
         'contains a character JSON escapes (", \\ or a control character), so the agent sees and prints sandbox paths.',
     )
   }
+  const helper = tty ? undefined : pipeHelperFile(invocation)
   const cmd = buildRemoteCommand({
     // Nothing was uploaded to an unseeded sandbox, so a subdirectory of the
     // checkout does not exist there; start in its own directory.
@@ -709,11 +718,13 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     tty,
     tab: invocation,
     sessionToken,
+    helper,
   })
 
-  // The pipe helper is written on every piped run, so a sandbox always has
-  // the version this CLI speaks.
-  if (!tty) await writeFile(a, sbx.id, PIPE_HELPER_PATH, Buffer.from(PIPE_HELPER))
+  // The pipe helper is written for each piped run under the run's own name,
+  // so the helper it starts is the version this CLI speaks, whatever other
+  // runs in the same sandbox write meanwhile.
+  if (helper) await writeFile(a, sbx.id, helper, Buffer.from(PIPE_HELPER))
   // Per invocation, so a reattach never runs (or leaves behind) another's.
   const staged = commandFile(tab)
   await writeFile(a, sbx.id, staged, Buffer.from(commandScript(cmd)))
@@ -774,7 +785,10 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // The command removes its file when it runs; when it never ran (a tab
   // that already existed, a connection that failed) the file, with the
   // agent's arguments in it, is removed here.
-  await exec(a, sbx.id, `rm -f ${shq(staged)}`, AbortSignal.timeout(STOP_GRACE_MS)).catch(() => undefined)
+  // The helper was read when it started, so it goes too.
+  await exec(a, sbx.id, `rm -f ${shq(staged)}${helper ? ` ${shq(helper)}` : ''}`, AbortSignal.timeout(STOP_GRACE_MS)).catch(
+    () => undefined,
+  )
   // Let a periodic sync that is mid-flight finish, but not for long: the
   // agent's exit status should not wait on a slow server.
   const waitUntil = Date.now() + FINAL_SYNC_WAIT_MS

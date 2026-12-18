@@ -37,6 +37,11 @@
 /** Where the helper is written in the sandbox (under the sandbox user's home, so it owns it). */
 export const PIPE_HELPER_PATH = '/home/temps/.cache/temps-run/pipe-v2.pl'
 
+/** One run's own copy of the helper (see `runAction`), next to the shared default. */
+export function pipeHelperFile(invocation: string): string {
+  return `/home/temps/.cache/temps-run/pipe-v2-${invocation}.pl`
+}
+
 /**
  * Largest payload in one client frame. The terminal endpoint caps a
  * WebSocket message at 64 KiB, so frames (and TTY-mode writes) stay well

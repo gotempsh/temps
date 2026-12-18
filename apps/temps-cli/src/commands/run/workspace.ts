@@ -566,7 +566,11 @@ export function buildRemoteCommand(opts: {
     // below means the agent is really about to start.
     `if command -v bash >/dev/null 2>&1; then bash -lc 'command -v "$1" >/dev/null 2>&1' temps-run ${bin}; else command -v ${bin} >/dev/null 2>&1; fi || { echo ${missing} >&2; exit 127; }; `,
     // The marker: the launch, in both modes; in piped mode also the switch to frames.
-    opts.tty ? '' : 'stty raw -echo 2>/dev/null; ',
+    // Frames need a raw, silent PTY: in a cooked one control bytes are
+    // eaten and input echoes into the output stream.
+    opts.tty
+      ? ''
+      : 'stty raw -echo || { echo "temps run: piped mode needs a working stty in the sandbox image to put the terminal in raw mode" >&2; exit 127; }; ',
     `printf '\\033]777;temps-run-ready\\007'; `,
     `if command -v bash >/dev/null 2>&1; then ${runner} bash -lc 'exec "$@"' temps-run ${argv}; `,
     `else ${runner} ${argv}; fi`,

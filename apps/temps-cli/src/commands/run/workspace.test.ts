@@ -459,10 +459,14 @@ describe('remote command', () => {
     const d = scratch()
     const helper = join(d, 'pipe.pl')
     writeFileSync(helper, PIPE_HELPER)
+    // No terminal here: a stand-in stty that succeeds, as on a real PTY.
+    const bin = scratch()
+    writeFileSync(join(bin, 'stty'), '#!/bin/sh\nexit 0\n')
+    chmodSync(join(bin, 'stty'), 0o755)
     const r = spawnSync(
       'sh',
       ['-c', buildRemoteCommand({ dir: d, binary: 'echo', args: ['hi'], tty: false, tab: `t${Date.now()}`, helper })],
-      { cwd: '/' },
+      { cwd: '/', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
     )
     const marker = Buffer.from(READY_MARKER)
     expect(r.stdout.subarray(0, marker.length).equals(marker)).toBe(true)
@@ -503,6 +507,20 @@ describe('remote command', () => {
     expect(ok.status).toBe(0)
     expect(ok.stdout).toContain('started')
     rmSync('/tmp/temps-run/t2.pid', { force: true })
+  })
+
+  test('piped mode stops before the marker when the terminal cannot be made raw', () => {
+    const bin = scratch()
+    writeFileSync(join(bin, 'stty'), '#!/bin/sh\necho "stty: not a tty" >&2\nexit 1\n')
+    chmodSync(join(bin, 'stty'), 0o755)
+    const r = spawnSync('sh', ['-c', buildRemoteCommand({ dir: scratch(), binary: 'echo', args: ['hi'], tty: false, tab: 't3' })], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    })
+    expect(r.status).toBe(127)
+    expect(r.stdout).not.toContain(READY_MARKER)
+    expect(r.stderr).toContain('needs a working stty')
+    rmSync('/tmp/temps-run/t3.pid', { force: true })
   })
 
   test('shq survives single quotes', () => {
