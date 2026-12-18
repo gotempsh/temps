@@ -22,19 +22,22 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, type Hash, randomBytes } from 'node:crypto'
 import {
   closeSync,
+  copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
@@ -160,39 +163,77 @@ export interface LockOptions {
   onWait?: () => void
 }
 
+/** How often a held lock's mtime is refreshed, so a long hold never looks stale by age. */
+const LOCK_HEARTBEAT_MS = 30_000
+
+/**
+ * Move a stale lock aside, but only if it is still the one we judged stale
+ * (`seen` is its content then). Between our look and the move another
+ * process may have taken it over and created a fresh one; a lock moved by
+ * mistake is put back (unless a newer one already exists) and we report
+ * failure, so the caller looks again instead of entering with its owner.
+ */
+export function takeOverStale(lock: string, seen: string): boolean {
+  const aside = `${lock}.${randomBytes(6).toString('hex')}.stale`
+  try {
+    renameSync(lock, aside)
+  } catch {
+    return false // gone already: just try to acquire again
+  }
+  let moved = ''
+  try {
+    moved = readFileSync(aside, 'utf8')
+  } catch {
+    // unreadable: treat as not the one we saw
+  }
+  if (moved === seen) {
+    rmSync(aside, { force: true })
+    return true
+  }
+  try {
+    linkSync(aside, lock)
+  } catch {
+    // a newer lock exists already; the one we moved cannot go back
+  }
+  rmSync(aside, { force: true })
+  return false
+}
+
 /**
  * Run `fn` holding an exclusive lock file (`O_EXCL`, so it works across
- * processes). A lock whose owner has exited, or that is older than
- * `staleMs`, is taken over, so a crashed run never wedges later ones.
+ * processes). The file holds an owner token (`pid:random`): only the owner
+ * removes it, and a lock whose owner has exited, or that has not been
+ * refreshed for `staleMs` (holders refresh it every 30 s), is taken over
+ * with {@link takeOverStale}, so a crashed run never wedges later ones.
  */
 export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, opts: LockOptions = {}): Promise<T> {
   const timeoutMs = opts.timeoutMs ?? 30_000
-  const staleMs = opts.staleMs ?? 60 * 60 * 1000
+  const staleMs = opts.staleMs ?? 10 * 60 * 1000
   const deadline = Date.now() + timeoutMs
+  const token = `${process.pid}:${randomBytes(6).toString('hex')}`
   mkdirSync(dirname(lock), { recursive: true, mode: 0o700 })
   let warned = false
   for (;;) {
     try {
       const fd = openSync(lock, 'wx', 0o600)
-      writeSync(fd, String(process.pid))
+      writeSync(fd, token)
       closeSync(fd)
       break
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
     }
+    let seen: string
     let stale = false
     try {
-      const owner = Number(readFileSync(lock, 'utf8').trim())
+      seen = readFileSync(lock, 'utf8')
+      const owner = Number(seen.split(':')[0])
       const age = Date.now() - statSync(lock).mtimeMs
       // An empty file is a lock being written right now, not a dead one.
       stale = age > staleMs || (Number.isInteger(owner) && owner > 0 && !pidAlive(owner))
     } catch {
       continue // released between our open and our read: try again
     }
-    if (stale) {
-      rmSync(lock, { force: true })
-      continue
-    }
+    if (stale && takeOverStale(lock, seen)) continue
     if (Date.now() > deadline) {
       throw new LockTimeoutError(lock)
     }
@@ -202,14 +243,29 @@ export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, op
     }
     await new Promise((r) => setTimeout(r, 100))
   }
+  const ours = () => {
+    try {
+      return readFileSync(lock, 'utf8') === token
+    } catch {
+      return false
+    }
+  }
+  const heartbeat = setInterval(() => {
+    if (!ours()) return
+    const now = new Date()
+    try {
+      utimesSync(lock, now, now)
+    } catch {
+      // removed meanwhile; nothing to refresh
+    }
+  }, LOCK_HEARTBEAT_MS)
+  heartbeat.unref()
   try {
     return await fn()
   } finally {
-    try {
-      unlinkSync(lock)
-    } catch {
-      // already taken over as stale; nothing of ours to remove
-    }
+    clearInterval(heartbeat)
+    // Only our own: after a takeover the file belongs to someone else.
+    if (ours()) rmSync(lock, { force: true })
   }
 }
 
@@ -241,6 +297,14 @@ export function workspaceLockFile(key: string, file = stateFile()): string {
  */
 export function pullLockFile(key: string, file = stateFile()): string {
   return join(dirname(file), 'run-locks', `${key}.pull.lock`)
+}
+
+/**
+ * Where a sync point is kept when a patch was applied locally but could not
+ * be recorded in the sandbox; the next sync records it before anything else.
+ */
+export function pendingSyncFile(sandboxId: string, file = stateFile()): string {
+  return join(dirname(file), 'run-pending', `${sandboxId}.tree`)
 }
 
 /**
@@ -333,17 +397,23 @@ export function entryExists(path: string): boolean {
 }
 
 export interface UploadBundle {
-  /** Gzipped tar of the working tree. */
-  tree: Buffer
+  /** Gzipped tar of the working tree (a file in a private temp dir). */
+  tree: string
   /** Gzipped tar of a one-commit `.git`, or null outside git. */
-  gitDir: Buffer | null
+  gitDir: string | null
+  /** Remove the temp dir. */
+  dispose(): void
 }
 
-/** Build the tarballs `upload` sends. */
+/**
+ * Build the tarballs `upload` sends, as files: a big repository never has to
+ * fit in memory, and `upload` reads them back one piece at a time.
+ */
 export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
   const scratch = mkdtempSync(join(tmpdir(), 'temps-run-'))
+  const dispose = () => rmSync(scratch, { recursive: true, force: true })
   try {
-    let tree: Buffer
+    const tree = join(scratch, 'tree.tgz')
     const files = listFiles(id.root, id.isGit)
     if (files) {
       // Drop paths that no longer exist (deleted but not staged): tar would
@@ -355,18 +425,12 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
         .filter((p) => p !== '' && entryExists(join(id.root, p)))
       const list = join(scratch, 'files')
       writeFileSync(list, existing.join('\0'))
-      tree = execFileSync('tar', ['-czf', '-', '--null', '-T', list], {
-        cwd: id.root,
-        maxBuffer: 1024 * 1024 * 1024,
-      })
+      execFileSync('tar', ['-czf', tree, '--null', '-T', list], { cwd: id.root, stdio: ['ignore', 'ignore', 'inherit'] })
     } else {
-      tree = execFileSync('tar', ['-czf', '-', '.'], {
-        cwd: id.root,
-        maxBuffer: 1024 * 1024 * 1024,
-      })
+      execFileSync('tar', ['-czf', tree, '.'], { cwd: id.root, stdio: ['ignore', 'ignore', 'inherit'] })
     }
 
-    let gitDir: Buffer | null = null
+    let gitDir: string | null = null
     if (id.isGit) {
       const clone = join(scratch, 'clone')
       const origin = git(id.root, ['remote', 'get-url', 'origin'])
@@ -388,25 +452,40 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
         }
         if (origin) execFileSync('git', ['-C', clone, 'remote', 'add', 'origin', origin], { stdio: 'ignore' })
       }
-      gitDir = execFileSync('tar', ['-czf', '-', '.git'], {
-        cwd: clone,
-        maxBuffer: 1024 * 1024 * 1024,
-      })
+      gitDir = join(scratch, 'git.tgz')
+      execFileSync('tar', ['-czf', gitDir, '.git'], { cwd: clone, stdio: ['ignore', 'ignore', 'inherit'] })
+      rmSync(clone, { recursive: true, force: true })
     }
-    return { tree, gitDir }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true })
+    return { tree, gitDir, dispose }
+  } catch (e) {
+    dispose()
+    throw e
   }
 }
 
 /** Largest piece sent in one `/fs/write` (base64 grows it by a third; the route caps bodies at 64 MiB). */
 export const UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024
 
-export function chunk(buf: Buffer, size = UPLOAD_CHUNK_BYTES): Buffer[] {
-  const parts: Buffer[] = []
-  for (let i = 0; i < buf.length; i += size) parts.push(buf.subarray(i, i + size))
-  if (parts.length === 0) parts.push(Buffer.alloc(0))
-  return parts
+/**
+ * A file's contents in pieces of at most `size`, read as they are needed so
+ * only one piece is in memory at a time. An empty file yields one empty
+ * piece, so the receiving side always has something to concatenate.
+ */
+export function* filePieces(path: string, size = UPLOAD_CHUNK_BYTES): Generator<Buffer> {
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.alloc(size)
+    let any = false
+    for (;;) {
+      const n = readSync(fd, buf, 0, size, null)
+      if (n === 0) break
+      any = true
+      yield Buffer.from(buf.subarray(0, n))
+    }
+    if (!any) yield Buffer.alloc(0)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 /**
@@ -514,24 +593,12 @@ export function parsePullOutput(stdout: string): PullHeader {
   return { tree: m[1] as string, size: Number(m[2]), hash: m[3] as string, parts }
 }
 
-/** Git's blob id for `data` (SHA-1 or SHA-256 to match `expected`'s length). */
-export function gitBlobHash(data: Buffer, expected: string): string {
-  return createHash(expected.length === 64 ? 'sha256' : 'sha1')
-    .update(`blob ${data.length}\0`)
-    .update(data)
-    .digest('hex')
-}
-
-/** Reassemble the pieces and check them against the header; throws if anything is missing or changed. */
-export function assemblePatch(header: PullHeader, pieces: Buffer[]): Buffer {
-  const patch = Buffer.concat(pieces)
-  if (patch.length !== header.size) {
-    throw new Error(`the patch from the sandbox is incomplete (${patch.length} of ${header.size} bytes); nothing was applied`)
-  }
-  if (gitBlobHash(patch, header.hash) !== header.hash) {
-    throw new Error('the patch from the sandbox does not match its checksum; nothing was applied')
-  }
-  return patch
+/**
+ * Git's blob id of a patch fed in pieces: the header needs the total size,
+ * which the sandbox reports up front. SHA-1 or SHA-256 to match `expected`.
+ */
+export function blobHasher(size: number, expected: string): Hash {
+  return createHash(expected.length === 64 ? 'sha256' : 'sha1').update(`blob ${size}\0`)
 }
 
 /** Script that moves the sync point to `tree` after a successful pull. */
@@ -539,23 +606,33 @@ export function advanceScript(dir: string, tree: string): string {
   return [`cd ${shq(dir)} || exit 1`, `now=${shq(tree)}`, ...RECORD_BASELINE].join('\n')
 }
 
-/** Apply a patch from `pull` to the local checkout. */
-export function applyPatch(root: string, patch: Buffer): { ok: boolean; message: string } {
-  if (patch.length === 0) return { ok: true, message: 'No changes in the sandbox since the last sync.' }
-  const res = spawnSync('git', ['apply', '--binary', '--whitespace=nowarn', '-'], {
-    cwd: root,
-    input: patch,
-  })
+/** Apply a patch file from `pull` to the local checkout, without loading it into memory. */
+export function applyPatchFile(root: string, file: string): { ok: boolean; message: string } {
+  if (statSync(file).size === 0) return { ok: true, message: 'No changes in the sandbox since the last sync.' }
+  const res = spawnSync('git', ['apply', '--binary', '--whitespace=nowarn', file], { cwd: root, encoding: 'utf8' })
   if (res.status === 0) {
-    const files = (patch.toString('latin1').match(/^diff --git /gm) ?? []).length
+    const stat = spawnSync('git', ['apply', '--numstat', file], { cwd: root, encoding: 'utf8' })
+    const files = stat.status === 0 ? stat.stdout.split('\n').filter((l) => l.trim() !== '').length : 0
     return { ok: true, message: `Applied ${files} changed file(s) from the sandbox.` }
   }
   const saved = join(tmpdir(), `temps-run-${Date.now()}.patch`)
-  writeFileSync(saved, patch)
+  copyFileSync(file, saved)
   return {
     ok: false,
     message:
-      `Could not apply the sandbox's changes cleanly (${(res.stderr ?? Buffer.alloc(0)).toString().trim()}). ` +
+      `Could not apply the sandbox's changes cleanly (${(res.stderr ?? '').trim()}). ` +
       `The patch is saved at ${saved}; apply it by hand with \`git apply --3way ${saved}\`.`,
+  }
+}
+
+/** {@link applyPatchFile} for a patch already in memory. */
+export function applyPatch(root: string, patch: Buffer): { ok: boolean; message: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'temps-run-apply-'))
+  try {
+    const file = join(dir, 'patch')
+    writeFileSync(file, patch)
+    return applyPatchFile(root, file)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 }

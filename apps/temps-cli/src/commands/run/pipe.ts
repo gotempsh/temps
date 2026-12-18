@@ -247,7 +247,9 @@ sub frame {
 my ($ibuf, $pend) = ('', '');
 my ($tty_open, $in_open, $out_open, $err_open, $eof_req) = (1, 1, 1, 1, 0);
 my ($status, $reaped_at);
-while ($out_open || $err_open) {
+# Until the program has exited and its output is drained: a program that
+# closes stdout and stderr early may still be reading stdin.
+while ($out_open || $err_open || !defined $status) {
   my ($rin, $win) = ('', '');
   vec($rin, fileno(STDIN), 1) = 1 if $tty_open && length($pend) < $MAX_PENDING;
   vec($rin, fileno($out_r), 1) = 1 if $out_open;

@@ -181,6 +181,14 @@ describe.skipIf(!hasPerl)('pipe helper', () => {
     expect(r.raw).toBe('')
   })
 
+  test('a program that closes its output early still gets its stdin and its end', async () => {
+    const r = await runHelper(
+      ['sh', '-c', 'exec 1>&- 2>&-; cat > /dev/null; exit 3'],
+      [...encodeStdin(Buffer.from('input the program reads after closing its output\n')), encodeFrame(FRAME_STDIN_EOF)],
+    )
+    expect(r.exit).toBe('3')
+  })
+
   test('death by signal is reported as 128+N', async () => {
     const r = await runHelper(['sh', '-c', 'kill -TERM $$'], [])
     expect(r.exit).toBe('143')

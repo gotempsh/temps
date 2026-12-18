@@ -26,9 +26,8 @@ import {
   branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
-  chunk,
+  filePieces,
   identifyWorkspace,
-  assemblePatch,
   parsePullOutput,
   PATCH_PART_BYTES,
   pullScript,
@@ -36,12 +35,14 @@ import {
   readState,
   remoteDir,
   shq,
+  takeOverStale,
   updateState,
   withFileLock,
   workspaceKey,
   writeState,
 } from './workspace'
 import { FRAME_EXIT, FRAME_STDOUT, FrameDecoder, PIPE_HELPER } from './pipe'
+import { type SandboxOps, syncOnce } from './sync'
 
 const dirs: string[] = []
 function scratch(): string {
@@ -80,21 +81,21 @@ function pullFrom(box: string): { code: number; stderr: string; tree: string; pa
   const r = sh(box, pullScript(box, out))
   if (r.code !== 0) return { code: r.code, stderr: r.stderr, tree: '', patch: Buffer.alloc(0) }
   const header = parsePullOutput(r.stdout)
-  const patch = assemblePatch(
-    header,
-    header.parts.map((p) => readFileSync(join(out, p))),
-  )
+  const patch = Buffer.concat(header.parts.map((p) => readFileSync(join(out, p))))
+  expect(patch.length).toBe(header.size)
   return { code: 0, stderr: r.stderr, tree: header.tree, patch }
 }
 
 /** Unpack an upload bundle the way the sandbox does. */
-function unpack(bundle: { tree: Buffer; gitDir: Buffer | null }, into: string): void {
-  writeFileSync(join(into, '..', 'tree.tgz'), bundle.tree)
-  execFileSync('tar', ['-xzf', join(into, '..', 'tree.tgz'), '-C', into])
-  if (bundle.gitDir) {
-    writeFileSync(join(into, '..', 'git.tgz'), bundle.gitDir)
-    execFileSync('tar', ['-xzf', join(into, '..', 'git.tgz'), '-C', into])
-    execFileSync('git', ['-C', into, 'reset', '-q'])
+function unpack(bundle: { tree: string; gitDir: string | null; dispose(): void }, into: string): void {
+  try {
+    execFileSync('tar', ['-xzf', bundle.tree, '-C', into])
+    if (bundle.gitDir) {
+      execFileSync('tar', ['-xzf', bundle.gitDir, '-C', into])
+      execFileSync('git', ['-C', into, 'reset', '-q'])
+    }
+  } finally {
+    bundle.dispose()
   }
 }
 
@@ -183,6 +184,26 @@ describe('file lock', () => {
     const dead = spawnSync('sh', ['-c', 'echo $$']).stdout.toString().trim()
     writeFileSync(lock, dead)
     expect(await withFileLock(lock, () => 'ran', { timeoutMs: 2000 })).toBe('ran')
+  })
+
+  test('releasing never removes a lock that is no longer ours', async () => {
+    const lock = join(scratch(), 'x.lock')
+    await withFileLock(lock, () => {
+      // Taken over meanwhile (we looked stale to someone).
+      writeFileSync(lock, '999999:someone-else')
+    })
+    expect(readFileSync(lock, 'utf8')).toBe('999999:someone-else')
+  })
+
+  test('a stale lock replaced before the takeover is put back, not removed', () => {
+    const lock = join(scratch(), 'x.lock')
+    writeFileSync(lock, '123:new-owner')
+    // We judged an older content stale; the file now holds a new owner's.
+    expect(takeOverStale(lock, '42:dead-owner')).toBe(false)
+    expect(readFileSync(lock, 'utf8')).toBe('123:new-owner')
+    writeFileSync(lock, '42:dead-owner')
+    expect(takeOverStale(lock, '42:dead-owner')).toBe(true)
+    expect(existsSync(lock)).toBe(false)
   })
 
   test('a live holder times out with the path to delete', async () => {
@@ -473,30 +494,10 @@ describe('upload and pull round trip', () => {
     const out = join(scratch(), 'pull')
     const header = parsePullOutput(sh(box, pullScript(box, out)).stdout)
     expect(header.parts.length).toBeGreaterThan(1)
-    const patch = assemblePatch(
-      header,
-      header.parts.map((p) => readFileSync(join(out, p))),
-    )
+    const patch = Buffer.concat(header.parts.map((p) => readFileSync(join(out, p))))
+    expect(patch.length).toBe(header.size)
     expect(applyPatch(root, patch).ok).toBe(true)
     expect(readFileSync(join(root, 'big.bin')).equals(big)).toBe(true)
-  })
-
-  test('a missing or altered piece is refused before anything is applied', () => {
-    const root = gitRepo()
-    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
-    const box = join(scratch(), 'workspace')
-    mkdirSync(box)
-    unpack(bundle, box)
-    sh(box, baselineScript(box))
-    writeFileSync(join(box, 'a.txt'), 'agent version\n')
-    const out = join(scratch(), 'pull')
-    const header = parsePullOutput(sh(box, pullScript(box, out)).stdout)
-    const piece = readFileSync(join(out, header.parts[0] as string))
-    expect(() => assemblePatch(header, [piece.subarray(0, piece.length - 1)])).toThrow(/incomplete/)
-    const altered = Buffer.from(piece)
-    altered[altered.length - 2] = altered[altered.length - 2] === 0x41 ? 0x42 : 0x41
-    expect(() => assemblePatch(header, [altered])).toThrow(/checksum/)
-    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('one\n')
   })
 
   test('parsePullOutput rejects output that does not start with a tree id', () => {
@@ -504,7 +505,97 @@ describe('upload and pull round trip', () => {
   })
 })
 
-test('chunk splits at the size and never returns nothing', () => {
-  expect(chunk(Buffer.alloc(10), 4).map((b) => b.length)).toEqual([4, 4, 2])
-  expect(chunk(Buffer.alloc(0), 4).map((b) => b.length)).toEqual([0])
+test('filePieces reads a file in pieces and never yields nothing', () => {
+  const d = scratch()
+  writeFileSync(join(d, 'ten'), Buffer.alloc(10, 7))
+  writeFileSync(join(d, 'empty'), '')
+  expect([...filePieces(join(d, 'ten'), 4)].map((b) => b.length)).toEqual([4, 4, 2])
+  expect(Buffer.concat([...filePieces(join(d, 'ten'), 4)]).equals(Buffer.alloc(10, 7))).toBe(true)
+  expect([...filePieces(join(d, 'empty'), 4)].map((b) => b.length)).toEqual([0])
+})
+
+describe('syncOnce', () => {
+  /** A local directory standing in for the sandbox. */
+  function setup(opts: { failAdvance?: () => boolean; tamper?: (piece: Buffer) => Buffer } = {}) {
+    const root = gitRepo()
+    const ws = identifyWorkspace(root, 'u')
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(ws), box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    const ops: SandboxOps = {
+      exec: async (script) => {
+        if (script.includes('commit-tree') && opts.failAdvance?.()) {
+          return { exit_code: 6, stdout: '', stderr: 'could not record the sync point (disk full)' }
+        }
+        const r = sh('/', script)
+        return { exit_code: r.code, stdout: r.stdout, stderr: r.stderr }
+      },
+      readFile: async (path) => (opts.tamper ? opts.tamper(readFileSync(path)) : readFileSync(path)),
+    }
+    const logs: string[] = []
+    const pendingFile = join(scratch(), 'pending', 'sbx_test.tree')
+    const outDir = join(scratch(), 'pull')
+    const sync = () =>
+      syncOnce(ops, {
+        ws,
+        sandboxId: 'sbx_test',
+        workDir: box,
+        quiet: false,
+        log: (m) => logs.push(m),
+        pendingFile,
+        outDir,
+      })
+    return { root, box, sync, logs }
+  }
+
+  test('applies the changes, then has nothing left to apply', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nagent\n')
+    expect(await t.sync()).toBe(true)
+    expect(t.logs.at(-1)).toContain('No changes')
+  })
+
+  test('a sync point that could not be recorded is recorded first next time, and nothing is applied twice', async () => {
+    let failing = true
+    const t = setup({ failAdvance: () => failing })
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('could not be recorded')
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\n')
+
+    // Still failing: nothing new is pulled, so nothing is applied twice.
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\nsecond\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.at(-1)).toContain('not syncing yet')
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\n')
+
+    failing = false
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
+  })
+
+  test('a truncated piece is refused and nothing is applied', async () => {
+    const t = setup({ tamper: (b) => b.subarray(0, b.length - 1) })
+    writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('incomplete')
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+  })
+
+  test('an altered piece is refused and nothing is applied', async () => {
+    const t = setup({
+      tamper: (b) => {
+        const c = Buffer.from(b)
+        c[c.length - 2] = c[c.length - 2] === 0x41 ? 0x42 : 0x41
+        return c
+      },
+    })
+    writeFileSync(join(t.box, 'a.txt'), 'agent\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('checksum')
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\n')
+  })
 })

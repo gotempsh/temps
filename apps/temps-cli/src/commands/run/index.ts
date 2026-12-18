@@ -21,7 +21,7 @@
  * shim on PATH — can point at it unchanged.
  */
 
-import { realpathSync } from 'node:fs'
+import { realpathSync, statSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import type { Command } from 'commander'
 
@@ -33,35 +33,29 @@ import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANS
 import { PathRewriter, RewriteChain } from './path-map.js'
 import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
 import { runAgentSession, STOP_GRACE_MS } from './session.js'
+import { type SandboxOps, syncOnce } from './sync.js'
 import {
-  advanceScript,
-  applyPatch,
   baselineScript,
-  branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
-  chunk,
+  filePieces,
   identifyWorkspace,
   LockTimeoutError,
   newTabId,
-  parsePullOutput,
+  pendingSyncFile,
   pidFile,
-  pullScript,
+  pullLockFile,
   READY_MARKER,
   readState,
   remoteDir,
   shq,
-  assemblePatch,
-  pullCleanupScript,
-  pullLockFile,
-  pullOutDir,
   updateState,
   withFileLock,
   workspaceLockFile,
   type WorkspaceIdentity,
 } from './workspace.js'
 
-interface Api {
+export interface Api {
   baseUrl: string
   apiKey: string
 }
@@ -171,45 +165,52 @@ function sandboxName(ws: WorkspaceIdentity): string {
 async function upload(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
   const started = Date.now()
   const bundle = buildUploadBundle(ws)
-  // Under the sandbox user's home: `/fs/write` gives files there to that
-  // user, while elsewhere they belong to root and `exec` (which runs as the
-  // sandbox user) could not read them back.
-  const staging = '/home/temps/.cache/temps-run/upload'
-  const sizes: string[] = []
-  const pieces: Array<[string, Buffer]> = []
-  chunk(bundle.tree).forEach((part, i) => pieces.push([`${staging}/tree.${String(i).padStart(4, '0')}`, part]))
-  sizes.push(`${(bundle.tree.length / 1024 / 1024).toFixed(1)} MiB of files`)
-  if (bundle.gitDir) {
-    chunk(bundle.gitDir).forEach((part, i) => pieces.push([`${staging}/git.${String(i).padStart(4, '0')}`, part]))
-    sizes.push(`${(bundle.gitDir.length / 1024 / 1024).toFixed(1)} MiB of git history`)
-  }
-  log(`temps run: uploading ${sizes.join(' and ')}…`)
-  for (const [path, part] of pieces) await writeFile(a, sbx.id, path, part)
+  try {
+    // Under the sandbox user's home: `/fs/write` gives files there to that
+    // user, while elsewhere they belong to root and `exec` (which runs as the
+    // sandbox user) could not read them back.
+    const staging = '/home/temps/.cache/temps-run/upload'
+    const mib = (file: string) => (statSync(file).size / 1024 / 1024).toFixed(1)
+    const sizes = [`${mib(bundle.tree)} MiB of files`]
+    if (bundle.gitDir) sizes.push(`${mib(bundle.gitDir)} MiB of git history`)
+    log(`temps run: uploading ${sizes.join(' and ')}…`)
+    // One piece in memory at a time, read from the archive files.
+    const archives: Array<[string, string]> = [['tree', bundle.tree]]
+    if (bundle.gitDir) archives.push(['git', bundle.gitDir])
+    for (const [name, file] of archives) {
+      let i = 0
+      for (const piece of filePieces(file)) {
+        await writeFile(a, sbx.id, `${staging}/${name}.${String(i++).padStart(4, '0')}`, piece)
+      }
+    }
 
-  const wd = sbx.cwd
-  const script = [
-    'set -e',
-    `mkdir -p ${shq(wd)}`,
-    // -P: GNU tar otherwise writes a mode-000 placeholder for each symlink
-    // whose target contains `..` and swaps the link in at the end, which
-    // fails on some bind mounts. The archive is ours, built from
-    // `git ls-files`, so member names are relative and never contain `..`.
-    `cat ${staging}/tree.* | tar -xzPf - -C ${shq(wd)}`,
-    bundle.gitDir
-      ? `cat ${staging}/git.* | tar -xzPf - -C ${shq(wd)} && git -C ${shq(wd)} reset -q`
-      : 'true',
-    `rm -rf ${staging}`,
-    baselineScript(wd),
-  ].join('\n')
-  const res = await exec(a, sbx.id, script)
-  if (res.exit_code !== 0) {
-    throw new Error(`Unpacking the workspace in ${sbx.id} failed (exit ${res.exit_code}): ${res.stderr.trim()}`)
+    const wd = sbx.cwd
+    const script = [
+      'set -e',
+      `mkdir -p ${shq(wd)}`,
+      // -P: GNU tar otherwise writes a mode-000 placeholder for each symlink
+      // whose target contains `..` and swaps the link in at the end, which
+      // fails on some bind mounts. The archive is ours, built from
+      // `git ls-files`, so member names are relative and never contain `..`.
+      `cat ${staging}/tree.* | tar -xzPf - -C ${shq(wd)}`,
+      bundle.gitDir
+        ? `cat ${staging}/git.* | tar -xzPf - -C ${shq(wd)} && git -C ${shq(wd)} reset -q`
+        : 'true',
+      `rm -rf ${staging}`,
+      baselineScript(wd),
+    ].join('\n')
+    const res = await exec(a, sbx.id, script)
+    if (res.exit_code !== 0) {
+      throw new Error(`Unpacking the workspace in ${sbx.id} failed (exit ${res.exit_code}): ${res.stderr.trim()}`)
+    }
+    log(`temps run: workspace ready in ${((Date.now() - started) / 1000).toFixed(1)}s`)
+  } finally {
+    bundle.dispose()
   }
-  log(`temps run: workspace ready in ${((Date.now() - started) / 1000).toFixed(1)}s`)
 }
 
 /** Find this directory's sandbox, or create and seed one. */
-async function resolveSandbox(
+export async function resolveSandbox(
   a: Api,
   ws: WorkspaceIdentity,
   opts: RunOptions,
@@ -251,22 +252,30 @@ async function findOrCreate(
   )
   if (!created) throw new Error('Creating the sandbox returned 404; is this server new enough?')
   const sbx = created.sandbox
-  if (opts.upload !== false) {
-    try {
-      await upload(a, sbx, ws)
-    } catch (err) {
-      // The directory is not linked to it yet, so nothing would ever reuse
-      // or remove it: remove it now and let the next run start clean.
-      // Same call as `temps sandbox rm`.
-      const removed = await request(a, `/${encodeURIComponent(sbx.id)}/stop`, { method: 'POST' }).then(
-        () => true,
-        () => false,
-      )
-      const tail = removed
-        ? `Removed the new sandbox ${sbx.id}.`
-        : `Could not remove the new sandbox ${sbx.id}; remove it with \`temps sandbox rm ${sbx.id}\`.`
-      throw new Error(`${(err as Error).message}\n${tail}`)
-    }
+  if (opts.upload === false) {
+    // Not seeded: no checkout and no sync point, so it is neither linked to
+    // this directory (a later run would reuse it instead of uploading) nor
+    // synced back.
+    log(
+      `temps run: created ${sbx.id} without uploading; it is not linked to this directory and nothing ` +
+        `syncs back. Reuse it with --sandbox ${sbx.id}.`,
+    )
+    return { sbx, managed: false }
+  }
+  try {
+    await upload(a, sbx, ws)
+  } catch (err) {
+    // The directory is not linked to it yet, so nothing would ever reuse
+    // or remove it: remove it now and let the next run start clean.
+    // Same call as `temps sandbox rm`.
+    const removed = await request(a, `/${encodeURIComponent(sbx.id)}/stop`, { method: 'POST' }).then(
+      () => true,
+      () => false,
+    )
+    const tail = removed
+      ? `Removed the new sandbox ${sbx.id}.`
+      : `Could not remove the new sandbox ${sbx.id}; remove it with \`temps sandbox rm ${sbx.id}\`.`
+    throw new Error(`${(err as Error).message}\n${tail}`)
   }
   // Linked only once it is ready to use.
   await updateState((state) => {
@@ -288,45 +297,16 @@ async function findOrCreate(
  */
 async function pull(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet = false): Promise<boolean> {
   try {
-    return await withFileLock(pullLockFile(ws.key), () => pullLocked(a, sbx, ws, quiet), {
+    const ops: SandboxOps = { exec: (script) => exec(a, sbx.id, script), readFile: (path) => readFile(a, sbx.id, path) }
+    const sync = () =>
+      syncOnce(ops, { ws, sandboxId: sbx.id, workDir: sbx.cwd, quiet, log, pendingFile: pendingSyncFile(sbx.id) })
+    return await withFileLock(pullLockFile(ws.key), sync, {
       timeoutMs: quiet ? 0 : 10 * 60 * 1000,
       onWait: quiet ? undefined : () => log('temps run: waiting for another sync of this workspace to finish…'),
     })
   } catch (e) {
     if (quiet && e instanceof LockTimeoutError) return false
     throw e
-  }
-}
-
-async function pullLocked(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet: boolean): Promise<boolean> {
-  const outDir = pullOutDir()
-  try {
-    const res = await exec(a, sbx.id, pullScript(sbx.cwd, outDir))
-    if (res.exit_code !== 0) {
-      log(`temps run: could not read changes from ${sbx.id}: ${res.stderr.trim()}`)
-      return false
-    }
-    const header = parsePullOutput(res.stdout)
-    const pieces: Buffer[] = []
-    for (const part of header.parts) pieces.push(await readFile(a, sbx.id, `${outDir}/${part}`))
-    const patch = assemblePatch(header, pieces)
-    // The sandbox holds work for one branch. If the checkout moved to another
-    // one meanwhile, applying would put that work on the wrong branch, and
-    // recording the sync point would lose it for the right one.
-    const moved = branchMismatch(ws, sbx.id)
-    if (moved) {
-      if (patch.length > 0) log(`temps run: not applying the sandbox's changes: ${moved}`)
-      return false
-    }
-    const applied = applyPatch(ws.root, patch)
-    if (!quiet || patch.length > 0) log(`temps run: ${applied.message}`)
-    if (applied.ok && patch.length > 0) {
-      const adv = await exec(a, sbx.id, advanceScript(sbx.cwd, header.tree))
-      if (adv.exit_code !== 0) log(`temps run: could not record the sync point: ${adv.stderr.trim()}`)
-    }
-    return applied.ok
-  } finally {
-    await exec(a, sbx.id, pullCleanupScript(outDir)).catch(() => undefined)
   }
 }
 
