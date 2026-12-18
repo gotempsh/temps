@@ -78,25 +78,37 @@ pub struct ManifestCursor {
 }
 
 /// One process's claim on compacting a container, from
-/// [`ManifestRepo::try_lock_compaction`]: a transaction-scoped Postgres
-/// advisory lock, released by [`Self::release`] or, failing that, when the
-/// transaction ends with its connection.
+/// [`ManifestRepo::try_lock_compaction`]: a session-level Postgres advisory
+/// lock held on a connection of its own, outside the pool, so compaction's
+/// queries never wait for the connection the lock sits on (a pool of one
+/// connection still works). Closing that connection releases the lock;
+/// [`Self::release`] does it, and dropping the lease closes the socket,
+/// which the server treats the same way.
 pub struct CompactionLease {
     container_id: String,
-    txn: sea_orm::DatabaseTransaction,
+    /// `None` on a database that is not Postgres (unit tests on a mock),
+    /// where there is no other process to exclude.
+    conn: Option<sea_orm::sqlx::PgConnection>,
 }
 
 impl CompactionLease {
-    pub async fn release(self) {
-        if let Err(e) = self.txn.rollback().await {
+    pub async fn release(mut self) {
+        use sea_orm::sqlx::Connection;
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if let Err(e) = conn.close().await {
             tracing::warn!(
                 container_id = self.container_id,
                 error = %e,
-                "could not release a log compaction lock; it goes with its connection"
+                "could not close a log compaction lock connection; the server releases its lock when the socket goes"
             );
         }
     }
 }
+
+/// How long opening the connection for a compaction lock may take.
+const COMPACTION_LOCK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How [`ManifestRepo::retire_if_all_live`] ended.
 #[derive(Debug)]
@@ -796,33 +808,48 @@ impl ManifestRepo {
         &self,
         container_id: &str,
     ) -> Result<Option<CompactionLease>, LogAggregatorError> {
-        let txn = self
-            .db
-            .begin()
-            .await
-            .map_err(LogAggregatorError::Database)?;
-        let row = txn
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT pg_try_advisory_xact_lock(\
-                 hashtextextended('log-chunk-compaction:' || $1, 0)) AS locked",
-                [Value::from(container_id)],
-            ))
-            .await
-            .map_err(LogAggregatorError::Database)?;
-        let locked = match row {
-            Some(row) => row
-                .try_get::<bool>("", "locked")
-                .map_err(LogAggregatorError::Database)?,
-            None => false,
+        use sea_orm::sqlx::{self, Connection};
+        let lock_error = |e: sqlx::Error| {
+            LogAggregatorError::Database(sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(e)))
         };
+        if !matches!(
+            self.db.as_ref(),
+            DatabaseConnection::SqlxPostgresPoolConnection(_)
+        ) {
+            return Ok(Some(CompactionLease {
+                container_id: container_id.to_string(),
+                conn: None,
+            }));
+        }
+        let options = self.db.get_postgres_connection_pool().connect_options();
+        let mut conn = tokio::time::timeout(
+            COMPACTION_LOCK_CONNECT_TIMEOUT,
+            sqlx::PgConnection::connect_with(&options),
+        )
+        .await
+        .map_err(|_| {
+            LogAggregatorError::Database(sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal(
+                format!(
+                    "timed out after {COMPACTION_LOCK_CONNECT_TIMEOUT:?} opening a connection \
+                     to lock log chunk compaction of container {container_id}"
+                ),
+            )))
+        })?
+        .map_err(lock_error)?;
+        let locked: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtextextended('log-chunk-compaction:' || $1, 0))",
+        )
+        .bind(container_id)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(lock_error)?;
         if !locked {
-            txn.rollback().await.map_err(LogAggregatorError::Database)?;
+            conn.close().await.map_err(lock_error)?;
             return Ok(None);
         }
         Ok(Some(CompactionLease {
             container_id: container_id.to_string(),
-            txn,
+            conn: Some(conn),
         }))
     }
 

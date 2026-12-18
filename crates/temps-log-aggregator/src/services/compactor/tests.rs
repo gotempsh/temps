@@ -1049,6 +1049,33 @@ async fn a_container_another_process_is_compacting_is_skipped() {
     assert_eq!(fx.live().await.len(), 1);
 }
 
+/// The compaction lock sits on a connection of its own, so a server whose
+/// pool holds a single connection still compacts: the lock does not keep
+/// the pool's only connection from the merge's own queries.
+#[tokio::test]
+#[serial_test::serial]
+async fn compaction_runs_on_a_pool_of_one_connection() {
+    let Some(fx) = SwapFixture::new("swap-one-conn-0000000019").await else {
+        return;
+    };
+    let mut options = sea_orm::ConnectOptions::new(fx.db.database_url.clone());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(3));
+    let one = Arc::new(Database::connect(options).await.unwrap());
+    let compactor =
+        CompactorService::new(Arc::new(ManifestRepo::new(one)), fx.storage.clone(), None);
+    let (start, end) = fx.window;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await.len(), 1);
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_tombstoned_merged_chunk_does_not_retire_its_sources() {
