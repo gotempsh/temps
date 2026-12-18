@@ -304,6 +304,10 @@ impl CompactorService {
     /// even when a purge already tombstoned it. When the commit's outcome
     /// is unknown the replacement stays: if the sources were retired it is
     /// the only live copy of their lines.
+    ///
+    /// This holds only while no other pass merges the same sources at the
+    /// same time; [`Self::compact_window`] takes a per-container lock for
+    /// that.
     async fn settle_unretired(
         &self,
         retirement: Retirement,
@@ -424,7 +428,26 @@ impl CompactorService {
             }
         };
         for container_id in containers {
-            match self.compact_container(&container_id, start, end).await {
+            // One pass per container at a time, across processes too (two
+            // servers on one database during a replacement).
+            let lease = match self.manifests.try_lock_compaction(&container_id).await {
+                Ok(Some(lease)) => lease,
+                Ok(None) => {
+                    info!(
+                        container_id,
+                        "compactor: another process is compacting this container; skipped"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(container_id, error = %e, "compactor: could not lock container for compaction");
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            let compacted = self.compact_container(&container_id, start, end).await;
+            lease.release().await;
+            match compacted {
                 Ok(r) => {
                     report.containers += 1;
                     report.chunks_in += r.chunks_in;

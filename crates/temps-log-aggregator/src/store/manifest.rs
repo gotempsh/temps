@@ -77,6 +77,27 @@ pub struct ManifestCursor {
     pub id: Uuid,
 }
 
+/// One process's claim on compacting a container, from
+/// [`ManifestRepo::try_lock_compaction`]: a transaction-scoped Postgres
+/// advisory lock, released by [`Self::release`] or, failing that, when the
+/// transaction ends with its connection.
+pub struct CompactionLease {
+    container_id: String,
+    txn: sea_orm::DatabaseTransaction,
+}
+
+impl CompactionLease {
+    pub async fn release(self) {
+        if let Err(e) = self.txn.rollback().await {
+            tracing::warn!(
+                container_id = self.container_id,
+                error = %e,
+                "could not release a log compaction lock; it goes with its connection"
+            );
+        }
+    }
+}
+
 /// How [`ManifestRepo::retire_if_all_live`] ended.
 #[derive(Debug)]
 pub enum Retirement {
@@ -763,6 +784,45 @@ impl ManifestRepo {
             id: row.try_get::<Uuid>("", "id")?,
             seq: row.try_get::<i64>("", "seq")?,
             live: row.try_get::<bool>("", "live")?,
+        }))
+    }
+
+    /// Claim `container_id` for compaction, or `None` when another process
+    /// holds it. Two passes over the same sources must never overlap: a
+    /// pass whose retirement is refused withdraws the merged chunk it
+    /// shares, and if another pass's retirement was what refused it, that
+    /// chunk is the only live copy of the lines.
+    pub async fn try_lock_compaction(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<CompactionLease>, LogAggregatorError> {
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(LogAggregatorError::Database)?;
+        let row = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_try_advisory_xact_lock(\
+                 hashtextextended('log-chunk-compaction:' || $1, 0)) AS locked",
+                [Value::from(container_id)],
+            ))
+            .await
+            .map_err(LogAggregatorError::Database)?;
+        let locked = match row {
+            Some(row) => row
+                .try_get::<bool>("", "locked")
+                .map_err(LogAggregatorError::Database)?,
+            None => false,
+        };
+        if !locked {
+            txn.rollback().await.map_err(LogAggregatorError::Database)?;
+            return Ok(None);
+        }
+        Ok(Some(CompactionLease {
+            container_id: container_id.to_string(),
+            txn,
         }))
     }
 

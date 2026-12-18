@@ -1013,6 +1013,42 @@ async fn a_failed_mark_indexed_withdraws_the_merged_chunk() {
 /// A merged chunk whose row was tombstoned can no longer stand in for
 /// its sources: merging them again must keep them, not retire them in
 /// favour of a row nobody reads.
+/// A container another process is compacting is skipped, so two passes
+/// never merge the same sources at once (one of them would withdraw the
+/// merged chunk the other just made the only live copy). Once the lock is
+/// released the container is compacted.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_container_another_process_is_compacting_is_skipped() {
+    let Some(fx) = SwapFixture::new("swap-locked-00000000018").await else {
+        return;
+    };
+    let container = fx.sources[0].labels.container_id.clone();
+    let (start, end) = fx.window;
+    let lease = fx
+        .manifests
+        .try_lock_compaction(&container)
+        .await
+        .unwrap()
+        .expect("the container is free");
+    assert!(
+        fx.manifests
+            .try_lock_compaction(&container)
+            .await
+            .unwrap()
+            .is_none(),
+        "a second claim is refused while the first is held"
+    );
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!((report.chunks_in, report.failed), (0, 0), "{report:?}");
+    assert_eq!(fx.live().await.len(), 4, "the sources are untouched");
+
+    lease.release().await;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!((report.chunks_in, report.chunks_out), (4, 1), "{report:?}");
+    assert_eq!(fx.live().await.len(), 1);
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_tombstoned_merged_chunk_does_not_retire_its_sources() {
