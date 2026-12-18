@@ -14,6 +14,7 @@ use futures::{Stream, TryStreamExt};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, pin::Pin, sync::Arc};
+use temps_core::escape::escape_like;
 use utoipa::ToSchema;
 
 mod local_clickhouse;
@@ -594,8 +595,13 @@ fn build(
             predicates.push(format!("{column} = {}", bind(Bind::Text(v.clone()))));
         }
     }
+    // `%` and `_` in the pattern are literal, as in the span list and the
+    // trace count, or a summary page and its total would disagree.
     if let Some(v) = &f.name_pattern {
-        predicates.push(format!("name ILIKE {}", bind(Bind::Text(format!("%{v}%")))));
+        predicates.push(format!(
+            "name ILIKE {}",
+            bind(Bind::Text(format!("%{}%", escape_like(v))))
+        ));
     }
     if let Some(v) = f.deployment_id {
         if cloud {
@@ -1037,6 +1043,32 @@ mod tests {
             .contains("window_span.start_time <= $3::timestamptz"));
         assert!(ordered(&sql, &q).contains("ORDER BY start_ms ASC"));
         assert!(ordered(&sql, &q).ends_with("LIMIT 20 OFFSET 800"));
+    }
+
+    /// A name filter's `_` and `%` are literal on Cloud and Postgres, as in
+    /// the trace count: before, `get_user` also matched `getXuser` in the
+    /// summaries but not in their total.
+    #[test]
+    fn a_name_filter_matches_wildcard_characters_literally() {
+        let mut q = query();
+        q.filter.name_pattern = Some("get_user%".into());
+        q.scopes = vec![TraceReadScope {
+            project_id: 1,
+            from: DateTime::from_timestamp_millis(1000).unwrap(),
+            to: DateTime::from_timestamp_millis(2000).unwrap(),
+            cloud: true,
+            window_clamped_at: None,
+        }];
+        let refs = BTreeMap::from([(1, "project-a".to_string())]);
+        for dialect in [Dialect::Cloud, Dialect::Postgres] {
+            let sql = build(&q, dialect, &refs).unwrap();
+            assert!(
+                sql.binds
+                    .iter()
+                    .any(|b| matches!(b, Bind::Text(v) if v == r"%get\_user\%%")),
+                "the pattern is bound escaped"
+            );
+        }
     }
 
     #[test]
