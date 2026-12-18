@@ -604,11 +604,19 @@ impl CronMonitorService {
             let mut config: Option<MonitorConfig> = if monitor.config.is_null() {
                 None
             } else {
-                Some(serde_json::from_value(monitor.config.clone()).map_err(|_| {
-                    CronMonitorError::StoredConfiguration {
-                        monitor_id: monitor.id,
+                match serde_json::from_value(monitor.config.clone()) {
+                    Ok(config) => Some(config),
+                    // The SDK configures this monitor: a check-in carrying a
+                    // valid configuration replaces one that does not decode,
+                    // through the configure branch below. Without one, or for
+                    // a monitor configured in Temps, the stored one is an error.
+                    Err(_) if !monitor.managed_config && item.config.is_some() => None,
+                    Err(_) => {
+                        return Err(CronMonitorError::StoredConfiguration {
+                            monitor_id: monitor.id,
+                        });
                     }
-                })?)
+                }
             };
             let was_unconfigured = config.is_none();
             // Configure before checking terminal immutability: a late start must
@@ -1525,6 +1533,124 @@ mod tests {
         );
         let runs = service.runs(project.id, id, 100, 0).await.unwrap();
         assert_eq!(runs.iter().filter(|run| run.status == "ok").count(), 3);
+    }
+
+    /// A monitor its SDK configures can be repaired by the SDK even when its
+    /// stored configuration does not decode at all: a check-in carrying a
+    /// valid configuration replaces it. A check-in without one, and any
+    /// check-in to a monitor configured in Temps, still gets the typed error
+    /// naming the monitor, and the stored configuration is left as it was.
+    /// Before, every check-in was refused, so only an edit in Temps
+    /// recovered an SDK-configured monitor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_sdk_check_in_repairs_an_undecodable_stored_configuration() {
+        let Some((db, project)) = database_with_project().await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let start = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![
+                    sdk_check_in("sdk-job", '1', "ok", Some("5 * * * *")),
+                    sdk_check_in("managed-job", '2', "ok", Some("5 * * * *")),
+                ],
+                start,
+            )
+            .await
+            .unwrap();
+        let monitors = service.list(project.id, 100, 0).await.unwrap();
+        let id_of = |slug: &str| monitors.iter().find(|m| m.slug == slug).unwrap().id;
+        let (sdk, managed) = (id_of("sdk-job"), id_of("managed-job"));
+        let undecodable = serde_json::json!({"schedule": {"type": "unknown"}});
+        db.connection()
+            .execute(sql(
+                "UPDATE cron_monitors SET config=$2, managed_config=(id=$3) WHERE id IN ($1, $3)",
+                vec![sdk.into(), undecodable.clone().into(), managed.into()],
+            ))
+            .await
+            .unwrap();
+        let stored = |id: i32| {
+            let db = &db;
+            async move {
+                db.connection()
+                    .query_one(sql(
+                        "SELECT config FROM cron_monitors WHERE id=$1",
+                        vec![id.into()],
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_get::<serde_json::Value>("", "config")
+                    .unwrap()
+            }
+        };
+        let later = start + Duration::hours(2);
+
+        let error = service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![sdk_check_in("sdk-job", '3', "ok", None)],
+                later,
+            )
+            .await
+            .expect_err("nothing replaces the configuration");
+        assert!(
+            matches!(error, CronMonitorError::StoredConfiguration { monitor_id } if monitor_id == sdk),
+            "{error:?}"
+        );
+        let error = service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![sdk_check_in("managed-job", '4', "ok", Some("5 * * * *"))],
+                later,
+            )
+            .await
+            .expect_err("the SDK does not configure a managed monitor");
+        assert!(
+            matches!(error, CronMonitorError::StoredConfiguration { monitor_id } if monitor_id == managed),
+            "{error:?}"
+        );
+        assert_eq!(stored(sdk).await, undecodable, "left as stored");
+        assert_eq!(stored(managed).await, undecodable, "left as stored");
+
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![sdk_check_in("sdk-job", '5', "ok", Some("5 * * * *"))],
+                later,
+            )
+            .await
+            .expect("a check-in carrying a configuration is stored");
+        let repaired = stored(sdk).await;
+        assert_eq!(repaired["schedule"]["value"], "5 * * * *");
+        assert_eq!(repaired["max_runtime"], 5);
+        let monitor = service
+            .list(project.id, 100, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == sdk)
+            .unwrap();
+        assert_eq!(
+            monitor.next_expected_at,
+            DateTime::parse_from_rfc3339("2026-10-19T02:05:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        let runs = service.runs(project.id, sdk, 100, 0).await.unwrap();
+        assert_eq!(runs.iter().filter(|run| run.status == "ok").count(), 2);
     }
 
     /// One monitor whose stored schedule no longer parses (a trailing comma
