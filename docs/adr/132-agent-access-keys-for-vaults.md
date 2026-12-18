@@ -372,7 +372,11 @@ The access log reads the live key first and this row when the key is gone.
 
 **Rollback:** each migration's `down` refuses to run while rows use the new
 values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
-`api_keys` scope and `access_sessions` migrations already do.
+`api_keys` scope and `access_sessions` migrations already do. It takes the
+tables it checks and alters all at once or not at all, retrying for up to
+30 seconds, so it cannot deadlock with a write under way. Each migration is
+stamped after every migration on `main` when it merges: Sea-ORM rolls back
+in registry order, so a one-step rollback must find it last.
 
 ## Consequences
 
