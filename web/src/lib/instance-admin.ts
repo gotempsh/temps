@@ -70,3 +70,13 @@ export function canWriteErrorTracking(
 export function isInstanceAdmin(role: string | null | undefined): boolean {
   return typeof role === 'string' && INSTANCE_ADMIN_ROLES.has(role)
 }
+
+/**
+ * The vault access log is admin-only on the server, like all of vault
+ * management (`auth.is_admin()`): `platform_admin` is refused.
+ */
+export function canReadVaultAccessLog(
+  role: string | null | undefined
+): boolean {
+  return role === 'admin'
+}

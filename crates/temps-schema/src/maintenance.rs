@@ -257,7 +257,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
     // Not a reference either: each log compaction run looks up the
     // containers that have an unfinished merge (`log_chunks.merged_from`,
     // normally none). Building it reads every stored chunk, so it is not in
-    // `m20261218_000001_log_chunks_merged_from`; until it exists the lookup
+    // `m20261218_000003_log_chunks_merged_from`; until it exists the lookup
     // scans `log_chunks` and returns the same rows.
     ReferenceIndex {
         name: "idx_log_chunks_unfinished_merges",

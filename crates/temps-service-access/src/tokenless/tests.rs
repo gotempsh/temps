@@ -323,3 +323,21 @@ fn projectless_binding_uses_an_isolated_sandbox_scope() {
     assert_ne!(sandbox.claims().scope, other.claims().scope);
     assert_eq!(sandbox.claims().exp, project.claims().exp);
 }
+
+#[test]
+fn binding_claims_name_the_sandbox_and_its_runtime_for_the_access_log() {
+    let now = Utc::now();
+    let input = request(now);
+    let plan = PreparedBinding::prepare(vec![input.clone()], 1, now).unwrap();
+    let labels = &plan.claims().labels;
+    assert_eq!(
+        labels.get(SANDBOX_LABEL),
+        Some(&input.target.sandbox_id.to_string())
+    );
+    assert_eq!(
+        labels.get(RUNTIME_LABEL),
+        Some(&input.target.incarnation_id.to_string())
+    );
+    // Only identifiers the control plane chose: nothing about the request.
+    assert_eq!(labels.len(), 2);
+}
