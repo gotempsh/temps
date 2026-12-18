@@ -261,3 +261,22 @@ async fn silent_connections_from_one_source_cannot_fill_the_listener() {
     let response = send(port, &pem, "CONNECT api.example.com:443 HTTP/1.1\r\n\r\n").await;
     assert!(response.starts_with("HTTP/1.1 407"), "{response}");
 }
+
+/// A source refused because every pending place is taken leaves nothing
+/// behind: the map never holds more addresses than there are places.
+#[test]
+fn a_source_refused_for_lack_of_places_is_not_remembered() {
+    let peers = Arc::new(PendingPeers::default());
+    let pending = Arc::new(Semaphore::new(2));
+    let first: IpAddr = "192.0.2.1".parse().unwrap();
+    let held: Vec<_> = (0..2)
+        .map(|_| peers.admit(first, &pending).unwrap())
+        .collect();
+    for last in 2..=200u8 {
+        let other = IpAddr::from([198, 51, 100, last]);
+        assert!(peers.admit(other, &pending).is_none());
+    }
+    assert_eq!(peers.0.lock().unwrap().len(), 1);
+    drop(held);
+    assert!(peers.0.lock().unwrap().is_empty());
+}

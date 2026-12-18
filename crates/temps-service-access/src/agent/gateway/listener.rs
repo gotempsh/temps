@@ -280,12 +280,16 @@ struct Admission {
 impl PendingPeers {
     fn admit(self: &Arc<Self>, peer: IpAddr, pending: &Arc<Semaphore>) -> Option<Admission> {
         let mut peers = self.0.lock().ok()?;
-        let count = peers.entry(peer).or_insert(0);
-        if *count >= MAX_PENDING_PER_PEER {
+        if peers
+            .get(&peer)
+            .is_some_and(|count| *count >= MAX_PENDING_PER_PEER)
+        {
             return None;
         }
+        // The place first: an address refused because every place is taken
+        // must leave no entry behind.
         let permit = Arc::clone(pending).try_acquire_owned().ok()?;
-        *count += 1;
+        *peers.entry(peer).or_insert(0) += 1;
         Some(Admission {
             peers: Arc::clone(self),
             peer,
