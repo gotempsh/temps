@@ -114,6 +114,11 @@ struct MonitorState {
     status: MonitorStatus,
     active_incident_id: Option<i32>,
     consecutive_failures: u32,
+    /// The status of an outage alarm an earlier process left firing without
+    /// its incident (pausing a deployment resolves only the incident), while
+    /// this state counts no outage. The next successful check is the recovery
+    /// that resolves it, whatever the failures before it opened.
+    unresolved_alarm: Option<MonitorStatus>,
 }
 
 impl MonitorState {
@@ -122,6 +127,7 @@ impl MonitorState {
         status: MonitorStatus::Operational,
         active_incident_id: None,
         consecutive_failures: 0,
+        unresolved_alarm: None,
     };
 }
 
@@ -174,6 +180,13 @@ fn advance(
     } else {
         checked
     };
+    // An alarm left firing waits for a success (its recovery) or for an
+    // outage that opens (whose recovery resolves it too).
+    let unresolved_alarm = if checked.is_outage() && !status.is_outage() {
+        previous.unresolved_alarm
+    } else {
+        None
+    };
     let next = MonitorState {
         status,
         active_incident_id: if status.is_outage() {
@@ -182,8 +195,13 @@ fn advance(
             None
         },
         consecutive_failures,
+        unresolved_alarm,
     };
-    let transition_from = (previous.status != status).then_some(previous.status);
+    let reported_from = match previous.unresolved_alarm {
+        Some(alarm) if !checked.is_outage() => alarm,
+        _ => previous.status,
+    };
+    let transition_from = (reported_from != status).then_some(reported_from);
     (next, transition_from)
 }
 
@@ -390,35 +408,57 @@ impl OutageDetectionService {
         }
     }
 
-    /// How many of a monitor's latest saved checks failed in a row, counting
-    /// at most `limit`. Checks that say nothing about the application are
-    /// skipped, as the detector skips them.
+    /// How many of a monitor's saved checks failed in a row, up to and
+    /// including the check being judged (`up_to_check`, else the latest
+    /// saved), counting at most `limit`. Checks saved after the judged one
+    /// are not read: when the detector lags behind the scheduler, a later
+    /// success must not cancel the failures before it. Checks that say
+    /// nothing about the application are skipped, as the detector skips them.
     async fn stored_failures_in_a_row(
         &self,
         monitor_id: i32,
+        up_to_check: Option<i32>,
         limit: u32,
     ) -> Result<u32, OutageError> {
         use temps_core::environment_address::{NO_ADDRESS_CHECK_STATUS, UNVERIFIED_CHECK_STATUS};
-        let statuses: Vec<String> = status_checks::Entity::find()
-            .select_only()
-            .column(status_checks::Column::Status)
-            .filter(status_checks::Column::MonitorId.eq(monitor_id))
-            .filter(status_checks::Column::Status.is_not_in([
-                NO_ADDRESS_CHECK_STATUS,
-                UNVERIFIED_CHECK_STATUS,
-                "not_applicable",
-            ]))
-            .order_by(status_checks::Column::CheckedAt, Order::Desc)
-            .order_by(status_checks::Column::Id, Order::Desc)
-            .limit(u64::from(limit))
-            .into_tuple()
-            .all(self.db.as_ref())
+        // A judged check that is gone (retention) bounds nothing: the
+        // latest saved checks are read, as without one.
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                r#"
+                SELECT c.status
+                FROM status_checks c
+                WHERE c.monitor_id = $1
+                  AND c.status NOT IN ($2, $3, 'not_applicable')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM status_checks judged
+                      WHERE judged.id = $4
+                        AND judged.monitor_id = $1
+                        AND (c.checked_at, c.id) > (judged.checked_at, judged.id)
+                  )
+                ORDER BY c.checked_at DESC, c.id DESC
+                LIMIT $5
+                "#,
+                [
+                    monitor_id.into(),
+                    NO_ADDRESS_CHECK_STATUS.into(),
+                    UNVERIFIED_CHECK_STATUS.into(),
+                    up_to_check.into(),
+                    i64::from(limit).into(),
+                ],
+            ))
             .await?;
-        let failed = statuses
-            .iter()
-            .take_while(|status| MonitorStatus::from_str(status).is_outage())
-            .count();
-        Ok(u32::try_from(failed).unwrap_or(limit))
+        let mut failed: u32 = 0;
+        for row in rows {
+            let status: String = row.try_get("", "status")?;
+            if !MonitorStatus::from_str(&status).is_outage() {
+                break;
+            }
+            failed = failed.saturating_add(1);
+        }
+        Ok(failed)
     }
 
     /// Resolve a project's slug for display in human-facing notifications.
@@ -442,10 +482,13 @@ impl OutageDetectionService {
         }
     }
 
-    /// Process a new status check and detect state transitions
+    /// Process a new status check and detect state transitions. `check_id`
+    /// is the saved check being judged, when there is one: the saved history
+    /// is read up to it.
     pub async fn process_check(
         &self,
         monitor_id: i32,
+        check_id: Option<i32>,
         status: MonitorStatus,
         error_message: Option<String>,
     ) -> Result<Option<OutageEvent>, OutageError> {
@@ -497,7 +540,10 @@ impl OutageDetectionService {
         // The saved history is what proves the failures came in a row, so a
         // failed check of a monitor that waits for several reads it first.
         let stored_failures = if status.is_outage() && threshold > 1 {
-            Some(self.stored_failures_in_a_row(monitor_id, threshold).await?)
+            Some(
+                self.stored_failures_in_a_row(monitor_id, check_id, threshold)
+                    .await?,
+            )
         } else {
             None
         };
@@ -541,6 +587,9 @@ impl OutageDetectionService {
                     status: previous_status,
                     active_incident_id: None,
                     consecutive_failures: stored,
+                    unresolved_alarm: previous_state
+                        .as_ref()
+                        .and_then(|state| state.unresolved_alarm),
                 };
                 transition_from = None;
             }
@@ -1074,7 +1123,7 @@ impl OutageDetectionService {
                 }
                 let status = MonitorStatus::from_str(&check.status);
                 let event = self
-                    .process_check(monitor.id, status, check.error_message)
+                    .process_check(monitor.id, Some(check.id), status, check.error_message)
                     .await?;
                 self.scanned_checks
                     .write()
@@ -1261,7 +1310,7 @@ WHERE NOT EXISTS (
                     }
                     let status = MonitorStatus::from_str(&job.status);
                     match self
-                        .process_check(job.monitor_id, status, job.error_message)
+                        .process_check(job.monitor_id, job.check_id, status, job.error_message)
                         .await
                     {
                         Ok(Some(event)) => {
@@ -1424,6 +1473,7 @@ pub(crate) mod tests {
                 status: MonitorStatus::Down,
                 active_incident_id: Some(42),
                 consecutive_failures: 3,
+                unresolved_alarm: None,
             },
         );
         service.retire_http_monitor(1).await.unwrap();
@@ -1554,6 +1604,7 @@ pub(crate) mod tests {
                     status: MonitorStatus::Operational,
                     active_incident_id: None,
                     consecutive_failures: 0,
+                    unresolved_alarm: None,
                 },
             );
             states.insert(
@@ -1562,6 +1613,7 @@ pub(crate) mod tests {
                     status: MonitorStatus::Down,
                     active_incident_id: Some(42),
                     consecutive_failures: 5,
+                    unresolved_alarm: None,
                 },
             );
             states.insert(
@@ -1570,6 +1622,7 @@ pub(crate) mod tests {
                     status: MonitorStatus::Degraded,
                     active_incident_id: None,
                     consecutive_failures: 1,
+                    unresolved_alarm: None,
                 },
             );
         }
@@ -1620,6 +1673,7 @@ pub(crate) mod tests {
                     status: MonitorStatus::Operational,
                     active_incident_id: None,
                     consecutive_failures: 0,
+                    unresolved_alarm: None,
                 },
             );
             states.insert(
@@ -1628,6 +1682,7 @@ pub(crate) mod tests {
                     status: MonitorStatus::Down,
                     active_incident_id: Some(1),
                     consecutive_failures: 3,
+                    unresolved_alarm: None,
                 },
             );
         }
@@ -1644,6 +1699,7 @@ pub(crate) mod tests {
             status: MonitorStatus::Down,
             active_incident_id: Some(42),
             consecutive_failures: 3,
+            unresolved_alarm: None,
         };
 
         assert!(state.status.is_outage());
@@ -1744,11 +1800,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_alarm_left_firing_is_recovered_by_the_next_success_whatever_the_count() {
+        use MonitorStatus::{Degraded, Down, Operational};
+        let left = MonitorState {
+            consecutive_failures: 2,
+            unresolved_alarm: Some(Degraded),
+            ..MonitorState::OPERATIONAL
+        };
+        // Failures below the threshold keep the alarm waiting for its recovery.
+        let (below, from) = advance(
+            Some(&MonitorState {
+                consecutive_failures: 0,
+                ..left.clone()
+            }),
+            Down,
+            3,
+        );
+        assert_eq!(from, None);
+        assert_eq!(below.unresolved_alarm, Some(Degraded));
+        let (recovered, from) = advance(Some(&below), Operational, 3);
+        assert_eq!(from, Some(Degraded));
+        assert_eq!(recovered.status, Operational);
+        assert_eq!(recovered.unresolved_alarm, None);
+        // Recovered once: the next success reports nothing.
+        assert_eq!(advance(Some(&recovered), Operational, 3).1, None);
+        // An outage that opens takes the alarm over; its recovery resolves it.
+        let (opened, from) = advance(Some(&left), Down, 3);
+        assert_eq!(from, Some(Operational));
+        assert_eq!(opened.status, Down);
+        assert_eq!(opened.unresolved_alarm, None);
+    }
+
+    #[test]
     fn an_open_outage_keeps_its_incident_until_it_recovers() {
         let open = MonitorState {
             status: MonitorStatus::Down,
             active_incident_id: Some(42),
             consecutive_failures: 3,
+            unresolved_alarm: None,
         };
         let (next, from) = advance(Some(&open), MonitorStatus::Degraded, 3);
         assert_eq!(from, Some(MonitorStatus::Down));
@@ -2131,6 +2220,7 @@ pub(crate) mod tests {
                     status: MonitorStatus::Down,
                     active_incident_id: Some(42),
                     consecutive_failures: 3,
+                    unresolved_alarm: None,
                 },
             );
 
@@ -2176,12 +2266,14 @@ pub(crate) mod tests {
                     status: MonitorStatus::Down,
                     active_incident_id: Some(42),
                     consecutive_failures: 3,
+                    unresolved_alarm: None,
                 },
             );
             let job = Job::StatusCheckCompleted(temps_core::StatusCheckCompletedJob {
                 monitor_id: 3,
                 status: recorded.to_string(),
                 error_message: Some("Temps answered".to_string()),
+                check_id: None,
             });
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(100),
@@ -2431,6 +2523,7 @@ pub(crate) mod tests {
         let result = service
             .process_check(
                 1,
+                None,
                 MonitorStatus::Down,
                 Some("Connection refused".to_string()),
             )
@@ -2480,11 +2573,17 @@ pub(crate) mod tests {
                 status: MonitorStatus::Operational,
                 active_incident_id: None,
                 consecutive_failures: 0,
+                unresolved_alarm: None,
             },
         );
 
         let result = service
-            .process_check(1, MonitorStatus::Down, Some("planned restart".to_string()))
+            .process_check(
+                1,
+                None,
+                MonitorStatus::Down,
+                Some("planned restart".to_string()),
+            )
             .await
             .unwrap();
 
@@ -2556,6 +2655,7 @@ pub(crate) mod tests {
         service
             .process_check(
                 1,
+                None,
                 MonitorStatus::Down,
                 Some("Connection refused".to_string()),
             )
@@ -2644,6 +2744,7 @@ pub(crate) mod tests {
         service
             .process_check(
                 1,
+                None,
                 MonitorStatus::Down,
                 Some("Connection refused".to_string()),
             )

@@ -1354,7 +1354,7 @@ impl HealthCheckService {
             );
             return Ok(());
         }
-        check.insert(&txn).await?;
+        let check_id = check.insert(&txn).await?.id;
         if let Some(locations) = locations {
             let json = serde_json::to_value(&locations).map_err(|error| {
                 StatusPageError::InvalidRequest(format!(
@@ -1381,6 +1381,7 @@ impl HealthCheckService {
             monitor_id: monitor.id,
             status,
             error_message: outcome.message,
+            check_id: Some(check_id),
         });
         if let Err(e) = job_queue.send(job).await {
             error!(
@@ -1577,6 +1578,7 @@ impl HealthCheckService {
                     monitor_id: monitor.id,
                     status: "not_applicable".into(),
                     error_message: None,
+                    check_id: None,
                 }))
                 .await
                 .map_err(|error| {
@@ -2216,7 +2218,7 @@ impl HealthCheckService {
             )
             .await
             {
-                Ok(false) => {
+                Ok(None) => {
                     debug!(
                         monitor_id = probe.monitor_id,
                         deployment_id = probe.deployment_id,
@@ -2224,7 +2226,7 @@ impl HealthCheckService {
                     );
                     return Ok(());
                 }
-                Ok(true) => {
+                Ok(Some(check_id)) => {
                     if attempt > 0 {
                         debug!("Database insert succeeded after {} attempts", attempt + 1);
                     }
@@ -2240,6 +2242,7 @@ impl HealthCheckService {
                         monitor_id: probe.monitor_id,
                         status: status.clone(),
                         error_message: error_message.clone(),
+                        check_id: Some(check_id),
                     });
 
                     if let Err(e) = job_queue.send(job).await {
@@ -2296,19 +2299,20 @@ impl HealthCheckService {
     /// environment's current, unpaused deployment. The environment row lock
     /// gives deployment promotion and this insert one database ordering, and
     /// the monitor lock serializes concurrent probes for the same endpoint.
+    /// The id of the saved check, or `None` when nothing was saved.
     async fn persist_check_if_current(
         db: &Arc<DatabaseConnection>,
         monitor_id: i32,
         deployment_id: i32,
         expected_monitor_updated_at: temps_core::UtcDateTime,
         check: status_checks::ActiveModel,
-    ) -> Result<bool, sea_orm::DbErr> {
+    ) -> Result<Option<i32>, sea_orm::DbErr> {
         let monitor_snapshot = status_monitors::Entity::find_by_id(monitor_id)
             .one(db.as_ref())
             .await?;
         let Some(environment_id) = monitor_snapshot.and_then(|monitor| monitor.environment_id)
         else {
-            return Ok(false);
+            return Ok(None);
         };
 
         let transaction = db.begin().await?;
@@ -2317,10 +2321,10 @@ impl HealthCheckService {
             .one(&transaction)
             .await?;
         let Some(environment) = environment else {
-            return Ok(false);
+            return Ok(None);
         };
         if environment.current_deployment_id != Some(deployment_id) {
-            return Ok(false);
+            return Ok(None);
         }
 
         let deployment = deployments::Entity::find_by_id(deployment_id)
@@ -2331,7 +2335,7 @@ impl HealthCheckService {
             .as_ref()
             .is_none_or(|model| model.state == "paused")
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let monitor = status_monitors::Entity::find_by_id(monitor_id)
@@ -2343,12 +2347,12 @@ impl HealthCheckService {
                 !model.is_active || model.updated_at != expected_monitor_updated_at
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
 
-        check.insert(&transaction).await?;
+        let check_id = check.insert(&transaction).await?.id;
         transaction.commit().await?;
-        Ok(true)
+        Ok(Some(check_id))
     }
 
     /// Initialize monitors for all existing environments

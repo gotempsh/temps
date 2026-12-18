@@ -347,6 +347,11 @@ pub struct StatusCheckCompletedJob {
     pub monitor_id: i32,
     pub status: String,
     pub error_message: Option<String>,
+    /// The saved `status_checks` row this completion reports, so outage
+    /// detection reads the monitor's history up to that check and not past
+    /// it. `None` when no check row was saved for it (a retired monitor).
+    #[serde(default)]
+    pub check_id: Option<i32>,
 }
 
 /// Job for when an alarm is fired (container restart, outage, high resource usage, etc.)

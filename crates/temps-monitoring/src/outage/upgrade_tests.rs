@@ -200,7 +200,8 @@ impl Installation {
         .id
     }
 
-    pub(super) async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) {
+    /// Save a check; its id.
+    pub(super) async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) -> i32 {
         status_checks::ActiveModel {
             monitor_id: Set(self.monitor_id),
             status: Set(status.into()),
@@ -210,7 +211,8 @@ impl Installation {
         }
         .insert(self.db.as_ref())
         .await
-        .unwrap();
+        .unwrap()
+        .id
     }
 
     /// A check as the scheduler reports it, through the event loop.
@@ -229,6 +231,7 @@ impl Installation {
             monitor_id: self.monitor_id,
             status: status.into(),
             error_message: message.map(str::to_string),
+            check_id: None,
         });
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -311,7 +314,7 @@ async fn the_first_operational_check_closes_what_was_left_open() {
     i.report("operational", Some("Returning HTTP 401")).await;
     let restarted = started(&i.db, &i.sent);
     restarted
-        .process_check(i.monitor_id, MonitorStatus::Operational, None)
+        .process_check(i.monitor_id, None, MonitorStatus::Operational, None)
         .await
         .unwrap();
     assert_eq!(i.sent().len(), 1);

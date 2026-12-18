@@ -37,7 +37,9 @@ impl OutageDetectionService {
     /// as soon as the saved checks show enough failures in a row (a paused
     /// deployment records none, so the failures before the pause count), and
     /// the recovery that follows resolves the alarm instead of leaving it
-    /// behind a state that counts the failure as operational.
+    /// behind a state that counts the failure as operational. When the saved
+    /// checks show too few failures to open it, the state remembers the
+    /// alarm, and the next success is its recovery.
     pub(super) async fn restore_state(
         &self,
         monitor: &status_monitors::Model,
@@ -72,6 +74,7 @@ impl OutageDetectionService {
                 },
                 active_incident_id: Some(incident.id),
                 consecutive_failures: self.failure_threshold_of(monitor),
+                unresolved_alarm: None,
             }));
         }
         let threshold = self.failure_threshold_of(monitor);
@@ -89,21 +92,27 @@ impl OutageDetectionService {
         .one(self.db.as_ref())
         .await?;
         Ok(alarm.map(|alarm| {
+            let alarmed = if alarm.severity == AlarmSeverity::Critical.as_str() {
+                MonitorStatus::Down
+            } else {
+                MonitorStatus::Degraded
+            };
             if checked.is_outage() {
-                // One failure short of the threshold: this check opens it.
+                // One failure short of the threshold: this check opens it,
+                // unless the saved checks show fewer failures in a row (the
+                // threshold was raised since). Then the alarm stays
+                // remembered, so the next success still resolves it.
                 return MonitorState {
                     consecutive_failures: threshold - 1,
+                    unresolved_alarm: Some(alarmed),
                     ..MonitorState::OPERATIONAL
                 };
             }
             MonitorState {
-                status: if alarm.severity == AlarmSeverity::Critical.as_str() {
-                    MonitorStatus::Down
-                } else {
-                    MonitorStatus::Degraded
-                },
+                status: alarmed,
                 active_incident_id: None,
                 consecutive_failures: threshold,
+                unresolved_alarm: None,
             }
         }))
     }

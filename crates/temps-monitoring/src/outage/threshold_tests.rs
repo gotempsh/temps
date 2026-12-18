@@ -11,6 +11,19 @@ const REFUSED: &str = "TLS handshake failed: connection closed by peer";
 /// What opening an outage sends today: the incident notification and the outage alarm.
 const OUTAGE_NOTIFICATIONS: usize = 2;
 
+/// Completions waiting in the queue, received in order; then nothing more.
+struct Jobs(std::collections::VecDeque<Result<Job, temps_core::QueueError>>);
+
+#[async_trait::async_trait]
+impl JobReceiver for Jobs {
+    async fn recv(&mut self) -> Result<Job, temps_core::QueueError> {
+        match self.0.pop_front() {
+            Some(next) => next,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 impl Installation {
     async fn set_failure_threshold(&self, threshold: Option<i32>) {
         status_monitors::ActiveModel {
@@ -26,9 +39,9 @@ impl Installation {
     /// A check as the scheduler runs it: saved first, then judged.
     async fn checked(&self, status: MonitorStatus) -> Option<OutageEvent> {
         let message = status.is_outage().then(|| REFUSED.to_string());
-        self.check(status.as_str(), message.as_deref(), 0).await;
+        let check_id = self.check(status.as_str(), message.as_deref(), 0).await;
         self.service
-            .process_check(self.monitor_id, status, message)
+            .process_check(self.monitor_id, Some(check_id), status, message)
             .await
             .unwrap()
     }
@@ -201,16 +214,6 @@ async fn a_scan_counts_each_failed_check_once() {
 /// failures counted before it no longer prove the next one is consecutive.
 #[tokio::test]
 async fn a_failed_receive_starts_the_count_again() {
-    struct Jobs(std::collections::VecDeque<Result<Job, temps_core::QueueError>>);
-    #[async_trait::async_trait]
-    impl JobReceiver for Jobs {
-        async fn recv(&mut self) -> Result<Job, temps_core::QueueError> {
-            match self.0.pop_front() {
-                Some(next) => next,
-                None => std::future::pending().await,
-            }
-        }
-    }
     let Some(i) = installation().await else {
         return;
     };
@@ -223,6 +226,7 @@ async fn a_failed_receive_starts_the_count_again() {
                 monitor_id: i.monitor_id,
                 status: "down".into(),
                 error_message: Some(REFUSED.into()),
+                check_id: None,
             },
         ))
     };
@@ -299,4 +303,92 @@ async fn a_saved_success_the_detector_never_heard_of_starts_the_count_again() {
 
     assert!(i.checked(MonitorStatus::Down).await.is_some());
     assert_eq!(i.open_incidents().await, 1);
+}
+
+/// The detector can fall behind the scheduler: two failures and the success
+/// after them are all saved before the first failure is judged. Each check is
+/// judged on the history up to itself, so the second failure opens the
+/// outage and the success after it is its recovery.
+#[tokio::test]
+async fn a_lagging_detector_judges_each_check_on_the_history_up_to_it() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    let saved = [
+        (
+            "down",
+            Some(REFUSED),
+            i.check("down", Some(REFUSED), 3).await,
+        ),
+        (
+            "down",
+            Some(REFUSED),
+            i.check("down", Some(REFUSED), 2).await,
+        ),
+        ("operational", None, i.check("operational", None, 1).await),
+    ];
+    let jobs = Jobs(
+        saved
+            .iter()
+            .map(|(status, message, check_id)| {
+                Ok(Job::StatusCheckCompleted(
+                    temps_core::StatusCheckCompletedJob {
+                        monitor_id: i.monitor_id,
+                        status: (*status).into(),
+                        error_message: message.map(str::to_string),
+                        check_id: Some(*check_id),
+                    },
+                ))
+            })
+            .collect(),
+    );
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        i.service.clone().start_monitoring(Box::new(jobs)),
+    )
+    .await;
+
+    assert_eq!(
+        i.down_notifications(),
+        OUTAGE_NOTIFICATIONS,
+        "the second failure opens the outage: {:?}",
+        i.sent()
+    );
+    assert_eq!(i.recovery_notifications(), 1, "{:?}", i.sent());
+    assert_eq!(i.open_incidents().await, 0);
+}
+
+/// An outage alarm left firing without its incident (a pause) after the
+/// threshold was raised past the saved failures: the next failure is too few
+/// to open an outage, and the success after it still resolves the alarm.
+#[tokio::test]
+async fn an_alarm_left_firing_is_resolved_when_a_raised_threshold_opens_no_outage() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    // The outage opened at a threshold of one, on one failure.
+    i.check("down", Some(REFUSED), 400).await;
+    let alarm = i.alarm(i.deployment_id, REFUSED, 5).await;
+    i.set_failure_threshold(Some(3)).await;
+
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_none(),
+        "two failures in a row are fewer than three"
+    );
+    assert_eq!(i.open_incidents().await, 0);
+    assert_eq!(i.alarm_row(alarm).await.status, "firing");
+
+    let recovered = i
+        .checked(MonitorStatus::Operational)
+        .await
+        .expect("the recovery of the alarm");
+    assert_eq!(recovered.previous_status, MonitorStatus::Degraded);
+    assert_eq!(recovered.current_status, MonitorStatus::Operational);
+    assert_eq!(i.alarm_row(alarm).await.status, "resolved");
+    assert_eq!(i.recovery_notifications(), 1);
+    assert_eq!(i.down_notifications(), 0, "{:?}", i.sent());
+
+    // Resolved once: the next success says nothing.
+    assert!(i.checked(MonitorStatus::Operational).await.is_none());
 }
