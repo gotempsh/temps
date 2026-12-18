@@ -190,11 +190,12 @@ END $$;
     )
 }
 
-fn down_sql() -> String {
-    format!(
-        r#"
--- Take every table the steps below alter, and every table their foreign
--- keys point at, before any of them, so no new consumer is created between
+/// The downgrade's locks, taken before any of its steps. A view the
+/// downgrade drops is locked too: a query through it would otherwise take the
+/// view, wait for a locked table, and deadlock with the `DROP VIEW`.
+const DOWN_LOCKS: &str = r#"
+-- Take every table and view the steps below alter or drop, and every table
+-- their foreign keys point at, before any of them, so no new consumer is created between
 -- the check and the drop of the column it needs. The locks are taken all at
 -- once or not at all: holding one table while waiting for another could
 -- deadlock with a write under way (an approval writes a session, then its
@@ -208,7 +209,8 @@ BEGIN
  LOOP
   BEGIN
    LOCK TABLE access_consumers, access_sessions, access_grants, access_services,
-    api_keys, access_service_revisions, access_bundle_revisions
+    api_keys, access_service_revisions, access_bundle_revisions,
+    sandbox_service_grants, sandbox_access_services
     IN ACCESS EXCLUSIVE MODE NOWAIT;
    RETURN;
   EXCEPTION WHEN lock_not_available THEN
@@ -220,7 +222,27 @@ BEGIN
   END;
  END LOOP;
 END $$;
-DO $$ DECLARE agents bigint; BEGIN
+"#;
+
+/// Every relation `down_sql` alters or drops, or points a dropped foreign key
+/// at: `DOWN_LOCKS` must hold each of them.
+#[cfg(test)]
+const DOWN_TOUCHES: &[&str] = &[
+    "access_consumers",
+    "access_sessions",
+    "access_grants",
+    "access_services",
+    "api_keys",
+    "access_service_revisions",
+    "access_bundle_revisions",
+    "sandbox_service_grants",
+    "sandbox_access_services",
+];
+
+fn down_sql() -> String {
+    format!(
+        r#"
+{DOWN_LOCKS}DO $$ DECLARE agents bigint; BEGIN
  SELECT count(*) INTO agents FROM access_consumers WHERE kind = 'api_key';
  IF agents > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model references: % API key consumers exist and the previous schema has no place for them', agents;
@@ -626,6 +648,42 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
 
         downgrade.await.unwrap().unwrap();
         assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_locks_every_relation_it_touches_before_any_step() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model references lock list: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared(DOWN_LOCKS).await.unwrap();
+        let held = tx
+            .query_all(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT c.relname::text AS name FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND l.granted",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("", "name").unwrap())
+            .collect::<Vec<_>>();
+        let missing: Vec<&&str> = DOWN_TOUCHES
+            .iter()
+            .filter(|name| !held.iter().any(|held| held == *name))
+            .collect();
+        assert!(missing.is_empty(), "not locked up front: {missing:?}");
+        tx.rollback().await.unwrap();
         test.cleanup().await;
     }
 
