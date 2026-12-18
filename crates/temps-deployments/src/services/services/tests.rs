@@ -3670,6 +3670,98 @@ async fn reuse_setup_failure_persists_terminal_deployment_state(
     Ok(())
 }
 
+/// A failed promotion or rollback publishes DeploymentFailed, like a failed
+/// build pipeline does, so the failure alarm and webhooks hear of it.
+#[tokio::test]
+async fn reuse_failure_publishes_deployment_failed() -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("running".to_string());
+    let deployment = active_deployment.update(db.as_ref()).await?;
+
+    service
+        .fail_reuse_deployment(
+            deployment.id,
+            "Promotion artifact reuse failed",
+            "container exited",
+        )
+        .await;
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(temps_core::Job::DeploymentFailed(event)) => break Ok(event),
+                Ok(_) => continue,
+                Err(error) => break Err(error),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(event.deployment_id, deployment.id);
+    assert_eq!(event.environment_id, environment.id);
+    assert_eq!(event.environment_name, environment.name);
+    assert!(event
+        .error_message
+        .as_deref()
+        .is_some_and(|reason| reason.contains("container exited")));
+    Ok(())
+}
+
+/// A deployment a failed deploy step already marked failed is published
+/// once the promotion gives up; a cancelled one is not.
+#[tokio::test]
+async fn reuse_failure_publishes_only_failed_terminal_states(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, _environment, deployment) = setup_test_data(&db).await?;
+    let service = create_deployment_service_for_test(db.clone());
+    let mut events = service.queue_service.subscribe();
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("cancelled".to_string());
+    active_deployment.finished_at = Set(Some(Utc::now()));
+    let deployment = active_deployment.update(db.as_ref()).await?;
+    service
+        .fail_reuse_deployment(deployment.id, "Failed after cancellation", "worker stopped")
+        .await;
+
+    let mut active_deployment: deployments::ActiveModel = deployment.into();
+    active_deployment.state = Set("failed".to_string());
+    active_deployment.cancelled_reason = Set(Some("Deploy failed: image missing".to_string()));
+    let deployment = active_deployment.update(db.as_ref()).await?;
+    service
+        .fail_reuse_deployment(
+            deployment.id,
+            "Promotion artifact reuse failed",
+            "deploy step failed",
+        )
+        .await;
+
+    let mut failed = Vec::new();
+    while let Ok(Ok(job)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+    {
+        if let temps_core::Job::DeploymentFailed(event) = job {
+            failed.push(event);
+        }
+    }
+    let [published] = failed.as_slice() else {
+        panic!("one DeploymentFailed, for the failed deployment only: {failed:?}");
+    };
+    assert_eq!(published.deployment_id, deployment.id);
+    assert_eq!(
+        published.error_message.as_deref(),
+        Some("Deploy failed: image missing")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn reuse_failure_preserves_existing_cancellation() -> Result<(), Box<dyn std::error::Error>> {
     let test_db = TestDatabase::with_migrations().await?;

@@ -9,12 +9,17 @@
 //! and "Build errors" preferences decided nothing.
 //!
 //! This listens for `DeploymentFailed` and raises a `DeploymentFailed` alarm
-//! naming the project, the environment, the deployment and why it failed. The
-//! alarm service sends it to the notification providers the routes select
-//! and lists it with the project's alarms. Which preference applies depends
-//! on the stage the failure is classified in: a failed build or dependency
-//! install is a build error, anything else a deployment failure. A
-//! preference that is off raises nothing.
+//! naming the project, the environment, the deployment and the classified
+//! cause of the failure, with how to fix it and where its logs are. The raw
+//! failure reason stays out of the alarm: it can carry command lines and
+//! container output, and with them credentials, that must not reach a
+//! notification channel. The alarm service sends the alarm to the
+//! notification providers the routes select and lists it with the project's
+//! alarms. Which preference applies depends on the stage the failure is
+//! classified in: a failed build or dependency install is a build error,
+//! anything else a deployment failure. A preference that is off raises
+//! nothing; a minimum severity above warning stores the alarm without
+//! notifying.
 //!
 //! A failover recovery redeploy is left to [`super::FailoverRecoveryAlarms`],
 //! which raises its own critical alarm for it. A later successful deployment
@@ -40,12 +45,13 @@ use temps_entities::{alarms, deployments, projects};
 use temps_monitoring::alarm_service::{
     AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
 };
+use temps_notifications::types::NotificationSeverity;
 use temps_notifications::{
     NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
 };
 use tracing::{debug, error, info, warn};
 
-use super::failover_recovery_alarms::{recovery_of, shortened};
+use super::failover_recovery_alarms::recovery_of;
 use super::failure_classifier::{
     describe_failure, failed_job_id, DeploymentFailureInfo, DeploymentFailureStage,
 };
@@ -117,6 +123,9 @@ pub enum DeploymentFailureAlarmOutcome {
     /// The alarm was handed to the alarm service, which notifies unless an
     /// identical alarm fired within its cooldown.
     Raised,
+    /// The alarm was stored without a notification: the operator's minimum
+    /// severity is above the alarm's.
+    RaisedWithoutNotification,
     /// The operator turned off notifications for this kind of failure.
     TurnedOff(FailureKind),
     /// A failover recovery redeploy; its own listener raises the alarm.
@@ -167,11 +176,14 @@ impl FailureKind {
     }
 
     /// The preference a failure with `reason`, classified as `failure`,
-    /// falls under. A required `build_image` job that failed is a build
-    /// error whatever the cause (a full disk, say, is classified as a
-    /// resource failure); otherwise the classified stage decides.
+    /// falls under. A failed image build is a build error whatever the cause
+    /// (a full disk, say, is classified as a resource failure): a required
+    /// `build_image` job that failed, or a `docker compose build` that did,
+    /// whose job is `deploy_compose`. Otherwise the classified stage decides.
     pub fn of_failure(reason: Option<&str>, failure: Option<&DeploymentFailureInfo>) -> Self {
-        if reason.and_then(failed_job_id) == Some("build_image") {
+        if reason.and_then(failed_job_id) == Some("build_image")
+            || reason.is_some_and(|reason| reason.contains(COMPOSE_BUILD_FAILED))
+        {
             return Self::Build;
         }
         Self::of(failure.map_or(DeploymentFailureStage::Unknown, |failure| failure.stage))
@@ -185,7 +197,22 @@ impl FailureKind {
     }
 }
 
-/// The alarm for an ordinary failed deployment.
+/// What a failed `docker compose build` says, whichever stage the rest of
+/// its output is classified in.
+const COMPOSE_BUILD_FAILED: &str = "docker compose build failed";
+
+/// Whether an alarm of `severity` reaches the notification channels under
+/// the operator's minimum severity. A minimum that does not parse (the API
+/// validates it on write) notifies, so a failure is never silenced by
+/// accident.
+fn notifies_at(severity: NotificationSeverity, preferences: &NotificationPreferences) -> bool {
+    NotificationSeverity::from_str(&preferences.minimum_severity)
+        .is_none_or(|minimum| severity >= minimum)
+}
+
+/// The alarm for an ordinary failed deployment. It names the classified
+/// cause and its fix, never the raw reason: that can hold a failing command
+/// line or container output, and credentials in them.
 pub(crate) fn failed_deployment_alarm(
     deployment: &deployments::Model,
     project_slug: &str,
@@ -202,18 +229,12 @@ pub(crate) fn failed_deployment_alarm(
         FailureKind::Build => format!("Build of {label} failed (deployment {id})"),
         FailureKind::Deployment => format!("Deployment {id} of {label} failed"),
     };
-    // The sentence supplies its own full stop.
-    let reason = reason
-        .map(|reason| reason.trim().trim_end_matches('.'))
-        .filter(|reason| !reason.is_empty())
-        .map(shortened)
-        .unwrap_or_else(|| "no reason was recorded".to_string());
-    let (summary, remediation) = match &failure {
+    let (cause, remediation) = match &failure {
         Some(failure) => (
-            format!(" ({})", failure.title),
+            format!(": {}.", failure.title.trim_end_matches('.')),
             format!(" {}", failure.remediation),
         ),
-        None => (String::new(), String::new()),
+        None => ("; no reason was recorded.".to_string(), String::new()),
     };
     // Notification channels render every key, so an unclassified failure
     // carries no stage or code rather than a literal `null`.
@@ -235,7 +256,7 @@ pub(crate) fn failed_deployment_alarm(
         severity: AlarmSeverity::Warning,
         title,
         message: format!(
-            "Deployment {id} of {label} failed{summary}: {reason}.{remediation} Read the \
+            "Deployment {id} of {label} failed{cause}{remediation} Read the full error in the \
              deployment's logs at {deployment_path}, fix the cause, then redeploy."
         ),
         metadata: Some(metadata),
@@ -249,7 +270,7 @@ const SUCCEEDED_STATES: [&str; 2] = ["completed", "deployed"];
 
 /// Whether `alarm` is one [`failed_deployment_alarm`] raised: it names the
 /// kind of failure, which a failover recovery's alarm does not.
-fn raised_by_this_listener(alarm: &alarms::Model) -> bool {
+pub(crate) fn raised_by_failure_alarms(alarm: &alarms::Model) -> bool {
     alarm
         .metadata
         .as_ref()
@@ -445,21 +466,29 @@ impl DeploymentFailureAlarms {
             .unwrap_or_else(|| format!("project-{}", deployment.project_id));
         let request =
             failed_deployment_alarm(&deployment, &project_slug, &event.environment_name, reason);
-        self.alarm_service
-            .fire_alarm(request)
-            .await
-            .map_err(|source| DeploymentFailureAlarmError::Fire {
-                deployment_id,
-                source,
-            })?;
+        let notify = notifies_at(NotificationSeverity::Warning, &preferences);
+        let fired = if notify {
+            self.alarm_service.fire_alarm(request).await
+        } else {
+            self.alarm_service.fire_alarm_silent(request).await
+        };
+        fired.map_err(|source| DeploymentFailureAlarmError::Fire {
+            deployment_id,
+            source,
+        })?;
         info!(
             deployment_id,
             project_id = deployment.project_id,
             environment_id = deployment.environment_id,
             failure_kind = kind.as_str(),
+            notify,
             "Deployment failed; alarm raised"
         );
-        Ok(DeploymentFailureAlarmOutcome::Raised)
+        Ok(if notify {
+            DeploymentFailureAlarmOutcome::Raised
+        } else {
+            DeploymentFailureAlarmOutcome::RaisedWithoutNotification
+        })
     }
 
     /// A successful deployment of the environment closes the open alarms
@@ -489,7 +518,7 @@ impl DeploymentFailureAlarms {
             .await
             .map_err(|source| resolve_error(AlarmError::from(source)))?
             .into_iter()
-            .filter(raised_by_this_listener)
+            .filter(raised_by_failure_alarms)
             .collect();
         if open.is_empty() {
             return Ok(0);
@@ -730,9 +759,15 @@ mod tests {
             notification.title,
             "Deployment 42 of shop/production failed"
         );
+        let failure = describe_failure(Some(IMAGE_PULL_FAILURE), Some(3)).expect("classified");
         assert!(
-            notification.message.contains("manifest unknown"),
-            "the reason: {}",
+            notification.message.contains(&failure.title),
+            "the classified cause: {}",
+            notification.message
+        );
+        assert!(
+            !notification.message.contains("manifest unknown"),
+            "the raw reason stays in the logs: {}",
             notification.message
         );
         assert!(
@@ -892,8 +927,11 @@ mod tests {
         let [notification] = handled.notifications.as_slice() else {
             panic!("one notification: {:?}", handled.notifications);
         };
+        // The event's reason is the one classified: "no reason was
+        // recorded" would mean the row's empty reason won.
         assert!(
-            notification.message.contains("manifest unknown"),
+            notification.message.contains("Image or tag not found")
+                && !notification.message.contains("manifest unknown"),
             "{}",
             notification.message
         );
@@ -1026,10 +1064,99 @@ mod tests {
             Some("Required job 'deploy_container' failed: port 3000 is in use. "),
         );
         assert!(
-            alarm.message.contains("port 3000 is in use.") && !alarm.message.contains(".."),
-            "one full stop after the reason: {}",
+            !alarm.message.contains("port 3000") && !alarm.message.contains(".."),
+            "the classified cause, one full stop after it: {}",
             alarm.message
         );
+    }
+
+    /// A failing command line or container output can carry a credential
+    /// the build-secret masking does not know; the alarm, and with it every
+    /// notification channel, never sees the raw reason.
+    #[test]
+    fn a_credential_in_the_failure_reason_never_reaches_the_alarm() {
+        let secret = "s3cr3t-T0ken-value";
+        for reason in [
+            format!(
+                "Required job 'build_image' failed: Build failed: process \"/bin/sh -c curl -H \
+                 'Authorization: Bearer {secret}' https://example.test\" did not complete"
+            ),
+            format!(
+                "Required job 'deploy_compose' failed: service web is not ready: container \
+                 exited (1); last output:\n{secret}\nlistening failed"
+            ),
+        ] {
+            let alarm = failed_deployment_alarm(
+                &deployment(42, None, Some(&reason)),
+                "shop",
+                "production",
+                Some(&reason),
+            );
+            let metadata = alarm.metadata.expect("metadata").to_string();
+            for text in [&alarm.title, &alarm.message, &metadata] {
+                assert!(!text.contains(secret), "{text}");
+            }
+            assert!(
+                alarm.message.contains("/projects/shop/deployments/42"),
+                "{}",
+                alarm.message
+            );
+        }
+    }
+
+    /// A `docker compose build` that ran out of disk is classified as a
+    /// resource failure, but it is still a failed build.
+    #[test]
+    fn a_failed_compose_build_is_a_build_error_whatever_its_cause() {
+        let reason = "Required job 'deploy_compose' failed: Compose prepare/pull failed: Docker \
+                      Compose command failed for project 'app': docker compose build failed: \
+                      failed to solve: write /var/lib/docker/tmp/layer: no space left on device";
+        let failure = describe_failure(Some(reason), Some(3)).expect("classified");
+        assert_eq!(failure.stage, DeploymentFailureStage::Resource);
+        assert_eq!(
+            FailureKind::of_failure(Some(reason), Some(&failure)),
+            FailureKind::Build
+        );
+    }
+
+    /// "Critical only" keeps a warning off the notification channels; the
+    /// failure is still listed with the project's alarms.
+    #[tokio::test]
+    async fn a_minimum_severity_above_warning_stores_the_alarm_without_notifying() {
+        let preferences = NotificationPreferences {
+            minimum_severity: "critical".to_string(),
+            ..Default::default()
+        };
+        let handled = handle(
+            raising(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![deployment(42, None, Some(IMAGE_PULL_FAILURE))]])
+                    .append_query_results([vec![stored_preferences(&preferences)]]),
+            ),
+            failed_event(42),
+        )
+        .await;
+        assert_eq!(
+            handled.outcome,
+            DeploymentFailureAlarmOutcome::RaisedWithoutNotification
+        );
+        assert!(handled.sql.contains("INSERT INTO"), "{}", handled.sql);
+        assert!(
+            handled.notifications.is_empty(),
+            "{:?}",
+            handled.notifications
+        );
+
+        for minimum in ["info", "warning"] {
+            let preferences = NotificationPreferences {
+                minimum_severity: minimum.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                notifies_at(NotificationSeverity::Warning, &preferences),
+                "{minimum}"
+            );
+        }
     }
 
     /// A migrated test database, or `None` (with the reason printed) when no
@@ -1161,7 +1288,8 @@ mod tests {
             format!("Deployment {} of shop/production failed", deployment.id)
         );
         assert!(
-            notification.message.contains("manifest unknown"),
+            notification.message.contains("Image or tag not found")
+                && !notification.message.contains("manifest unknown"),
             "{}",
             notification.message
         );
