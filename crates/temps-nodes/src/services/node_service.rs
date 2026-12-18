@@ -3996,6 +3996,22 @@ impl NodeService {
         Ok(containers)
     }
 
+    /// The node of each live replica of `deployment_id`, one entry per
+    /// replica: `None` for a replica on the control plane. Failover reads it
+    /// to tell whether a deployment it cannot re-create still serves from
+    /// its replicas on other nodes, or whether those nodes are down too.
+    pub async fn replica_nodes(&self, deployment_id: i32) -> Result<Vec<Option<i32>>, NodeError> {
+        let containers = deployment_containers::Entity::find()
+            .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+            .filter(deployment_containers::Column::DeletedAt.is_null())
+            .all(self.db.as_ref())
+            .await?;
+        Ok(containers
+            .into_iter()
+            .map(|container| container.node_id)
+            .collect())
+    }
+
     /// Get the set of unique (project_id, environment_id) pairs affected by
     /// containers running on the given node. Each pair represents an environment
     /// that has at least one live container on this node and may need redeployment.
@@ -7238,6 +7254,37 @@ mod tests {
             cpu_limit_cores: None,
             port_bindings: None,
         }
+    }
+
+    /// One entry per live replica, with the node it is on, read from the
+    /// deployment's rows that are not deleted.
+    #[tokio::test]
+    async fn replica_nodes_lists_the_node_of_each_live_replica() {
+        let mut on_control_plane = sample_container(3, 61, 0);
+        on_control_plane.node_id = None;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![
+                    sample_container(1, 61, 2),
+                    sample_container(2, 61, 4),
+                    on_control_plane,
+                ]])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        assert_eq!(
+            service.replica_nodes(61).await.expect("replica nodes"),
+            vec![Some(2), Some(4), None]
+        );
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("db still has owners"))
+                .into_transaction_log()
+        );
+        assert!(log.contains(r#"\"deployment_id\" = $1"#), "{log}");
+        assert!(log.contains(r#"\"deleted_at\" IS NULL"#), "{log}");
     }
 
     fn sample_deployment(id: i32, project_id: i32, environment_id: i32) -> deployments::Model {

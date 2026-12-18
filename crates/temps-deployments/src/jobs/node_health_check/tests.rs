@@ -480,6 +480,10 @@ struct FakeTargets {
     /// `restore_capacity` cannot queue the redeploy.
     restore_fails: bool,
     restored: std::sync::Mutex<Vec<i32>>,
+    /// The live replicas `replica_nodes` reports: `(deployment, node)`.
+    replicas: Vec<(i32, Option<i32>)>,
+    /// `replica_nodes` cannot be read.
+    replica_nodes_fail: bool,
 }
 
 #[async_trait::async_trait]
@@ -526,6 +530,19 @@ impl FailoverTargets for FakeTargets {
     }
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError> {
         Ok(self.nodes.clone())
+    }
+    async fn replica_nodes(&self, deployment_id: i32) -> Result<Vec<Option<i32>>, NodeError> {
+        if self.replica_nodes_fail {
+            return Err(NodeError::Database(sea_orm::DbErr::Custom(
+                "connection lost".to_string(),
+            )));
+        }
+        Ok(self
+            .replicas
+            .iter()
+            .filter(|(deployment, _)| *deployment == deployment_id)
+            .map(|(_, node)| *node)
+            .collect())
     }
     async fn restore_capacity(
         &self,
@@ -597,6 +614,8 @@ fn two_environments_on_a_dead_node() -> FakeTargets {
             make_node(2, "worker-2", "offline", 600),
             make_node(3, "worker-3", "active", 5),
         ],
+        // `api` runs one replica on the failed node and one on worker-3.
+        replicas: vec![(61, Some(2)), (61, Some(3))],
         ..FakeTargets::default()
     }
 }
@@ -805,10 +824,59 @@ async fn a_deployment_with_nothing_to_rebuild_from_keeps_serving_as_it_is() {
     assert_eq!(pass.under_replicated.len(), 1);
     assert_eq!(pass.under_replicated[0].deployment_id, 61);
     assert_eq!(pass.under_replicated[0].lost, 1);
+    assert_eq!(
+        pass.under_replicated[0].serving,
+        ReplicaServing::Serving { replicas: 1 },
+        "its replica on worker-3, which is online, keeps serving"
+    );
     // Its own alarm is raised before its replicas here are retired, so a
     // failed alarm leaves the deployment for the next pass to report.
     assert!(targets.retired.lock().expect("lock").is_empty());
     assert_eq!(pass.retire_after_alarm, vec![61]);
+}
+
+/// A deployment that cannot be rebuilt runs one replica on node A and one
+/// on node B, and both are down. When A fails over, B's replica is still in
+/// routing (B has not failed over yet), but it serves nothing: the alarm
+/// says the deployment is not serving rather than that it keeps serving.
+#[tokio::test]
+async fn a_deployment_whose_other_replica_is_on_a_dead_node_is_reported_as_not_serving() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    // Its other replica is on worker-4, silent too but not failed over yet.
+    targets.nodes.push(make_node(4, "worker-4", "active", 600));
+    targets.replicas = vec![(61, Some(2)), (61, Some(4))];
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+
+    assert!(pass.complete);
+    assert_eq!(pass.under_replicated.len(), 1);
+    assert_eq!(pass.under_replicated[0].serving, ReplicaServing::NotServing);
+    let (ok, sql) = raised_short(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::alarms::Model>::new()])
+            .append_query_results([vec![inserted(9)]]),
+        &pass.under_replicated,
+    )
+    .await;
+    assert!(ok);
+    assert!(
+        sql.contains("project 3/environment 9 is not serving after node 'worker-2' failed"),
+        "{sql}"
+    );
+    assert!(sql.contains("It is NOT serving"), "{sql}");
+    assert!(!sql.contains("still serving from"), "{sql}");
+}
+
+/// When where the other replicas run cannot be read, the alarm is still
+/// raised, saying it could not check, rather than claiming either way.
+#[tokio::test]
+async fn a_deployment_whose_replicas_cannot_be_read_is_reported_as_unchecked() {
+    let mut targets = two_environments_on_a_dead_node();
+    targets.unrebuildable = true;
+    targets.replica_nodes_fail = true;
+    let pass = failover_node(2, &targets, &mut HashSet::new(), chrono::Utc::now()).await;
+    assert!(pass.complete);
+    assert_eq!(pass.under_replicated[0].serving, ReplicaServing::Unchecked);
 }
 
 /// A later pass finds a deployment only through its replicas still in

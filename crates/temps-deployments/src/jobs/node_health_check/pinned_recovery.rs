@@ -196,9 +196,26 @@ pub(crate) fn blocked_recovery_alarm(
     }
 }
 
-/// A deployment that keeps serving from other nodes with fewer replicas than
-/// configured: its replicas on the failed node have nothing to be re-created
-/// from (no recorded image or source).
+/// Whether a deployment that lost replicas with a failed node still serves
+/// from its replicas elsewhere. Its other replicas' rows stay in routing
+/// until their own node fails over, so a row alone does not say the
+/// replica is up: the node it is on has to be online.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReplicaServing {
+    /// This many replicas are on nodes that are online, or on the control
+    /// plane.
+    Serving { replicas: usize },
+    /// Every other replica is on a node that is offline too: the deployment
+    /// is down.
+    NotServing,
+    /// The other replicas or their nodes could not be read.
+    Unchecked,
+}
+
+/// A deployment left with fewer replicas than configured: its replicas on
+/// the failed node have nothing to be re-created from (no recorded image or
+/// source). Whether it still serves from its other replicas is
+/// [`Self::serving`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnderReplicated {
     pub project_id: i32,
@@ -207,6 +224,7 @@ pub(crate) struct UnderReplicated {
     /// Replicas lost with the node.
     pub lost: usize,
     pub reason: String,
+    pub serving: ReplicaServing,
 }
 
 impl UnderReplicated {
@@ -228,6 +246,22 @@ pub(crate) fn under_replicated_alarm(
     node_name: &str,
 ) -> FireAlarmRequest {
     let label = short.label();
+    let (title, serving) = match short.serving {
+        ReplicaServing::Serving { replicas } => (
+            format!("{label} is below its replica count after node '{node_name}' failed"),
+            format!("It is still serving from {replicas} replica(s) on nodes that are online."),
+        ),
+        ReplicaServing::NotServing => (
+            format!("{label} is not serving after node '{node_name}' failed"),
+            "It is NOT serving: its other replicas are on nodes that are offline too.".to_string(),
+        ),
+        ReplicaServing::Unchecked => (
+            format!("{label} is below its replica count after node '{node_name}' failed"),
+            "Whether it is still serving from its other replicas could not be checked; the \
+             control plane logs say why under 'Failover:'."
+                .to_string(),
+        ),
+    };
     FireAlarmRequest {
         project_id: Some(short.project_id),
         environment_id: Some(short.environment_id),
@@ -241,13 +275,13 @@ pub(crate) fn under_replicated_alarm(
         // still running (`replica_return`). Its cooldown is per deployment.
         alarm_type: AlarmType::NodeFailover,
         severity: AlarmSeverity::Critical,
-        title: format!("{label} is below its replica count after node '{node_name}' failed"),
+        title,
         message: format!(
             "Node '{node_name}' (id {node_id}) went offline with {lost} replica(s) of deployment \
-             {deployment_id} of {label}. It keeps serving from its replicas on other nodes, but \
-             the lost ones cannot be re-created automatically: {reason}. Deploy {label} again to \
-             restore its replica count, or bring '{node_name}' back online with those replicas \
-             still running. This alarm stays open until one of them happens.",
+             {deployment_id} of {label}. {serving} The lost replicas cannot be re-created \
+             automatically: {reason}. Deploy {label} again to restore its replica count, or bring \
+             '{node_name}' back online with those replicas still running. This alarm stays open \
+             until one of them happens.",
             lost = short.lost,
             deployment_id = short.deployment_id,
             reason = short.reason,
@@ -257,6 +291,16 @@ pub(crate) fn under_replicated_alarm(
             "node_name": node_name,
             "reason": "lost_replicas_not_recreatable",
             "lost_replicas": short.lost,
+            "serving": match short.serving {
+                ReplicaServing::Serving { .. } => "yes",
+                ReplicaServing::NotServing => "no",
+                ReplicaServing::Unchecked => "unknown",
+            },
+            "serving_replicas": match short.serving {
+                ReplicaServing::Serving { replicas } => Some(replicas),
+                ReplicaServing::NotServing => Some(0),
+                ReplicaServing::Unchecked => None,
+            },
         })),
     }
 }
@@ -270,9 +314,10 @@ pub(crate) struct FailoverSummary {
     /// Environments that kept serving from other nodes and whose lost
     /// replicas are being re-created on healthy nodes from their image.
     pub restored: Vec<String>,
-    /// Environments that kept serving from other nodes with fewer replicas
-    /// than configured, because their lost replicas have nothing to be
-    /// re-created from. They stay that way until deployed again.
+    /// Environments left with fewer replicas than configured, because their
+    /// lost replicas have nothing to be re-created from. Each has its own
+    /// alarm saying whether it still serves. They stay that way until
+    /// deployed again.
     pub under_replicated: Vec<String>,
 }
 
@@ -316,9 +361,10 @@ pub(crate) fn failover_alarm_text(
     }
     if !summary.under_replicated.is_empty() {
         outcome.push(format!(
-            "Still serving from other nodes, but below their replica count: their lost replicas \
-             cannot be re-created automatically (nothing records an image or source to build \
-             them from). Deploy them again to restore the replica count: {}.",
+            "Left below their replica count: their lost replicas cannot be re-created \
+             automatically (nothing records an image or source to build them from), and each has \
+             its own alarm saying whether it is still serving. Deploy them again to restore the \
+             replica count: {}.",
             listed(&summary.under_replicated)
         ));
     }
@@ -616,6 +662,7 @@ mod tests {
             lost: 1,
             reason: "it records no Git repository, image reference or uploaded source bundle"
                 .to_string(),
+            serving: ReplicaServing::Serving { replicas: 1 },
         };
         let alarm = under_replicated_alarm(&short, 2, "worker-2");
         assert_eq!(
@@ -635,6 +682,13 @@ mod tests {
         assert!(
             alarm
                 .message
+                .contains("still serving from 1 replica(s) on nodes that are online"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            alarm
+                .message
                 .contains("Deploy project 3/environment 9 again"),
             "{}",
             alarm.message
@@ -648,6 +702,62 @@ mod tests {
         let metadata = alarm.metadata.clone().expect("metadata");
         assert_eq!(metadata["failed_node_id"], 2);
         assert!(metadata.get("node_id").is_none(), "{metadata}");
+        assert_eq!(metadata["serving"], "yes");
+        assert_eq!(metadata["serving_replicas"], 1);
+    }
+
+    /// When the other replicas' nodes are down too, the alarm says the
+    /// deployment is not serving, in its title and its message.
+    #[test]
+    fn an_environment_with_no_replica_online_is_alarmed_as_not_serving() {
+        let short = UnderReplicated {
+            project_id: 3,
+            environment_id: 9,
+            deployment_id: 61,
+            lost: 1,
+            reason: "it records no Git repository".to_string(),
+            serving: ReplicaServing::NotServing,
+        };
+        let alarm = under_replicated_alarm(&short, 2, "worker-2");
+        assert_eq!(
+            alarm.title,
+            "project 3/environment 9 is not serving after node 'worker-2' failed"
+        );
+        assert!(
+            alarm.message.contains("It is NOT serving"),
+            "{}",
+            alarm.message
+        );
+        assert!(
+            !alarm.message.contains("still serving"),
+            "{}",
+            alarm.message
+        );
+        let metadata = alarm.metadata.clone().expect("metadata");
+        assert_eq!(metadata["serving"], "no");
+        assert_eq!(metadata["serving_replicas"], 0);
+
+        let unchecked = under_replicated_alarm(
+            &UnderReplicated {
+                serving: ReplicaServing::Unchecked,
+                ..short
+            },
+            2,
+            "worker-2",
+        );
+        assert!(
+            unchecked.title.contains("is below its replica count"),
+            "{}",
+            unchecked.title
+        );
+        assert!(
+            unchecked.message.contains("could not be checked"),
+            "{}",
+            unchecked.message
+        );
+        let metadata = unchecked.metadata.clone().expect("metadata");
+        assert_eq!(metadata["serving"], "unknown");
+        assert!(metadata["serving_replicas"].is_null(), "{metadata}");
     }
 
     #[test]

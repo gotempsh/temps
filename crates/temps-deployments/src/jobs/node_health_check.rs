@@ -38,7 +38,7 @@ pub use lost_node_services::{
 mod replica_return;
 use pinned_recovery::{
     blocked_recovery_alarm, failover_alarm_text, unavailable_pins, under_replicated_alarm,
-    BlockedRecovery, FailoverSummary, UnderReplicated,
+    BlockedRecovery, FailoverSummary, ReplicaServing, UnderReplicated,
 };
 pub use replica_return::{restore_recovered_replicas, ReplicaReturnSummary};
 pub use temps_nodes::services::node_health::{
@@ -1110,6 +1110,9 @@ trait FailoverTargets: Send + Sync {
         environment_ids: &[i32],
     ) -> Result<Vec<RecoveryPlacement>, DeploymentError>;
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError>;
+    /// The node of each live replica of `deployment_id` (`None` on the
+    /// control plane), one entry per replica.
+    async fn replica_nodes(&self, deployment_id: i32) -> Result<Vec<Option<i32>>, NodeError>;
     /// Re-create on healthy nodes the replicas of a deployment that still
     /// serves from other nodes: from its recorded image, or by rebuilding
     /// it when it has none. [`CapacityRestore::Impossible`], queuing
@@ -1176,6 +1179,10 @@ impl FailoverTargets for LiveFailoverTargets<'_> {
 
     async fn nodes(&self) -> Result<Vec<nodes::Model>, NodeError> {
         self.node_service.list_all().await
+    }
+
+    async fn replica_nodes(&self, deployment_id: i32) -> Result<Vec<Option<i32>>, NodeError> {
+        self.node_service.replica_nodes(deployment_id).await
     }
 
     async fn restore_capacity(
@@ -1271,6 +1278,7 @@ async fn restore_lost_capacity(
     targets: &dyn FailoverTargets,
     redeployed_environments: &mut HashSet<(i32, i32)>,
     pass: &mut FailoverPass,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     if !redeployed_environments.insert((dep.project_id, dep.environment_id)) {
         return true;
@@ -1303,15 +1311,16 @@ async fn restore_lost_capacity(
             true
         }
         Ok(CapacityRestore::Impossible { reason }) => {
+            let serving = replica_serving(node_id, dep.deployment_id, targets, now).await;
             tracing::warn!(
                 node_id,
                 project_id = dep.project_id,
                 environment_id = dep.environment_id,
                 deployment_id = dep.deployment_id,
                 lost = dep.containers_on_node,
+                serving = ?serving,
                 "Failover: the {} lost replica(s) of deployment {} cannot be re-created \
-             automatically: {}. It keeps serving from its other replicas; deploy it again to \
-             restore the replica count",
+             automatically: {}. Deploy it again to restore the replica count",
                 dep.containers_on_node,
                 dep.deployment_id,
                 reason
@@ -1322,6 +1331,7 @@ async fn restore_lost_capacity(
                 deployment_id: dep.deployment_id,
                 lost: dep.containers_on_node,
                 reason,
+                serving,
             };
             pass.summary.under_replicated.push(short.label());
             pass.under_replicated.push(short);
@@ -1345,6 +1355,72 @@ async fn restore_lost_capacity(
             );
             false
         }
+    }
+}
+
+/// Whether `deployment_id` still serves from its replicas off the failed
+/// node `node_id`. A replica's row stays in routing until its own node
+/// fails over, so each is counted only when its node is online: not
+/// offline, with a heartbeat newer than [`HEARTBEAT_STALE_THRESHOLD_SECS`].
+/// A replica on the control plane counts as serving, since this runs there.
+async fn replica_serving(
+    node_id: i32,
+    deployment_id: i32,
+    targets: &dyn FailoverTargets,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ReplicaServing {
+    let replica_nodes = match targets.replica_nodes(deployment_id).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(
+                node_id,
+                deployment_id,
+                "Failover: could not read where the other replicas of deployment {} run, so \
+                 whether it still serves is unknown: {}",
+                deployment_id,
+                e
+            );
+            return ReplicaServing::Unchecked;
+        }
+    };
+    let others: Vec<Option<i32>> = replica_nodes
+        .into_iter()
+        .filter(|replica_node| *replica_node != Some(node_id))
+        .collect();
+    let nodes = if others.iter().any(Option::is_some) {
+        match targets.nodes().await {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                tracing::warn!(
+                    node_id,
+                    deployment_id,
+                    "Failover: could not read the nodes running the other replicas of \
+                     deployment {}, so whether it still serves is unknown: {}",
+                    deployment_id,
+                    e
+                );
+                return ReplicaServing::Unchecked;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let cutoff = now - chrono::Duration::seconds(HEARTBEAT_STALE_THRESHOLD_SECS);
+    let replicas = others
+        .iter()
+        .filter(|replica_node| match replica_node {
+            None => true,
+            Some(id) => nodes.iter().any(|node| {
+                node.id == *id
+                    && node.status != "offline"
+                    && node.last_heartbeat.is_some_and(|beat| beat >= cutoff)
+            }),
+        })
+        .count();
+    if replicas == 0 {
+        ReplicaServing::NotServing
+    } else {
+        ReplicaServing::Serving { replicas }
     }
 }
 
@@ -1529,6 +1605,7 @@ async fn failover_node(
                 targets,
                 redeployed_environments,
                 &mut pass,
+                now,
             )
             .await
             {
