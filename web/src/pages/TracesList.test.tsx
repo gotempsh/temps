@@ -255,3 +255,100 @@ test('a refused trace query shows the server reason instead of "No traces found"
   fireEvent.click(view.getByRole('button', { name: 'All environments' }))
   expect(selected).toEqual([ALL_ENVIRONMENTS])
 })
+
+// A refresh that fails keeps the rows already loaded, under the reason, so
+// the operator can still open them.
+test('a failed refresh keeps the loaded traces visible under the reason', async () => {
+  const traceId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+  // A fixed window: Refresh asks the same query again.
+  const customRange = encodeURIComponent(
+    'custom:2026-01-01T00:00:00.000Z/2026-01-02T00:00:00.000Z'
+  )
+  let summaries = 0
+  client.setConfig({
+    baseUrl: 'https://console.example.test/api',
+    fetch: Object.assign(
+      (input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.pathname.endsWith('/otel/has-traces/17'))
+          return Promise.resolve(Response.json({ has_traces: true }))
+        if (url.pathname.endsWith('/otel/trace-summaries')) {
+          summaries += 1
+          if (summaries === 1)
+            return Promise.resolve(
+              Response.json({
+                data: [
+                  {
+                    trace_id: traceId,
+                    root_span_name: 'GET /synthetic',
+                    service_name: 'synthetic-api',
+                    kind: 'server',
+                    status_code: 'OK',
+                    duration_ms: 12,
+                    span_count: 3,
+                    error_count: 0,
+                    start_time: '2026-01-01T00:00:00Z',
+                  },
+                ],
+                total: 1,
+              })
+            )
+          return Promise.resolve(
+            Response.json(
+              {
+                type: 'about:blank',
+                title: 'Service Unavailable',
+                status: 503,
+                detail: 'The trace store is temporarily unavailable.',
+              },
+              {
+                status: 503,
+                headers: { 'content-type': 'application/problem+json' },
+              }
+            )
+          )
+        }
+        return new Promise<Response>(() => {})
+      },
+      { preconnect: fetch.preconnect }
+    ),
+  })
+  const bar = {
+    environments: [],
+    selection: { environment: null, all: true, source: 'default' },
+    select: () => {},
+  } as unknown as ProjectEnvironmentContextValue
+  const view = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter
+        initialEntries={[`/traces?q=${traceId}&range=${customRange}`]}
+      >
+        <BreadcrumbProvider>
+          <ProjectEnvironmentContext.Provider value={bar}>
+            <TracesList
+              project={{ id: 17, slug: 'synthetic' } as ProjectResponse}
+            />
+          </ProjectEnvironmentContext.Provider>
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+
+  expect(await view.findByText('GET /synthetic')).toBeTruthy()
+  await waitFor(() =>
+    expect(
+      (view.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Refresh' }))
+  expect(await view.findByText('Could not load traces')).toBeTruthy()
+  expect(view.container.textContent).toContain(
+    'The trace store is temporarily unavailable.'
+  )
+  expect(view.getByText('GET /synthetic')).toBeTruthy()
+})

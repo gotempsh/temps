@@ -988,6 +988,30 @@ export default function TracesList({ project }: TracesListProps) {
   const hasEverReceivedTraces = !!hasTracesData?.has_traces
   const needsOnboarding = hasTracesData?.has_traces === false
 
+  // A refused query (an environment filter on a window Temps Cloud serves,
+  // say) is not an empty one: the server's reason is shown.
+  const queryFailure = isError ? (
+    <Callout tone="error" title="Could not load traces">
+      {readFailureServerDetail(error) ?? readFailureExplanation(error)}
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" onClick={() => refetch()}>
+          Retry
+        </Button>
+        {environmentId !== 'all' && (
+          <Button
+            variant="outline"
+            onClick={() => {
+              setEnvironmentFilter(undefined)
+              setPage(1)
+            }}
+          >
+            All environments
+          </Button>
+        )}
+      </div>
+    </Callout>
+  ) : null
+
   const hasActiveFilters =
     !!search ||
     !!serviceName ||
@@ -1228,28 +1252,11 @@ export default function TracesList({ project }: TracesListProps) {
           {attribute.notice}
 
           {/* Table */}
-          {isError ? (
-            // A refused query (an environment filter on a window Temps Cloud
-            // serves, say) is not an empty one: show the server's reason.
-            <Callout tone="error" title="Could not load traces">
-              {readFailureServerDetail(error) ?? readFailureExplanation(error)}
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" onClick={() => refetch()}>
-                  Retry
-                </Button>
-                {environmentId !== 'all' && (
-                  <Button
-                    variant="outline"
-                    onClick={() => {
-                      setEnvironmentFilter(undefined)
-                      setPage(1)
-                    }}
-                  >
-                    All environments
-                  </Button>
-                )}
-              </div>
-            </Callout>
+          {/* A failed refresh keeps the rows it already has, under the
+              reason; only a query that never answered shows the reason alone. */}
+          {isError && data ? queryFailure : null}
+          {isError && !data ? (
+            queryFailure
           ) : isLoading ? (
             <div className="space-y-2">
               {Array.from({ length: 8 }).map((_, i) => (
