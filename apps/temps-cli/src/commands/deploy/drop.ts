@@ -541,14 +541,24 @@ export function deploymentEndedUnsuccessfully(deployment: StartedDeployment): bo
 }
 
 /**
- * The upload's answer was lost and no lookup could tell whether it started a
- * deployment: it may have, or not. Nothing it may have created is removed.
+ * The upload's answer was lost and no lookup found the deployment it may have
+ * started: it may have started one, or not. A lookup's 404 only says no
+ * deployment holds the upload's ID yet; the upload can still be validating
+ * the archive or waiting for the environment, and commit after the last
+ * lookup. Nothing it may have created is removed.
  */
 export class UploadOutcomeUnknownError extends Error {
-  constructor(readonly uploadRequestId: string, cause: unknown) {
+  constructor(
+    readonly uploadRequestId: string,
+    cause: unknown,
+    /** Whether a lookup answered that no deployment holds the ID yet. */
+    readonly notFoundYet = false
+  ) {
     const reason = cause instanceof Error ? cause.message : String(cause)
     super(
-      `The source upload's answer was lost (${reason}) and the server could not be asked whether upload ${uploadRequestId} started a deployment`
+      notFoundYet
+        ? `The source upload's answer was lost (${reason}) and the server had no deployment for upload ${uploadRequestId} yet; the upload may still start one`
+        : `The source upload's answer was lost (${reason}) and the server could not be asked whether upload ${uploadRequestId} started a deployment`
     )
     this.name = 'UploadOutcomeUnknownError'
   }
@@ -611,8 +621,10 @@ async function withDeadline<T>(
  * stores the bundle and commits the deployment before it answers, so a lost
  * answer (a dropped connection, a timeout, a proxy's 5xx) does not mean
  * nothing started. Before reporting a failure, ask the server for the
- * deployment this exact upload started, by ID; only a definite refusal (a
- * 4xx) is final without asking.
+ * deployment this exact upload started, by ID; only a definite refusal of
+ * the upload itself (a 4xx) is a known failure. When no lookup finds the
+ * deployment the outcome stays unknown, a lookup's 404 included: it means
+ * "not committed yet", not "will never be".
  */
 export async function deployUploadedSource(
   options: DeployUploadedSourceOptions
@@ -655,9 +667,9 @@ export async function deployUploadedSource(
   const attempts = options.attempts ?? 4
   const delayMs = options.delayMs ?? 3_000
   const lookupTimeoutMs = options.lookupTimeoutMs ?? 15_000
-  // Whether any lookup got the server's answer that this upload started
-  // nothing (404): only then is the upload known to have failed.
-  let notFound = false
+  // Whether any lookup answered that no deployment holds the ID yet (404).
+  // It only changes the message: the upload may still commit afterwards.
+  let notFoundYet = false
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
     // A lookup that does not answer in time counts as a failed one.
@@ -674,8 +686,7 @@ export async function deployUploadedSource(
       lookupTimeoutMs
     )
     if (found?.data) return found.data
-    if (found?.response?.status === 404) notFound = true
+    if (found?.response?.status === 404) notFoundYet = true
   }
-  if (!notFound) throw new UploadOutcomeUnknownError(options.uploadRequestId, failure)
-  throw failure instanceof Error ? failure : new Error(String(failure))
+  throw new UploadOutcomeUnknownError(options.uploadRequestId, failure, notFoundYet)
 }

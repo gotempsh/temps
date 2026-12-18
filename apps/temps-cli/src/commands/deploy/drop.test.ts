@@ -413,17 +413,34 @@ describe('source upload request id', () => {
     await expect(outcome).rejects.toThrow('socket hang up')
   })
 
-  test('a server that says the upload started nothing makes the failure definite', async () => {
+  test('a lookup 404 is not a failure: the upload may still commit, so its project is kept', async () => {
+    // A proxy answered 502 while the server was still validating the archive.
+    // Every lookup runs before that upload commits, so each one is a 404, and
+    // the deployment appears right after the last one.
+    let committed = false
+    const lookups: number[] = []
     const outcome = deployUploadedSource({
       ...base,
-      attempts: 2,
-      upload: async () => {
-        throw new TypeError('fetch failed: socket hang up')
+      attempts: 3,
+      upload: async () => ({ error: { title: 'Bad Gateway' }, response: { status: 502 } }),
+      lookup: async () => {
+        lookups.push(lookups.length)
+        if (lookups.length === 3) committed = true
+        return { response: { status: 404 } }
       },
-      lookup: async () => ({ response: { status: 404 } }),
     })
-    await expect(outcome).rejects.toThrow('socket hang up')
-    await expect(outcome).rejects.not.toBeInstanceOf(UploadOutcomeUnknownError)
+    await expect(outcome).rejects.toBeInstanceOf(UploadOutcomeUnknownError)
+    await expect(outcome).rejects.toThrow('may still start one')
+    expect(lookups).toHaveLength(3)
+    expect(committed).toBe(true)
+
+    const error = await outcome.catch((caught: unknown) => caught)
+    const removed: number[] = []
+    await removeIncompleteProject(9, error, async (id) => {
+      removed.push(id)
+      return {}
+    })
+    expect(removed).toEqual([])
   })
 
   test('when every lookup times out the original upload error is reported', async () => {
