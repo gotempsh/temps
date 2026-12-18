@@ -1017,7 +1017,7 @@ export function pullScript(dir: string, outDir: string): string {
     `base=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}') || { echo "no sync point: this sandbox was not set up by temps run" >&2; exit 3; }`,
     ...SNAPSHOT_TREE,
     `mkdir -p ${out} || exit 5`,
-    `git diff --binary --full-index "$base" "$now" > ${out}/patch || { echo "git diff failed" >&2; exit 5; }`,
+    `git diff --binary --full-index --no-renames "$base" "$now" > ${out}/patch || { echo "git diff failed" >&2; exit 5; }`,
     `size=$(wc -c < ${out}/patch | tr -d ' ') || exit 5`,
     `hash=$(git hash-object --no-filters ${out}/patch) || exit 5`,
     `(cd ${out} && split -b ${PATCH_PART_BYTES} -a 4 patch part. && rm -f patch) || { echo "could not split the patch" >&2; exit 5; }`,
@@ -1258,7 +1258,9 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e
       st = null
     }
-    if (want.absent) return st === null
+    // Git tracks no directories: a directory where a file was (a file
+    // replaced by a directory of files) is no file there.
+    if (want.absent) return st === null || st.isDirectory()
     if (st === null) return false
     if (want.mode === '120000' && !st.isSymbolicLink()) return false
     // Git reads only the owner's execute bit.
@@ -1284,10 +1286,11 @@ export function patchCheckoutState(root: string, file: string): 'before' | 'afte
       return ok && (!first.renamed && !first.copied ? true : matches(first.to, { absent: true }))
     }
     if (last.deleted) return matches(last.from, { absent: true })
+    // A pure rename or copy carries no content id, so what is at its target
+    // cannot be proven to be it. Sync patches have none (`--no-renames`).
+    if ((last.renamed || last.copied) && blobOrNull(last.newBlob) === null) return false
     const ok = matches(last.to, { absent: false, blob: blobOrNull(last.newBlob), mode: last.newMode })
-    // A rename's source must be gone. A pure rename carries no content id,
-    // so its target is checked for presence and mode only; a target that
-    // was already there beforehand fails the other side's check instead.
+    // A rename's source must be gone.
     return ok && (!last.renamed || matches(last.from, { absent: true }))
   }
   let sections = 0

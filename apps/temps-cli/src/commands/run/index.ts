@@ -23,7 +23,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { isIPv4 } from 'node:net'
-import { realpathSync, rmSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import type { Command } from 'commander'
 
@@ -37,6 +37,7 @@ import { PIPE_HELPER, pipeHelperFile } from './pipe.js'
 import { runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
 import { applyingFiles, conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
 import {
+  advanceScript,
   baselineScript,
   branchMismatch,
   buildRemoteCommand,
@@ -871,26 +872,37 @@ export async function pullAction(opts: { sandbox?: string; markSynced?: boolean 
  * are not in the checkout are not brought back after this.
  */
 async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
+  let marked: string | null = null
   await withFileLock(pullLockFile(ws.key), async () => {
     // Checked again now that we hold the lock (we may have waited for a
     // sync): only the checkout this sandbox works for can hold the
     // resolution being recorded.
     const moved = branchMismatch(ws, sbx.id)
     if (moved) throw new Error(`${moved.replace(/ Switch back and run .*$/, '')} Switch back and run \`temps sandbox pull --mark-synced\` there.`)
-    const res = await exec(a, sbx.id, baselineScript(sbx.cwd, { requireGit: true }))
+    const pending = pendingSyncFile(sbx.id)
+    const rec = applyingFiles(pending)
+    // After an interrupted apply the user reconciled that patch only: the
+    // sync point moves to its tree, not past changes made since, which then
+    // sync as usual.
+    const interrupted = existsSync(rec.tree) ? readFileSync(rec.tree, 'utf8').trim() : null
+    const script = interrupted
+      ? advanceScript(sbx.cwd, interrupted)
+      : baselineScript(sbx.cwd, { requireGit: true })
+    const res = await exec(a, sbx.id, script)
     if (res.exit_code !== 0) {
       throw new Error(`Could not record the sync point in ${sbx.id} (exit ${res.exit_code}): ${res.stderr.trim()}`)
     }
-    const pending = pendingSyncFile(sbx.id)
     rmSync(pending, { force: true })
     rmSync(conflictPatchFile(pending), { force: true })
-    // A record left by an interrupted apply names an older sync point; kept,
-    // the next sync would restore it over the one just recorded.
-    const rec = applyingFiles(pending)
     rmSync(rec.tree, { force: true })
     rmSync(rec.patch, { force: true })
+    marked = interrupted
   })
-  log(`temps run: recorded ${sbx.id}'s current state as synced; later changes there sync as usual.`)
+  log(
+    marked
+      ? `temps run: recorded the interrupted sync of ${sbx.id} as applied; changes made there since sync as usual.`
+      : `temps run: recorded ${sbx.id}'s current state as synced; later changes there sync as usual.`,
+  )
 }
 
 const collect = (val: string, prev: string[] = []) => [...prev, val]

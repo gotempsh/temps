@@ -1145,7 +1145,12 @@ describe('patch modes', () => {
 
   test('a renamed file is checked for its mode under its new name', () => {
     const root = gitRepo()
+    const body = Array.from({ length: 20 }, (_, i) => `line ${i}\n`).join('')
+    writeFileSync(join(root, 'a.txt'), body)
+    execFileSync('git', ['-C', root, 'commit', '-qam', 'longer'])
     execFileSync('git', ['-C', root, 'mv', 'a.txt', 'c.txt'])
+    // Changed as well, so the rename carries a content id to check.
+    writeFileSync(join(root, 'c.txt'), `${body}more\n`)
     chmodSync(join(root, 'c.txt'), 0o755)
     execFileSync('git', ['-C', root, 'add', 'c.txt'])
     const patch = join(scratch(), 'rename.patch')
@@ -1266,17 +1271,47 @@ describe('patch modes', () => {
     expect(patchCheckoutState(root, patch)).toBe('before')
   })
 
-  test('a rename not applied is never taken as applied, even with a file already at its target', () => {
+  test('a pure rename, which names no content, is never taken as applied', () => {
     const root = gitRepo()
     execFileSync('git', ['-C', root, 'mv', 'a.txt', 'moved.txt'])
     const patch = join(scratch(), 'mv.patch')
     writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '-M', '--binary', '--full-index']))
     expect(readFileSync(patch, 'utf8')).toContain('rename from a.txt')
-    expect(patchCheckoutState(root, patch)).toBe('after')
+    // Even when it was: an unrelated file at the target would look the same.
+    expect(patchCheckoutState(root, patch)).toBe('neither')
     execFileSync('git', ['-C', root, 'mv', 'moved.txt', 'a.txt'])
     expect(patchCheckoutState(root, patch)).toBe('before')
+  })
+
+  test('a rename in a sync patch is a deletion and a creation, both checked', () => {
+    const root = gitRepo()
+    execFileSync('git', ['-C', root, 'mv', 'a.txt', 'moved.txt'])
+    const patch = join(scratch(), 'mv.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '--no-renames', '--binary', '--full-index']))
+    expect(patchCheckoutState(root, patch)).toBe('after')
     writeFileSync(join(root, 'moved.txt'), 'unrelated\n')
     expect(patchCheckoutState(root, patch)).toBe('neither')
+    rmSync(join(root, 'moved.txt'))
+    writeFileSync(join(root, 'a.txt'), 'one\n')
+    expect(patchCheckoutState(root, patch)).toBe('before')
+  })
+
+  test('sync patches are made without rename detection', () => {
+    expect(pullScript('/w', '/o')).toContain('--no-renames')
+  })
+
+  test('a file replaced by a directory of files is judged on its final state', () => {
+    const root = gitRepo()
+    rmSync(join(root, 'a.txt'))
+    mkdirSync(join(root, 'a.txt'))
+    writeFileSync(join(root, 'a.txt', 'inner.txt'), 'inner\n')
+    execFileSync('git', ['-C', root, 'add', '-A'])
+    const patch = join(scratch(), 'dir.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '--binary', '--full-index']))
+    expect(patchCheckoutState(root, patch)).toBe('after')
+    rmSync(join(root, 'a.txt'), { recursive: true })
+    writeFileSync(join(root, 'a.txt'), 'one\n')
+    expect(patchCheckoutState(root, patch)).toBe('before')
   })
 
   test('git-quoted paths are turned back into their bytes', () => {

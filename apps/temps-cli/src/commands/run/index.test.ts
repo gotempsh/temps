@@ -735,7 +735,7 @@ test('--mark-synced refuses when the checkout changed branch while it waited for
   }
 })
 
-test('--mark-synced drops the record of an interrupted apply, so it never comes back', async () => {
+test('--mark-synced after an interrupted apply records only that sync, and drops its record', async () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
   execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-q', '--allow-empty', '-m', 'init'])
@@ -754,6 +754,9 @@ test('--mark-synced drops the record of an interrupted apply, so it never comes 
     const r = await quietly(() => pullAction({ markSynced: true }))
     expect(r.error).toBeUndefined()
     expect(existsSync(rec.tree) || existsSync(rec.patch)).toBe(false)
+    // Moved to the interrupted sync's tree only, so later sandbox changes still sync.
+    expect(execScripts.at(-1)).toContain("now='0123456789abcdef0123456789abcdef01234567'")
+    expect(r.stderr).toContain('recorded the interrupted sync of sbx_new as applied')
   } finally {
     process.chdir(saved.cwd)
     process.env.TEMPS_API_URL = saved.url
