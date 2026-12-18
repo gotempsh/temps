@@ -423,6 +423,17 @@ describe('stopping a tab', () => {
 })
 
 describe('remote command', () => {
+  // Every command records its pid under its tab; each test's files go after it.
+  const pidFiles: string[] = []
+  const tabId = () => {
+    const t = `t-test-${randomBytes(4).toString('hex')}`
+    pidFiles.push(`/tmp/temps-run/${t}.pid`)
+    return t
+  }
+  afterEach(() => {
+    for (const f of pidFiles.splice(0)) rmSync(f, { force: true })
+  })
+
   test('quotes every argument so the shell passes it through verbatim', () => {
     const d = scratch()
     const cmd = buildRemoteCommand({
@@ -430,7 +441,7 @@ describe('remote command', () => {
       binary: 'printf',
       args: ['%s|', "it's", '$HOME', 'a b', '"q"'],
       tty: true,
-      tab: `t${Date.now()}`,
+      tab: tabId(),
     })
     const r = sh('/', cmd)
     expect(r.code).toBe(0)
@@ -440,7 +451,7 @@ describe('remote command', () => {
 
   test('runs in the mapped directory and records its pid', () => {
     const d = scratch()
-    const tab = `t${Date.now()}`
+    const tab = tabId()
     const r = sh('/', buildRemoteCommand({ dir: d, binary: 'pwd', args: [], tty: true, tab }))
     expect(r.stdout.replace(READY_MARKER, '').trim()).toBe(d)
     expect(existsSync(`/tmp/temps-run/${tab}.pid`)).toBe(true)
@@ -465,7 +476,7 @@ describe('remote command', () => {
     chmodSync(join(bin, 'stty'), 0o755)
     const r = spawnSync(
       'sh',
-      ['-c', buildRemoteCommand({ dir: d, binary: 'echo', args: ['hi'], tty: false, tab: `t${Date.now()}`, helper })],
+      ['-c', buildRemoteCommand({ dir: d, binary: 'echo', args: ['hi'], tty: false, tab: tabId(), helper })],
       { cwd: '/', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } },
     )
     const marker = Buffer.from(READY_MARKER)
@@ -479,14 +490,14 @@ describe('remote command', () => {
   })
 
   test('a missing directory fails before the marker, so the message reaches the user', () => {
-    const r = sh('/', buildRemoteCommand({ dir: '/no/such/dir', binary: 'echo', args: [], tty: false, tab: 't0' }))
+    const r = sh('/', buildRemoteCommand({ dir: '/no/such/dir', binary: 'echo', args: [], tty: false, tab: tabId() }))
     expect(r.code).toBe(127)
     expect(r.stdout).not.toContain(READY_MARKER)
   })
 
   test('an agent that is not installed fails before the start marker, in both modes', () => {
     for (const tty of [true, false]) {
-      const r = sh('/', buildRemoteCommand({ dir: scratch(), binary: 'no-such-agent-xyz', args: [], tty, tab: 't1' }))
+      const r = sh('/', buildRemoteCommand({ dir: scratch(), binary: 'no-such-agent-xyz', args: [], tty, tab: tabId() }))
       expect(r.code).toBe(127)
       expect(r.stdout).not.toContain(READY_MARKER)
       expect(r.stderr).toContain('no-such-agent-xyz is not installed in the sandbox')
@@ -495,7 +506,7 @@ describe('remote command', () => {
 
   test('with a session token the agent starts only if the session variables arrived', () => {
     const d = scratch()
-    const cmd = buildRemoteCommand({ dir: d, binary: 'echo', args: ['started'], tty: true, tab: 't2', sessionToken: 'tok123' })
+    const cmd = buildRemoteCommand({ dir: d, binary: 'echo', args: ['started'], tty: true, tab: tabId(), sessionToken: 'tok123' })
     const without = spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env: { PATH: process.env.PATH } })
     expect(without.status).toBe(125)
     expect(without.stdout).not.toContain('started')
@@ -513,7 +524,7 @@ describe('remote command', () => {
     const bin = scratch()
     writeFileSync(join(bin, 'stty'), '#!/bin/sh\necho "stty: not a tty" >&2\nexit 1\n')
     chmodSync(join(bin, 'stty'), 0o755)
-    const r = spawnSync('sh', ['-c', buildRemoteCommand({ dir: scratch(), binary: 'echo', args: ['hi'], tty: false, tab: 't3' })], {
+    const r = spawnSync('sh', ['-c', buildRemoteCommand({ dir: scratch(), binary: 'echo', args: ['hi'], tty: false, tab: tabId() })], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
     })
