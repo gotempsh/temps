@@ -2046,6 +2046,12 @@ jobs:
         if: env.GROUP_RUNS == 'true'
         uses: actions/checkout@v7.0.1
 
+      # rollback_order_tests reads which migrations main has from
+      # origin/main's tree; a depth-1 checkout has no origin/main.
+      - name: Fetch main for the migration rollback order check
+        if: env.GROUP_RUNS == 'true' && matrix.group == 'migrations'
+        run: git fetch --no-tags --depth=1 origin main:refs/remotes/origin/main
+
       - name: Install Rust toolchain
         if: env.GROUP_RUNS == 'true'
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
