@@ -97,7 +97,9 @@ const DOWN_TOUCHES: &[&str] = &[
 
 /// Every relation `up` alters, replaces or points a new foreign key at.
 /// `access_consumer_attributions` exists only on a rerun.
-const UP_RELATIONS: &str = "'api_keys','access_bundles','access_vault_links','access_consumers',\
+/// The foundation and references upgrades take them too, for an upgrade
+/// that applies them with this one in one transaction.
+pub(super) const UP_RELATIONS: &str = "'api_keys','access_bundles','access_vault_links','access_consumers',\
      'access_sessions','access_grants','sandbox_service_grants','access_consumer_attributions'";
 
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while

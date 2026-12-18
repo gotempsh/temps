@@ -161,13 +161,21 @@ seconds, so it never waits holding one and cannot deadlock with a write
 under way, even one that locked a row before writing it. `up` does the
 same before its first step, because it runs while the previous binary
 still serves and dropping a trigger takes its table in `ACCESS EXCLUSIVE`
-mode. Its stamp sorts
+mode. `temps serve` applies every pending migration in one transaction, so
+each migration of this series also takes, with its own, the relations the
+series' later migrations in the same binary alter: otherwise a request of
+the previous binary holding one of those and waiting on one already taken
+would make the later migration give up and roll the whole upgrade back. A
+binary that carries only this migration takes only its own. Its stamp sorts
 after every migration on `main`: Sea-ORM rolls back in registry order, so a
 one-step rollback must find it last. `scripts/check_migration_order.py`
 checks that for every pull request into `main` against `main` as it is
-then, and again on every push to `main` against the commit before it, and
+then, and again on a push to `main` against the commit before it, and
 `rollback_order_tests` upgrades from `main`'s schema, rolls back one step
-and checks what was reverted.
+and checks what was reverted. The push check is not a guarantee: a queued
+run on `main` can be dropped when another merge arrives, and then nothing
+compares the two merges; only merging branches that are up to date with
+`main` rules out two green pull requests landing in the wrong order.
 
 **Phase 2: the code reads and writes the new model
 (`m20261221_000002_access_data_model_references`).**
