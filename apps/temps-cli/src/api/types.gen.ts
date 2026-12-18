@@ -120009,6 +120009,10 @@ export type RestoreUserErrors = {
      */
     404: unknown;
     /**
+     * The user's original email now belongs to another account, or cannot be recovered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
