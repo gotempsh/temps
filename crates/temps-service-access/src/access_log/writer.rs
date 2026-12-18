@@ -377,16 +377,22 @@ impl Writer {
                         return;
                     }
                 },
-                _ = tick.tick() => {
-                    self.count_upstream_drops();
-                    self.flush(&mut buffer).await;
-                    self.apply_feedback();
-                    self.retry_open_alarms().await;
-                    let actions = self.window.rotate(Utc::now());
-                    self.queue_alarms(actions);
-                }
+                _ = tick.tick() => self.on_tick(&mut buffer).await,
             }
         }
+    }
+
+    /// Once a second: write what is buffered, apply alarm feedback, close the
+    /// window if it is over, then take the restart read's progress. Rotating
+    /// before releasing held alarms lets a quiet window drop a held raise
+    /// whose condition already ended.
+    pub(super) async fn on_tick(&mut self, buffer: &mut Vec<AccessEvent>) {
+        self.count_upstream_drops();
+        self.flush(buffer).await;
+        self.apply_feedback();
+        let actions = self.window.rotate(Utc::now());
+        self.queue_alarms(actions);
+        self.retry_open_alarms().await;
     }
 
     /// Alarms raised before a restart are still open in the database: track
@@ -585,11 +591,19 @@ impl Writer {
                     continue;
                 }
                 AlertAction::Resolve { alarm, project_id } => {
-                    // Its condition ended before a held raise of it went
-                    // out: raising it now would open an alarm nothing closes.
+                    // Its condition ended before a held raise of it went out:
+                    // drop the raise, which would open an alarm nothing
+                    // closes, and the resolution, since this writer raised
+                    // nothing (one open from before the restart is found by
+                    // the read of its type and closed by a later quiet
+                    // window).
+                    let held = self.open_alarms.held.len();
                     self.open_alarms
                         .held
                         .retain(|fire| fire.key() != (alarm, project_id));
+                    if self.open_alarms.held.len() < held {
+                        continue;
+                    }
                     if self.open_alarms.running.is_some() {
                         self.open_alarms
                             .resolved_meanwhile

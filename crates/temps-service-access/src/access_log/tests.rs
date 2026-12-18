@@ -1465,15 +1465,16 @@ async fn a_held_alarm_whose_condition_ended_is_never_raised() {
     writer.start_open_alarms_read();
     writer.queue_alarms(vec![fire(key.0, key.1)]);
     assert_eq!(writer.open_alarms.held.len(), 1);
-    // A quiet window resolves it before the hold runs out.
+    // A quiet window resolves it before the hold runs out: neither the
+    // raise nor the resolution goes out, so a failed resolution cannot
+    // leave it tracked as open either.
     writer.queue_alarms(vec![AlertAction::Resolve {
         alarm: key.0,
         project_id: key.1,
     }]);
-    assert!(matches!(
-        alarm_rx.try_recv(),
-        Ok(AlertAction::Resolve { .. })
-    ));
+    assert!(writer.open_alarms.held.is_empty());
+    assert!(alarm_rx.try_recv().is_err());
+    assert!(!writer.window.is_firing(key), "a new breach raises it");
     tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
     settle().await;
     writer.retry_open_alarms().await;
@@ -1481,4 +1482,25 @@ async fn a_held_alarm_whose_condition_ended_is_never_raised() {
         alarm_rx.try_recv().is_err(),
         "the ended condition is not raised"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tick_closes_the_window_before_it_releases_held_alarms() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
+    writer.alarms = Arc::new(FailingAlarms);
+    writer.start_open_alarms_read();
+    writer.queue_alarms(vec![fire(key.0, key.1)]);
+    // The window raised it and then stayed quiet; the hold runs out on the
+    // same, idle, tick that closes the window.
+    writer.window = AlertWindow::new(Utc::now() - Duration::seconds(ALERT_WINDOW_SECS));
+    writer.window.reopen(key);
+    tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
+    settle().await;
+    writer.on_tick(&mut Vec::new()).await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "neither raised nor resolved: the condition ended before it went out"
+    );
+    assert!(!writer.window.is_firing(key));
 }
