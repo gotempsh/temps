@@ -33,6 +33,7 @@ import {
   branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
+  checkoutEntryExists,
   entryExists,
   commandFile,
   commandScript,
@@ -633,6 +634,13 @@ describe('upload and pull round trip', () => {
     expect(readFileSync(join(root, 'node_modules', 'patched.js'), 'utf8')).toBe('v2\n')
   })
 
+  test('the directory cache used while listing an upload stays bounded', () => {
+    const root = gitRepo()
+    const dirs = new Map<string, boolean>()
+    for (let i = 0; i < 10000; i++) checkoutEntryExists(root, Buffer.from(`missing-${i}/file`), dirs)
+    expect(dirs.size).toBeLessThanOrEqual(4097)
+  })
+
   test('a directory replaced by a symlink does not upload the files it points at', () => {
     const root = gitRepo()
     mkdirSync(join(root, 'conf'))
@@ -1131,6 +1139,49 @@ describe('patch modes', () => {
     expect(patchModesInCheckout(root, patch)).toBe(true)
     chmodSync(join(root, 'a.txt'), 0o644)
     expect(patchModesInCheckout(root, patch)).toBe(false)
+  })
+
+  test('a renamed file is checked for its mode under its new name', () => {
+    const root = gitRepo()
+    execFileSync('git', ['-C', root, 'mv', 'a.txt', 'c.txt'])
+    chmodSync(join(root, 'c.txt'), 0o755)
+    execFileSync('git', ['-C', root, 'add', 'c.txt'])
+    const patch = join(scratch(), 'rename.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '-M', '--binary', '--full-index']))
+    expect(readFileSync(patch, 'utf8')).toContain('rename to c.txt')
+    expect(patchModesInCheckout(root, patch)).toBe(true)
+    chmodSync(join(root, 'c.txt'), 0o644)
+    expect(patchModesInCheckout(root, patch)).toBe(false)
+  })
+
+  test('names git quotes in a patch are checked as the files they name', () => {
+    const root = gitRepo()
+    const name = '"quoted name"'
+    writeFileSync(join(root, name), 'x\n')
+    chmodSync(join(root, name), 0o755)
+    execFileSync('git', ['-C', root, 'add', name])
+    const patch = join(scratch(), 'quoted.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '--binary', '--full-index']))
+    expect(readFileSync(patch, 'utf8')).toContain('new file mode 100755')
+    expect(patchModesInCheckout(root, patch)).toBe(true)
+    chmodSync(join(root, name), 0o644)
+    expect(patchModesInCheckout(root, patch)).toBe(false)
+  })
+
+  test('a patch creating more files than fit in a pipe buffer is checked without buffering it', () => {
+    const root = gitRepo()
+    const dir = join(root, 'generated-files-with-a-fairly-long-directory-name')
+    mkdirSync(dir)
+    const lines: string[] = []
+    for (let i = 0; i < 20000; i++) {
+      const name = `generated-files-with-a-fairly-long-directory-name/file-number-${i}.txt`
+      writeFileSync(join(root, name), '')
+      lines.push(`diff --git a/${name} b/${name}`, 'new file mode 100644', 'index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391', '')
+    }
+    const patch = join(scratch(), 'many.patch')
+    writeFileSync(patch, lines.join('\n'))
+    expect(statSync(patch).size).toBeGreaterThan(4 * 1024 * 1024)
+    expect(patchModesInCheckout(root, patch)).toBe(true)
   })
 
   test('git-quoted paths are turned back into their bytes', () => {

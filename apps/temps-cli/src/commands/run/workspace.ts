@@ -684,6 +684,8 @@ export function entryExists(path: string | Buffer): boolean {
   }
 }
 
+const DIR_CACHE_LIMIT = 4096
+
 /**
  * Whether `name` (relative, as git spells it) is an entry of the checkout
  * at `root`: it exists ({@link entryExists}) and every directory on the way
@@ -691,10 +693,13 @@ export function entryExists(path: string | Buffer): boolean {
  * its indexed files listed by git, and reading them through the link would
  * upload files from outside the checkout; such an entry counts as absent,
  * like a deleted one. A symlink that is itself the entry is kept. `dirs`
- * caches the answer per directory across calls.
+ * caches the answer per directory across calls, up to a few thousand.
  */
 export function checkoutEntryExists(root: string, name: Buffer, dirs: Map<string, boolean>): boolean {
   const base = Buffer.from(`${root}/`)
+  // Bounded: git lists paths sorted, so recent directories are the ones
+  // asked about again; a checkout with more directories only re-checks some.
+  if (dirs.size > DIR_CACHE_LIMIT) dirs.clear()
   for (let slash = name.indexOf(0x2f); slash !== -1; slash = name.indexOf(0x2f, slash + 1)) {
     const dir = name.subarray(0, slash)
     const key = dir.toString('latin1')
@@ -1066,18 +1071,19 @@ function fileDigest(path: string): string {
 }
 
 /**
- * Undo git's C-style quoting of a path in its output (`"a\\"b\\303\\251"`),
- * to bytes; an unquoted path is returned as is.
+ * Undo git's C-style quoting of a path (`"a\\tb\\303\\251"`), to bytes.
+ * `p` is read one char per byte (latin1), as patch lines are; an unquoted
+ * path is returned as is.
  */
 export function unquoteGitPath(p: string): Buffer {
-  if (!(p.length >= 2 && p.startsWith('"') && p.endsWith('"'))) return Buffer.from(p)
+  if (!(p.length >= 2 && p.startsWith('"') && p.endsWith('"'))) return Buffer.from(p, 'latin1')
   const body = p.slice(1, -1)
   const out: number[] = []
   const simple: Record<string, number> = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, '"': 34, '\\': 92 }
   for (let i = 0; i < body.length; i++) {
     const c = body[i] as string
     if (c !== '\\') {
-      out.push(...Buffer.from(c))
+      out.push(c.charCodeAt(0) & 0xff)
       continue
     }
     const next = body[i + 1] ?? ''
@@ -1093,35 +1099,109 @@ export function unquoteGitPath(p: string): Buffer {
 }
 
 /**
- * Whether the checkout at `root` already has the file modes `file` sets
- * (an executable bit, a symlink). `git apply --reverse --check` only warns
- * when they differ, so a patch whose content is in the checkout but whose
- * mode change is not would otherwise count as applied. Throws when git
- * cannot read the patch.
+ * The path of one side of a `diff --git` line's names, as bytes: `side` is
+ * the name after `a/` (0) or `b/` (1). Quoted names are unambiguous; for
+ * unquoted ones the two halves are equal (renames name their target on a
+ * `rename to` line instead), which is how git itself splits them. Null
+ * when the line cannot be read.
+ */
+function diffGitTarget(rest: string): Buffer | null {
+  if (rest.startsWith('"')) {
+    // a/... quoted: find its closing quote, then the second name.
+    let i = 1
+    while (i < rest.length && rest[i] !== '"') i += rest[i] === '\\' ? 2 : 1
+    const second = rest.slice(i + 2)
+    if (second.startsWith('"')) return stripSide(unquoteGitPath(second))
+    return second.startsWith('b/') ? Buffer.from(second.slice(2), 'latin1') : null
+  }
+  if (rest.endsWith('"')) {
+    const open = rest.lastIndexOf(' "')
+    return open === -1 ? null : stripSide(unquoteGitPath(rest.slice(open + 1)))
+  }
+  // "a/NAME b/NAME": both halves the same length.
+  if ((rest.length - 1) % 2 !== 0) return null
+  const half = (rest.length - 1) / 2
+  const first = rest.slice(0, half)
+  const second = rest.slice(half + 1)
+  if (!first.startsWith('a/') || !second.startsWith('b/') || first.slice(2) !== second.slice(2)) return null
+  return Buffer.from(second.slice(2), 'latin1')
+}
+
+/** `b/name` (or `a/name`) without its side prefix. */
+function stripSide(name: Buffer): Buffer | null {
+  return name.length > 2 && name[1] === 0x2f && (name[0] === 0x61 || name[0] === 0x62) ? name.subarray(2) : null
+}
+
+/** A path from a `rename to`/`copy to`/`+++ b/` header line (raw or quoted), as bytes. */
+function headerPath(raw: string, withSide: boolean): Buffer | null {
+  const name = raw.startsWith('"') ? unquoteGitPath(raw) : Buffer.from(raw, 'latin1')
+  return withSide ? stripSide(name) : name
+}
+
+/**
+ * Whether the checkout at `root` already has the file modes `file` (a
+ * `git diff --binary` patch) sets: an executable bit, a symlink.
+ * `git apply --reverse --check` only warns when they differ, so a patch
+ * whose content is in the checkout but whose mode change is not would
+ * otherwise count as applied. Reads the patch line by line (memory stays
+ * at one line plus one file's header whatever its size), and takes names
+ * as bytes, renamed files under their new name. A header it cannot read
+ * counts as not applied, so the change is pulled again and any conflict
+ * is reported rather than the change dropped.
  */
 export function patchModesInCheckout(root: string, file: string): boolean {
-  const res = spawnSync('git', ['-c', 'core.quotepath=off', 'apply', '--summary', file], { cwd: root, encoding: 'utf8' })
-  if (res.status !== 0) {
-    throw new Error(`could not read the patch ${file} (${res.error?.message ?? (res.stderr.trim() || `git exited with ${res.signal ?? res.status}`)})`)
-  }
-  for (const line of res.stdout.split('\n')) {
-    const m = /^ (?:mode change \d+ => |create mode )(\d+) (.+)$/.exec(line)
-    if (!m) continue
-    const want = m[1] as string
-    const path = Buffer.concat([Buffer.from(`${root}/`), unquoteGitPath(m[2] as string)])
+  let target: Buffer | null = null
+  let mode: string | null = null
+  let inHeader = false
+  const prefix = Buffer.from(`${root}/`)
+  const settle = (): boolean => {
+    if (!inHeader || mode === null) return true
+    if (target === null) return false
     let st: ReturnType<typeof lstatSync>
     try {
-      st = lstatSync(path)
+      st = lstatSync(Buffer.concat([prefix, target]))
     } catch {
       return false
     }
-    if (want === '120000') {
-      if (!st.isSymbolicLink()) return false
-    } else if (want === '100755' || want === '100644') {
-      if (!st.isFile() || ((st.mode & 0o111) !== 0) !== (want === '100755')) return false
-    }
+    if (mode === '120000') return st.isSymbolicLink()
+    if (mode === '100755' || mode === '100644') return st.isFile() && ((st.mode & 0o111) !== 0) === (mode === '100755')
+    return true
   }
-  return true
+  const line = (l: string): boolean => {
+    if (l.startsWith('diff --git ')) {
+      if (!settle()) return false
+      inHeader = true
+      mode = null
+      target = diffGitTarget(l.slice('diff --git '.length))
+      return true
+    }
+    if (!inHeader) return true
+    if (l.startsWith('@@') || l.startsWith('GIT binary patch') || l.startsWith('Binary files ')) {
+      if (!settle()) return false
+      inHeader = false
+    } else if (l.startsWith('new mode ')) mode = l.slice('new mode '.length).trim()
+    else if (l.startsWith('new file mode ')) mode = l.slice('new file mode '.length).trim()
+    else if (l.startsWith('deleted file mode ')) mode = null
+    else if (l.startsWith('rename to ')) target = headerPath(l.slice('rename to '.length), false)
+    else if (l.startsWith('copy to ')) target = headerPath(l.slice('copy to '.length), false)
+    // git ends this line with a tab when the name has a space; a name that
+    // really ends in a tab is quoted, so the tab is never part of it.
+    else if (l.startsWith('+++ ') && !l.startsWith('+++ /dev/null')) target = headerPath(l.slice(4).replace(/\t$/, ''), true)
+    return true
+  }
+  let rest = Buffer.alloc(0)
+  for (const piece of filePieces(file, 1024 * 1024)) {
+    const buf = rest.length > 0 ? Buffer.concat([rest, piece]) : piece
+    let start = 0
+    for (let end = buf.indexOf(0x0a); end !== -1; end = buf.indexOf(0x0a, start)) {
+      // latin1: one char per byte, so names keep their bytes.
+      if (!line(buf.toString('latin1', start, end))) return false
+      start = end + 1
+    }
+    rest = Buffer.from(buf.subarray(start))
+  }
+  if (rest.length > 0 && !line(rest.toString('latin1'))) return false
+  return settle()
 }
 
 /**
