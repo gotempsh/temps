@@ -2395,11 +2395,21 @@ mod tests {
         use temps_entities::ai_usage_logs;
         use tokio_stream::StreamExt;
 
-        for (ending, status) in [("[DONE]", 200), ("closed", 502), ("failed", 502)] {
+        for (ending, status) in [
+            ("[DONE]", 200),
+            ("finish_reason", 200),
+            ("closed", 502),
+            ("failed", 502),
+        ] {
             let mut chunks: Vec<Result<Bytes, AiGatewayError>> =
                 vec![Ok(Bytes::from_static(b"data: {}\n\n"))];
             match ending {
                 "[DONE]" => chunks.push(Ok(Bytes::from_static(b"data: [DONE]\n\n"))),
+                // The last choice finished, then the connection closed
+                // without `[DONE]`.
+                "finish_reason" => chunks.push(Ok(Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                ))),
                 "failed" => chunks.push(Err(AiGatewayError::UpstreamMalformedResponse {
                     provider: "openai".into(),
                     reason: "stream cut short".into(),
@@ -2444,7 +2454,7 @@ mod tests {
                 Instant::now(),
                 false,
                 AiRequestContext::default(),
-                UsageKind::Responses,
+                UsageKind::ChatCompletions,
                 None,
             );
             let _ = wrapped.collect::<Vec<_>>().await;

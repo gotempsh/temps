@@ -56,6 +56,9 @@ enum Scope {
     Usage,
     /// `usage.prompt_tokens_details` / `usage.input_tokens_details`.
     Details,
+    /// Chat Completions only: the root `choices` array, and a choice in it.
+    Choices,
+    Choice,
     Other,
 }
 
@@ -69,6 +72,8 @@ enum Key {
     Details,
     Cached,
     CacheWrite,
+    Choices,
+    FinishReason,
     Other,
 }
 
@@ -145,9 +150,9 @@ struct JsonUsage {
     invalid: bool,
     started: bool,
     terminal: bool,
-    /// Responses only: the line's `type` ends the reply as it should
-    /// (`response.completed`, `response.incomplete`), or as a failure
-    /// (`response.failed`).
+    /// The line ends the reply as it should: a Responses `type` of
+    /// `response.completed` or `response.incomplete`, or a chat choice's
+    /// `finish_reason`. `fails`: a Responses `type` of `response.failed`.
     completes: bool,
     fails: bool,
     input: i64,
@@ -178,6 +183,8 @@ fn key_of(kind: UsageKind, name: Option<&str>) -> Key {
         | (Anthropic, Some("cache_read_input_tokens")) => Key::Cached,
         (Responses | Chat, Some("cache_write_tokens"))
         | (Anthropic, Some("cache_creation_input_tokens")) => Key::CacheWrite,
+        (Chat, Some("choices")) => Key::Choices,
+        (Chat, Some("finish_reason")) => Key::FinishReason,
         _ => Key::Other,
     }
 }
@@ -313,6 +320,17 @@ impl JsonUsage {
                     matches!(event, Some("response.completed" | "response.incomplete"));
                 self.fails = event == Some("response.failed");
             }
+            // A provider that ends a chat stream without `[DONE]` still says
+            // why each choice stopped; `null` until then. "error" is no end.
+            (Scope::Choice, Key::FinishReason) => {
+                if value
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|reason| !reason.is_empty() && reason != "error")
+                {
+                    self.completes = true;
+                }
+            }
             (Scope::Usage, Key::Input) => self.input = value.and_then(|v| v.as_i64()).unwrap_or(0),
             (Scope::Usage, Key::Output) => {
                 self.output = value.and_then(|v| v.as_i64()).unwrap_or(0)
@@ -431,6 +449,10 @@ impl JsonUsage {
                 Scope::Usage
             } else if object && parent == Scope::Usage && key == Key::Details {
                 Scope::Details
+            } else if !object && parent == Scope::Root && key == Key::Choices {
+                Scope::Choices
+            } else if object && parent == Scope::Choices {
+                Scope::Choice
             } else {
                 Scope::Other
             }
@@ -1074,6 +1096,16 @@ mod tests {
             ),
             ("data:[DONE]\r\n", ChatCompletions),
             ("data: [DONE]", ChatCompletions),
+            // A chat stream that closes after its last choice finished,
+            // without `[DONE]`, as some OpenAI-compatible servers end one.
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                ChatCompletions,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":null}\n",
+                ChatCompletions,
+            ),
             (
                 "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                 AnthropicMessages,
@@ -1093,6 +1125,23 @@ mod tests {
             // Cut short: content, but no end.
             (
                 "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n",
+                ChatCompletions,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n",
+                ChatCompletions,
+            ),
+            // Only a choice's own reason ends it, not one inside its content.
+            (
+                "data: {\"choices\":[{\"delta\":{\"finish_reason\":\"stop\"}}]}\n",
+                ChatCompletions,
+            ),
+            (
+                "data: {\"finish_reason\":\"stop\",\"choices\":[]}\n",
+                ChatCompletions,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n",
                 ChatCompletions,
             ),
             (

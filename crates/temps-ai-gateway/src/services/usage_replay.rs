@@ -19,7 +19,10 @@
 //! Each queued row appends one line and each row written or given up on
 //! appends another; the file is rewritten with only the waiting rows when it
 //! grows past a bound, and removed once none waits. Writes to it happen only
-//! while the database refuses usage rows.
+//! while the database refuses usage rows, on a thread of their own fed by a
+//! bounded channel, so neither the queue's lock nor a Tokio worker ever waits
+//! on the disk. When that channel is full, or a write fails, the next change
+//! rewrites the journal whole from the queue instead.
 //!
 //! At most [`MAX_WAITING_ROWS`] wait; a row that arrives with the queue full
 //! is given up on. A row the database keeps refusing while it takes others is
@@ -30,7 +33,9 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SubsecRound, Utc};
@@ -52,6 +57,9 @@ pub(crate) const MAX_ROW_FAILURES: u32 = 5;
 pub(crate) const FAILURES_ENDING_A_PASS: usize = 3;
 /// Journal lines kept before the journal is rewritten with the waiting rows.
 const MAX_JOURNAL_LINES: usize = MAX_WAITING_ROWS * 4;
+/// Journal changes waiting for the writer thread. Past this the journal is
+/// rewritten whole once there is room, so no change is lost.
+const MAX_PENDING_JOURNAL_WRITES: usize = 1_024;
 /// Wait before the first replay, doubled after each failed one up to the max.
 /// Tests against a real database replay sooner.
 const REPLAY_FIRST_DELAY: Duration = if cfg!(test) {
@@ -132,10 +140,29 @@ struct Queue {
     journal_lines: usize,
 }
 
+/// A change to the journal, made by its writer thread in the order sent.
+enum JournalWrite {
+    Append(JournalLine),
+    /// Replace the journal with these rows, or remove it when there are none.
+    Replace(Vec<JournalLine>),
+    /// Answer once every earlier change is made.
+    #[cfg(test)]
+    Flushed(SyncSender<()>),
+}
+
+/// The journal file and the channel to the thread that writes it.
+struct Journal {
+    path: PathBuf,
+    writes: SyncSender<JournalWrite>,
+    /// A change was dropped (channel full) or failed: the next one rewrites
+    /// the journal whole.
+    stale: Arc<AtomicBool>,
+}
+
 /// The rows waiting to be written. See the module documentation.
 pub(crate) struct WaitingUsage {
     queue: Mutex<Queue>,
-    journal: Option<PathBuf>,
+    journal: Option<Journal>,
     first_delay: Duration,
     max_delay: Duration,
 }
@@ -153,19 +180,60 @@ impl Default for WaitingUsage {
 
 impl WaitingUsage {
     /// Rows kept in the journal at `path` as well, so they survive a restart.
+    /// Its writes are made by a thread of its own, which ends once this is
+    /// dropped and the writes sent before are made.
     pub(crate) fn with_journal(path: PathBuf) -> Self {
+        let (writes, pending) = std::sync::mpsc::sync_channel(MAX_PENDING_JOURNAL_WRITES);
+        let stale = Arc::new(AtomicBool::new(false));
+        let writer_path = path.clone();
+        let writer_stale = stale.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ai-usage-journal".to_string())
+            .spawn(move || write_journal(&writer_path, pending, &writer_stale));
+        let journal = match spawned {
+            Ok(_) => Some(Journal {
+                path,
+                writes,
+                stale,
+            }),
+            Err(spawn_error) => {
+                error!(
+                    path = %path.display(),
+                    error = %spawn_error,
+                    "Could not start the writer of the journal of unwritten AI usage rows; \
+                     they are kept in memory only and are lost if Temps restarts before they \
+                     are written"
+                );
+                None
+            }
+        };
         Self {
-            journal: Some(path),
+            journal,
             ..Self::default()
         }
     }
 
-    /// The rows the journal kept, as [`read_journal`] reads them.
+    /// The rows the journal kept, as [`read_journal`] reads them. Read once,
+    /// at startup, before anything is written to it.
     pub(crate) fn kept_in_journal(&self) -> Vec<KeptRow> {
         self.journal
-            .as_deref()
-            .map(read_journal)
+            .as_ref()
+            .map(|journal| read_journal(&journal.path))
             .unwrap_or_default()
+    }
+
+    /// Wait until the writer made every change sent before.
+    #[cfg(test)]
+    pub(crate) fn flush_journal(&self) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        let (done, flushed) = std::sync::mpsc::sync_channel(1);
+        journal
+            .writes
+            .send(JournalWrite::Flushed(done))
+            .expect("the journal writer runs");
+        flushed.recv().expect("the journal writer answers");
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -192,12 +260,13 @@ impl WaitingUsage {
             give_up(&kept.record, "the queue of unwritten usage rows is full");
             return false;
         }
-        self.append(&mut queue, &JournalLine::Kept(Box::new(kept.clone())));
+        let line = JournalLine::Kept(Box::new(kept.clone()));
         queue.rows.push_back(Waiting {
             kept,
             spend,
             failures: 0,
         });
+        self.append(&mut queue, line);
         let start = !queue.replaying;
         queue.replaying = true;
         start
@@ -318,54 +387,71 @@ impl WaitingUsage {
         if queue.rows.is_empty() || queue.journal_lines >= MAX_JOURNAL_LINES {
             self.rewrite(&mut queue);
         } else {
-            self.append(&mut queue, &JournalLine::Done(write_id.to_string()));
+            self.append(&mut queue, JournalLine::Done(write_id.to_string()));
         }
         waiting
     }
 
-    fn append(&self, queue: &mut Queue, line: &JournalLine) {
-        let Some(path) = &self.journal else {
+    /// Send `line`, which records a change already made to `queue`, to the
+    /// journal. Never waits: see [`Self::send`].
+    fn append(&self, queue: &mut Queue, line: JournalLine) {
+        let Some(journal) = &self.journal else {
             return;
         };
-        if queue.journal_lines >= MAX_JOURNAL_LINES {
+        if queue.journal_lines >= MAX_JOURNAL_LINES || journal.stale.load(Ordering::Acquire) {
+            // The rewrite holds `queue` as it is now, this change included.
             self.rewrite(queue);
+            return;
         }
-        match append_line(path, line) {
-            Ok(()) => queue.journal_lines += 1,
-            Err(io_error) => error!(
-                path = %path.display(),
-                error = %io_error,
-                "Could not keep an unwritten AI usage row in its journal; it is kept in memory \
-                 only and is lost if Temps restarts before it is written"
-            ),
+        if Self::send(journal, JournalWrite::Append(line)) {
+            queue.journal_lines += 1;
         }
     }
 
     /// Replace the journal with the rows waiting now, or remove it when none
     /// does.
     fn rewrite(&self, queue: &mut Queue) {
-        let Some(path) = &self.journal else {
+        let Some(journal) = &self.journal else {
             return;
         };
-        let written = if queue.rows.is_empty() {
-            match std::fs::remove_file(path) {
-                Err(io_error) if io_error.kind() != std::io::ErrorKind::NotFound => Err(io_error),
-                _ => Ok(()),
+        let lines = queue
+            .rows
+            .iter()
+            .map(|waiting| JournalLine::Kept(Box::new(waiting.kept.clone())))
+            .collect();
+        // Cleared first: a failure the writer reports after this applies to
+        // this rewrite and must be seen by the next change.
+        journal.stale.store(false, Ordering::Release);
+        if Self::send(journal, JournalWrite::Replace(lines)) {
+            queue.journal_lines = queue.rows.len();
+        }
+    }
+
+    /// Hand `write` to the writer thread without waiting. When its channel is
+    /// full the write is dropped and the journal marked stale, so the next
+    /// change rewrites it whole.
+    fn send(journal: &Journal, write: JournalWrite) -> bool {
+        match journal.writes.try_send(write) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                journal.stale.store(true, Ordering::Release);
+                warn!(
+                    path = %journal.path.display(),
+                    pending = MAX_PENDING_JOURNAL_WRITES,
+                    "The journal of unwritten AI usage rows is behind; it is rewritten whole \
+                     with the next change"
+                );
+                false
             }
-        } else {
-            let lines = queue
-                .rows
-                .iter()
-                .map(|waiting| JournalLine::Kept(Box::new(waiting.kept.clone())));
-            replace_journal(path, lines)
-        };
-        match written {
-            Ok(()) => queue.journal_lines = queue.rows.len(),
-            Err(io_error) => error!(
-                path = %path.display(),
-                error = %io_error,
-                "Could not rewrite the journal of unwritten AI usage rows"
-            ),
+            Err(TrySendError::Disconnected(_)) => {
+                error!(
+                    path = %journal.path.display(),
+                    "The writer of the journal of unwritten AI usage rows stopped; the rows \
+                     are kept in memory only and are lost if Temps restarts before they are \
+                     written"
+                );
+                false
+            }
         }
     }
 
@@ -454,6 +540,36 @@ fn replace_journal(path: &Path, lines: impl Iterator<Item = JournalLine>) -> std
         file.sync_all()?;
     }
     std::fs::rename(&staging, path)
+}
+
+/// Make the journal changes `writes` carries, in order, until every sender
+/// is dropped. A failed change marks the journal `stale`, so the queue
+/// rewrites it whole with its next change.
+fn write_journal(path: &Path, writes: Receiver<JournalWrite>, stale: &AtomicBool) {
+    for write in writes {
+        let written = match write {
+            JournalWrite::Append(line) => append_line(path, &line),
+            JournalWrite::Replace(lines) if lines.is_empty() => match std::fs::remove_file(path) {
+                Err(io_error) if io_error.kind() != std::io::ErrorKind::NotFound => Err(io_error),
+                _ => Ok(()),
+            },
+            JournalWrite::Replace(lines) => replace_journal(path, lines.into_iter()),
+            #[cfg(test)]
+            JournalWrite::Flushed(done) => {
+                let _ = done.send(());
+                Ok(())
+            }
+        };
+        if let Err(io_error) = written {
+            stale.store(true, Ordering::Release);
+            error!(
+                path = %path.display(),
+                error = %io_error,
+                "Could not update the journal of unwritten AI usage rows; it is rewritten whole \
+                 with the next change, and until then a restart may lose or replay a row"
+            );
+        }
+    }
 }
 
 /// Log, in full, a row no longer kept, so it can be reconciled by hand.
@@ -586,6 +702,7 @@ mod tests {
             waiting.push(second.clone(), None);
             waiting.push(third.clone(), None);
             waiting.written(&id(&second), 1);
+            waiting.flush_journal();
         }
         // A crash cut the last line short.
         let mut file = std::fs::OpenOptions::new()
@@ -604,6 +721,7 @@ mod tests {
 
         let waiting = WaitingUsage::with_journal(path.clone());
         assert!(waiting.restore(back.into_iter().map(|row| (row, None)).collect()));
+        waiting.flush_journal();
         let compacted = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             compacted.lines().count(),
@@ -612,6 +730,71 @@ mod tests {
         );
         waiting.written(&id(&first), 1);
         waiting.written(&id(&third), 1);
+        waiting.flush_journal();
         assert!(!path.exists(), "removed once none waits");
+    }
+
+    /// Queuing a row never waits on the disk: here the journal is a FIFO
+    /// nobody reads, whose opening blocks until someone does.
+    #[cfg(unix)]
+    #[test]
+    fn queuing_a_row_does_not_wait_for_the_journal_to_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unwritten-usage.jsonl");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let waiting = Arc::new(WaitingUsage::with_journal(path.clone()));
+        let row = kept("blocked disk");
+
+        let (queued, returned) = std::sync::mpsc::channel();
+        let pusher = waiting.clone();
+        let pushed = row.clone();
+        std::thread::spawn(move || {
+            pusher.push(pushed, None);
+            let _ = queued.send(());
+        });
+        returned
+            .recv_timeout(Duration::from_secs(5))
+            .expect("push returned while the journal write was blocked");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting.waiting_ids(), vec![id(&row)]);
+
+        // Once the disk takes it, the row reaches the journal.
+        let line =
+            std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                .next()
+                .unwrap()
+                .unwrap();
+        match serde_json::from_str::<JournalLine>(&line).unwrap() {
+            JournalLine::Kept(back) => assert_eq!(back.record.write_id, id(&row)),
+            JournalLine::Done(_) => panic!("expected the queued row, got {line}"),
+        }
+    }
+
+    /// A change the writer could not make is not lost: the next one rewrites
+    /// the journal with every waiting row.
+    #[test]
+    fn a_journal_write_that_failed_is_repaired_by_the_next_change() {
+        let dir = tempfile::tempdir().unwrap();
+        // The journal's directory is a file at first, so writes fail.
+        let parent = dir.path().join("ai-gateway");
+        std::fs::write(&parent, b"not a directory").unwrap();
+        let path = parent.join("unwritten-usage.jsonl");
+        let waiting = WaitingUsage::with_journal(path.clone());
+        let (first, second) = (kept("first"), kept("second"));
+        waiting.push(first.clone(), None);
+        waiting.flush_journal();
+        assert!(!path.exists());
+
+        std::fs::remove_file(&parent).unwrap();
+        waiting.push(second.clone(), None);
+        waiting.flush_journal();
+        assert_eq!(
+            read_journal(&path).iter().map(id).collect::<Vec<_>>(),
+            vec![id(&first), id(&second)]
+        );
     }
 }

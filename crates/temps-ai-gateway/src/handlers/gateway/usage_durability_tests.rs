@@ -247,7 +247,10 @@ async fn rows_kept_before_a_restart_are_counted_again_and_written_once() {
     // The process that could not write the row journals it, then stops.
     let kept = kept_row(5_000);
     let write_id = kept.record.write_id.clone();
-    WaitingUsage::with_journal(journal.clone()).push(kept, None);
+    let before_restart = WaitingUsage::with_journal(journal.clone());
+    before_restart.push(kept, None);
+    before_restart.flush_journal();
+    drop(before_restart);
 
     refuse_usage_rows(&db).await;
     let ledger = Arc::new(SpendLedger::default());
