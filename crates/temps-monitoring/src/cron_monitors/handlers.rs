@@ -508,6 +508,84 @@ mod tests {
             StatusCode::FORBIDDEN
         );
     }
+    /// #2489: a read-only key scoped to one project lists that project's
+    /// check-in monitors, and cannot read another project or change one.
+    #[tokio::test]
+    async fn project_key_reads_only_its_own_projects_cron_monitors() {
+        use sea_orm::Value;
+        use std::collections::BTreeMap;
+        let key = |project_id| {
+            let user = session(temps_authz::Role::Reader)
+                .user
+                .expect("a session has a user");
+            temps_authz::AuthContext::new_api_key(
+                user,
+                Some(temps_authz::Role::Reader),
+                None,
+                "tkp_synthetic".into(),
+                1,
+            )
+            .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                project_id,
+                environment_id: None,
+            }))
+        };
+        let send = |method: &'static str, uri: &'static str| async move {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "id".to_string(),
+                        Value::Int(Some(1)),
+                    )])]])
+                    .append_query_results([vec![BTreeMap::from([(
+                        "n".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<BTreeMap<String, Value>>::new()])
+                    .into_connection(),
+            );
+            let state = Arc::new(CronMonitorsState {
+                service: Arc::new(CronMonitorService::new(db.clone())),
+                alarms: Arc::new(crate::AlarmService::new(
+                    db,
+                    Arc::new(super::super::tests::Notifications),
+                    Arc::new(super::super::tests::Queue),
+                )),
+                audit: Arc::new(NoAudit),
+                project_access_checker: None,
+            });
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap();
+            request.extensions_mut().insert(key(1));
+            let response = routes().with_state(state).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        };
+        let (status, body) = send("GET", "/projects/1/cron-monitors").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (method, uri) in [
+            ("GET", "/projects/2/cron-monitors"),
+            ("GET", "/projects/2/cron-monitors/3/runs"),
+            ("PATCH", "/projects/1/cron-monitors/3"),
+            ("DELETE", "/projects/1/cron-monitors/3"),
+        ] {
+            let (status, body) = send(method, uri).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(
+                body["type"], "https://temps.sh/probs/api-key-scope-denied",
+                "{method} {uri}"
+            );
+        }
+    }
     /// #2435: the list serves and echoes the clamped page size (the service
     /// itself rejects a size outside 1-100, so the handler must clamp first).
     #[tokio::test]
