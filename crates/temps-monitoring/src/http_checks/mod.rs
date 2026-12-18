@@ -336,18 +336,75 @@ impl HttpChecksService {
         Ok(view)
     }
     /// What a check of `project_id` can do; `alerts_configured` says whether
-    /// its alerts, which carry that project and the HTTP check source, reach
-    /// any destination through the routes' filters.
+    /// its alerts, which carry that project, the HTTP check source and the
+    /// severities [`Self::alert_severities`] gives, reach any destination
+    /// through the routes' filters and severity ranges.
     pub async fn capabilities(&self, project_id: i32) -> HttpChecksCapabilities {
         HttpChecksCapabilities {
             detection_rule_count: self.detector.rule_count(),
-            alerts_configured: self
-                .notifications
-                .is_configured_for(&Self::alert_scope(project_id))
-                .await
-                .unwrap_or(false),
+            alerts_configured: self.alerts_reach_a_destination(project_id).await,
             alerts_setup_path: "/settings/notifications".into(),
         }
+    }
+
+    /// Whether an alert of some severity a check sends reaches a destination.
+    /// A route whose severity range covers none of them (critical only) does
+    /// not count. When the service cannot count destinations, falls back to
+    /// whether any route accepts the project and source.
+    async fn alerts_reach_a_destination(&self, project_id: i32) -> bool {
+        let scope = Self::alert_scope(project_id);
+        let mut uncounted = false;
+        for severity in Self::alert_severities() {
+            match self.notifications.destination_count(severity, &scope).await {
+                Ok(Some(count)) if count > 0 => return true,
+                Ok(Some(_)) => {}
+                Ok(None) => uncounted = true,
+                Err(error) => tracing::warn!(
+                    project_id,
+                    severity,
+                    %error,
+                    "Could not count the destinations of HTTP check alerts"
+                ),
+            }
+        }
+        uncounted
+            && self
+                .notifications
+                .is_configured_for(&scope)
+                .await
+                .unwrap_or(false)
+    }
+
+    /// The priority of the alert a check in `status` sends.
+    fn alert_priority(status: &CheckStatus) -> NotificationPriority {
+        if *status == CheckStatus::Error {
+            NotificationPriority::High
+        } else {
+            NotificationPriority::Normal
+        }
+    }
+
+    /// The severities a check's alerts are routed at: each alert priority as
+    /// notifications read it when no severity is set (high is error, normal
+    /// is warning).
+    fn alert_severities() -> Vec<&'static str> {
+        let mut severities: Vec<&'static str> = [
+            CheckStatus::Healthy,
+            CheckStatus::Error,
+            CheckStatus::Warning,
+            CheckStatus::Unknown,
+        ]
+        .into_iter()
+        .map(|status| match Self::alert_priority(&status) {
+            NotificationPriority::Low => "info",
+            NotificationPriority::Normal => "warning",
+            NotificationPriority::High => "error",
+            NotificationPriority::Critical => "critical",
+        })
+        .collect();
+        severities.sort_unstable();
+        severities.dedup();
+        severities
     }
 
     /// What a check's alert carries, which notification routes match on.
@@ -977,11 +1034,7 @@ impl HttpChecksService {
                 } else {
                     NotificationType::Alert
                 },
-                priority: if result.status == CheckStatus::Error {
-                    NotificationPriority::High
-                } else {
-                    NotificationPriority::Normal
-                },
+                priority: Self::alert_priority(&result.status),
                 metadata: [
                     ("project_id".into(), row.project_id.to_string()),
                     ("project_slug".into(), project_slug),
@@ -1193,6 +1246,73 @@ mod tests {
         ) -> Result<bool, NotificationError> {
             Ok(scope.project_id == Some(1) && scope.source == Some(NotificationSource::HttpCheck))
         }
+    }
+    /// Counts one destination for the severities in `reached`, none otherwise.
+    struct RoutedAt(&'static [&'static str]);
+    #[async_trait]
+    impl NotificationService for RoutedAt {
+        async fn send_email(&self, _: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(&self, _: NotificationData) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn is_configured_for(
+            &self,
+            _: &NotificationScope,
+        ) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+        async fn destination_count(
+            &self,
+            severity: &str,
+            scope: &NotificationScope,
+        ) -> Result<Option<usize>, NotificationError> {
+            assert_eq!(scope.source, Some(NotificationSource::HttpCheck));
+            Ok(Some(usize::from(self.0.contains(&severity))))
+        }
+    }
+    fn routed_service(notifications: impl NotificationService + 'static) -> HttpChecksService {
+        HttpChecksService::new(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            Arc::new(EncryptionService::new_from_password(
+                "test-only-not-a-live-credential",
+            )),
+            Arc::new(notifications),
+        )
+        .unwrap()
+    }
+    /// HTTP checks alert at error (a failure) and warning (a warning,
+    /// recovery or inconclusive result), so a route that takes only critical
+    /// notifications delivers none of them.
+    #[tokio::test]
+    async fn capabilities_count_only_routes_covering_the_severities_checks_send() {
+        assert_eq!(
+            HttpChecksService::alert_severities(),
+            vec!["error", "warning"]
+        );
+        assert!(
+            !routed_service(RoutedAt(&["critical", "emergency"]))
+                .capabilities(1)
+                .await
+                .alerts_configured,
+            "a critical-only route never receives an HTTP check alert"
+        );
+        assert!(
+            routed_service(RoutedAt(&["warning"]))
+                .capabilities(1)
+                .await
+                .alerts_configured
+        );
+        assert!(
+            routed_service(RoutedAt(&["error"]))
+                .capabilities(1)
+                .await
+                .alerts_configured
+        );
     }
     #[tokio::test]
     async fn capabilities_report_alerts_for_the_project_being_configured() {
