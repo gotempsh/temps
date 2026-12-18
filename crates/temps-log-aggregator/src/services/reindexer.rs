@@ -152,9 +152,14 @@ impl ReindexService {
     /// `log_line_forget_backlog`: resolves the entry once the index
     /// confirms, records the failure for the forget sweeper otherwise.
     async fn forget_again(&self, seq: i64) {
+        let attempted_from = self.manifests.forget_clock().await;
         match self.line_index.forget_chunks(&[seq]).await {
             Ok(()) => {
-                if let Err(e) = self.manifests.resolve_forgets(&[seq]).await {
+                let resolved = match attempted_from {
+                    Ok(at) => self.manifests.resolve_forgets(&[seq], at).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = resolved {
                     warn!(seq, error = %e, "reindex: forget succeeded but its backlog entry could not be cleared");
                 }
             }

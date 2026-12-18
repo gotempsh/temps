@@ -1163,7 +1163,7 @@ impl ManifestRepo {
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) \
                  SELECT seq FROM log_chunks WHERE id = $1 \
-                 ON CONFLICT (chunk_seq) DO UPDATE SET chunk_seq = EXCLUDED.chunk_seq \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
                  RETURNING chunk_seq",
                 [Value::from(id)],
             ))
@@ -1211,7 +1211,7 @@ impl ManifestRepo {
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) \
                  SELECT seq FROM log_chunks WHERE id = $1 \
-                 ON CONFLICT (chunk_seq) DO UPDATE SET chunk_seq = EXCLUDED.chunk_seq \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
                  RETURNING chunk_seq",
                 [Value::from(id)],
             ))
@@ -1530,8 +1530,10 @@ impl ManifestRepo {
     /// return whether it is still live. A chunk tombstoned meanwhile (a
     /// compaction pass withdrew it, or a purge or retention took it) may
     /// have had its forget run, and its tombstone in the index reclaimed,
-    /// before those rows landed, so its forget is queued again in the same
-    /// transaction: nothing else would ever mask them. Under the row's lock,
+    /// before those rows landed, so its forget is requested again in the
+    /// same transaction: nothing else would ever mask them. A request already
+    /// queued is renewed, so a forget that started before these rows landed
+    /// cannot resolve it ([`Self::resolve_forgets`]). Under the row's lock,
     /// so a withdrawal committing at the same moment is seen either way.
     pub async fn mark_indexed_if_live(&self, seq: i64) -> Result<bool, LogAggregatorError> {
         let txn = self.db.begin().await?;
@@ -1548,7 +1550,7 @@ impl ManifestRepo {
             txn.execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) VALUES ($1) \
-                 ON CONFLICT (chunk_seq) DO NOTHING",
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now()",
                 [seq.into()],
             ))
             .await?;
@@ -1709,16 +1711,44 @@ impl ManifestRepo {
             .collect()
     }
 
-    /// Confirmed forgotten: drop the backlog entries.
-    pub async fn resolve_forgets(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
+    /// The database's clock, read just before an attempt at forgetting
+    /// chunks, for [`Self::resolve_forgets`] once the index confirms it.
+    pub async fn forget_clock(&self) -> Result<DateTime<Utc>, LogAggregatorError> {
+        let row = self
+            .db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT now() AS now",
+            ))
+            .await?
+            .ok_or_else(|| {
+                LogAggregatorError::Database(sea_orm::DbErr::RecordNotFound(
+                    "SELECT now() returned no row".to_string(),
+                ))
+            })?;
+        Ok(row.try_get("", "now")?)
+    }
+
+    /// Confirmed forgotten: drop the backlog entries the attempt covered,
+    /// those requested no later than `attempted_from` ([`Self::forget_clock`]
+    /// read before the attempt). A request made or renewed after the attempt
+    /// started stays: it may be for rows written after that forget ran (a
+    /// late reindex write of a withdrawn chunk), and a delayed confirmation
+    /// of an earlier forget must not drop it.
+    pub async fn resolve_forgets(
+        &self,
+        seqs: &[i64],
+        attempted_from: DateTime<Utc>,
+    ) -> Result<(), LogAggregatorError> {
         if seqs.is_empty() {
             return Ok(());
         }
         self.db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "DELETE FROM log_line_forget_backlog WHERE chunk_seq = ANY($1::bigint[])",
-                vec![Value::from(seqs.to_vec())],
+                "DELETE FROM log_line_forget_backlog \
+                 WHERE chunk_seq = ANY($1::bigint[]) AND requested_at <= $2",
+                vec![Value::from(seqs.to_vec()), attempted_from.into()],
             ))
             .await
             .map_err(LogAggregatorError::Database)?;
@@ -2348,6 +2378,44 @@ mod tests {
         assert!(!repo.activate_index_backend("clickhouse").await.unwrap());
     }
 
+    /// A forget confirms only the requests made before it started. A chunk
+    /// requested again because rows landed for it after an earlier forget (a
+    /// late reindex write of a withdrawn chunk) keeps its request when a
+    /// delayed confirmation of that earlier forget arrives.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_forget_resolves_only_requests_made_before_it_started() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping forget generation test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("forget generation test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_011, "container-forget-generation");
+        let seq = repo.insert(&meta).await.unwrap();
+        assert_eq!(repo.mark_deleted(&[meta.id]).await.unwrap(), 1);
+        repo.enqueue_forget(&[seq]).await.unwrap();
+
+        // A forget starts, and is delayed before it confirms; meanwhile rows
+        // written for the deleted chunk land and it is requested again.
+        let earlier = repo.forget_clock().await.unwrap();
+        assert!(!repo.mark_indexed_if_live(seq).await.unwrap());
+        repo.resolve_forgets(&[seq], earlier).await.unwrap();
+        assert!(
+            repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "the later request outlives the earlier forget's confirmation"
+        );
+
+        let later = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], later).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn has_unindexed_sees_a_chunk_until_it_is_indexed() {
@@ -2440,12 +2508,14 @@ mod tests {
             "a failure keeps the row, it does not drop it"
         );
 
-        repo.resolve_forgets(&[a]).await.unwrap();
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[a], at).await.unwrap();
         let remaining = repo.pending_forgets(10).await.unwrap();
         assert!(!remaining.contains(&a), "resolved entries are gone");
         assert!(remaining.contains(&b), "unresolved entries survive");
 
-        repo.resolve_forgets(&[b]).await.unwrap();
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[b], at).await.unwrap();
         let remaining = repo.pending_forgets(10).await.unwrap();
         assert!(!remaining.contains(&a) && !remaining.contains(&b));
     }
@@ -2479,6 +2549,7 @@ mod tests {
             "the failure must be durably queued even though nothing enqueued it first"
         );
 
-        repo.resolve_forgets(&[seq]).await.unwrap();
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], at).await.unwrap();
     }
 }

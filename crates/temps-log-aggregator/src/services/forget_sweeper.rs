@@ -97,10 +97,15 @@ impl ForgetSweeper {
         }
         report.more = seqs.len() as u32 >= batch;
 
+        let attempted_from = self.manifests.forget_clock().await;
         match self.line_index.forget_chunks(&seqs).await {
             Ok(()) => {
                 report.resolved = seqs.len() as u64;
-                if let Err(e) = self.manifests.resolve_forgets(&seqs).await {
+                let resolved = match attempted_from {
+                    Ok(at) => self.manifests.resolve_forgets(&seqs, at).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = resolved {
                     // The index confirmed the forget but the backlog row
                     // could not be cleared — the next sweep will just ask
                     // the index to forget an already-forgotten chunk again,
