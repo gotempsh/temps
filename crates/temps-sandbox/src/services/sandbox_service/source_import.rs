@@ -348,10 +348,14 @@ fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option
 /// The repository root of a generic git connection, derived from the clone
 /// URL it was set up with (`metadata.clone_url`): its scheme, host and port,
 /// and the path before that repository's `<owner>/<name>`, so a server
-/// mounted under a path keeps its prefix. `None` when the connection stores
-/// no usable clone URL.
+/// mounted under a path keeps its prefix. When that clone URL is the
+/// repository `repository` names (`owner` may be a nested `group/subgroup`),
+/// the prefix is what precedes its full owner path; otherwise the stored
+/// URL is read as `<prefix>/<owner>/<name>` with a single-segment owner.
+/// `None` when the connection stores no usable clone URL.
 fn generic_repository_root(
     connection: &temps_entities::git_provider_connections::Model,
+    repository: Option<(&str, &str)>,
 ) -> Option<String> {
     let stored = connection
         .metadata
@@ -365,31 +369,50 @@ fn generic_repository_root(
         .path_segments()?
         .filter(|segment| !segment.is_empty())
         .collect();
-    let prefix_len = segments.len().checked_sub(2)?;
+    let path = format!("/{}", segments.join("/"));
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    let own_repository = repository.and_then(|(owner, name)| {
+        let owner = owner.trim_matches('/');
+        let name = name.trim_matches('/');
+        if owner.is_empty() || name.is_empty() {
+            return None;
+        }
+        path.strip_suffix(&format!("/{owner}/{name}"))
+    });
+    let prefix = match own_repository {
+        Some(prefix) => prefix.to_string(),
+        None => {
+            let prefix_len = segments.len().checked_sub(2)?;
+            segments[..prefix_len]
+                .iter()
+                .map(|segment| format!("/{segment}"))
+                .collect()
+        }
+    };
     let mut root = format!("{}://{host}", url.scheme());
     if let Some(port) = url.port() {
         root.push_str(&format!(":{port}"));
     }
-    for segment in &segments[..prefix_len] {
-        root.push('/');
-        root.push_str(segment);
-    }
+    root.push_str(&prefix);
     Some(root)
 }
 
 /// `provider` as `connection` clones through it: a generic provider whose
 /// base URL was left blank takes the repository root of the clone URL the
 /// connection was set up with ([`generic_repository_root`]), so its
-/// repositories are matched at that origin and nowhere else. Every other
+/// repositories are matched at that origin and nowhere else. `repository`
+/// is the `(owner, name)` being matched, when there is one, so a nested
+/// owner in that clone URL is not mistaken for a path prefix. Every other
 /// provider is returned unchanged.
 pub(super) fn provider_for_connection(
     mut provider: temps_entities::git_providers::Model,
     connection: &temps_entities::git_provider_connections::Model,
+    repository: Option<(&str, &str)>,
 ) -> temps_entities::git_providers::Model {
     if configured_base_url(&provider).is_none()
         && provider.provider_type.eq_ignore_ascii_case("generic")
     {
-        provider.base_url = generic_repository_root(connection);
+        provider.base_url = generic_repository_root(connection, repository);
     }
     provider
 }
@@ -711,15 +734,16 @@ pub(super) enum SeedConnectionAuthority {
     ProjectRepository,
 }
 
-/// How many times a seed reads a git connection whose grant keeps changing
-/// while its read-only token is minted, before giving up.
+/// How many times a seed reads a git connection whose grant or credential
+/// keeps changing while it is read, before giving up.
 const CONNECTION_GRANT_ATTEMPTS: u32 = 2;
 
 /// The credential selected from one read of a git connection.
 pub(super) enum ConnectionCreds {
     /// HTTP-Basic (username, password) for the clone.
     Resolved((String, String)),
-    /// The grant was replaced while the token was minted: read it again.
+    /// The grant was replaced while the token was minted, or the credential
+    /// was rotated while it was read: read it again.
     GrantReplaced,
 }
 
@@ -920,7 +944,7 @@ impl SandboxService {
                 ),
             });
         }
-        let provider = provider_for_connection(provider, &connection);
+        let provider = provider_for_connection(provider, &connection, Some((owner, name)));
         if !provider_looks_up_repositories(&provider) {
             return match stored {
                 Some(url) if clone_url_names_repository(url, &provider, owner, name) => {
@@ -1101,7 +1125,7 @@ impl SandboxService {
                 ConnectionCreds::GrantReplaced => tracing::warn!(
                     connection_id,
                     attempt,
-                    "git connection grant changed while a read-only seed token was minted; \
+                    "git connection grant or credential changed while a seed read it; \
                      resolving its current credentials"
                 ),
             }
@@ -1109,8 +1133,8 @@ impl SandboxService {
         Err(SandboxError::ExecFailed {
             sandbox_id: format!("connection#{}", connection_id),
             reason: format!(
-                "git connection {} changed its credentials {} times while a read-only token \
-                 was minted; retry once the connection settles",
+                "git connection {} changed its credentials {} times while a seed read them; \
+                 retry once the connection settles",
                 connection_id, CONNECTION_GRANT_ATTEMPTS
             ),
         })
@@ -1160,7 +1184,9 @@ impl SandboxService {
                 ),
             });
         }
-        let provider = provider_for_connection(provider, &connection);
+        // Only the origin is checked here, which does not depend on the
+        // repository's owner path.
+        let provider = provider_for_connection(provider, &connection, None);
         validate_connection_clone_origin(clone_url, &provider)?;
 
         let authority = authorize_seed_connection(
@@ -1263,6 +1289,26 @@ impl SandboxService {
                     "git provider uses basic auth but stores no username; cloning with the \
                      provider type's default username"
                 );
+            }
+            // The username comes from the provider row read above, the
+            // password from the connection read after it. A rotation that
+            // commits both between those reads would pair the old username
+            // with the new password: read the provider again and start over
+            // if its credential changed meanwhile.
+            let current = self
+                .git_provider_manager
+                .get_provider(provider.id)
+                .await
+                .map_err(|error| SandboxError::Validation {
+                    message: format!(
+                        "Git provider {} for connection {} is not available: {}",
+                        provider.id, connection_id, error
+                    ),
+                })?;
+            if current.auth_config != provider.auth_config
+                || !current.auth_method.eq_ignore_ascii_case("basic")
+            {
+                return Ok(ConnectionCreds::GrantReplaced);
             }
             username
         } else {

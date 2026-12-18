@@ -2303,7 +2303,7 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
     for base_url in [None, Some(""), Some("   ")] {
         let (provider, connection) =
             blank_base_generic(base_url, "https://git.example.test/acme/api.git");
-        let provider = provider_for_connection(provider, &connection);
+        let provider = provider_for_connection(provider, &connection, None);
         assert_eq!(
             provider.base_url.as_deref(),
             Some("https://git.example.test"),
@@ -2340,7 +2340,7 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
     // A server mounted under a path keeps its port and prefix.
     let (provider, connection) =
         blank_base_generic(Some(""), "https://git.example.test:8443/git/team/tools.git");
-    let provider = provider_for_connection(provider, &connection);
+    let provider = provider_for_connection(provider, &connection, None);
     assert_eq!(
         provider.base_url.as_deref(),
         Some("https://git.example.test:8443/git")
@@ -2358,13 +2358,66 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
         "api"
     ));
 
+    // A nested owner in the connection's own clone URL is not a path prefix
+    // when that is the repository being matched.
+    let (provider, connection) =
+        blank_base_generic(Some(""), "https://git.example.test/group/sub/api.git");
+    let matched =
+        provider_for_connection(provider.clone(), &connection, Some(("group/sub", "api")));
+    assert_eq!(
+        matched.base_url.as_deref(),
+        Some("https://git.example.test")
+    );
+    assert!(clone_url_names_repository(
+        "https://git.example.test/group/sub/api.git",
+        &matched,
+        "group/sub",
+        "api"
+    ));
+    // Under a path prefix, the prefix is what precedes the full owner path.
+    let (prefixed, prefixed_connection) =
+        blank_base_generic(Some(""), "https://git.example.test/git/group/sub/api.git");
+    let prefixed =
+        provider_for_connection(prefixed, &prefixed_connection, Some(("group/sub", "api")));
+    assert_eq!(
+        prefixed.base_url.as_deref(),
+        Some("https://git.example.test/git")
+    );
+    assert!(clone_url_names_repository(
+        "https://git.example.test/git/group/sub/api.git",
+        &prefixed,
+        "group/sub",
+        "api"
+    ));
+    assert!(!clone_url_names_repository(
+        "https://git.example.test/group/sub/api.git",
+        &prefixed,
+        "group/sub",
+        "api"
+    ));
+    // Another repository falls back to a single-segment owner, and the
+    // origin stays the connection's either way.
+    let other = provider_for_connection(provider, &connection, Some(("acme", "tools")));
+    assert_eq!(
+        other.base_url.as_deref(),
+        Some("https://git.example.test/group")
+    );
+    assert!(
+        validate_connection_clone_origin("https://git.example.test/acme/tools.git", &other).is_ok()
+    );
+    assert!(validate_connection_clone_origin(
+        "https://elsewhere.example/group/sub/api.git",
+        &matched
+    )
+    .is_err());
+
     // A configured base URL is kept, and other provider types are untouched.
     let (provider, connection) = blank_base_generic(
         Some("https://configured.example.test"),
         "https://git.example.test/acme/api.git",
     );
     assert_eq!(
-        provider_for_connection(provider, &connection)
+        provider_for_connection(provider, &connection, None)
             .base_url
             .as_deref(),
         Some("https://configured.example.test")
@@ -2372,13 +2425,16 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
     let mut github = git_provider("github", None);
     github.base_url = None;
     let (_, connection) = blank_base_generic(None, "https://git.example.test/acme/api.git");
-    assert_eq!(provider_for_connection(github, &connection).base_url, None);
+    assert_eq!(
+        provider_for_connection(github, &connection, None).base_url,
+        None
+    );
 
     // Without a stored clone URL nothing is derived, and nothing matches.
     let (provider, mut connection) =
         blank_base_generic(Some(""), "https://git.example.test/acme/api.git");
     connection.metadata = None;
-    let provider = provider_for_connection(provider, &connection);
+    let provider = provider_for_connection(provider, &connection, None);
     assert!(!clone_url_names_repository(
         "https://git.example.test/acme/api.git",
         &provider,
@@ -2667,10 +2723,12 @@ async fn a_generic_basic_auth_connection_resolves_its_stored_username() {
     let data_root = unique_data_root("basic-auth-username");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // The connection and its provider for authorization, then
-        // get_connection_token's connection, provider and provider service.
+        // get_connection_token's connection, provider and provider service,
+        // then the provider again to confirm its credential did not change.
         .append_query_results([vec![connection.clone()]])
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![connection]])
+        .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![provider.clone()]])
         .append_query_results([vec![provider]])
         .into_connection();
@@ -2683,6 +2741,58 @@ async fn a_generic_basic_auth_connection_resolves_its_stored_username() {
 
     assert_eq!(username, "deploy-user");
     assert_eq!(password, "app-password");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// A generic provider using basic auth as `username`.
+fn basic_generic_provider(username: &str, password: &str) -> temps_entities::git_providers::Model {
+    let mut provider = git_provider("generic", Some("https://git.example.test"));
+    provider.auth_method = "basic".to_string();
+    provider.auth_config =
+        serde_json::to_value(temps_git::services::git_provider::AuthMethod::BasicAuth {
+            username: username.into(),
+            password: password.into(),
+        })
+        .expect("auth method serializes");
+    provider
+}
+
+#[tokio::test]
+async fn a_basic_auth_rotation_during_a_seed_never_pairs_the_old_username_with_the_new_password() {
+    // The provider is read with the old username; a rotation of username and
+    // password commits before the connection's password is read, so the
+    // password is the new one. The provider is read again, its credential
+    // has changed, and the seed resolves both from the rotated state.
+    let old = basic_generic_provider("old-user", "old-password");
+    let rotated = basic_generic_provider("new-user", "new-password");
+    let rotated_connection = git_connection(Some(1), "new-password");
+    let data_root = unique_data_root("basic-auth-rotation");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // First read: the old provider, then the token from the rotated
+        // connection, then the rotated provider on the re-read.
+        .append_query_results([vec![rotated_connection.clone()]])
+        .append_query_results([vec![old]])
+        .append_query_results([vec![rotated_connection.clone()]])
+        .append_query_results([vec![rotated.clone()]])
+        .append_query_results([vec![rotated.clone()]])
+        .append_query_results([vec![rotated.clone()]])
+        // Second read: everything rotated.
+        .append_query_results([vec![rotated_connection.clone()]])
+        .append_query_results([vec![rotated.clone()]])
+        .append_query_results([vec![rotated_connection]])
+        .append_query_results([vec![rotated.clone()]])
+        .append_query_results([vec![rotated.clone()]])
+        .append_query_results([vec![rotated]])
+        .into_connection();
+
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let (username, password) = service
+        .resolve_connection_creds(1, 3, "https://git.example.test/acme/api.git", None)
+        .await
+        .expect("the rotated credential resolves");
+
+    assert_eq!(username, "new-user");
+    assert_eq!(password, "new-password");
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
