@@ -177,13 +177,10 @@ impl Tabs {
             return Ok((existing, true));
         }
 
-        // Caller can override via the OPEN payload (tests on macOS need a
-        // minimal PATH + their own HOME); otherwise the shell gets the
-        // sandbox's own environment, see `default_shell_env`.
-        let env = req
-            .env
-            .clone()
-            .unwrap_or_else(|| default_shell_env(std::env::vars()));
+        // The shell gets the sandbox's own environment (`default_shell_env`)
+        // with whatever the OPEN payload adds on top: a session's
+        // credentials, or a test host's PATH and HOME.
+        let env = shell_env(req.env.clone(), std::env::vars());
         let cwd = req.cwd.as_deref().unwrap_or("/workspace");
         let pty = spawn_pty(&req.cmd, cwd, &env, req.cols.max(1), req.rows.max(1))?;
         let Pty {
@@ -575,9 +572,65 @@ fn default_shell_env(
     env
 }
 
+/// The environment for a new tab: the sandbox's own ([`default_shell_env`])
+/// with `requested` layered on top, a requested value replacing an inherited
+/// one of the same name.
+///
+/// Layered, never substituted: a caller that adds one variable (a session
+/// credential) must not take away the sandbox's proxy settings and the
+/// owner's variables. On Docker the terminal handler re-imports those from
+/// the container anyway; in a microVM nothing else would bring them back.
+fn shell_env(
+    requested: Option<Vec<(String, String)>>,
+    inherited: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let mut env = default_shell_env(inherited);
+    for (key, value) in requested.unwrap_or_default() {
+        env.retain(|(k, _)| *k != key);
+        env.push((key, value));
+    }
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_env_is_layered_over_the_sandbox_environment() {
+        let inherited = vec![
+            ("HTTPS_PROXY".to_string(), "http://proxy:3128".to_string()),
+            ("OWNER_SETTING".to_string(), "kept".to_string()),
+            ("SHARED".to_string(), "from-sandbox".to_string()),
+        ];
+        let env = shell_env(
+            Some(vec![
+                ("SESSION_TOKEN".to_string(), "t".to_string()),
+                ("SHARED".to_string(), "from-session".to_string()),
+            ]),
+            inherited,
+        );
+        let get = |k: &str| {
+            env.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("HTTPS_PROXY"), Some("http://proxy:3128"));
+        assert_eq!(get("OWNER_SETTING"), Some("kept"));
+        assert_eq!(get("SESSION_TOKEN"), Some("t"));
+        assert_eq!(get("SHARED"), Some("from-session"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "SHARED").count(), 1);
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+    }
+
+    #[test]
+    fn no_requested_env_is_the_sandbox_environment() {
+        let inherited = vec![("OWNER_SETTING".to_string(), "kept".to_string())];
+        assert_eq!(
+            shell_env(None, inherited.clone()),
+            default_shell_env(inherited)
+        );
+    }
 
     /// Output that starts with the byte the agent once used as its in-band
     /// exit marker (0xFE) is still output, and the session goes on to the

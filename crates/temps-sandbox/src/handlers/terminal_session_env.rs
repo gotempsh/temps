@@ -158,11 +158,14 @@ pub(crate) fn parse_session_env(text: &str) -> Result<Vec<(String, String)>, Ses
 
 /// The full environment for a tab started with session variables.
 ///
-/// The terminal agent replaces its default environment when OPEN carries
-/// one, so the defaults it would have applied (`HOME`, `TERM`, `PATH`, no git
-/// prompts) are restated here. On Docker the shell wrapper then imports the
-/// container's own variables (egress proxy, owner-set env) without
-/// overriding any already set, so session values win.
+/// Current terminal agents layer this over the sandbox's own environment
+/// (egress proxy, owner-set variables). Agents in images built before that
+/// replace their environment with it instead, so the defaults they would
+/// have applied (`HOME`, `TERM`, `PATH`, no git prompts) are restated here;
+/// on Docker the shell wrapper then re-imports the container's variables
+/// without overriding any already set, so session values win either way.
+/// A microVM running such an older agent has no import, and its shell gets
+/// only this set until its image is rebuilt.
 pub(crate) fn session_shell_env(extra: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut env = vec![
         ("HOME".to_string(), "/home/temps".to_string()),
