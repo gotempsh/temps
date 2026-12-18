@@ -70,11 +70,13 @@ pub enum AiGatewayError {
     InvalidProviderUrl { reason: String },
 
     #[error(
-        "{endpoint} is only available for OpenAI models; model '{model}' is served by provider \
+        "{endpoint} is only available for {family} models; model '{model}' is served by provider \
          '{provider}'. Use /api/ai/v1/chat/completions for this model instead."
     )]
     UnsupportedEndpoint {
         endpoint: String,
+        /// Who makes the models the endpoint serves, e.g. "OpenAI".
+        family: &'static str,
         model: String,
         provider: String,
     },
@@ -120,6 +122,28 @@ pub enum AiGatewayError {
         limit_microcents: i64,
         used_microcents: i64,
         held_microcents: i64,
+        retry_after_secs: u64,
+    },
+
+    #[error(
+        "Project {project_id} has {awaiting_rows} usage record(s) of paid requests that could \
+         not be written to the database yet; its paid requests resume once they are, retry in \
+         {retry_after_secs}s"
+    )]
+    UsageUnrecorded {
+        project_id: i32,
+        awaiting_rows: usize,
+        retry_after_secs: u64,
+    },
+
+    #[error(
+        "Could not read the AI gateway limits of project {project_id}, so its requests on the \
+         operator's provider keys cannot be checked against its budget ({awaiting_rows} usage \
+         record(s) waiting to be written); retry in {retry_after_secs}s"
+    )]
+    LimitsUnavailable {
+        project_id: i32,
+        awaiting_rows: usize,
         retry_after_secs: u64,
     },
 

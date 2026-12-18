@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_authz::{deny_deployment_token, permission_guard, RequireAuth};
 use temps_core::{
-    error_builder::{bad_request, forbidden, internal_server_error, not_found},
+    error_builder::{bad_request, forbidden, internal_server_error},
     problemdetails::Problem,
     RequestMetadata,
 };
@@ -23,6 +23,7 @@ use tracing::{error, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::emails::visible_email;
 use super::types::AppState;
 
 /// Extract IP and user agent from RequestMetadata extension (if available) or headers
@@ -413,10 +414,7 @@ pub async fn get_email_tracking(
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
 
-    let email = state.email_service.get(email_id).await.map_err(|e| {
-        error!("Failed to get email: {}", e);
-        not_found().detail("Email not found").build()
-    })?;
+    let email = visible_email(&state, &auth, email_id).await?;
 
     let links = state
         .tracking_service
@@ -505,6 +503,7 @@ pub async fn get_email_events(
 
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
+    visible_email(&state, &auth, email_id).await?;
 
     let events = state
         .tracking_service
@@ -559,6 +558,7 @@ pub async fn get_email_links(
 
     let email_id = Uuid::parse_str(&id)
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
+    visible_email(&state, &auth, email_id).await?;
 
     let links = state
         .tracking_service
