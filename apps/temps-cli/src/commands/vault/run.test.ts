@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterAll, describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import tls from 'node:tls'
+import { childEnvironment, normalizeBaseUrl, runUnderVault } from './run'
+
+const KEY = 'tkv_agent-key-for-tests'
+const SERVER_NAME = 'vault-agent-proxy.temps.invalid'
+const PLACEHOLDER = 'temps-vault-placeholder'
+
+/** A self-signed listener certificate, made per run: nothing is committed. */
+function makeCertificate(directory: string): { cert: string; key: string } | undefined {
+  const certPath = join(directory, 'listener.pem')
+  const keyPath = join(directory, 'listener.key')
+  const result = spawnSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=Temps vault agent proxy',
+    '-addext', `subjectAltName=DNS:${SERVER_NAME}`,
+  ])
+  if (result.status !== 0) return undefined
+  return { cert: readFileSync(certPath, 'utf8'), key: readFileSync(keyPath, 'utf8') }
+}
+
+interface FakeTemps {
+  url: string
+  calls: string[]
+  heads: string[]
+  /** Lifetime of each session it starts, in milliseconds. */
+  lifetimeMs: number
+  renewStatus: number
+  close(): void
+}
+
+// Made at load, so `skipIf` below sees whether openssl could make it.
+const scratch = mkdtempSync(join(tmpdir(), 'vault-run-test-'))
+const certificate = makeCertificate(scratch)
+afterAll(() => rmSync(scratch, { recursive: true, force: true }))
+
+/**
+ * The session API and the TLS listener of a Temps server. The listener
+ * records each tunnel's head, answers 200 and echoes what follows.
+ */
+async function fakeTemps(): Promise<FakeTemps> {
+  const { cert, key } = certificate!
+  const heads: string[] = []
+  const listener = tls.createServer({ cert, key, minVersion: 'TLSv1.3' }, (socket) => {
+    let buffered = ''
+    const onData = (chunk: Buffer) => {
+      buffered += chunk.toString('latin1')
+      const end = buffered.indexOf('\r\n\r\n')
+      if (end === -1) return
+      socket.off('data', onData)
+      heads.push(buffered.slice(0, end + 4))
+      socket.write('HTTP/1.1 200 OK\r\n\r\n')
+      const rest = buffered.slice(end + 4)
+      if (rest) socket.write(rest)
+      socket.on('data', (more) => socket.write(more))
+    }
+    socket.on('data', onData)
+    socket.on('error', () => socket.destroy())
+  })
+  await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve))
+  const listenerPort = (listener.address() as { port: number }).port
+  let counter = 0
+  const state: FakeTemps = {
+    url: '',
+    calls: [],
+    heads,
+    lifetimeMs: 600_000,
+    renewStatus: 201,
+    close: () => {
+      api.stop(true)
+      listener.close()
+    },
+  }
+  const session = (body: { env?: string[] }) => {
+    counter += 1
+    return {
+      session_id: `session_${counter}`,
+      token: `tvs_token_${counter}`,
+      expires_at: new Date(Date.now() + state.lifetimeMs).toISOString(),
+      vault_id: 'vault_test',
+      bundle_id: 'bundle_test',
+      bundle_version: 1,
+      proxy: { host: '127.0.0.1', port: listenerPort, server_name: SERVER_NAME, certificate_pem: cert },
+      ca_certificate_pem: cert,
+      placeholders: [
+        { name: 'ANTHROPIC_API_KEY', value: PLACEHOLDER },
+        ...(body.env ?? []).map((name) => ({ name, value: PLACEHOLDER })),
+      ],
+      services: [{ id: 'svc_test', name: 'Model API', origin: 'https://api.example.com', provider: 'anthropic' }],
+    }
+  }
+  const api = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    async fetch(request) {
+      const path = new URL(request.url).pathname
+      state.calls.push(`${request.method} ${path} ${request.headers.get('authorization')}`)
+      if (request.headers.get('authorization') !== `Bearer ${KEY}`) {
+        return new Response('{"detail":"no"}', { status: 401 })
+      }
+      if (request.method === 'POST' && path === '/api/vault-agent/sessions') {
+        return Response.json(session(await request.json()), { status: 201 })
+      }
+      if (request.method === 'POST' && path.endsWith('/renew')) {
+        if (state.renewStatus !== 201) {
+          return Response.json({ detail: 'Agent key 5 is revoked or expired' }, { status: state.renewStatus })
+        }
+        return Response.json(session(await request.json()), { status: 201 })
+      }
+      if (request.method === 'DELETE') {
+        return new Response(null, { status: state.renewStatus === 403 ? 401 : 204 })
+      }
+      return new Response('not found', { status: 404 })
+    },
+  })
+  state.url = `http://127.0.0.1:${api.port}`
+  return state
+}
+
+/**
+ * The command under test: records its environment, sends one tunnel through
+ * HTTPS_PROXY and checks the echo, then sleeps and exits with code 7.
+ */
+function agentScript(directory: string, sleepMs: number): string {
+  const path = join(directory, `agent-${Math.random().toString(36).slice(2)}.ts`)
+  writeFileSync(
+    path,
+    `
+import net from 'node:net'
+import { writeFileSync, readFileSync } from 'node:fs'
+const out = process.argv[2]
+const proxy = new URL(process.env.HTTPS_PROXY)
+const auth = Buffer.from(decodeURIComponent(proxy.username) + ':' + decodeURIComponent(proxy.password)).toString('base64')
+const echoed = await new Promise((resolve) => {
+  const socket = net.connect(Number(proxy.port), proxy.hostname, () => {
+    socket.write('CONNECT api.example.com:443 HTTP/1.1\\r\\nHost: api.example.com:443\\r\\nProxy-Authorization: Basic ' + auth + '\\r\\n\\r\\n')
+  })
+  let reply = ''
+  socket.on('data', (chunk) => {
+    reply += chunk.toString()
+    if (reply.includes('\\r\\n\\r\\n') && !reply.includes('ping')) socket.write('ping')
+    if (reply.endsWith('ping')) { socket.end(); resolve(reply) }
+  })
+  socket.on('error', (error) => resolve('error: ' + error.message))
+})
+writeFileSync(out, JSON.stringify({ env: process.env, echoed, ca: readFileSync(process.env.SSL_CERT_FILE, 'utf8') }))
+await Bun.sleep(${sleepMs})
+process.exit(7)
+`,
+  )
+  return path
+}
+
+const withOpenssl = () => certificate !== undefined
+
+describe('temps vault run', () => {
+  test('refuses a key that is not an agent key before calling Temps', async () => {
+    let called = false
+    await expect(
+      runUnderVault({
+        baseUrl: 'http://127.0.0.1:9',
+        apiKey: 'tk_regular',
+        command: ['true'],
+        fetchImpl: (async () => {
+          called = true
+          return new Response()
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow('agent key (tkv_')
+    expect(called).toBe(false)
+  })
+
+  test('the command never sees the key or the session token', () => {
+    const env = childEnvironment(
+      { PATH: '/bin', TEMPS_API_KEY: KEY, TEMPS_TOKEN: KEY, COPY: `prefix ${KEY}`, NO_PROXY: 'internal' },
+      KEY,
+      {
+        session_id: 's',
+        token: 'tvs_secret',
+        expires_at: new Date().toISOString(),
+        vault_id: 'v',
+        bundle_id: 'b',
+        bundle_version: 1,
+        proxy: { host: 'h', port: 1, server_name: SERVER_NAME, certificate_pem: '' },
+        ca_certificate_pem: '',
+        placeholders: [{ name: 'ANTHROPIC_API_KEY', value: PLACEHOLDER }],
+        services: [],
+      },
+      'http://temps:pw@127.0.0.1:1',
+      '/tmp/ca.pem',
+    )
+    const values = Object.values(env).join('\n')
+    expect(values).not.toContain(KEY)
+    expect(values).not.toContain('tvs_secret')
+    expect(env.TEMPS_API_KEY).toBeUndefined()
+    expect(env.ANTHROPIC_API_KEY).toBe(PLACEHOLDER)
+    expect(env.HTTPS_PROXY).toBe('http://temps:pw@127.0.0.1:1')
+    expect(env.NO_PROXY).toBe('internal,localhost,127.0.0.1,::1')
+    for (const name of ['SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE']) {
+      expect(env[name]).toBe('/tmp/ca.pem')
+    }
+  })
+
+  test('normalizes the console URL', () => {
+    expect(normalizeBaseUrl('https://temps.example.com/api/')).toBe('https://temps.example.com')
+    expect(normalizeBaseUrl('https://temps.example.com')).toBe('https://temps.example.com')
+  })
+
+  test.skipIf(!withOpenssl())('relays the command through Temps with the session token, and ends the session', async () => {
+    const temps = await fakeTemps()
+    try {
+      const out = join(scratch, 'relay.json')
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 0), out],
+        env: ['EXTRA_TOKEN'],
+        parentEnv: { ...process.env, TEMPS_API_KEY: KEY },
+        stdio: 'ignore',
+        log: () => {},
+      })
+      expect(code).toBe(7)
+      const seen = JSON.parse(readFileSync(out, 'utf8')) as {
+        env: Record<string, string>
+        echoed: string
+        ca: string
+      }
+      // The child: placeholders, the proxy and the CA; never the key or token.
+      const values = JSON.stringify(seen.env)
+      expect(values).not.toContain(KEY)
+      expect(values).not.toContain('tvs_token_')
+      expect(seen.env.ANTHROPIC_API_KEY).toBe(PLACEHOLDER)
+      expect(seen.env.EXTRA_TOKEN).toBe(PLACEHOLDER)
+      expect(seen.ca).toContain(certificate!.cert.trim())
+      expect(existsSync(seen.env.SSL_CERT_FILE ?? '')).toBe(false)
+      // The tunnel reached the listener, with the token and not the password.
+      expect(seen.echoed).toBe('HTTP/1.1 200 OK\r\n\r\nping')
+      expect(temps.heads).toHaveLength(1)
+      expect(temps.heads[0]).toStartWith('CONNECT api.example.com:443 HTTP/1.1\r\n')
+      expect(temps.heads[0]).toContain('Proxy-Authorization: Bearer tvs_token_1\r\n')
+      expect(temps.heads[0]).not.toContain('Basic')
+      expect(temps.calls).toEqual([
+        `POST /api/vault-agent/sessions Bearer ${KEY}`,
+        `DELETE /api/vault-agent/sessions/session_1 Bearer ${KEY}`,
+      ])
+    } finally {
+      temps.close()
+    }
+  })
+
+  test.skipIf(!withOpenssl())('renews at three quarters of the lifetime and ends both sessions', async () => {
+    const temps = await fakeTemps()
+    temps.lifetimeMs = 2_000
+    try {
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 2_200), join(scratch, 'renew.json')],
+        stdio: 'ignore',
+        log: () => {},
+      })
+      expect(code).toBe(7)
+      expect(temps.calls.map((call) => call.split(' ').slice(0, 2).join(' '))).toEqual([
+        'POST /api/vault-agent/sessions',
+        'POST /api/vault-agent/sessions/session_1/renew',
+        'DELETE /api/vault-agent/sessions/session_1',
+        'DELETE /api/vault-agent/sessions/session_2',
+      ])
+    } finally {
+      temps.close()
+    }
+  })
+
+  test.skipIf(!withOpenssl())('stops renewing once the key is revoked', async () => {
+    const temps = await fakeTemps()
+    temps.lifetimeMs = 1_000
+    temps.renewStatus = 403
+    const logged: string[] = []
+    try {
+      await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 1_500), join(scratch, 'revoked.json')],
+        stdio: 'ignore',
+        log: (message) => logged.push(message),
+      })
+      const renewals = temps.calls.filter((call) => call.includes('/renew'))
+      expect(renewals).toHaveLength(1)
+      expect(logged.join('\n')).toContain('revoked or expired')
+      // Revoking the key ended the session: ending it again is not a failure.
+      expect(logged.join('\n')).not.toContain('could not end')
+    } finally {
+      temps.close()
+    }
+  })
+
+  test.skipIf(!withOpenssl())('ends the session when interrupted', async () => {
+    const temps = await fakeTemps()
+    try {
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(), 1_000)
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 30_000), join(scratch, 'interrupt.json')],
+        stdio: 'ignore',
+        signal: controller.signal,
+        log: () => {},
+      })
+      expect(code).toBe(143)
+      expect(temps.calls.at(-1)).toStartWith('DELETE /api/vault-agent/sessions/session_1')
+    } finally {
+      temps.close()
+    }
+  })
+})

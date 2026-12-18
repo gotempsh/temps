@@ -1,0 +1,321 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * `temps vault run -- <command>` (ADR-130 §3): runs an agent whose HTTPS
+ * requests reach a vault's services through Temps, while the agent holds
+ * only placeholders.
+ *
+ * 1. Starts an agent session with the agent key (`TEMPS_API_KEY=tkv_...`).
+ * 2. Opens a local proxy on 127.0.0.1 with a password made up for this run.
+ * 3. Starts the command with HTTPS_PROXY, a CA file (system roots plus the
+ *    Temps CA), the session's placeholders, and without the key.
+ * 4. Renews the session at three quarters of its lifetime, and ends every
+ *    session it started when the command exits or is interrupted.
+ */
+
+import type { Command } from 'commander'
+import { spawn, type StdioOptions } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import tls from 'node:tls'
+import type { AgentSessionResponse } from '../../api/types.gen.js'
+import { credentials, getApiUrl } from '../../config/store.js'
+import { topGroup } from '../../lib/endpoint.js'
+import { startLocalProxy, type LocalProxy, type RelayTarget } from './agent-proxy.js'
+
+export const AGENT_KEY_PREFIX = 'tkv_'
+/** Renew when this fraction of a session's lifetime has passed. */
+export const RENEW_AT = 0.75
+/** Variables that carry a Temps credential; the command never gets them. */
+const CREDENTIAL_ENV = ['TEMPS_API_KEY', 'TEMPS_TOKEN', 'TEMPS_API_TOKEN']
+/** How long ending the sessions may take once the command exits. */
+const END_TIMEOUT_MS = 5_000
+
+export class AgentApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+    this.name = 'AgentApiError'
+  }
+}
+
+/** The three session endpoints, called with the agent key. */
+export class AgentSessionApi {
+  constructor(
+    private readonly baseUrl: string,
+    private readonly apiKey: string,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {}
+
+  start(env: string[]): Promise<AgentSessionResponse> {
+    return this.call('POST', '/vault-agent/sessions', { env })
+  }
+
+  renew(sessionId: string, env: string[]): Promise<AgentSessionResponse> {
+    return this.call('POST', `/vault-agent/sessions/${encodeURIComponent(sessionId)}/renew`, {
+      env,
+    })
+  }
+
+  /**
+   * Ends a session. A key that is no longer accepted (401, 403) or a
+   * session that is gone (404) has nothing left to end: revoking or expiring
+   * the key ended its sessions.
+   */
+  async end(sessionId: string): Promise<void> {
+    try {
+      await this.call('DELETE', `/vault-agent/sessions/${encodeURIComponent(sessionId)}`)
+    } catch (error) {
+      if (error instanceof AgentApiError && [401, 403, 404].includes(error.status)) return
+      throw error
+    }
+  }
+
+  private async call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const response = await this.fetchImpl(`${this.baseUrl}/api${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.apiKey}`,
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      let detail = text.slice(0, 300)
+      try {
+        const problem = JSON.parse(text) as { detail?: string; title?: string }
+        detail = problem.detail ?? problem.title ?? detail
+      } catch {
+        // Not problem+json: keep the excerpt.
+      }
+      throw new AgentApiError(`${method} ${path} failed (${response.status}): ${detail}`, response.status)
+    }
+    return (text ? JSON.parse(text) : undefined) as T
+  }
+}
+
+/** The address of the Temps console the key belongs to, without `/api`. */
+export function normalizeBaseUrl(url: string): string {
+  return url.replace(/\/+$/, '').replace(/\/api$/, '')
+}
+
+/** The command's environment: the caller's, without Temps credentials, plus the vault's. */
+export function childEnvironment(
+  base: NodeJS.ProcessEnv,
+  apiKey: string,
+  session: AgentSessionResponse,
+  proxyUrl: string,
+  caFile: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [name, value] of Object.entries(base)) {
+    if (CREDENTIAL_ENV.includes(name) || value === undefined) continue
+    // The key under any other name stays out too.
+    if (value.includes(apiKey)) continue
+    env[name] = value
+  }
+  const noProxy = [env.NO_PROXY ?? env.no_proxy, 'localhost,127.0.0.1,::1']
+    .filter(Boolean)
+    .join(',')
+  Object.assign(env, {
+    HTTPS_PROXY: proxyUrl,
+    https_proxy: proxyUrl,
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
+    // Node 24+ reads HTTPS_PROXY for fetch only with this set.
+    NODE_USE_ENV_PROXY: '1',
+    SSL_CERT_FILE: caFile,
+    NODE_EXTRA_CA_CERTS: caFile,
+    REQUESTS_CA_BUNDLE: caFile,
+    CURL_CA_BUNDLE: caFile,
+  })
+  for (const placeholder of session.placeholders) {
+    env[placeholder.name] = placeholder.value
+  }
+  return env
+}
+
+function relayTarget(session: AgentSessionResponse): RelayTarget {
+  return {
+    host: session.proxy.host,
+    port: session.proxy.port,
+    serverName: session.proxy.server_name,
+    certificatePem: session.proxy.certificate_pem,
+    token: session.token,
+  }
+}
+
+async function writeCaFile(path: string, session: AgentSessionResponse): Promise<void> {
+  const roots = tls.rootCertificates.join('\n')
+  await writeFile(path, `${roots}\n${session.ca_certificate_pem}`, { mode: 0o600 })
+}
+
+export interface RunOptions {
+  baseUrl: string
+  apiKey: string
+  command: string[]
+  env?: string[]
+  /** The caller's environment, passed on to the command without credentials. */
+  parentEnv?: NodeJS.ProcessEnv
+  stdio?: StdioOptions
+  /** Aborting it interrupts the command, as Ctrl+C does. */
+  signal?: AbortSignal
+  fetchImpl?: typeof fetch
+  log?: (message: string) => void
+}
+
+/** Runs the command under the vault and returns its exit code. */
+export async function runUnderVault(options: RunOptions): Promise<number> {
+  const log = options.log ?? ((message: string) => process.stderr.write(`${message}\n`))
+  if (!options.apiKey.startsWith(AGENT_KEY_PREFIX)) {
+    throw new Error(
+      'TEMPS_API_KEY must be an agent key (tkv_...). Issue one in the console: API keys, New key, Agent vault access.',
+    )
+  }
+  const [program, ...args] = options.command
+  if (!program) throw new Error('Give the command to run after --, for example: temps vault run -- claude')
+  const env = options.env ?? []
+  const api = new AgentSessionApi(options.baseUrl, options.apiKey, options.fetchImpl)
+
+  let current = await api.start(env)
+  const started = [current]
+  const directory = await mkdtemp(join(tmpdir(), 'temps-vault-'))
+  const caFile = join(directory, 'ca.pem')
+  let proxy: LocalProxy | undefined
+  let renewal: ReturnType<typeof setTimeout> | undefined
+  let stopped = false
+  try {
+    await writeCaFile(caFile, current)
+    proxy = await startLocalProxy(() => relayTarget(current))
+    const names = current.services.map((service) => service.name).join(', ')
+    log(
+      `temps vault run: session ${current.session_id} for ${names}, renewing before ${current.expires_at}`,
+    )
+
+    const child = spawn(program, args, {
+      env: childEnvironment(options.parentEnv ?? process.env, options.apiKey, current, proxy.url, caFile),
+      stdio: options.stdio ?? 'inherit',
+    })
+
+    const schedule = (delayMs: number) => {
+      if (stopped) return
+      renewal = setTimeout(renew, Math.max(0, delayMs))
+    }
+    const lifetime = (session: AgentSessionResponse) =>
+      new Date(session.expires_at).getTime() - Date.now()
+    const renew = async () => {
+      try {
+        const next = await api.renew(current.session_id, env)
+        if (stopped) {
+          await api.end(next.session_id).catch(() => undefined)
+          return
+        }
+        started.push(next)
+        if (next.ca_certificate_pem !== current.ca_certificate_pem) {
+          await writeCaFile(caFile, next)
+          log('temps vault run: Temps restarted; restart the command if its HTTPS requests fail')
+        }
+        current = next
+        schedule(lifetime(current) * RENEW_AT)
+      } catch (error) {
+        const remaining = lifetime(current)
+        const refused =
+          error instanceof AgentApiError && [401, 403, 404, 409].includes(error.status)
+        if (refused || remaining <= 0) {
+          log(
+            `temps vault run: cannot renew the session (${error instanceof Error ? error.message : String(error)}); it ends at ${current.expires_at}`,
+          )
+          return
+        }
+        log(`temps vault run: renewal failed, retrying: ${error instanceof Error ? error.message : String(error)}`)
+        schedule(Math.min(30_000, remaining / 4))
+      }
+    }
+    schedule(lifetime(current) * RENEW_AT)
+
+    let interrupts = 0
+    const interrupt = (signal: NodeJS.Signals) => {
+      interrupts += 1
+      child.kill(interrupts > 1 ? 'SIGKILL' : signal)
+    }
+    const onSigint = () => interrupt('SIGINT')
+    const onSigterm = () => interrupt('SIGTERM')
+    const onAbort = () => interrupt('SIGTERM')
+    process.on('SIGINT', onSigint)
+    process.on('SIGTERM', onSigterm)
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        child.once('error', reject)
+        child.once('exit', (code, signal) => {
+          if (code !== null) resolve(code)
+          else resolve(128 + (signal === 'SIGKILL' ? 9 : signal === 'SIGTERM' ? 15 : 2))
+        })
+      })
+    } finally {
+      process.off('SIGINT', onSigint)
+      process.off('SIGTERM', onSigterm)
+      options.signal?.removeEventListener('abort', onAbort)
+    }
+  } finally {
+    stopped = true
+    if (renewal) clearTimeout(renewal)
+    await proxy?.close()
+    const ending = Promise.allSettled(started.map((session) => api.end(session.session_id)))
+    const ended = await Promise.race([
+      ending.then((results) => results.every((result) => result.status === 'fulfilled')),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), END_TIMEOUT_MS)),
+    ])
+    if (!ended) log('temps vault run: could not end every session; they expire on their own')
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+export function registerVaultRunCommand(program: Command): void {
+  const vault = topGroup(program, 'vault', 'Access vaults, the services they hold and their sessions')
+  vault
+    .command('run')
+    .description(
+      'Run a command (a coding agent) whose HTTPS requests reach your vault services through Temps, without it holding any key',
+    )
+    .argument('<command...>', 'The command to run, after --')
+    .option('--env <names...>', 'Also set these variables to the placeholder value')
+    .option('-u, --url <url>', 'Your Temps console URL (default: TEMPS_URL, TEMPS_API_URL or the active context)')
+    .option('--json', 'Write status lines as JSON objects on stderr (the command keeps stdout)')
+    .addHelpText(
+      'after',
+      `
+Needs an agent key (tkv_...) in TEMPS_API_KEY: issue one in the console under
+API keys, New key, Agent vault access.
+
+  TEMPS_URL=https://temps.example.com TEMPS_API_KEY=tkv_... temps vault run -- claude
+
+The command sees placeholder credentials (ANTHROPIC_API_KEY=...) and an HTTPS
+proxy on 127.0.0.1; Temps puts the real credential in each allowed request.
+The agent key and the session token never reach the command.`,
+    )
+    .action(async (command: string[], options: { env?: string[]; url?: string; json?: boolean }) => {
+      const apiKey = process.env.TEMPS_API_KEY || (await credentials.getApiKey())
+      if (!apiKey) {
+        throw new Error('Set TEMPS_API_KEY to an agent key (tkv_...)')
+      }
+      // The ADR's documented variable first, then the CLI's own settings.
+      const url = options.url ?? process.env.TEMPS_URL ?? getApiUrl()
+      if (!url) throw new Error('Set TEMPS_URL to your Temps console URL')
+      process.exitCode = await runUnderVault({
+        baseUrl: normalizeBaseUrl(url),
+        apiKey,
+        command,
+        env: options.env,
+        log: options.json
+          ? (message) => process.stderr.write(`${JSON.stringify({ message })}\n`)
+          : undefined,
+      })
+    })
+}
