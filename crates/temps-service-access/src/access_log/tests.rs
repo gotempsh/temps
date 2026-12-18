@@ -1365,6 +1365,16 @@ fn a_report_that_none_of_an_alarm_is_open_replaces_its_failed_resolution() {
         [AlarmFeedback::FireFailed(key, 0)],
         "checked after it, so it is newer"
     );
+    feedback.report(AlarmFeedback::FireFailed(key, 3));
+    feedback.report(AlarmFeedback::FireFailed(key, 0));
+    assert_eq!(
+        feedback.take(),
+        [
+            AlarmFeedback::FireFailed(key, 3),
+            AlarmFeedback::FireFailed(key, 0)
+        ],
+        "a newer raise that failed is still forgotten"
+    );
 }
 
 #[tokio::test(start_paused = true)]

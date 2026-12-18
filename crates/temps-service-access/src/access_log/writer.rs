@@ -256,41 +256,74 @@ impl AlarmFeedback {
 
 /// Alarm changes that did not take effect, reported by the alarm task and
 /// applied by the writer on its next tick. It keeps one entry per alarm and
-/// project, the latest report winning, so its size is bounded by the alarms
-/// that can exist (two per project), not by how many changes fail at once:
-/// unlike a full queue, it never drops a report.
+/// project, so its size is bounded by the alarms that can exist (two per
+/// project), not by how many changes fail at once: unlike a full queue, it
+/// never drops a report that still matters.
 #[derive(Default)]
 pub struct AlarmFeedbackBox {
-    reports: Mutex<HashMap<(VaultAlarm, Option<i32>), AlarmFeedback>>,
+    reports: Mutex<HashMap<(VaultAlarm, Option<i32>), PendingFeedback>>,
+}
+
+/// What is pending for one alarm and project. Each kind is kept apart, so
+/// one report never hides another the writer still needs.
+#[derive(Default, Clone, Copy)]
+struct PendingFeedback {
+    /// An alarm is still open.
+    resolve_failed: bool,
+    /// None of it is open, checked after a late alarm was closed.
+    none_open: bool,
+    /// The newest failed raise: what the writer may still be tracking.
+    fire_failed: Option<u64>,
 }
 
 impl AlarmFeedbackBox {
     pub(super) fn report(&self, feedback: AlarmFeedback) {
         let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = reports.entry(feedback.key()).or_insert(feedback);
-        // A failed resolution means an alarm is still open: it wins over a
-        // failed raise, which it would otherwise be lost behind. Between two
-        // failed raises, the newer is what the writer may still be tracking.
-        // A report that none is open (attempt 0) was checked after whatever
-        // came before it, so it wins.
-        let newer = match (*entry, feedback) {
-            (_, AlarmFeedback::FireFailed(_, 0)) => true,
-            (AlarmFeedback::FireFailed(_, kept), AlarmFeedback::FireFailed(_, new)) => new > kept,
-            (AlarmFeedback::ResolveFailed(_), AlarmFeedback::FireFailed(..)) => false,
-            _ => true,
-        };
-        if newer {
-            *entry = feedback;
+        let pending = reports.entry(feedback.key()).or_default();
+        match feedback {
+            // Whichever of these came last is the newer news about whether an
+            // alarm is open.
+            AlarmFeedback::ResolveFailed(_) => {
+                pending.resolve_failed = true;
+                pending.none_open = false;
+            }
+            AlarmFeedback::FireFailed(_, 0) => {
+                pending.none_open = true;
+                pending.resolve_failed = false;
+            }
+            AlarmFeedback::FireFailed(_, attempt) => {
+                pending.fire_failed = Some(
+                    pending
+                        .fire_failed
+                        .map_or(attempt, |kept| kept.max(attempt)),
+                );
+            }
         }
     }
 
+    /// Takes what is pending, in the order the writer applies it. A failed
+    /// resolution means an alarm is still open: it wins over a failed raise,
+    /// which would otherwise untrack it.
     pub(super) fn take(&self) -> Vec<AlarmFeedback> {
-        self.reports
+        let mut taken = Vec::new();
+        for (key, pending) in self
+            .reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
-            .map(|(_, feedback)| feedback)
-            .collect()
+        {
+            if pending.resolve_failed {
+                taken.push(AlarmFeedback::ResolveFailed(key));
+                continue;
+            }
+            if let Some(attempt) = pending.fire_failed {
+                taken.push(AlarmFeedback::FireFailed(key, attempt));
+            }
+            if pending.none_open {
+                taken.push(AlarmFeedback::FireFailed(key, 0));
+            }
+        }
+        taken
     }
 }
 
