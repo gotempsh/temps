@@ -30,6 +30,13 @@ export const CONNECT_TIMEOUT_MS = 15_000
  * closes any more, so a burst of parallel requests waits here instead.
  */
 export const MAX_PARALLEL_HANDSHAKES = 8
+/**
+ * How long a connection whose head has been sent keeps its handshake place
+ * without a reply. Temps frees its own place once it has authorized the head,
+ * which is quick, but a CONNECT to a host with no rule is answered only after
+ * DNS resolves, so the reply can come much later.
+ */
+export const HANDSHAKE_HOLD_MS = 1_000
 /** Connection attempts to Temps after the first, before answering 502. */
 export const CONNECT_RETRIES = 4
 /** The wait before the first retry; it doubles each time, with jitter. */
@@ -96,29 +103,51 @@ export async function startLocalProxy(
   }
 }
 
+interface Waiter {
+  start: () => void
+  timer: ReturnType<typeof setTimeout>
+}
+
 /** A fixed number of places, handed out in arrival order. */
-class Slots {
-  private readonly waiting: (() => void)[] = []
+export class Slots {
+  private readonly waiting: Waiter[] = []
   private free: number
 
   constructor(places: number) {
     this.free = places
   }
 
-  /** Runs `start` once a place is free; it must call `release` exactly once. */
-  acquire(start: () => void): void {
+  /**
+   * Runs `start` once a place is free; it must call `release` exactly once.
+   * If no place frees up within `deadlineMs`, it gives up waiting and runs
+   * `expired` instead, so a stalled Temps cannot hold a growing queue.
+   */
+  acquire(start: () => void, deadlineMs: number, expired: () => void): void {
     if (this.free > 0) {
       this.free -= 1
       start()
-    } else {
-      this.waiting.push(start)
+      return
     }
+    const waiter: Waiter = {
+      start,
+      timer: setTimeout(() => {
+        const index = this.waiting.indexOf(waiter)
+        if (index === -1) return
+        this.waiting.splice(index, 1)
+        expired()
+      }, deadlineMs),
+    }
+    this.waiting.push(waiter)
   }
 
   release(): void {
     const next = this.waiting.shift()
-    if (next) next()
-    else this.free += 1
+    if (next) {
+      clearTimeout(next.timer)
+      next.start()
+    } else {
+      this.free += 1
+    }
   }
 }
 
@@ -246,16 +275,30 @@ function relay(
     // Jitter, so agents sharing an address do not all come back at once.
     const base = CONNECT_RETRY_MS * 2 ** attempts
     attempts += 1
-    setTimeout(() => handshakes.acquire(open), base + Math.random() * base)
+    setTimeout(wait, base + Math.random() * base)
     return true
   }
+  const wait = () =>
+    handshakes.acquire(open, CONNECT_TIMEOUT_MS, () => {
+      if (socket.destroyed) return
+      reply(
+        socket,
+        502,
+        'Bad Gateway',
+        `Cannot reach the Temps agent proxy at ${target.host}:${target.port}: ` +
+          `no connection finished its handshake within ${CONNECT_TIMEOUT_MS / 1000} s`,
+      )
+    })
   const open = () => {
     // Temps holds a place for this connection until it has read and
-    // authorized the head, which its first reply byte follows.
+    // authorized the head. Its first reply byte shows that has happened; a
+    // reply that waits on DNS is not waited for past HANDSHAKE_HOLD_MS.
     let held = true
+    let hold: ReturnType<typeof setTimeout> | undefined
     const release = () => {
       if (!held) return
       held = false
+      clearTimeout(hold)
       handshakes.release()
     }
     if (socket.destroyed) {
@@ -283,6 +326,7 @@ function relay(
       attempt.setTimeout(0)
       attempt.write(head)
       if (rest.length > 0) attempt.write(rest)
+      hold = setTimeout(release, HANDSHAKE_HOLD_MS)
       attempt.pipe(socket)
       socket.pipe(attempt)
       socket.resume()
@@ -320,7 +364,7 @@ function relay(
     })
   }
   socket.on('close', () => upstream?.destroy())
-  handshakes.acquire(open)
+  wait()
 }
 
 function reply(

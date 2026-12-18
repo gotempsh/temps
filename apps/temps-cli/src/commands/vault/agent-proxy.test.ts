@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import tls from 'node:tls'
-import { authorize, forwardedHead, startLocalProxy } from './agent-proxy'
+import { HANDSHAKE_HOLD_MS, Slots, authorize, forwardedHead, startLocalProxy } from './agent-proxy'
 
 const PASSWORD = 'run-password'
 const basic = (password: string) =>
@@ -198,6 +198,78 @@ describe('the relay connect', () => {
         })
         expect(refused).toBe(2)
         expect(reply.startsWith('HTTP/1.1 200')).toBe(true)
+      } finally {
+        await proxy.close()
+        temps.close()
+      }
+    },
+    10_000,
+  )
+})
+
+describe('the handshake queue', () => {
+  test('gives up on a wait past its deadline and never starts it later', async () => {
+    const slots = new Slots(1)
+    const events: string[] = []
+    slots.acquire(() => events.push('first'), 50, () => events.push('first expired'))
+    slots.acquire(() => events.push('second'), 50, () => events.push('second expired'))
+    slots.acquire(() => events.push('third'), 1_000, () => events.push('third expired'))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    // The third has not reached its deadline; a freed place goes to it.
+    slots.release()
+    expect(events).toEqual(['first', 'second expired', 'third'])
+    // The place it gave back is free again, not owed to the expired wait.
+    slots.release()
+    slots.acquire(() => events.push('fourth'), 50, () => events.push('fourth expired'))
+    expect(events).toEqual(['first', 'second expired', 'third', 'fourth'])
+  })
+
+  test.skipIf(certificate === undefined)(
+    'does not hold back a request behind tunnels whose reply waits on DNS',
+    async () => {
+      const { cert, key } = certificate!
+      // Temps answers a CONNECT to a host with no rule once DNS resolves;
+      // here the first 8 take 3 s, any later one is answered at once.
+      let accepted = 0
+      let ninthAt: number | undefined
+      const started = Date.now()
+      const temps = tls.createServer({ cert, key, minVersion: 'TLSv1.3' }, (socket) => {
+        socket.once('data', () => {
+          accepted += 1
+          if (accepted <= 8) {
+            setTimeout(() => socket.end('HTTP/1.1 200 OK\r\n\r\n'), 3_000)
+          } else {
+            ninthAt ??= Date.now() - started
+            socket.end('HTTP/1.1 200 OK\r\n\r\n')
+          }
+        })
+        socket.on('error', () => socket.destroy())
+      })
+      await new Promise<void>((resolve) => temps.listen(0, '127.0.0.1', resolve))
+      const port = (temps.address() as net.AddressInfo).port
+      const proxy = await startLocalProxy(
+        () => ({ host: '127.0.0.1', port, serverName: SERVER_NAME, certificatePem: cert, token: 'tvs_test' }),
+        PASSWORD,
+      )
+      const tunnel = () =>
+        new Promise<string>((resolve, reject) => {
+          const client = net.connect(proxy.port, '127.0.0.1', () => {
+            client.write(`CONNECT api.example.com:443 HTTP/1.1\r\n${basic(PASSWORD)}\r\n\r\n`)
+          })
+          let text = ''
+          client.on('data', (chunk: Buffer) => {
+            text += chunk.toString('latin1')
+          })
+          client.on('close', () => resolve(text.split('\r\n')[0] ?? ''))
+          client.on('error', reject)
+        })
+      try {
+        const slow = Array.from({ length: 8 }, tunnel)
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        const ninth = await tunnel()
+        expect(ninth).toBe('HTTP/1.1 200 OK')
+        expect(ninthAt).toBeLessThan(HANDSHAKE_HOLD_MS + 1_000)
+        await Promise.all(slow)
       } finally {
         await proxy.close()
         temps.close()

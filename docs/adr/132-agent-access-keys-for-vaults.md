@@ -476,7 +476,10 @@ Where the implementation differs from the text above, and why:
   connection is closed at once and counted. `temps vault run` keeps at most 8
   of its own connections in the handshake at once and queues the rest, so
   a burst of parallel requests only waits, up to the 32 tunnels a session's
-  binding holds at once. One closed anyway (several agents
+  binding holds at once. A connection gives its place back at Temps' first
+  reply, or one second after sending its head when the reply waits on DNS
+  (a host with no rule), and a request still queued after 15 seconds gets a
+  502, so a stalled listener never builds a growing queue. One closed anyway (several agents
   behind one address) is tried again up to four times, with jittered
   backoff from 100 ms, before the agent gets a 502: nothing has been sent
   before the handshake, so trying again is safe.
