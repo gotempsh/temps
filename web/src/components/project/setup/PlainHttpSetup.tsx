@@ -77,29 +77,43 @@ export function CopySetupPromptButton({
   const query = useIngestSetup(project.id, environmentId)
   const setup = findSignal(query.data, signal)
   // A cookieless project's prompt stores and sends no ids (ADR 109 D3).
-  const cookieless = useCookielessTracker(
+  const identity = useCookielessTracker(
     project.id,
     dependsOnIdentityMode(signal)
   )
-  if (!setup && query.isError) {
+  if ((!setup && query.isError) || identity.failed) {
     // The prompt needs the server-resolved endpoints; say so and let the
     // user ask for them again.
     return (
       <Button
         variant="outline"
         size="sm"
-        title="Could not load the ingest endpoints for the prompt"
+        title={
+          identity.failed
+            ? "Could not load the project's visitor identity for the prompt"
+            : 'Could not load the ingest endpoints for the prompt'
+        }
         disabled={query.isFetching}
-        onClick={() => void query.refetch()}
+        onClick={() => {
+          if (identity.failed) identity.retry()
+          if (!setup) void query.refetch()
+        }}
       >
         <RotateCw className="size-3.5" />
         Retry prompt
       </Button>
     )
   }
-  if (!setup) {
+  // Until the identity mode is read the prompt cannot say what the project
+  // supports (a persistent project would be told to skip replay).
+  if (!setup || !identity.known) {
     return (
-      <Button variant="outline" size="sm" disabled>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled
+        title={setup ? "Loading the project's visitor identity" : undefined}
+      >
         {HAND_OFF_LABEL}
       </Button>
     )
@@ -111,7 +125,7 @@ export function CopySetupPromptButton({
         project,
         window.location.origin,
         setup,
-        { cookieless }
+        { cookieless: identity.cookieless }
       )}
     />
   )

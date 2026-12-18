@@ -391,3 +391,24 @@ test('the copied session replay prompt of a cookieless project adds no replay', 
   const persistent = await copiedPrompt('session_replay', 'persistent')
   expect(persistent).toContain('"visitorId"')
 })
+
+// While the identity mode loads, the replay and analytics prompts cannot say
+// what the project supports: a persistent project would otherwise be told
+// to skip replay. The button waits; a signal that does not depend on the
+// mode is ready at once.
+test('the prompt waits for the identity mode before it can be copied', () => {
+  for (const signal of ['session_replay', 'analytics'] as const) {
+    const html = renderWithCache(
+      { kind: 'loaded', data: ingestSetupFixture() },
+      <CopySetupPromptButton project={project} signal={signal} />
+    )
+    expect(html).toContain('Hand off to agent')
+    expect(html).toContain('disabled=""')
+    expect(html).toContain('Loading the project&#x27;s visitor identity')
+  }
+  const logs = renderWithCache(
+    { kind: 'loaded', data: ingestSetupFixture() },
+    <CopySetupPromptButton project={project} signal="logs" />
+  )
+  expect(logs).not.toContain('disabled=""')
+})

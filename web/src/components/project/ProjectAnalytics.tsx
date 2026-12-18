@@ -1050,7 +1050,7 @@ function renderBaseUrlNote(source: IngestBaseUrlSource, readFailed: boolean) {
 
 function IngestKeySetup({ project }: ProjectAnalyticsProps) {
   const queryClient = useQueryClient()
-  const cookieless = useCookielessTracker(project.id)
+  const { cookieless } = useCookielessTracker(project.id)
   const [revokeTarget, setRevokeTarget] =
     React.useState<AnalyticsIngestKey | null>(null)
   // The public address comes from the project's own analytics endpoint, not
@@ -1435,7 +1435,7 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   )
   const [selectedPackageManager, setSelectedPackageManager] =
     React.useState('npm')
-  const cookieless = useCookielessTracker(project.id)
+  const { cookieless } = useCookielessTracker(project.id)
 
   // Package manager commands
   const getInstallCommand = (basePackage: string) => {
