@@ -214,6 +214,11 @@ impl AlertWindow {
         }
     }
 
+    /// When the window counting now began.
+    pub fn started(&self) -> DateTime<Utc> {
+        self.started
+    }
+
     fn window() -> Duration {
         Duration::seconds(ALERT_WINDOW_SECS)
     }
@@ -371,6 +376,8 @@ pub trait AlarmSink: Send + Sync {
         alarm_type: AlarmType,
         limit: u64,
     ) -> Result<Vec<Option<i32>>, AlarmError>;
+    /// Closes one alarm by its ID, if it is still open.
+    async fn close(&self, alarm_id: i32, project_id: Option<i32>) -> Result<(), AlarmError>;
 }
 
 #[async_trait::async_trait]
@@ -395,5 +402,9 @@ impl AlarmSink for AlarmService {
         limit: u64,
     ) -> Result<Vec<Option<i32>>, AlarmError> {
         self.open_project_alarm_scopes(alarm_type, limit).await
+    }
+
+    async fn close(&self, alarm_id: i32, project_id: Option<i32>) -> Result<(), AlarmError> {
+        self.resolve_alarm(alarm_id, project_id).await
     }
 }

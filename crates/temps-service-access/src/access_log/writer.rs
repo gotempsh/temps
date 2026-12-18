@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{DatabaseConnection, EntityTrait};
+use temps_alarms::AlarmError;
 use temps_entities::sandboxes;
 use temps_service_access_runtime::{AuditEvent, AuditShipper, DataPlaneError, UpstreamDrops};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -57,6 +58,10 @@ const ALARM_DEADLINE: Duration = Duration::from_secs(15);
 /// enough for a slow insert or notification channel; past it the change goes
 /// ahead, so one that hangs for good cannot hold that alarm's later changes.
 pub(super) const EARLIER_CHANGE_DEADLINE: Duration = Duration::from_secs(120);
+/// Tries at closing an alarm a slow raise stored after its condition ended,
+/// the first retry after [`LATE_CLOSE_FIRST_RETRY`], doubling.
+const LATE_CLOSE_ATTEMPTS: u32 = 3;
+const LATE_CLOSE_FIRST_RETRY: Duration = Duration::from_secs(5);
 /// Longest one database call of the writer may take.
 pub(super) const DB_DEADLINE: Duration = Duration::from_secs(10);
 /// After a failed read of the alarms left open before a restart, the next
@@ -234,8 +239,7 @@ pub enum AlarmFeedback {
     /// raise's attempt, so a late failure leaves a newer raise of the same
     /// alarm tracked.
     FireFailed((VaultAlarm, Option<i32>), u64),
-    /// Not closed, or raised by a slow change only after its resolution ran:
-    /// keep it open, so the next quiet window closes it again.
+    /// Not closed: keep it open, so the next quiet window closes it again.
     ResolveFailed((VaultAlarm, Option<i32>)),
 }
 
@@ -371,13 +375,16 @@ pub(super) struct UnresolvedRejections {
 
 impl UnresolvedRejections {
     /// Keeps the credential rejections of a batch whose grants could not be
-    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`], without what counting
-    /// them does not need.
+    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`] that can still count,
+    /// without what counting them does not need.
     fn keep(&mut self, batch: &[AccessEvent]) {
+        let now = Utc::now();
+        self.drop_older_than_a_window(now);
+        let oldest = now - chrono::Duration::seconds(ALERT_WINDOW_SECS);
         let mut lost = 0usize;
         for event in batch
             .iter()
-            .filter(|e| e.is_credential_rejection() && e.grant_id.is_some())
+            .filter(|e| e.is_credential_rejection() && e.grant_id.is_some() && e.at >= oldest)
         {
             if self.events.len() >= MAX_UNRESOLVED_REJECTIONS {
                 lost += 1;
@@ -477,10 +484,10 @@ impl Writer {
     pub(super) async fn on_tick(&mut self, buffer: &mut Vec<AccessEvent>) {
         self.count_upstream_drops();
         self.flush(buffer).await;
-        self.retry_unresolved_rejections().await;
         self.apply_feedback();
         let actions = self.window.rotate(Utc::now());
         self.queue_alarms(actions);
+        self.retry_unresolved_rejections().await;
         self.retry_open_alarms().await;
     }
 
@@ -689,10 +696,13 @@ impl Writer {
             }
         };
         let retrying = std::mem::take(&mut self.unresolved_rejections);
+        // Counted late, in the window open once the lookup is done, and only
+        // those that happened since it began: with the window's live events
+        // they span less than a window, as the alarm says.
         let now = Utc::now();
-        let mut actions = Vec::new();
-        for event in retrying.events {
-            // Counted late, in the window open now.
+        let mut actions = self.window.rotate(now);
+        let since = self.window.started();
+        for event in retrying.events.into_iter().filter(|e| e.at >= since) {
             let event = StoredEvent::resolve(event, &grants);
             actions.extend(self.window.observe(&event, now));
         }
@@ -801,9 +811,9 @@ pub(super) async fn with_deadline<T>(
 /// alarm and project, so a resolution never runs before the raise it closes
 /// has stored its alarm; other alarms do not wait. The wait is bounded by
 /// [`EARLIER_CHANGE_DEADLINE`]: a resolution that stops waiting keeps watching
-/// the raise, and if it stores its alarm after all, reports the alarm open
-/// again so the next quiet window closes it. Changes are rare (one per alarm
-/// and window at most), so the tasks left running stay few.
+/// the raise, and closes the alarm it stores by its ID if the resolution did
+/// not. Changes are rare (one per alarm and window at most), so the tasks
+/// left running stay few.
 pub(super) async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
@@ -811,8 +821,8 @@ pub(super) async fn run_alarms(
     feedback: Arc<AlarmFeedbackBox>,
 ) {
     // Changes still running past the deadline, by alarm and project.
-    // Each change's task answers whether it stored a new alarm.
-    let mut slow: HashMap<(VaultAlarm, Option<i32>), JoinHandle<bool>> = HashMap::new();
+    // Each change's task answers with the alarm a raise stored.
+    let mut slow: HashMap<(VaultAlarm, Option<i32>), JoinHandle<Option<i32>>> = HashMap::new();
     while let Some(action) = rx.recv().await {
         slow.retain(|_, change| !change.is_finished());
         let key = action.key();
@@ -848,31 +858,27 @@ pub(super) async fn run_alarms(
                 name_sandbox(db.as_ref(), fire).await;
             }
             let applied = carry_out(alarms.as_ref(), action, decided_at).await;
-            let stored = !resolving && applied.changed;
-            let closed_nothing = resolving && !applied.changed;
             if let Some(failed) = applied.failed {
                 feedback.report(failed);
             }
-            if let (true, Some(earlier)) = (closed_nothing, still_running) {
-                // This resolution closed nothing, so the raise had not stored
-                // its alarm yet. (One that closed an alarm closed the raise's:
-                // a raise goes out only for an alarm not known to be open,
-                // and it stores its alarm before it notifies.) If the raise
-                // stores it now, that alarm is open with nothing tracking it:
-                // report it, so the next quiet window closes it (with a
-                // cutoff after it was stored).
+            if let (true, Some(earlier)) = (resolving, still_running) {
+                // The raise may store its alarm after this resolution ran, or
+                // have stored it and still be notifying. Close the alarm it
+                // stored, by its ID, unless this resolution closed it: an
+                // alarm the condition no longer holds open, which nothing
+                // else tracks. A closed one (by an operator, say) stays as it
+                // is, and the window's tracking is not touched, so a new
+                // breach raises a new alarm.
                 tokio::spawn(async move {
-                    if earlier.await.unwrap_or(false) {
-                        tracing::warn!(
-                            alarm = ?key.0,
-                            project_id = ?key.1,
-                            "A slow vault access alarm raise stored its alarm after the resolution that was to close it; the next quiet window closes it"
-                        );
-                        feedback.report(AlarmFeedback::ResolveFailed(key));
+                    let Ok(Some(alarm_id)) = earlier.await else {
+                        return;
+                    };
+                    if !applied.closed.contains(&alarm_id) {
+                        close_late_alarm(alarms.as_ref(), &feedback, key, alarm_id).await;
                     }
                 });
             }
-            stored
+            applied.stored
         });
         if tokio::time::timeout(ALARM_DEADLINE, &mut change)
             .await
@@ -932,11 +938,48 @@ pub(super) async fn apply_alarm(
 }
 
 /// What one alarm change did.
+#[derive(Default)]
 pub(super) struct Applied {
     /// What did not take effect, for the window to try again.
     pub(super) failed: Option<AlarmFeedback>,
-    /// A raise stored an alarm, or a resolution closed at least one.
-    pub(super) changed: bool,
+    /// The alarm a raise stored.
+    pub(super) stored: Option<i32>,
+    /// The alarms a resolution closed.
+    pub(super) closed: Vec<i32>,
+}
+
+/// Closes an alarm a slow raise stored after the resolution meant to close
+/// it, retrying with backoff. If it cannot, the alarm is tracked as open, so
+/// the next quiet window closes it.
+async fn close_late_alarm(
+    alarms: &dyn AlarmSink,
+    feedback: &AlarmFeedbackBox,
+    key: (VaultAlarm, Option<i32>),
+    alarm_id: i32,
+) {
+    let mut delay = LATE_CLOSE_FIRST_RETRY;
+    for attempt in 1..=LATE_CLOSE_ATTEMPTS {
+        match alarms.close(alarm_id, key.1).await {
+            Ok(()) | Err(AlarmError::NotFound { .. }) => {
+                tracing::info!(
+                    alarm_id,
+                    alarm = ?key.0,
+                    project_id = ?key.1,
+                    "Closed a vault access alarm a slow raise stored after its condition ended"
+                );
+                return;
+            }
+            Err(error) if attempt < LATE_CLOSE_ATTEMPTS => {
+                tracing::warn!(%error, alarm_id, attempt, retry_in_secs = delay.as_secs(), "Cannot close a vault access alarm stored after its condition ended; retrying");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            Err(error) => {
+                tracing::warn!(%error, alarm_id, attempts = LATE_CLOSE_ATTEMPTS, "Cannot close a vault access alarm stored after its condition ended; the next quiet window closes it");
+                feedback.report(AlarmFeedback::ResolveFailed(key));
+            }
+        }
+    }
 }
 
 async fn carry_out(
@@ -946,7 +989,7 @@ async fn carry_out(
 ) -> Applied {
     let failed = |feedback| Applied {
         failed: Some(feedback),
-        changed: false,
+        ..Applied::default()
     };
     match action {
         AlertAction::Fire(fire) => {
@@ -962,8 +1005,8 @@ async fn carry_out(
                         "Vault access alarm fired"
                     );
                     Applied {
-                        failed: None,
-                        changed: true,
+                        stored: Some(alarm_id),
+                        ..Applied::default()
                     }
                 }
                 Ok(None) => {
@@ -995,8 +1038,8 @@ async fn carry_out(
                         "Vault access alarm resolved after a window below its threshold"
                     );
                     Applied {
-                        failed: None,
-                        changed: !ids.is_empty(),
+                        closed: ids,
+                        ..Applied::default()
                     }
                 }
                 Err(error) => {

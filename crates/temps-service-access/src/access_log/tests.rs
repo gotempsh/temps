@@ -386,6 +386,9 @@ impl AlarmSink for RecordingAlarms {
             .map(|(_, project)| *project)
             .collect())
     }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -438,6 +441,9 @@ impl AlarmSink for FailingAlarms {
     }
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
         Err(unavailable())
+    }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
     }
 }
 
@@ -591,6 +597,9 @@ impl AlarmSink for FlakyAlarms {
         }
         Ok(vec![Some(7)])
     }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
 }
 
 /// Lets a spawned read run to completion on the paused clock.
@@ -649,6 +658,9 @@ impl AlarmSink for SlowReadAlarms {
             AlarmType::VaultAccessDenied => vec![Some(7)],
             _ => Vec::new(),
         })
+    }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
     }
 }
 
@@ -1255,6 +1267,9 @@ impl AlarmSink for SlowAlarms {
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
         Ok(Vec::new())
     }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1437,6 +1452,9 @@ impl AlarmSink for CutoffAlarms {
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
         Ok(Vec::new())
     }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -1552,6 +1570,9 @@ impl AlarmSink for CooldownAlarms {
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
         Ok(Vec::new())
     }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -1624,6 +1645,9 @@ impl AlarmSink for HungAlarms {
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
         Ok(Vec::new())
     }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1646,13 +1670,16 @@ async fn a_hung_change_holds_later_changes_to_its_alarm_only_for_a_while() {
     assert_eq!(*alarms.resolved.lock().unwrap(), 1, "then goes ahead");
 }
 
-/// A raise that returns only after `delay` (storing its alarm then, or
+/// A raise that returns alarm 1 only after `delay` (storing it then, or
 /// before, as the real service does before it notifies); a resolution
-/// closes `closes`.
+/// closes `closes`. Records the alarms closed by ID; `close_fails` makes
+/// that fail.
 struct LateAlarms {
     delay: std::time::Duration,
     closes: Vec<i32>,
+    close_fails: bool,
     resolved: Mutex<u32>,
+    closed_by_id: Mutex<Vec<i32>>,
 }
 
 #[async_trait::async_trait]
@@ -1673,16 +1700,25 @@ impl AlarmSink for LateAlarms {
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
         Ok(Vec::new())
     }
+    async fn close(&self, alarm_id: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        if self.close_fails {
+            return Err(unavailable());
+        }
+        self.closed_by_id.lock().unwrap().push(alarm_id);
+        Ok(())
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_raise_stored_after_its_resolution_gave_up_waiting_is_closed_again() {
+async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id() {
     let key = (VaultAlarm::CredentialRejected, Some(7));
-    let run = |delay, closes| async move {
+    let run = |delay, closes, close_fails| async move {
         let alarms = Arc::new(LateAlarms {
             delay,
             closes,
+            close_fails,
             resolved: Mutex::new(0),
+            closed_by_id: Mutex::new(Vec::new()),
         });
         let feedback = Arc::new(AlarmFeedbackBox::default());
         let (tx, rx) = mpsc::channel(4);
@@ -1695,26 +1731,37 @@ async fn a_raise_stored_after_its_resolution_gave_up_waiting_is_closed_again() {
         .unwrap();
         drop(tx);
         run_alarms(rx, alarms.clone(), mock_db(), feedback.clone()).await;
-        tokio::time::sleep(delay * 2).await;
+        tokio::time::sleep(delay * 2 + std::time::Duration::from_secs(60)).await;
         assert_eq!(*alarms.resolved.lock().unwrap(), 1);
-        feedback.take()
+        let closed = alarms.closed_by_id.lock().unwrap().clone();
+        (closed, feedback.take())
     };
 
     let late = super::writer::EARLIER_CHANGE_DEADLINE * 2;
     assert_eq!(
-        run(late, Vec::new()).await,
-        [AlarmFeedback::ResolveFailed(key)],
-        "the raise stored its alarm after the resolution ran: it is open again"
+        run(late, Vec::new(), false).await,
+        (vec![1], vec![]),
+        "the raise stored its alarm after the resolution ran: closed by its ID, not tracked"
     );
     assert_eq!(
-        run(late, vec![1]).await,
-        [],
+        run(late, vec![2], false).await,
+        (vec![1], vec![]),
+        "the resolution closed another alarm, not the raise's"
+    );
+    assert_eq!(
+        run(late, vec![1], false).await,
+        (vec![], vec![]),
         "the raise had stored its alarm and was still notifying: the resolution closed it"
+    );
+    assert_eq!(
+        run(late, Vec::new(), true).await,
+        (vec![], vec![AlarmFeedback::ResolveFailed(key)]),
+        "an alarm that cannot be closed is tracked, so a quiet window closes it"
     );
     let in_time = super::writer::EARLIER_CHANGE_DEADLINE / 2;
     assert_eq!(
-        run(in_time, Vec::new()).await,
-        [],
+        run(in_time, vec![1], false).await,
+        (vec![], vec![]),
         "the resolution waited for the raise"
     );
 }
@@ -1825,6 +1872,56 @@ async fn rejections_kept_longer_than_a_window_are_not_counted() {
     assert!(
         alarm_rx.try_recv().is_err(),
         "ten rejections spread over more than a window raise nothing"
+    );
+    assert!(writer.unresolved_rejections.events.is_empty());
+}
+
+#[tokio::test]
+async fn expired_rejections_do_not_take_the_room_of_new_ones() {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_exec_results([inserted(REJECTED_THRESHOLD as u64)])
+            .into_connection(),
+    );
+    let (mut writer, _, _alarms) = writer(db);
+    let long_ago = Utc::now() - Duration::seconds(ALERT_WINDOW_SECS + 60);
+    writer.unresolved_rejections.events = (0..super::writer::MAX_UNRESOLVED_REJECTIONS)
+        .map(|_| rejections(long_ago).remove(0))
+        .collect();
+
+    writer.flush(&mut rejections(Utc::now())).await;
+    assert_eq!(
+        writer.unresolved_rejections.events.len(),
+        REJECTED_THRESHOLD as usize,
+        "the expired ones are dropped and the new ones kept"
+    );
+    assert!(writer
+        .unresolved_rejections
+        .events
+        .iter()
+        .all(|e| e.at > long_ago));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejections_from_before_the_current_window_are_not_counted_in_it() {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_query_results([vec![grant_row()]])
+            .append_exec_results([inserted(REJECTED_THRESHOLD as u64)])
+            .into_connection(),
+    );
+    let (mut writer, _, mut alarm_rx) = writer(db);
+    // Within the last five minutes, but before the window counting now.
+    let before_window = writer.window.started() - Duration::seconds(10);
+
+    writer.flush(&mut rejections(before_window)).await;
+    tokio::time::advance(super::writer::UNRESOLVED_FIRST_RETRY).await;
+    writer.retry_unresolved_rejections().await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "with this window's own they could span more than five minutes"
     );
     assert!(writer.unresolved_rejections.events.is_empty());
 }
