@@ -142,10 +142,12 @@ A change that does not move the version number only happens through manual
 SQL and test fixtures: the service code bumps the version on every edit.
 Such a change amends that revision instead of failing, so the previous
 binary and existing tests behave exactly as before. `down` refuses when
-`up` could not rebuild what it would drop: a revision recorded since the
-upgrade; a recovered revision whose source grant or session has gone (a
-sandbox deletion cascades its grants away) or changed; or a vault whose
-membership rows no longer match its `service_ids`.
+`up` could not rebuild what it would drop: a revision or a vault membership
+recorded since the upgrade (a membership's `added_at` cannot be rebuilt); a
+recovered revision whose source grant or session has gone (a sandbox
+deletion cascades its grants away) or changed; or a vault whose membership
+rows no longer match its `service_ids`. It locks the tables its checks read
+against writes first, so nothing changes between a check and the drop.
 
 **Phase 2: the code reads and writes the new model.**
 - The service layer reads revisions, consumers and membership from the new
@@ -215,9 +217,10 @@ membership rows no longer match its `service_ids`.
   - new and deleted sandboxes, and versioned edits to services, bundles and
     vaults, are kept in step;
   - a same-version change amends its revision;
-  - `down` refuses once history was recorded, and when a recovered
-    revision's source grant or session is gone or a vault's membership rows
-    disagree with its array;
+  - `down` refuses once history or a membership was recorded, and when a
+    recovered revision's source grant or session is gone or a vault's
+    membership rows disagree with its array;
+  - a sandbox deletion that commits while `down` runs is seen by its checks;
   - the existing vault and access test suites pass unchanged with the
     triggers in place.
 - **Each later phase:** the previous binary runs against the new schema; a
