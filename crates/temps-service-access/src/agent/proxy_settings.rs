@@ -123,6 +123,11 @@ impl AgentAccessService {
             .supervisor()
             .apply(&self.gateway, saved.enabled, saved.port)
             .await;
+        // Turning the proxy off cuts the tunnels already open, now rather
+        // than on the next tick.
+        if let Err(error) = self.gateway.apply_now().await {
+            tracing::warn!(%error, "Agent proxy did not apply its new settings at once; it retries within 10 seconds");
+        }
         let external =
             self.config
                 .get_external_url()

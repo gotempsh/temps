@@ -9,7 +9,7 @@ use crate::agent::types::{IssueAgentKeyRequest, PatchAgentProxySettings};
 use crate::agent::{test_config, AgentGateway};
 use crate::broker::UnavailableTokenlessBroker;
 use crate::service::ServiceAccessService;
-use crate::types::{AccessMethod, SaveAccessService};
+use crate::types::{AccessMethod, AccessPageQuery, SaveAccessService};
 use crate::vault_types::*;
 use base64::engine::general_purpose::STANDARD;
 use sea_orm::PaginatorTrait;
@@ -442,6 +442,57 @@ async fn revoking_the_key_ends_its_sessions_and_refuses_renewal() {
         "{error}"
     );
 
+    // The key's vault link is not a project or sandbox link: the vault's
+    // links list leaves it out, and it cannot be unlinked on its own, which
+    // would leave an active key that can never start a session.
+    let links = f
+        .access
+        .list_vault_links(
+            &f.vault_id,
+            AccessPageQuery {
+                page: None,
+                page_size: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        links
+            .items
+            .iter()
+            .all(|l| l.project_id.is_some() || l.sandbox_id.is_some()),
+        "{:?}",
+        links.items
+    );
+    assert_eq!(links.total, links.items.len() as u64);
+    let agent_link = temps_entities::access_vault_links::Entity::find()
+        .filter(temps_entities::access_vault_links::Column::VaultId.eq(f.vault_id.clone()))
+        .filter(temps_entities::access_vault_links::Column::AccessConsumerId.is_not_null())
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let unlink_error = f
+        .access
+        .unlink_vault(&f.vault_id, &agent_link.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            unlink_error,
+            crate::error::AccessError::Validation {
+                field: "link_id",
+                ..
+            }
+        ),
+        "{unlink_error}"
+    );
+    assert!(f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .is_ok());
+
     let revoked = f.agent.revoke_key(&f.vault_id, f.key_id).await.unwrap();
     assert!(!revoked.active);
     assert_eq!(revoked.live_sessions, 0);
@@ -507,6 +558,32 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
     );
     assert_eq!(f.agent.gateway().live_sessions(), started.len());
 
+    // Agents sharing a full key each renew while their old session still
+    // runs, twice over: a session that was renewed no longer counts.
+    let mut generation: Vec<String> = started.iter().map(|s| s.session_id.clone()).collect();
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for session_id in &generation {
+            let renewed = f
+                .agent
+                .renew_session(f.key_id, &f.bundle.id, session_id, no_env())
+                .await
+                .unwrap();
+            next.push(renewed.session_id);
+        }
+        generation = next;
+    }
+    // The cap still holds for a new session.
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentAccessError::TooManyKeySessions { live, .. } if live == MAX_SESSIONS_PER_KEY),
+        "{error}"
+    );
+
     // The key acts with its issuer's authority: once they are no longer an
     // administrator, the proxy stops serving it on the next reconciliation.
     f.db.execute_unprepared(&format!("DELETE FROM user_roles WHERE user_id = {ADMIN}"))
@@ -516,6 +593,86 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
     assert_eq!(f.agent.gateway().live_sessions(), 0);
     let reply = connect_through(&started[0], &started[0].token, "api0.example.com:443").await;
     assert!(refused(&reply), "{reply}");
+}
+
+/// An agent key's link has no project, and agents never use GitHub
+/// repository services: it must not block saving a vault that holds one.
+#[tokio::test]
+async fn an_agent_key_does_not_block_a_vault_holding_a_github_service() {
+    let Some(f) = fixture("agent key beside a GitHub service").await else {
+        return;
+    };
+    let policy = SandboxAccessPolicy {
+        provider: None,
+        origin: "https://api.github.com".into(),
+        path_prefixes: vec!["/repos/example/repository".into()],
+        methods: vec![AccessMethod::Get],
+        github_repository: Some(crate::types::GithubRepositoryAccess {
+            connection_id: 1,
+            owner: "example".into(),
+            repository: "repository".into(),
+            protocol: crate::types::GithubAccessProtocol::Api,
+        }),
+        delivery: None,
+    };
+    f.db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO sandbox_access_services(id,project_id,name,policy,max_ttl_seconds,enabled) \
+         VALUES('svc_git_agent',9901,'Repository',$1,60,true)",
+        [serde_json::to_value(policy).unwrap().into()],
+    ))
+    .await
+    .unwrap();
+    let current = f.access.get_vault(9901, &f.vault_id).await.unwrap();
+    let mut service_ids = f.service_ids.clone();
+    service_ids.push("svc_git_agent".into());
+    let saved = f
+        .access
+        .save_vault(
+            9901,
+            Some(f.vault_id.clone()),
+            SaveAccessVault {
+                name: "Agents and repository".into(),
+                service_ids,
+                expected_version: Some(current.vault.version),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(saved.service_ids.iter().any(|id| id == "svc_git_agent"));
+}
+
+#[tokio::test]
+async fn turning_the_proxy_off_stops_serving_live_sessions() {
+    let Some(f) = fixture("agent proxy turned off").await else {
+        return;
+    };
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
+    let switch = |enabled| PatchAgentProxySettings {
+        enabled: Some(enabled),
+        port: None,
+        public_host: None,
+    };
+    f.agent.update_proxy_settings(switch(false)).await.unwrap();
+    // Its binding is revoked at once, and the reconciler does not bring it
+    // back while the proxy stays off.
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+    assert!(f
+        .agent
+        .gateway()
+        .route(&token_hash(&session.token))
+        .is_none());
+    f.agent.gateway().reconcile().await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 0);
+
+    // The session itself still runs: turning the proxy on serves it again.
+    f.agent.update_proxy_settings(switch(true)).await.unwrap();
+    assert_eq!(f.agent.gateway().live_sessions(), 1);
 }
 
 #[tokio::test]

@@ -216,7 +216,7 @@ impl ServiceAccessService {
         service_id: Option<&str>,
     ) -> Result<(), AccessError> {
         let conflict = db.query_one(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
-            "SELECT v.id AS vault_id, s.id AS service_id, s.project_id AS source_project_id, COALESCE(l.project_id,b.project_id) AS target_project_id FROM access_vault_links l JOIN access_vaults v ON v.id=l.vault_id JOIN access_vault_services m ON m.vault_id=v.id JOIN access_services s ON s.id=m.service_id LEFT JOIN sandboxes b ON b.id=l.sandbox_id WHERE ($1::text IS NULL OR v.id=$1) AND ($2::text IS NULL OR s.id=$2) AND l.revoked_at IS NULL AND s.policy->'github_repository' IS NOT NULL AND s.policy->'github_repository' <> 'null'::jsonb AND (s.project_id IS NULL OR s.project_id IS DISTINCT FROM COALESCE(l.project_id,b.project_id)) LIMIT 1",[vault_id.map(str::to_owned).into(),service_id.map(str::to_owned).into()])).await
+            "SELECT v.id AS vault_id, s.id AS service_id, s.project_id AS source_project_id, COALESCE(l.project_id,b.project_id) AS target_project_id FROM access_vault_links l JOIN access_vaults v ON v.id=l.vault_id JOIN access_vault_services m ON m.vault_id=v.id JOIN access_services s ON s.id=m.service_id LEFT JOIN sandboxes b ON b.id=l.sandbox_id WHERE ($1::text IS NULL OR v.id=$1) AND ($2::text IS NULL OR s.id=$2) AND l.revoked_at IS NULL AND (l.project_id IS NOT NULL OR l.sandbox_id IS NOT NULL) AND s.policy->'github_repository' IS NOT NULL AND s.policy->'github_repository' <> 'null'::jsonb AND (s.project_id IS NULL OR s.project_id IS DISTINCT FROM COALESCE(l.project_id,b.project_id)) LIMIT 1",[vault_id.map(str::to_owned).into(),service_id.map(str::to_owned).into()])).await
             .map_err(|e| AccessError::database("validate linked GitHub sources", None, e))?;
         if let Some(row) = conflict {
             let decode = |e| AccessError::database("decode conflicting GitHub source", None, e);
@@ -267,7 +267,8 @@ impl ServiceAccessService {
         .normalized();
         let project_ids = project_ids.unwrap_or_default();
         let sandbox_ids = sandbox_ids.unwrap_or_default();
-        let predicate = "l.vault_id=$1 AND l.revoked_at IS NULL AND (NOT $2::bool OR l.project_id=ANY($3::int[]) OR b.public_id=ANY($4::text[]))";
+        // Agent-key links are listed and revoked with their keys, not here.
+        let predicate = "l.vault_id=$1 AND l.revoked_at IS NULL AND (l.project_id IS NOT NULL OR l.sandbox_id IS NOT NULL) AND (NOT $2::bool OR l.project_id=ANY($3::int[]) OR b.public_id=ANY($4::text[]))";
         let total = self
             .db
             .query_one(sea_orm::Statement::from_sql_and_values(
@@ -459,6 +460,14 @@ impl ServiceAccessService {
                 AccessError::resource_database("read vault link for revocation", vault_id, e)
             })?
             .ok_or_else(|| not_found("vault link", link_id.into(), None))?;
+        if row.project_id.is_none() && row.sandbox_id.is_none() {
+            // Revoking only the link would leave an active key that can never
+            // start a session again; the key is revoked as a whole instead.
+            return Err(invalid(
+                "link_id",
+                "belongs to an agent key; revoke the agent key instead",
+            ));
+        }
         if row.revoked_at.is_none() {
             // The database trigger revokes dependent sessions and their grants;
             // existing grant triggers durably wake worker reconciliation.

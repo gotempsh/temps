@@ -229,7 +229,7 @@ impl AgentAccessService {
                 "the session would last under a minute: the key is about to expire, or the bundle's lifetime is too short",
             ));
         }
-        Self::check_capacity(&tx, &consumer, api_key_id).await?;
+        Self::check_capacity(&tx, &consumer, api_key_id, renewing).await?;
         let mut grant_ids = Vec::with_capacity(selected.len());
         let mut session_services = Vec::with_capacity(selected.len());
         let mut providers = Vec::new();
@@ -422,10 +422,16 @@ impl AgentAccessService {
         Ok(())
     }
 
+    /// Refuses a session past the per-key or the instance cap. A session
+    /// another live session renewed is on its way out (it only finishes
+    /// the connections it has), so it does not count, and neither does the
+    /// one being renewed now. Each live session is renewed by at most the
+    /// few the cap allows, so live rows stay within a small multiple of it.
     async fn check_capacity(
         tx: &DatabaseTransaction,
         consumer: &str,
         api_key_id: i32,
+        renewing: Option<&str>,
     ) -> Result<(), AgentAccessError> {
         #[derive(FromQueryResult)]
         struct Live {
@@ -434,10 +440,14 @@ impl AgentAccessService {
         }
         let live = Live::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT count(*) FILTER (WHERE access_consumer_id = $1) AS own, count(*) AS all \
-             FROM access_sessions WHERE consumer_kind = 'api_key' \
-               AND revoked_at IS NULL AND expires_at > now()",
-            [consumer.into()],
+            "WITH live AS ( \
+               SELECT id, access_consumer_id, consent->>'renews' AS renews \
+               FROM access_sessions WHERE consumer_kind = 'api_key' \
+                 AND revoked_at IS NULL AND expires_at > now()) \
+             SELECT count(*) FILTER (WHERE access_consumer_id = $1) AS own, count(*) AS all \
+             FROM live WHERE id IS DISTINCT FROM $2 \
+               AND id NOT IN (SELECT renews FROM live WHERE renews IS NOT NULL)",
+            [consumer.into(), renewing.map(str::to_owned).into()],
         ))
         .one(tx)
         .await

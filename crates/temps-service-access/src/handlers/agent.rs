@@ -157,6 +157,7 @@ fn no_store(status: StatusCode, body: impl serde::Serialize) -> impl IntoRespons
         (status = 403, description = "Not an administrator"),
         (status = 404, description = "Vault or bundle not found"),
         (status = 409, description = "A key with this name exists"),
+        (status = 428, description = "Recent MFA verification is required first"),
         (status = 500, description = "Storage failure")
     ),
     security(("bearer_auth" = [])))]
@@ -170,16 +171,25 @@ pub async fn issue_agent_key(
     deny_deployment_token!(auth);
     permission_guard!(auth, ProjectsWrite);
     require_admin(&auth)?;
+    // An agent key is a credential that outlives the session that made it:
+    // the same step-up as any other API key.
+    temps_auth::require_sensitive_action(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        temps_core::SensitiveAction::CreateApiKey,
+    )
+    .await?;
     let (key, secret) = state
         .agent
         .issue_key(&vault_id, auth.user_id(), request)
         .await?;
+    let key_id = key.id.to_string();
     audit(
         &state,
         &auth,
         metadata,
         None,
-        key.id.to_string().as_str(),
+        (&key_id, &vault_id),
         1,
         "CREATE_VAULT_AGENT_KEY",
     )
@@ -241,12 +251,13 @@ pub async fn revoke_agent_key(
     permission_guard!(auth, ProjectsWrite);
     require_admin(&auth)?;
     let key = state.agent.revoke_key(&vault_id, key_id).await?;
+    let audited_id = key.id.to_string();
     audit(
         &state,
         &auth,
         metadata,
         None,
-        key.id.to_string().as_str(),
+        (&audited_id, &vault_id),
         1,
         "REVOKE_VAULT_AGENT_KEY",
     )

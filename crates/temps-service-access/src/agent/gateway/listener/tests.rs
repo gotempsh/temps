@@ -193,7 +193,7 @@ async fn the_listener_refuses_connections_without_a_live_session_token() {
 }
 
 #[tokio::test]
-async fn a_port_in_use_is_reported_not_retried() {
+async fn a_port_in_use_is_reported_and_bound_once_free() {
     let taken = TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
     let port = taken.local_addr().unwrap().port();
     let gateway = gateway();
@@ -207,4 +207,57 @@ async fn a_port_in_use_is_reported_not_retried() {
     };
     assert_eq!(failed, port);
     assert!(reason.contains(&format!("port {port}")), "{reason}");
+
+    // Still taken: retrying changes nothing.
+    gateway.supervisor().retry(&gateway).await;
+    assert!(matches!(
+        gateway.supervisor().state(),
+        ListenerState::Failed { .. }
+    ));
+    // The previous owner (a process handing over during a self-update) lets
+    // go: the next reconciliation's retry binds it.
+    drop(taken);
+    gateway.supervisor().retry(&gateway).await;
+    assert_eq!(
+        gateway.supervisor().state(),
+        ListenerState::Listening { port }
+    );
+    assert_eq!(gateway.supervisor().listening_port(), Some(port));
+
+    // Turned off, nothing is retried.
+    gateway.supervisor().apply(&gateway, false, port).await;
+    gateway.supervisor().retry(&gateway).await;
+    assert_eq!(gateway.supervisor().listening_port(), None);
+    assert!(!gateway.supervisor().accepting());
+}
+
+/// Silent connections from one source take at most its share of the
+/// unauthenticated slots, and none of the tunnels'.
+#[tokio::test]
+async fn silent_connections_from_one_source_cannot_fill_the_listener() {
+    let gateway = gateway();
+    let ListenerState::Listening { port } = gateway.supervisor().apply(&gateway, true, 0).await
+    else {
+        panic!("listener did not start");
+    };
+    let mut silent = Vec::new();
+    for _ in 0..MAX_PENDING_PER_PEER {
+        silent.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // One more from the same source is closed at once.
+    let mut extra = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut byte))
+        .await
+        .expect("closed without waiting for the head deadline");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    assert_eq!(gateway.supervisor().shed(), 1);
+
+    // Once one leaves, a client is served again (a 407 here: no session).
+    drop(silent.pop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pem = gateway.listener_certificate_pem().to_owned();
+    let response = send(port, &pem, "CONNECT api.example.com:443 HTTP/1.1\r\n\r\n").await;
+    assert!(response.starts_with("HTTP/1.1 407"), "{response}");
 }

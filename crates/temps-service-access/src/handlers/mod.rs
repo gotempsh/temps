@@ -16,6 +16,9 @@ pub struct AccessAppState {
     /// Reads the per-request vault access log.
     pub access_log: Arc<crate::access_log::AccessLogService>,
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
+    /// Decides whether a browser session must step up (recent MFA) before
+    /// minting a credential, as for every other API key.
+    pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
     /// Optional organization/team authorization extension, absent in OSS.
     pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 }

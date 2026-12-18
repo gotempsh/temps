@@ -88,6 +88,32 @@ async fn only_administrators_manage_agent_keys_and_the_proxy() {
 }
 
 #[tokio::test]
+async fn issuing_an_agent_key_needs_the_same_step_up_as_any_api_key() {
+    let mut state = Arc::try_unwrap(mock_state()).ok().unwrap();
+    state.sensitive_action_authorizer = Arc::new(StepUp(
+        temps_core::SensitiveActionDecision::RequireVerification {
+            mfa_setup_required: false,
+        },
+    ));
+    let mut admin = test_user();
+    admin.id = ADMIN;
+    let (method, path, body) = AGENT_ROUTES[0];
+    let response = send(
+        method,
+        path,
+        body,
+        Some(AuthContext::new_persisted_session(admin, Role::Admin, 1)),
+        Arc::new(state),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(
+        problem(response).await["type"],
+        "https://temps.sh/probs/step-up-required"
+    );
+}
+
+#[tokio::test]
 async fn only_an_agent_key_starts_renews_and_ends_agent_sessions() {
     for (method, path, body) in AGENT_ROUTES
         .iter()
@@ -279,7 +305,7 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
         .unwrap();
     let mut admin = test_user();
     admin.id = ADMIN;
-    let admin = AuthContext::new_session(admin, Role::Admin);
+    let admin = AuthContext::new_persisted_session(admin, Role::Admin, 1);
 
     // More than 90 days is refused.
     let too_long = (chrono::Utc::now() + chrono::Duration::days(91)).to_rfc3339();
@@ -395,6 +421,21 @@ async fn an_administrator_issues_a_key_that_starts_and_ends_sessions() {
         "REVOKE_VAULT_AGENT_KEY",
     ] {
         assert!(logged.contains(operation), "{operation} missing: {logged}");
+    }
+    // Both key events show on the vault's audit trail.
+    for operation in ["CREATE_VAULT_AGENT_KEY", "REVOKE_VAULT_AGENT_KEY"] {
+        let event = audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|line| line.contains(operation))
+            .cloned()
+            .unwrap();
+        assert!(
+            event.contains(&format!(r#""vault_id":"{}""#, vault.id)),
+            "{operation} is not attributed to the vault: {event}"
+        );
     }
     assert!(!logged.contains(&secret), "the key is never audited");
     assert!(

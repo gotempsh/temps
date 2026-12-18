@@ -8325,13 +8325,15 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 6] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 7] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
             "shield",
+            // Written only by PATCH /vault-agent/proxy.
+            "vault_agent_proxy",
         ];
         let schema = <AppSettings as utoipa::PartialSchema>::schema();
         let response = <AppSettingsResponse as utoipa::PartialSchema>::schema();

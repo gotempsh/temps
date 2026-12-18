@@ -186,6 +186,7 @@ impl AgentGateway {
                 let Some(current) = gateway.upgrade() else {
                     return;
                 };
+                current.supervisor.retry(&current).await;
                 if let Err(error) = current.reconcile().await {
                     tracing::warn!(%error, "Agent proxy reconciliation failed; retrying on the next tick");
                 }
@@ -212,6 +213,11 @@ impl AgentGateway {
     /// those, renewing their lease.
     pub async fn reconcile(&self) -> Result<(), GatewayError> {
         let mut state = self.state.lock().await;
+        if !self.supervisor.accepting() {
+            // Turned off: serve nothing, and cut the tunnels still open.
+            self.retire_all(&mut state);
+            return Ok(());
+        }
         if state.registered.is_none() && !self.any_live_session().await? {
             // Nothing to serve and nothing served: do not register a boot.
             return Ok(());

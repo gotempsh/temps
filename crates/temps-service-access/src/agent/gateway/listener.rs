@@ -13,14 +13,24 @@
 //! the session's binding: the same `SandboxBinding::serve` a sandbox's
 //! socket uses, which applies the policy and injects the credential.
 //!
-//! Load: bounded by [`MAX_CONNECTIONS`] connections in total (excess
-//! connections are closed at once, counted in the log), each binding's own
-//! connection limit, and the head bound. A token lookup is one hash and one
-//! read of an atomically swapped map; nothing on a connection touches the
-//! database.
+//! Load: a connection that has not shown a live token yet holds one of
+//! [`MAX_PENDING`] slots, at most [`MAX_PENDING_PER_PEER`] per source
+//! address, for at most [`HEAD_DEADLINE`]; past either bound a new
+//! connection is closed at once and counted ([`Supervisor::shed`]). Silent
+//! or unauthenticated clients therefore never take a tunnel's place: an
+//! authorized tunnel holds one of [`MAX_CONNECTIONS`] separate slots (503
+//! past it), and each binding has its own connection limit. A token lookup
+//! is one hash and one read of an atomically swapped map; nothing on a
+//! connection touches the database.
+//!
+//! The supervisor keeps the settings it was last given: while the proxy is
+//! off the gateway serves no session (open tunnels are cut), and a port
+//! that was taken (by the previous process during a self-update handoff,
+//! say) is bound again on the gateway's next reconciliation.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,8 +52,12 @@ pub const LISTENER_SERVER_NAME: &str = "vault-agent-proxy.temps.invalid";
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Time a client has to finish the TLS handshake and send its first head.
 pub const HEAD_DEADLINE: Duration = Duration::from_secs(10);
-/// Connections open at once, across all sessions.
+/// Authorized tunnels open at once, across all sessions.
 pub const MAX_CONNECTIONS: usize = temps_service_access_runtime::MAX_WORKER_CONNECTIONS;
+/// Connections still in the handshake or head, across all sources.
+pub const MAX_PENDING: usize = 64;
+/// Connections still in the handshake or head from one source address.
+pub const MAX_PENDING_PER_PEER: usize = 8;
 /// The scheme of the session token in `Proxy-Authorization`.
 const BEARER: &str = "bearer ";
 
@@ -103,7 +117,10 @@ impl ListenerIdentity {
 pub struct Supervisor {
     running: std::sync::Mutex<Option<Running>>,
     last: std::sync::Mutex<Option<ListenerState>>,
+    /// The settings last applied: whether agents are accepted, and where.
+    desired: std::sync::Mutex<Option<(bool, u16)>>,
     refused: Arc<AtomicU64>,
+    shed: Arc<AtomicU64>,
 }
 
 struct Running {
@@ -121,18 +138,58 @@ pub enum ListenerState {
 
 impl Supervisor {
     /// Listens on `port` when `enabled`, otherwise stops. A port already in
-    /// use is reported, not retried in a loop.
+    /// use is reported, and bound again by [`Self::retry`].
     pub async fn apply(
         &self,
         gateway: &Arc<AgentGateway>,
         enabled: bool,
         port: u16,
     ) -> ListenerState {
+        if let Ok(mut desired) = self.desired.lock() {
+            *desired = Some((enabled, port));
+        }
         let state = self.switch(gateway, enabled, port).await;
+        if let ListenerState::Failed { reason, .. } = &state {
+            tracing::error!(
+                port,
+                reason,
+                "Vault agent proxy listener is not running; retrying every reconciliation"
+            );
+        }
+        self.record(&state);
+        state
+    }
+
+    /// Binds the port again if the last attempt found it taken.
+    pub async fn retry(&self, gateway: &Arc<AgentGateway>) {
+        let desired = self.desired.lock().ok().and_then(|desired| *desired);
+        let Some((true, port)) = desired else {
+            return;
+        };
+        if !matches!(self.state(), ListenerState::Failed { .. }) {
+            return;
+        }
+        let state = self.switch(gateway, true, port).await;
+        if let ListenerState::Failed { reason, .. } = &state {
+            tracing::debug!(port, reason, "Vault agent proxy port still unavailable");
+        }
+        self.record(&state);
+    }
+
+    /// Whether agents are accepted: false once the proxy is turned off.
+    /// Before any settings are applied nothing has been turned off.
+    pub fn accepting(&self) -> bool {
+        self.desired
+            .lock()
+            .ok()
+            .and_then(|desired| *desired)
+            .is_none_or(|(enabled, _)| enabled)
+    }
+
+    fn record(&self, state: &ListenerState) {
         if let Ok(mut last) = self.last.lock() {
             *last = Some(state.clone());
         }
-        state
     }
 
     /// The outcome of the last [`Self::apply`]; `Stopped` before any.
@@ -165,6 +222,7 @@ impl Supervisor {
                     Arc::downgrade(gateway),
                     listener,
                     Arc::clone(&self.refused),
+                    Arc::clone(&self.shed),
                 ));
                 if let Ok(mut running) = self.running.lock() {
                     *running = Some(Running { port, task });
@@ -172,14 +230,10 @@ impl Supervisor {
                 tracing::info!(port, "Vault agent proxy listener accepting connections");
                 ListenerState::Listening { port }
             }
-            Err(source) => {
-                let error = ListenerError::Bind { port, source };
-                tracing::error!(%error, "Vault agent proxy listener is not running");
-                ListenerState::Failed {
-                    port,
-                    reason: error.to_string(),
-                }
-            }
+            Err(source) => ListenerState::Failed {
+                port,
+                reason: ListenerError::Bind { port, source }.to_string(),
+            },
         }
     }
 
@@ -203,6 +257,54 @@ impl Supervisor {
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }
+
+    /// Connections closed at accept because their source, or all sources,
+    /// had too many still unauthenticated, since start.
+    pub fn shed(&self) -> u64 {
+        self.shed.load(Ordering::Relaxed)
+    }
+}
+
+/// Unauthenticated connections per source address. Entries are removed at
+/// zero, so it holds at most [`MAX_PENDING`] addresses.
+#[derive(Default)]
+struct PendingPeers(std::sync::Mutex<HashMap<IpAddr, usize>>);
+
+/// One unauthenticated connection's place, given back when it is dropped.
+struct Admission {
+    peers: Arc<PendingPeers>,
+    peer: IpAddr,
+    _pending: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PendingPeers {
+    fn admit(self: &Arc<Self>, peer: IpAddr, pending: &Arc<Semaphore>) -> Option<Admission> {
+        let mut peers = self.0.lock().ok()?;
+        let count = peers.entry(peer).or_insert(0);
+        if *count >= MAX_PENDING_PER_PEER {
+            return None;
+        }
+        let permit = Arc::clone(pending).try_acquire_owned().ok()?;
+        *count += 1;
+        Some(Admission {
+            peers: Arc::clone(self),
+            peer,
+            _pending: permit,
+        })
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Ok(mut peers) = self.peers.0.lock() {
+            if let Some(count) = peers.get_mut(&self.peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    peers.remove(&self.peer);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Supervisor {
@@ -216,8 +318,11 @@ async fn serve(
     gateway: std::sync::Weak<AgentGateway>,
     listener: TcpListener,
     refused: Arc<AtomicU64>,
+    shed: Arc<AtomicU64>,
 ) {
-    let capacity = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let tunnels = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let pending = Arc::new(Semaphore::new(MAX_PENDING));
+    let peers = Arc::new(PendingPeers::default());
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -227,24 +332,33 @@ async fn serve(
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() else {
-            tracing::warn!(%peer, limit = MAX_CONNECTIONS, "Vault agent proxy is at its connection limit; closing a new connection");
+        let Some(admission) = peers.admit(peer.ip(), &pending) else {
+            // Counted rather than logged per connection: a flood would
+            // otherwise flood the log too.
+            shed.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(%peer, "Vault agent proxy has too many unauthenticated connections; closing a new one");
             continue;
         };
         let Some(gateway) = gateway.upgrade() else {
             return;
         };
         let refused = Arc::clone(&refused);
+        let tunnels = Arc::clone(&tunnels);
         tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(reason) = handle(&gateway, stream, &refused).await {
+            if let Err(reason) = handle(&gateway, stream, &refused, admission, &tunnels).await {
                 tracing::debug!(%peer, reason, "Vault agent proxy connection closed");
             }
         });
     }
 }
 
-async fn handle<S>(gateway: &AgentGateway, stream: S, refused: &AtomicU64) -> Result<(), String>
+async fn handle<S>(
+    gateway: &AgentGateway,
+    stream: S,
+    refused: &AtomicU64,
+    admission: Admission,
+    tunnels: &Arc<Semaphore>,
+) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -271,6 +385,13 @@ where
         let _ = tls.shutdown().await;
         return Err("no live agent session token".into());
     };
+    // Authorized: it leaves the unauthenticated pool for a tunnel's place.
+    drop(admission);
+    let Ok(_tunnel) = Arc::clone(tunnels).try_acquire_owned() else {
+        let _ = tls.write_all(PROXY_FULL).await;
+        let _ = tls.shutdown().await;
+        return Err(format!("{MAX_CONNECTIONS} tunnels are already open"));
+    };
     binding
         .serve(Prefixed::new(forwarded, tls))
         .await
@@ -281,6 +402,9 @@ const PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\
 Proxy-Authenticate: Bearer realm=\"temps-vault-agent\"\r\n\
 Content-Type: text/plain\r\nContent-Length: 57\r\nConnection: close\r\n\r\n\
 A live Temps vault agent session token is required here.\n";
+
+const PROXY_FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+Content-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// Reads until the end of the first request head, returning everything read
 /// (the head and any bytes after it).

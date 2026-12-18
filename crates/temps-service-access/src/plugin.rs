@@ -195,6 +195,10 @@ impl TempsPlugin for ServiceAccessPlugin {
             agent: context.require_service::<AgentAccessService>(),
             service,
             audit_service,
+            // Resolved here, after every plugin registered its services, so
+            // an authorizer registered late still applies.
+            sensitive_action_authorizer: context
+                .require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
             project_access_checker,
         });
 

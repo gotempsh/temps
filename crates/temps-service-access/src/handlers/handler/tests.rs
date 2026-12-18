@@ -70,6 +70,19 @@ fn test_metadata() -> RequestMetadata {
 fn state(db: MockDatabase, audit: Arc<Audit>) -> Arc<AccessAppState> {
     state_with_db(Arc::new(db.into_connection()), audit)
 }
+/// Decides every sensitive action the same way.
+struct StepUp(temps_core::SensitiveActionDecision);
+#[async_trait::async_trait]
+impl temps_core::SensitiveActionAuthorizer for StepUp {
+    async fn authorize(
+        &self,
+        _action: &temps_core::SensitiveAction,
+        _principal: &temps_core::SensitiveActionPrincipal,
+    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+    {
+        Ok(self.0.clone())
+    }
+}
 fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc<AccessAppState> {
     let encryption = Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap());
     let db_for_log = db.clone();
@@ -108,6 +121,7 @@ fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc
         agent,
         service,
         audit_service: audit,
+        sensitive_action_authorizer: Arc::new(StepUp(temps_core::SensitiveActionDecision::Allow)),
         project_access_checker: None,
     })
 }
