@@ -59,17 +59,41 @@ pub(crate) fn carry_poetry(plan: &mut BuildPlan, lock: Option<&Lock>) -> Result<
         pin_poetry(plan, version)?;
     }
 
-    let already_carried = plan
-        .deploy
-        .inputs
-        .iter()
-        .any(|input| input.step.as_deref() == Some(POETRY_STEP));
-    if !already_carried {
+    // Each path is checked on its own: an `autopack.json` that already copies
+    // the virtualenv still needs the link, and the other way round.
+    let missing: Vec<&str> = [POETRY_VENV, POETRY_LINK]
+        .into_iter()
+        .filter(|path| {
+            !plan
+                .deploy
+                .inputs
+                .iter()
+                .any(|input| copies_from_poetry(input, path))
+        })
+        .collect();
+    if !missing.is_empty() {
         plan.deploy
             .inputs
-            .push(Layer::step(POETRY_STEP).including([POETRY_VENV, POETRY_LINK]));
+            .push(Layer::step(POETRY_STEP).including(missing));
     }
     Ok(())
+}
+
+/// Whether `input` copies `path` from the Poetry step: it reads that step,
+/// its include list is empty or holds `path` or a directory above it, and
+/// nothing it excludes is `path` or a directory above it.
+fn copies_from_poetry(input: &Layer, path: &str) -> bool {
+    let within = |dir: &String| {
+        let dir = dir.trim_end_matches('/');
+        dir.is_empty()
+            || path == dir
+            || path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    input.step.as_deref() == Some(POETRY_STEP)
+        && (input.filter.include.is_empty() || input.filter.include.iter().any(within))
+        && !input.filter.exclude.iter().any(within)
 }
 
 /// Replace the unpinned `pip install poetry` with `poetry==<version>`.
@@ -291,6 +315,56 @@ mod tests {
         let error = super::super::autopack_preset::render(&config, Some("python")).unwrap_err();
         assert!(error.contains("tools.poetry"), "{error}");
         assert!(error.contains("1.8; rm -rf /"), "{error}");
+    }
+
+    /// An `autopack.json` that copies only the virtualenv still gets the
+    /// `poetry` link, so `poetry run` resolves by name.
+    #[test]
+    fn a_partial_poetry_copy_is_completed() {
+        let dir = poetry_app(&[
+            ("Procfile", "web: poetry run gunicorn app:app\n"),
+            (
+                "autopack.json",
+                r#"{"deploy":{"inputs":[
+                    {"step":"build","include":["/app"]},
+                    {"step":"poetry","include":["/opt/poetry"]}
+                ]}}"#,
+            ),
+        ]);
+        let dockerfile = render(dir.path());
+        let runtime = runtime_stage(&dockerfile);
+        let copies = |path: &str| {
+            runtime
+                .lines()
+                .filter(|line| {
+                    line.starts_with("COPY ")
+                        && line.contains("--from=autopack-poetry ")
+                        && line.ends_with(&format!(" {path} {path}"))
+                })
+                .count()
+        };
+        assert_eq!(copies("/opt/poetry"), 1, "{dockerfile}");
+        assert_eq!(copies("/usr/local/bin/poetry"), 1, "{dockerfile}");
+    }
+
+    #[test]
+    fn copies_from_poetry_reads_include_and_exclude() {
+        let poetry = |include: &[&str], exclude: &[&str]| {
+            let mut layer = Layer::step(POETRY_STEP).including(include.iter().copied());
+            layer.filter.exclude = exclude.iter().map(|path| path.to_string()).collect();
+            layer
+        };
+        assert!(copies_from_poetry(&poetry(&[], &[]), POETRY_LINK));
+        assert!(copies_from_poetry(&poetry(&["/"], &[]), POETRY_LINK));
+        assert!(copies_from_poetry(&poetry(&["/usr/local/"], &[]), POETRY_LINK));
+        assert!(copies_from_poetry(&poetry(&["/opt/poetry"], &[]), POETRY_VENV));
+        assert!(!copies_from_poetry(&poetry(&["/opt/poetry"], &[]), POETRY_LINK));
+        assert!(!copies_from_poetry(&poetry(&["/opt/poet"], &[]), POETRY_VENV));
+        assert!(!copies_from_poetry(&poetry(&[], &["/usr/local/bin"]), POETRY_LINK));
+        assert!(!copies_from_poetry(
+            &Layer::step("build").including(["/"]),
+            POETRY_VENV
+        ));
     }
 
     /// A step an `autopack.json` names `poetry` for an app that is not a
