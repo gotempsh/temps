@@ -167,12 +167,16 @@ INSERT INTO access_consumer_attributions(consumer_id, name, issued_by)
 DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; named bigint := 0;
  attempts integer := 0;
 BEGIN
- -- All at once or not at all: holding one of these while waiting for another
- -- could deadlock with a write under way, and Postgres would fail one of the
- -- two. A failed attempt rolls back to the savepoint, releasing what it took.
+ -- Every table the steps below alter or drop, and every table their foreign
+ -- keys point at, all at once or not at all: holding one of these while
+ -- waiting for another could deadlock with a write under way (issuing a key
+ -- share-locks its bundle, then inserts the key), and Postgres would fail one
+ -- of the two. A failed attempt rolls back to the savepoint, releasing what
+ -- it took.
  LOOP
   BEGIN
-   LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants
+   LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants,
+    access_bundles, access_consumers, access_consumer_attributions
     IN ACCESS EXCLUSIVE MODE NOWAIT;
    EXIT;
   EXCEPTION WHEN lock_not_available THEN
@@ -472,6 +476,48 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
         .expect("the writer is not held up by a lock the downgrade took")
         .unwrap();
         writer.commit().await.unwrap();
+
+        downgrade.await.unwrap().unwrap();
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_never_deadlocks_with_a_key_being_issued() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping vault agent keys downgrade referenced lock: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+
+        // Issuing a key share-locks its bundle, then inserts the key. The
+        // downgrade drops api_keys.bundle_id, whose foreign key needs a lock
+        // on the bundles too.
+        let issue = db.begin().await.unwrap();
+        issue
+            .execute_unprepared("SELECT id FROM access_bundles WHERE false FOR SHARE")
+            .await
+            .unwrap();
+        let downgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.down(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!downgrade.is_finished(), "the downgrade waits for the issue");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            issue.execute_unprepared("UPDATE api_keys SET id = id WHERE false"),
+        )
+        .await
+        .expect("the issue is not held up by a lock the downgrade took")
+        .unwrap();
+        issue.commit().await.unwrap();
 
         downgrade.await.unwrap().unwrap();
         test.cleanup().await;
