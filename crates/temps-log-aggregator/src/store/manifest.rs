@@ -913,6 +913,40 @@ impl ManifestRepo {
             .map_err(LogAggregatorError::Database)
     }
 
+    /// Withdraw the chunk `id`: tombstone it if it is still live and queue
+    /// its line index forget (`log_line_forget_backlog`), in one
+    /// transaction. The queue entry commits exactly when the tombstone
+    /// does, so no stop between the two (a crash, a lost connection) can
+    /// leave a chunk hidden from readers while its index rows stay counted
+    /// with nothing queued to remove them. An already tombstoned chunk is
+    /// queued too: whoever tombstoned it may have forgotten its rows before
+    /// they were written. Returns the chunk's `seq`, or `None` when no row
+    /// has this id.
+    pub async fn withdraw(&self, id: Uuid) -> Result<Option<i64>, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
+            [Value::from(id)],
+        ))
+        .await?;
+        let queued = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = $1 \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET chunk_seq = EXCLUDED.chunk_seq \
+                 RETURNING chunk_seq",
+                [Value::from(id)],
+            ))
+            .await?;
+        let seq = queued
+            .map(|row| row.try_get::<i64>("", "chunk_seq"))
+            .transpose()?;
+        txn.commit().await?;
+        Ok(seq)
+    }
+
     /// Like [`Self::mark_deleted`] but returns the `seq` of every row newly
     /// tombstoned, so the caller can forget them in the line index.
     pub async fn mark_deleted_returning_seqs(

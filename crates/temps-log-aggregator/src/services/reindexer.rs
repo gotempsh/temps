@@ -126,7 +126,9 @@ impl ReindexService {
                 self.manifests.mark_indexed(m.seq).await?;
                 Ok(count)
             }
-            IndexOutcome::Skipped => Ok(0),
+            // Withdrawn: the chunk is no longer live, so it is not listed
+            // again and there is nothing to mark.
+            IndexOutcome::Skipped | IndexOutcome::Withdrawn => Ok(0),
         }
     }
 }
