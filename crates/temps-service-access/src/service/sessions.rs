@@ -470,7 +470,7 @@ impl ServiceAccessService {
         self.project(&tx, project_id).await?;
         let visible = self.session(&tx, project_id, id, user_id, admin).await?;
         if visible.revoked_at.is_some() {
-            return Ok(response(visible, Utc::now()));
+            return Self::approved_response(&tx, visible, project_id).await;
         }
         // Serialize with unlink/retirement, then update grants before the session,
         // matching the revocation trigger's lock order.
@@ -481,7 +481,7 @@ impl ServiceAccessService {
             .map_err(|e| AccessError::database("lock session revocation", project_id, e))?
             .ok_or_else(|| not_found("session", id.into(), project_id))?;
         if row.revoked_at.is_some() {
-            return Ok(response(row, Utc::now()));
+            return Self::approved_response(&tx, row, project_id).await;
         }
         // One bounded update. Existing grant triggers durably wake worker removal;
         // an HTTP success still does not claim the worker has acknowledged it.
@@ -503,10 +503,22 @@ impl ServiceAccessService {
             .update(&tx)
             .await
             .map_err(|e| AccessError::database("mark session revoked", project_id, e))?;
+        let response = Self::approved_response(&tx, row, project_id).await?;
         tx.commit()
             .await
             .map_err(|e| AccessError::database("commit session revocation", project_id, e))?;
-        Ok(response(row, Utc::now()))
+        Ok(response)
+    }
+
+    /// One session's response with the bundle name of its approved revision,
+    /// so revocation answers with the same name as reads.
+    async fn approved_response<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        row: sessions::Model,
+        project_id: Option<i32>,
+    ) -> Result<AccessSessionResponse, AccessError> {
+        let names = Self::approved_bundle_names(db, std::slice::from_ref(&row), project_id).await?;
+        Ok(approved(row, &names, Utc::now()))
     }
 }
 

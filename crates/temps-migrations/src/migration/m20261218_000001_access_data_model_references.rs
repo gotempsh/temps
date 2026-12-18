@@ -28,7 +28,10 @@
 //! - Revisions become strict: a content change without a new version is
 //!   refused instead of amending the recorded revision.
 //! - `access_consumers` gains the `api_key` kind (ADR-130). Nothing issues
-//!   one yet.
+//!   one yet. The table holds one row per sandbox, so its new foreign key and
+//!   checks are also added `NOT VALID` and validated afterwards; the column
+//!   needs no unique index, because `access_consumer_id` derives the primary
+//!   key from it. Its lookup index is built concurrently by the maintenance.
 //!
 //! `down` restores the previous schema. It refuses while a consumer of kind
 //! `api_key` exists, since that history has no place in the old schema.
@@ -45,6 +48,9 @@ pub const ACCESS_REFERENCE_CONSTRAINTS: &[(&str, &str)] = &[
     ("access_grants_consumer_matches", "access_grants"),
     ("access_sessions_bundle_revision", "access_sessions"),
     ("access_sessions_consumer_matches", "access_sessions"),
+    ("access_consumers_api_key_id_fkey", "access_consumers"),
+    ("access_consumer_target", "access_consumers"),
+    ("access_consumer_id", "access_consumers"),
 ];
 
 /// The columns of the old tables, exactly as the previous binary knows them.
@@ -67,14 +73,17 @@ const GRANT_CHANGE_COLUMNS: &str = "project_id, service_id, sandbox_id, service_
 fn up_sql() -> String {
     format!(
         r#"
-ALTER TABLE access_consumers ADD COLUMN IF NOT EXISTS api_key_id integer UNIQUE REFERENCES api_keys(id) ON DELETE CASCADE;
+ALTER TABLE access_consumers ADD COLUMN IF NOT EXISTS api_key_id integer;
+ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumers_api_key_id_fkey;
+ALTER TABLE access_consumers ADD CONSTRAINT access_consumers_api_key_id_fkey
+ FOREIGN KEY (api_key_id) REFERENCES api_keys(id) ON DELETE CASCADE NOT VALID;
 ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumer_target;
 ALTER TABLE access_consumers ADD CONSTRAINT access_consumer_target CHECK (
  (kind = 'sandbox' AND sandbox_id IS NOT NULL AND api_key_id IS NULL)
- OR (kind = 'api_key' AND api_key_id IS NOT NULL AND sandbox_id IS NULL));
+ OR (kind = 'api_key' AND api_key_id IS NOT NULL AND sandbox_id IS NULL)) NOT VALID;
 ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumer_id;
 ALTER TABLE access_consumers ADD CONSTRAINT access_consumer_id
- CHECK (id = 'consumer_' || kind || '_' || COALESCE(sandbox_id, api_key_id));
+ CHECK (id = 'consumer_' || kind || '_' || COALESCE(sandbox_id, api_key_id)) NOT VALID;
 
 DO $$ BEGIN
  IF to_regclass('access_grants') IS NULL THEN
@@ -372,6 +381,12 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             .unwrap();
         assert_eq!((again.sessions, again.grants), (0, 0));
 
+        // The consumer table is not scanned under the migration's locks: its
+        // new key and checks wait for the maintenance, like the references.
+        assert_eq!(
+            strings(&db, "SELECT conname::text FROM pg_constraint WHERE conrelid='access_consumers'::regclass AND NOT convalidated ORDER BY 1").await,
+            ["access_consumer_id", "access_consumer_target", "access_consumers_api_key_id_fkey"]
+        );
         // The references hold for all history, so maintenance can validate them.
         for (constraint, table) in ACCESS_REFERENCE_CONSTRAINTS {
             db.execute_unprepared(&format!("ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"))
