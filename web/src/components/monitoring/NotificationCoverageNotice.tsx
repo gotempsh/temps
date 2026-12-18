@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { getNotificationDeliveryCoverageOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getEnvironmentsOptions,
+  getNotificationDeliveryCoverageOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import type {
   NotificationDeliveryCoverageResponse,
   NotificationSource,
@@ -10,7 +13,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { locationPath, withReturnTo } from '@/lib/safe-return-to'
 import { coverageQuery } from './notificationRouteUtils'
 import { Callout } from '@temps-sdk/ds'
-import { useQuery } from '@tanstack/react-query'
+import { useQueries, useQuery } from '@tanstack/react-query'
 import { Link, useLocation } from 'react-router'
 
 interface NotificationCoverageNoticeProps {
@@ -65,14 +68,40 @@ export function NotificationCoverageNotice({
     }),
     enabled: environmentDependent,
   })
+  // Each alert carries one environment and reaches only the routes of that
+  // one, so ask per environment rather than adding them up.
+  const environments = useQuery({
+    ...getEnvironmentsOptions({ path: { project_id: projectId ?? 0 } }),
+    enabled: environmentDependent,
+  })
+  const perEnvironment = useQueries({
+    queries: (environmentDependent ? (environments.data ?? []) : []).map(
+      (env) =>
+        getNotificationDeliveryCoverageOptions({
+          query: coverageQuery({
+            severity,
+            projectId,
+            environment: env.id,
+            source,
+          }),
+        })
+    ),
+  })
 
-  if (
-    coverage.isPending ||
-    (environmentDependent && everyEnvironment.isPending)
-  ) {
+  const environmentsPending =
+    environmentDependent &&
+    (everyEnvironment.isPending ||
+      environments.isPending ||
+      perEnvironment.some((query) => query.isPending))
+  const environmentsFailed =
+    environmentDependent &&
+    (everyEnvironment.isError ||
+      environments.isError ||
+      perEnvironment.some((query) => query.isError))
+  if (coverage.isPending || environmentsPending) {
     return <Skeleton className="h-14 w-full" />
   }
-  if (coverage.isError || (environmentDependent && everyEnvironment.isError)) {
+  if (coverage.isError || environmentsFailed) {
     return (
       <p className="text-sm text-muted-foreground">
         Could not check whether this rule will notify anyone. Review{' '}
@@ -89,6 +118,14 @@ export function NotificationCoverageNotice({
       everyEnvironment={
         environmentDependent ? everyEnvironment.data : undefined
       }
+      environments={
+        environmentDependent
+          ? (environments.data ?? []).flatMap((env, index) => {
+              const data = perEnvironment[index]?.data
+              return data ? [{ name: env.name, coverage: data }] : []
+            })
+          : undefined
+      }
       returnTo={locationPath(location)}
       onLeave={onLeave}
       scoped={projectId !== undefined || source !== undefined}
@@ -96,9 +133,16 @@ export function NotificationCoverageNotice({
   )
 }
 
+/** What alerts from one environment of the project reach. */
+export interface EnvironmentCoverage {
+  name: string
+  coverage: NotificationDeliveryCoverageResponse
+}
+
 export function CoverageMessage({
   coverage,
   everyEnvironment,
+  environments,
   returnTo,
   onLeave,
   scoped = false,
@@ -111,6 +155,12 @@ export function CoverageMessage({
    * reaches all of.
    */
   everyEnvironment?: NotificationDeliveryCoverageResponse
+  /**
+   * What alerts from each environment of the project reach, when the rule's
+   * environment depends on the event. `coverage` then adds up routes of
+   * different environments, which no single alert reaches all of.
+   */
+  environments?: EnvironmentCoverage[]
   returnTo: string
   onLeave?: () => void
   /** Coverage was asked for this rule's project or kind, not all of them. */
@@ -146,26 +196,46 @@ export function CoverageMessage({
       notification routes
     </Link>
   )
-  if (
-    everyEnvironment &&
-    everyEnvironment.provider_ids.length < coverage.provider_ids.length
-  ) {
-    if (!everyEnvironment.configured) {
-      return (
+  if (everyEnvironment && environments) {
+    const rows: EnvironmentCoverage[] = [
+      ...(environments ?? []),
+      { name: 'No environment', coverage: everyEnvironment },
+    ]
+    if (
+      !rows.every((row) => sameDestinations(row.coverage, rows[0].coverage))
+    ) {
+      const someReachNoOne = rows.some((row) => !reachesAnyone(row.coverage))
+      const list = (
+        <ul className="mt-1 space-y-0.5">
+          {rows.map((row) => (
+            <li key={row.name} className="[overflow-wrap:anywhere]">
+              <span className="font-medium">{row.name}</span>:{' '}
+              {reachesAnyone(row.coverage)
+                ? describeDestinations(row.coverage)
+                : 'no one'}
+            </li>
+          ))}
+        </ul>
+      )
+      return someReachNoOne ? (
         <Callout tone="warning" title="Only some environments notify anyone">
-          {capitalize(coverage.severity)} notifications go to {destinations}{' '}
-          only from the environments a route selects. Alerts from other
-          environments of this project, or with no environment, reach no one.
-          Review {routesLink}, or pick the environment this rule watches.
+          Each {coverage.severity} alert goes only to the destinations of its
+          own environment. Review {routesLink}, or pick the environment this
+          rule watches.
+          {list}
         </Callout>
+      ) : (
+        <div className="text-sm text-muted-foreground">
+          Each {coverage.severity} alert goes only to the destinations of its
+          own environment, set in {routesLink}:{list}
+        </div>
       )
     }
     return (
       <p className="text-sm text-muted-foreground">
         {capitalize(coverage.severity)} notifications go to{' '}
-        {describeDestinations(everyEnvironment)} from every environment of this
-        project, and to up to {destinations} from the environments a route
-        selects, set in {routesLink}.
+        {describeDestinations(rows[0].coverage)} from every environment of this
+        project, set in {routesLink}.
       </p>
     )
   }
@@ -175,6 +245,23 @@ export function CoverageMessage({
       {routesLink}
       {scoped ? ' for this project.' : ' (all projects).'}
     </p>
+  )
+}
+
+function reachesAnyone(coverage: NotificationDeliveryCoverageResponse) {
+  return coverage.provider_ids.length > 0 || coverage.cloud_delivery
+}
+
+function sameDestinations(
+  a: NotificationDeliveryCoverageResponse,
+  b: NotificationDeliveryCoverageResponse
+) {
+  const left = [...a.provider_ids].sort((x, y) => x - y)
+  const right = [...b.provider_ids].sort((x, y) => x - y)
+  return (
+    a.cloud_delivery === b.cloud_delivery &&
+    left.length === right.length &&
+    left.every((id, index) => id === right[index])
   )
 }
 

@@ -140,50 +140,79 @@ describe('coverageQuery', () => {
 })
 
 describe('CoverageMessage for a rule watching every environment', () => {
-  const staging: NotificationDeliveryCoverageResponse = {
+  const reaching = (
+    provider_ids: number[]
+  ): NotificationDeliveryCoverageResponse => ({
     ...base,
-    configured: true,
-    route_ids: [1],
-    provider_ids: [2],
-    reason: null,
-    setup_path: null,
-  }
-  const renderEvery = (every: NotificationDeliveryCoverageResponse) =>
+    configured: provider_ids.length > 0,
+    route_ids: provider_ids.length > 0 ? [1] : [],
+    provider_ids,
+    reason: provider_ids.length > 0 ? null : base.reason,
+    setup_path: provider_ids.length > 0 ? null : base.setup_path,
+  })
+  const renderEvery = (
+    union: number[],
+    environments: { name: string; providers: number[] }[],
+    noEnvironment: number[]
+  ) =>
     renderToStaticMarkup(
       <MemoryRouter>
         <CoverageMessage
-          coverage={staging}
-          everyEnvironment={every}
+          coverage={reaching(union)}
+          everyEnvironment={reaching(noEnvironment)}
+          environments={environments.map((env) => ({
+            name: env.name,
+            coverage: reaching(env.providers),
+          }))}
           returnTo="/projects/demo/errors/alert-rules/new"
           scoped
         />
       </MemoryRouter>
     )
 
-  test('warns when only a route narrowed to one environment reaches anyone', () => {
-    const html = renderEvery({
-      ...base,
-      reason:
-        'No enabled notification route sends error notifications to an enabled provider',
-    })
+  test('reports each environment its own destinations, never their sum', () => {
+    // Staging and production each route to their own provider.
+    const html = renderEvery(
+      [2, 3],
+      [
+        { name: 'production', providers: [2] },
+        { name: 'staging', providers: [3] },
+      ],
+      []
+    )
+    expect(html).not.toContain('2 providers')
+    expect(html).toContain('production</span>: 1 provider')
+    expect(html).toContain('staging</span>: 1 provider')
+    expect(html).toContain('No environment</span>: no one')
     expect(html).toContain('Only some environments notify anyone')
-    expect(html).toContain('reach no one')
-    expect(html).not.toContain('for this project.')
   })
 
-  test('separates what every environment reaches from what some do', () => {
-    const html = renderEvery({
-      ...staging,
-      provider_ids: [],
-      cloud_delivery: true,
-    })
-    expect(html).toContain('Temps Cloud from every environment')
-    expect(html).toContain('up to 1 provider')
+  test('lists the environments without a warning when each reaches someone', () => {
+    const html = renderEvery(
+      [2, 3],
+      [
+        { name: 'production', providers: [2, 3] },
+        { name: 'staging', providers: [3] },
+      ],
+      [3]
+    )
+    expect(html).not.toContain('Only some environments')
+    expect(html).toContain('production</span>: 2 providers')
+    expect(html).toContain('staging</span>: 1 provider')
   })
 
-  test('keeps the plain message when every environment reaches the same providers', () => {
-    const html = renderEvery(staging)
-    expect(html).toContain('Error notifications go to 1 provider')
-    expect(html).toContain('for this project.')
+  test('keeps one message when every environment reaches the same providers', () => {
+    const html = renderEvery(
+      [2],
+      [
+        { name: 'production', providers: [2] },
+        { name: 'staging', providers: [2] },
+      ],
+      [2]
+    )
+    expect(html).toContain(
+      'Error notifications go to 1 provider from every environment'
+    )
+    expect(html).not.toContain('production')
   })
 })
