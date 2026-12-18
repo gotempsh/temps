@@ -26927,6 +26927,11 @@ export type MonitorConfig = {
      */
     schedule: MonitorSchedule;
     /**
+     * Severity of the alarm raised when the monitor fails: `info`, `warning`
+     * or `critical`. Defaults to `warning`.
+     */
+    severity?: MonitorSeverity;
+    /**
      * IANA time zone the crontab is read in, e.g. `UTC` or `Europe/Madrid`.
      * Defaults to `UTC`.
      */
@@ -26944,6 +26949,7 @@ export type MonitorConfigPatch = {
     max_runtime?: number | null;
     recovery_threshold?: number | null;
     schedule?: MonitorSchedule | null;
+    severity?: MonitorSeverity | null;
     timezone?: string | null;
 };
 
@@ -27030,6 +27036,12 @@ export type MonitorSchedule = {
     unit: string;
     value: number;
 };
+
+/**
+ * Severity of a failing cron monitor's alarm, which notification routes
+ * filter on.
+ */
+export type MonitorSeverity = 'info' | 'warning' | 'critical';
 
 export type MonitorStatus = {
     avg_response_time_ms?: number | null;

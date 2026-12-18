@@ -176,6 +176,61 @@ pub struct MonitorConfig {
     #[serde(default = "one", deserialize_with = "saturating_u32")]
     #[schema(minimum = 1, maximum = 100)]
     pub recovery_threshold: u32,
+    /// Severity of the alarm raised when the monitor fails: `info`, `warning`
+    /// or `critical`. Defaults to `warning`.
+    #[serde(default, skip_serializing_if = "MonitorSeverity::is_default")]
+    pub severity: MonitorSeverity,
+}
+
+/// Severity of a failing cron monitor's alarm, which notification routes
+/// filter on.
+// Declared from least to most severe: the derived order says which change escalates.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorSeverity {
+    Info,
+    #[default]
+    Warning,
+    Critical,
+}
+impl MonitorSeverity {
+    // Stored configs omit the default, so servers that predate the field can still read them.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    /// The severity a stored config asks for; `warning` when it names none
+    /// or one this server cannot read, so an alarm is never blocked by it.
+    fn configured(config: &serde_json::Value) -> Self {
+        config
+            .get("severity")
+            .and_then(|value| Self::deserialize(value).ok())
+            .unwrap_or_default()
+    }
+    /// The severity an alarm row stores, `None` for one this server cannot read.
+    fn of_alarm(severity: &str) -> Option<Self> {
+        Self::deserialize(serde_json::Value::from(severity)).ok()
+    }
+}
+impl From<MonitorSeverity> for crate::AlarmSeverity {
+    fn from(severity: MonitorSeverity) -> Self {
+        match severity {
+            MonitorSeverity::Info => Self::Info,
+            MonitorSeverity::Warning => Self::Warning,
+            MonitorSeverity::Critical => Self::Critical,
+        }
+    }
 }
 fn utc() -> String {
     "UTC".into()
@@ -242,6 +297,7 @@ pub struct MonitorConfigPatch {
     #[serde(default, deserialize_with = "saturating_u32_opt")]
     #[schema(minimum = 1, maximum = 100)]
     pub recovery_threshold: Option<u32>,
+    pub severity: Option<MonitorSeverity>,
 }
 
 impl MonitorConfigPatch {
@@ -262,6 +318,7 @@ impl MonitorConfigPatch {
                 max_runtime: runtime(),
                 failure_issue_threshold: one(),
                 recovery_threshold: one(),
+                severity: MonitorSeverity::default(),
             },
             (None, None) => {
                 return Err(CronMonitorError::Invalid {
@@ -284,6 +341,9 @@ impl MonitorConfigPatch {
         }
         if let Some(value) = self.recovery_threshold {
             config.recovery_threshold = value;
+        }
+        if let Some(value) = self.severity {
+            config.severity = value;
         }
         Ok(config)
     }
@@ -706,11 +766,15 @@ impl CronMonitorService {
         config: &MonitorConfig,
         now: DateTime<Utc>,
     ) -> Result<(), CronMonitorError> {
+        // A failing monitor's open alarm carries the configured severity, and
+        // only a pending row is synchronized: queue it when the severity
+        // changes, even on a start check-in that records no result.
+        let severity_changed = MonitorSeverity::configured(&monitor.config) != config.severity;
         monitor.config = serde_json::to_value(config).map_err(|_| CronMonitorError::Invalid {
             reason: "configuration".into(),
         })?;
         monitor.next_expected_at = config.next_after(now)?;
-        tx.execute(sql("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured',status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into()])).await?;
+        tx.execute(sql("UPDATE cron_monitors SET config=$2,next_expected_at=$3,alarm_pending=alarm_pending OR status='unconfigured' OR ($6 AND status='failing'),status=CASE WHEN status='unconfigured' THEN CASE WHEN consecutive_failures >= $4 THEN 'failing' WHEN consecutive_successes >= $5 THEN 'ok' ELSE 'unknown' END ELSE status END WHERE id=$1",vec![monitor.id.into(),monitor.config.clone().into(),monitor.next_expected_at.into(),(config.failure_issue_threshold as i32).into(),(config.recovery_threshold as i32).into(),severity_changed.into()])).await?;
         Ok(())
     }
     async fn initialize_deadlines(
@@ -854,7 +918,10 @@ impl CronMonitorService {
     pub async fn sync_alarms(&self, alarms: &crate::AlarmService) -> Result<(), CronMonitorError> {
         async {
         let tx = self.db.begin().await?;
-        let pending=tx.query_all(sql("SELECT m.*,a.id AS active_alarm_id FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",vec![])).await?;
+        // Escalations are announced once the new severity is committed, so a
+        // rolled-back batch cannot notify for a change it did not keep.
+        let mut escalated: Vec<(i32, crate::FireAlarmRequest)> = Vec::new();
+        let pending=tx.query_all(sql("SELECT m.*,a.id AS active_alarm_id,a.severity AS active_alarm_severity FROM cron_monitors m LEFT JOIN alarms a ON a.id=m.alarm_id AND a.project_id=m.project_id AND a.alarm_type='cron_job_failed' AND a.status IN ('firing','acknowledged') AND a.metadata->>'cron_monitor_id'=m.id::text WHERE m.alarm_pending ORDER BY m.id LIMIT 100 FOR UPDATE OF m SKIP LOCKED",vec![])).await?;
         for row in pending {
             let monitor = CronMonitor::from_query_result(&row, "")?;
             let project_id = monitor.project_id;
@@ -863,25 +930,48 @@ impl CronMonitorService {
             // The bounded batch joins active alarms. A manually resolved
             // historical link cannot suppress the next failing run.
             let mut alarm_id: Option<i32> = row.try_get("", "active_alarm_id")?;
+            let mut active_severity: Option<String> = row.try_get("", "active_alarm_severity")?;
             if monitor.enabled && monitor.status == "failing" {
+                let configured = MonitorSeverity::configured(&monitor.config);
+                let severity: crate::AlarmSeverity = configured.into();
                 if alarm_id.is_none() {
                     // Recover the link if the process stopped after AlarmService
                     // committed but before this transaction committed its pointer.
-                    alarm_id=tx.query_one(sql("SELECT id FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?.map(|r|r.try_get("","id")).transpose()?;
+                    let recovered=tx.query_one(sql("SELECT id,severity FROM alarms WHERE project_id=$1 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND metadata->>'cron_monitor_id'=$2 ORDER BY id DESC LIMIT 1",vec![monitor.project_id.into(),monitor.id.to_string().into()])).await?;
+                    if let Some(recovered) = recovered {
+                        alarm_id = Some(recovered.try_get("", "id")?);
+                        active_severity = Some(recovered.try_get("", "severity")?);
+                    }
                 }
                 if alarm_id.is_none() {
-                    let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
-                    alarm_id=alarms.fire_alarm(crate::FireAlarmRequest {
-                        project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
-                        deployment_id:None,container_id:None,service_id:None,
-                        alarm_type:crate::AlarmType::CronJobFailed,severity:crate::AlarmSeverity::Warning,
-                        title:format!("Cron monitor {} is failing", monitor.slug),
-                        message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
-                        metadata:Some(serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures})),
-                    }).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
+                    let request = self.failure_alarm_request(&monitor, severity).await?;
+                    // Keep the backoff for critical: a flapping job fails,
+                    // recovers and fails again within minutes, and each
+                    // relapse must not page the same route inside it.
+                    alarm_id=alarms.fire_alarm_with_backoff(request).await.map_err(|source| CronMonitorError::from(source).with_context("raise cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
+                } else if let (Some(id), Some(active)) = (alarm_id, active_severity.as_deref()) {
+                    // An SDK check-in rewrites an unmanaged monitor's config
+                    // without resetting it, so its open alarm outlives a
+                    // severity change. A raised severity is carried onto the
+                    // open alarm and announced, since routes that match only
+                    // the new severity never heard of this failure. A lowered
+                    // one waits for the next alarm: the routes that heard of
+                    // this failure must still hear of its recovery.
+                    let raised = MonitorSeverity::of_alarm(active)
+                        .is_none_or(|previous| configured > previous);
+                    if raised && active != severity.as_str() {
+                        // Guarded by the severity read, so a concurrent change
+                        // is not announced twice. The announced list starts
+                        // with the old severity for an alarm that predates it.
+                        let changed=tx.execute(sql(&format!("UPDATE alarms SET severity=$3,metadata=jsonb_set(COALESCE(metadata,'{{}}'::jsonb),'{{{key}}}',COALESCE(metadata->'{key}',jsonb_build_array(severity))||to_jsonb($3::text)),updated_at=now() WHERE id=$1 AND project_id=$2 AND alarm_type='cron_job_failed' AND status IN ('firing','acknowledged') AND severity=$4",key=crate::ANNOUNCED_SEVERITIES),vec![id.into(),monitor.project_id.into(),severity.as_str().into(),active.into()])).await?.rows_affected();
+                        if changed > 0 {
+                            escalated.push((id, self.failure_alarm_request(&monitor, severity).await?));
+                        }
+                    }
                 }
             } else if monitor.status == "ok" || monitor.status == "unknown" || !monitor.enabled {
                 if let Some(id) = alarm_id {
+                    // Recovers at every severity the alarm was announced at.
                     alarms.resolve_alarm(id, Some(monitor.project_id)).await.map_err(|source| CronMonitorError::from(source).with_context("resolve cron failure alarm", Some(monitor.project_id), Some(monitor.id)))?;
                 }
                 alarm_id = None;
@@ -897,9 +987,34 @@ impl CronMonitorService {
 
         }
         tx.commit().await?;
+        for (alarm_id, request) in &escalated {
+            alarms.notify_alarm_escalated(*alarm_id, request).await;
+        }
         Ok(())
 
         }.await.map_err(|error: CronMonitorError| error.with_context("sync_alarms", None, None))
+    }
+    /// The alarm a failing monitor raises, or announces when escalated.
+    async fn failure_alarm_request(
+        &self,
+        monitor: &CronMonitor,
+        severity: crate::AlarmSeverity,
+    ) -> Result<crate::FireAlarmRequest, CronMonitorError> {
+        let recent = self.runs(monitor.project_id, monitor.id, 1, 0).await?;
+        let mut metadata = serde_json::json!({"cron_monitor_id":monitor.id,"monitor_slug":monitor.slug,"config":monitor.config,"latest_run":recent.first(),"consecutive_failures":monitor.consecutive_failures});
+        // Its recovery is routed at every severity it is announced at.
+        metadata[crate::ANNOUNCED_SEVERITIES] = serde_json::json!([severity.as_str()]);
+        Ok(crate::FireAlarmRequest {
+            project_id:Some(monitor.project_id),environment_id:monitor.environment_id,
+            deployment_id:None,container_id:None,service_id:None,
+            alarm_type:crate::AlarmType::CronJobFailed,severity,
+            // Notifications are throttled by title: the monitor ID keeps a
+            // slug shared by another project or environment from throttling
+            // this monitor's alarms.
+            title:format!("Cron monitor {} (#{}) is failing", monitor.slug, monitor.id),
+            message:format!("Latest run: {}. Consecutive failures: {}; consecutive successes: {}. Recovery requires {} successful runs.",recent.first().map(|run|run.status.as_str()).unwrap_or("unknown"),monitor.consecutive_failures,monitor.consecutive_successes,monitor.config["recovery_threshold"]),
+            metadata:Some(metadata),
+        })
     }
     pub fn start(self: &Arc<Self>, alarms: Arc<crate::AlarmService>) {
         let service = self.clone();
@@ -1030,6 +1145,594 @@ mod tests {
         .expect("a schedule is enough");
         assert_eq!(fresh.timezone, "UTC");
         assert_eq!(fresh.checkin_margin, 1);
+    }
+
+    #[test]
+    fn severity_defaults_to_warning_and_a_patch_changes_it() {
+        let stored: MonitorConfig = serde_json::from_value(serde_json::json!({
+            "schedule": {"type": "crontab", "value": "0 3 * * *"}
+        }))
+        .expect("a config without severity parses");
+        assert_eq!(stored.severity, MonitorSeverity::Warning);
+        assert!(serde_json::to_value(&stored)
+            .expect("serializes")
+            .get("severity")
+            .is_none());
+        assert_eq!(
+            crate::AlarmSeverity::from(stored.severity),
+            crate::AlarmSeverity::Warning
+        );
+        let patch: MonitorConfigPatch =
+            serde_json::from_value(serde_json::json!({"severity": "info"})).expect("patch parses");
+        let merged = patch.apply(Some(stored)).expect("merge");
+        assert_eq!(merged.severity, MonitorSeverity::Info);
+        assert_eq!(
+            serde_json::to_value(&merged).expect("serializes")["severity"],
+            "info"
+        );
+        assert!(serde_json::from_value::<MonitorConfig>(serde_json::json!({
+            "schedule": {"type": "crontab", "value": "0 3 * * *"},
+            "severity": "emergency"
+        }))
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_monitor_raises_its_alarm_at_the_configured_severity() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Cron DB integration unavailable: {e}");
+                return;
+            }
+            Err(e) => panic!("Cron DB setup failed: {e}"),
+        };
+        let project = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic severity".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap();
+        let service = CronMonitorService::new(db.connection_arc());
+        let alarms = crate::AlarmService::new(
+            db.connection_arc(),
+            Arc::new(Notifications),
+            Arc::new(Queue),
+        );
+        let now = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let failed = |slug: &str, id: char, config: serde_json::Value| MonitorCheckIn {
+            id: id.to_string().repeat(32),
+            slug: slug.into(),
+            status: "error".into(),
+            duration: None,
+            config: Some(serde_json::from_value(config).unwrap()),
+            release: None,
+            environment: None,
+            trace_id: None,
+            span_id: None,
+        };
+        let schedule = serde_json::json!({"type": "interval", "value": 5, "unit": "minute"});
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![
+                    failed(
+                        "synthetic-default",
+                        'd',
+                        serde_json::json!({"schedule": schedule}),
+                    ),
+                    failed(
+                        "synthetic-info",
+                        'e',
+                        serde_json::json!({"schedule": schedule, "severity": "info"}),
+                    ),
+                ],
+                now,
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (fired, total) = alarms
+            .list_alarms(Some(project.id), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        let severity_of = |slug: &str| {
+            fired
+                .iter()
+                .find(|alarm| alarm.metadata.as_ref().unwrap()["monitor_slug"] == slug)
+                .unwrap_or_else(|| panic!("no alarm for {slug}"))
+                .severity
+                .clone()
+        };
+        assert_eq!(severity_of("synthetic-default"), "warning");
+        assert_eq!(severity_of("synthetic-info"), "info");
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_sdk_severity_change_reaches_the_open_alarm_and_no_other() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Cron DB integration unavailable: {e}");
+                return;
+            }
+            Err(e) => panic!("Cron DB setup failed: {e}"),
+        };
+        let project = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic severity change".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap();
+        let service = CronMonitorService::new(db.connection_arc());
+        let alarms = crate::AlarmService::new(
+            db.connection_arc(),
+            Arc::new(Notifications),
+            Arc::new(Queue),
+        );
+        let now = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let schedule = serde_json::json!({"type": "interval", "value": 5, "unit": "minute"});
+        let failed = |slug: &str, id: char, severity: Option<&str>| {
+            let mut config = serde_json::json!({"schedule": schedule});
+            if let Some(severity) = severity {
+                config["severity"] = severity.into();
+            }
+            MonitorCheckIn {
+                id: id.to_string().repeat(32),
+                slug: slug.into(),
+                status: "error".into(),
+                duration: None,
+                config: Some(serde_json::from_value(config).unwrap()),
+                release: None,
+                environment: None,
+                trace_id: None,
+                span_id: None,
+            }
+        };
+        let open_alarms = || async {
+            let (fired, total) = alarms
+                .list_alarms(Some(project.id), crate::AlarmFilters::default(), 1, 20)
+                .await
+                .unwrap();
+            assert_eq!(total, 2, "{fired:?}");
+            let of = |slug: &str| {
+                fired
+                    .iter()
+                    .find(|alarm| alarm.metadata.as_ref().unwrap()["monitor_slug"] == slug)
+                    .unwrap_or_else(|| panic!("no alarm for {slug}"))
+                    .clone()
+            };
+            (of("synthetic-sdk"), of("synthetic-neighbour"))
+        };
+
+        // Both monitors are created by SDK check-ins, so the SDK keeps
+        // configuring them, and both are failing with an open alarm.
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![
+                    failed("synthetic-sdk", 'a', None),
+                    failed("synthetic-neighbour", 'b', Some("info")),
+                ],
+                now,
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (before, neighbour_before) = open_alarms().await;
+        assert_eq!(before.severity, "warning");
+        assert_eq!(neighbour_before.severity, "info");
+
+        // The next failing check-in raises the monitor's severity.
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![failed("synthetic-sdk", 'c', Some("critical"))],
+                now + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (after, neighbour_after) = open_alarms().await;
+        assert_eq!(after.id, before.id, "the open alarm is kept, not re-fired");
+        assert_eq!(after.status, "firing");
+        assert_eq!(after.severity, "critical");
+        // The neighbour's alarm is not rewritten.
+        assert_eq!(neighbour_after.id, neighbour_before.id);
+        assert_eq!(neighbour_after.severity, "info");
+        assert_eq!(neighbour_after.updated_at, neighbour_before.updated_at);
+    }
+    /// A project in a fresh database, or `None` when no container runtime is available.
+    async fn severity_project(name: &str) -> Option<(temps_test_utils::TestDatabase, i32)> {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Cron DB integration unavailable: {e}");
+                return None;
+            }
+            Err(e) => panic!("Cron DB setup failed: {e}"),
+        };
+        let project = temps_entities::projects::ActiveModel {
+            name: Set(name.into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap();
+        Some((db, project.id))
+    }
+    /// An SDK check-in configuring a five-minute interval at `severity`.
+    fn sdk_check_in(slug: &str, id: char, status: &str, severity: Option<&str>) -> MonitorCheckIn {
+        let mut config = serde_json::json!({
+            "schedule": {"type": "interval", "value": 5, "unit": "minute"}
+        });
+        if let Some(severity) = severity {
+            config["severity"] = severity.into();
+        }
+        MonitorCheckIn {
+            id: id.to_string().repeat(32),
+            slug: slug.into(),
+            status: status.into(),
+            duration: None,
+            config: Some(serde_json::from_value(config).unwrap()),
+            release: None,
+            environment: None,
+            trace_id: None,
+            span_id: None,
+        }
+    }
+    fn severity_epoch() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_check_in_that_raises_severity_reaches_the_open_alarm() {
+        let Some((db, project)) = severity_project("Synthetic start severity").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let alarms = crate::AlarmService::new(
+            db.connection_arc(),
+            Arc::new(Notifications),
+            Arc::new(Queue),
+        );
+        let now = severity_epoch();
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in("synthetic-start", 'a', "error", None)],
+                now,
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        // An on-time start records no result, so nothing else queues the sync.
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-start",
+                    'b',
+                    "in_progress",
+                    Some("critical"),
+                )],
+                now + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (open, total) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "{open:?}");
+        assert_eq!(open[0].status, "firing");
+        assert_eq!(open[0].severity, "critical");
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raising_an_open_alarm_notifies_and_its_recovery_reaches_every_announced_severity() {
+        let Some((db, project)) = severity_project("Synthetic escalation").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        let now = severity_epoch();
+        let fail = |id: char, severity: Option<&'static str>, minutes: i64| {
+            let service = &service;
+            async move {
+                service
+                    .ingest_at(
+                        project,
+                        None,
+                        None,
+                        vec![sdk_check_in("synthetic-escalation", id, "error", severity)],
+                        now + Duration::minutes(minutes),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        fail('a', None, 0).await;
+        service.sync_alarms(&alarms).await.unwrap();
+        assert_eq!(sent.severities(), vec![Some("warning".to_string())]);
+
+        fail('b', Some("critical"), 5).await;
+        service.sync_alarms(&alarms).await.unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+        assert_eq!(notices[1].title, notices[0].title);
+        assert!(!notices[1].bypass_throttling);
+
+        // Lowering it waits for the next alarm: the critical route that was
+        // paged must still hear of this failure's recovery.
+        fail('c', Some("info"), 10).await;
+        service.sync_alarms(&alarms).await.unwrap();
+        assert_eq!(sent.all().len(), 2, "lowering the severity notifies no one");
+        let (open, total) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        assert_eq!(total, 1, "the open alarm is kept, not re-fired");
+        assert_eq!(open[0].severity, "critical");
+
+        // The recovery reaches the warning route that heard of the failure
+        // and the critical route that heard of its escalation.
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-escalation",
+                    'd',
+                    "ok",
+                    Some("info"),
+                )],
+                now + Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let recoveries: Vec<_> = sent.all().into_iter().skip(2).collect();
+        assert!(
+            recoveries
+                .iter()
+                .all(|sent| sent.title.starts_with("Resolved: ")),
+            "{recoveries:?}"
+        );
+        assert_eq!(
+            recoveries
+                .iter()
+                .map(|sent| sent.severity.clone())
+                .collect::<Vec<_>>(),
+            vec![Some("warning".to_string()), Some("critical".to_string())]
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_critical_cron_alarm_by_hand_recovers_on_its_critical_routes() {
+        let Some((db, project)) = severity_project("Synthetic manual recovery").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-manual",
+                    'a',
+                    "error",
+                    Some("critical"),
+                )],
+                severity_epoch(),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let (open, _) = alarms
+            .list_alarms(Some(project), crate::AlarmFilters::default(), 1, 20)
+            .await
+            .unwrap();
+        // The path an operator's resolve and a monitor deletion take.
+        alarms
+            .resolve_alarm(open[0].id, Some(project))
+            .await
+            .unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[1].title.starts_with("Resolved: "));
+        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn monitors_sharing_a_slug_notify_under_their_own_titles() {
+        let Some((db, project)) = severity_project("Synthetic shared slug").await else {
+            return;
+        };
+        let other = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic shared slug elsewhere".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap()
+        .id;
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        for (owner, id) in [(project, 'a'), (other, 'b')] {
+            service
+                .ingest_at(
+                    owner,
+                    None,
+                    None,
+                    vec![sdk_check_in(
+                        "nightly-synthetic",
+                        id,
+                        "error",
+                        Some("critical"),
+                    )],
+                    severity_epoch(),
+                )
+                .await
+                .unwrap();
+        }
+        service.sync_alarms(&alarms).await.unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        // Notifications are throttled by title, so equal titles would let
+        // the first project's page hold back the second's.
+        assert_ne!(notices[0].title, notices[1].title);
+        for notice in &notices {
+            assert!(
+                notice
+                    .title
+                    .starts_with("Cron monitor nightly-synthetic (#"),
+                "{notice:?}"
+            );
+        }
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_critical_monitor_keeps_the_backoff_and_recovers_on_its_routes() {
+        let Some((db, project)) = severity_project("Synthetic critical recovery").await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let sent = Arc::new(Recorded::default());
+        let alarms = crate::AlarmService::new(db.connection_arc(), sent.clone(), Arc::new(Queue));
+        let now = severity_epoch();
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-critical",
+                    'a',
+                    "error",
+                    Some("critical"),
+                )],
+                now,
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let fired = sent.all();
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(fired[0].severity.as_deref(), Some("critical"));
+        // A relapse inside the backoff window must not page the route again.
+        assert!(!fired[0].bypass_throttling);
+
+        service
+            .ingest_at(
+                project,
+                None,
+                None,
+                vec![sdk_check_in(
+                    "synthetic-critical",
+                    'b',
+                    "ok",
+                    Some("critical"),
+                )],
+                now + Duration::minutes(5),
+            )
+            .await
+            .unwrap();
+        service.sync_alarms(&alarms).await.unwrap();
+        let notices = sent.all();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[1].title.starts_with("Resolved: "),
+            "{:?}",
+            notices[1]
+        );
+        // The recovery is routed like the failure, not as a warning.
+        assert_eq!(notices[1].severity.as_deref(), Some("critical"));
+    }
+    /// Records every notification sent.
+    #[derive(Default)]
+    pub(super) struct Recorded(std::sync::Mutex<Vec<temps_core::notifications::NotificationData>>);
+    impl Recorded {
+        fn all(&self) -> Vec<temps_core::notifications::NotificationData> {
+            self.0.lock().unwrap().clone()
+        }
+        fn severities(&self) -> Vec<Option<String>> {
+            self.all().into_iter().map(|sent| sent.severity).collect()
+        }
+    }
+    #[async_trait::async_trait]
+    impl temps_core::notifications::NotificationService for Recorded {
+        async fn send_notification(
+            &self,
+            notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            self.0.lock().unwrap().push(notification);
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(true)
+        }
     }
     pub(super) struct Notifications;
     #[async_trait::async_trait]

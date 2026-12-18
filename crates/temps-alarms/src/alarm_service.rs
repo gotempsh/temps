@@ -551,6 +551,58 @@ pub struct BulkAlarmOutcome {
     pub remaining: u64,
 }
 
+/// Alarm metadata key listing every severity an alarm's notifications were
+/// routed at (a JSON array such as `["warning","critical"]`). A source that
+/// records it gets one recovery per listed severity, reaching every route
+/// its failure reached; the leading underscore keeps it out of rendered
+/// notifications.
+pub const ANNOUNCED_SEVERITIES: &str = "_announced_severities";
+
+impl AlarmSeverity {
+    /// The severity an alarm row stores, `None` for one this server cannot read.
+    pub fn parse(severity: &str) -> Option<Self> {
+        match severity {
+            "info" => Some(Self::Info),
+            "warning" => Some(Self::Warning),
+            "critical" => Some(Self::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// The readable severities `alarm` records under [`ANNOUNCED_SEVERITIES`],
+/// least severe first and without repeats; empty when it records none.
+fn announced_severities(alarm: &alarms::Model) -> Vec<AlarmSeverity> {
+    let mut announced: Vec<AlarmSeverity> = alarm
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(ANNOUNCED_SEVERITIES))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(AlarmSeverity::parse)
+        .collect();
+    announced.sort_by_key(|severity| match severity {
+        AlarmSeverity::Info => 0,
+        AlarmSeverity::Warning => 1,
+        AlarmSeverity::Critical => 2,
+    });
+    announced.dedup();
+    announced
+}
+
+/// How [`AlarmService`] delivers a fired alarm's individual notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notify {
+    /// No individual notification (the caller sends a digest).
+    Silent,
+    /// One notification; a `Critical` one bypasses the backoff.
+    Individual,
+    /// One notification that keeps the backoff at every severity.
+    IndividualWithBackoff,
+}
+
 pub struct AlarmService {
     db: Arc<DatabaseConnection>,
     notification_service: Arc<dyn NotificationService>,
@@ -586,7 +638,36 @@ impl AlarmService {
     /// (e.g. when a caller sends one combined digest instead), use
     /// [`Self::fire_alarm_silent`].
     pub async fn fire_alarm(&self, request: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
-        self.fire_alarm_internal(request, true).await
+        self.fire_alarm_internal(request, Notify::Individual).await
+    }
+
+    /// Fire a new alarm like [`Self::fire_alarm`], except that a `Critical`
+    /// notification keeps the notification backoff instead of bypassing it.
+    /// For sources that can fail, recover and fail again within minutes (a
+    /// flapping cron job), so each relapse does not page the same route again
+    /// inside its backoff window.
+    pub async fn fire_alarm_with_backoff(
+        &self,
+        request: FireAlarmRequest,
+    ) -> Result<Option<i32>, AlarmError> {
+        self.fire_alarm_internal(request, Notify::IndividualWithBackoff)
+            .await
+    }
+
+    /// Notify that an open alarm was raised to `request.severity`, so routes
+    /// that match only the new severity hear about it. Creates no alarm and
+    /// emits no `Job::AlarmFired`; the caller has already updated the alarm
+    /// row. The notification keeps the backoff, as
+    /// [`Self::fire_alarm_with_backoff`] does.
+    pub async fn notify_alarm_escalated(&self, alarm_id: i32, request: &FireAlarmRequest) {
+        info!(
+            "Alarm escalated: id={}, type={}, severity={}, project={:?}",
+            alarm_id,
+            request.alarm_type.as_str(),
+            request.severity.as_str(),
+            request.project_id,
+        );
+        self.send_alarm_notification(request, alarm_id, false).await;
     }
 
     /// Fire a new alarm WITHOUT sending its individual notification, but otherwise
@@ -599,17 +680,18 @@ impl AlarmService {
         &self,
         request: FireAlarmRequest,
     ) -> Result<Option<i32>, AlarmError> {
-        self.fire_alarm_internal(request, false).await
+        self.fire_alarm_internal(request, Notify::Silent).await
     }
 
-    /// Shared fire path for [`Self::fire_alarm`] (`notify = true`) and
-    /// [`Self::fire_alarm_silent`] (`notify = false`). `notify` gates ONLY the
-    /// human-facing individual notification; the cooldown check, alarm-row insert,
-    /// and `Job::AlarmFired` emission happen identically in both cases.
+    /// Shared fire path for [`Self::fire_alarm`], [`Self::fire_alarm_with_backoff`]
+    /// and [`Self::fire_alarm_silent`]. `notify` gates ONLY the human-facing
+    /// individual notification and whether a critical one bypasses the backoff;
+    /// the cooldown check, alarm-row insert, and `Job::AlarmFired` emission
+    /// happen identically in every case.
     async fn fire_alarm_internal(
         &self,
         request: FireAlarmRequest,
-        notify: bool,
+        notify: Notify,
     ) -> Result<Option<i32>, AlarmError> {
         // Check cooldown: is there a recent firing alarm of the same type for the same deployment+container?
         if self.is_in_cooldown(&request).await? {
@@ -666,8 +748,17 @@ impl AlarmService {
 
         // Send the individual notification via the existing notification system,
         // unless the caller suppressed it (e.g. to send one combined digest).
-        if notify {
-            self.send_alarm_notification(&request, alarm_id).await;
+        match notify {
+            Notify::Silent => {}
+            Notify::Individual => {
+                let bypass_backoff = request.severity == AlarmSeverity::Critical;
+                self.send_alarm_notification(&request, alarm_id, bypass_backoff)
+                    .await;
+            }
+            Notify::IndividualWithBackoff => {
+                self.send_alarm_notification(&request, alarm_id, false)
+                    .await;
+            }
         }
 
         // Emit job to queue so webhooks, dashboard, etc. can react
@@ -715,7 +806,9 @@ impl AlarmService {
         };
         let alarm_id: i32 = row.try_get("", "id")?;
         info!(alarm_id,assignment_id=%assignment_id,alarm_type=request.alarm_type.as_str(),"Runtime health alarm fired");
-        self.send_alarm_notification(&request, alarm_id).await;
+        let bypass_backoff = request.severity == AlarmSeverity::Critical;
+        self.send_alarm_notification(&request, alarm_id, bypass_backoff)
+            .await;
         if let Err(error) = self
             .job_queue
             .send(Job::AlarmFired(AlarmFiredJob {
@@ -2094,8 +2187,14 @@ impl AlarmService {
         metadata
     }
 
-    /// Send notification for a fired alarm (failure is logged, not propagated)
-    async fn send_alarm_notification(&self, request: &FireAlarmRequest, alarm_id: i32) {
+    /// Send notification for a fired alarm (failure is logged, not propagated).
+    /// `bypass_backoff` lets it skip the notification backoff.
+    async fn send_alarm_notification(
+        &self,
+        request: &FireAlarmRequest,
+        alarm_id: i32,
+        bypass_backoff: bool,
+    ) {
         let mut metadata = self
             .build_notification_metadata(
                 request.project_id,
@@ -2125,7 +2224,7 @@ impl AlarmService {
             severity: Some(request.severity.as_str().to_string()),
             timestamp: Utc::now(),
             metadata,
-            bypass_throttling: request.severity == AlarmSeverity::Critical,
+            bypass_throttling: bypass_backoff,
         };
 
         if let Err(e) = self
@@ -2198,7 +2297,30 @@ impl AlarmService {
 
     /// Send recovery notification when an alarm resolves (failure is logged, not propagated)
     /// `detail`, when given, says why it resolved (an automatic recovery).
+    ///
+    /// An alarm that records the severities it was announced at (see
+    /// [`ANNOUNCED_SEVERITIES`]) recovers once at each of them, so every route
+    /// that received its failure receives its recovery. Any other alarm
+    /// recovers once, routed as its normal priority implies (`warning`).
     async fn send_resolved_notification(&self, alarm: &alarms::Model, detail: Option<&str>) {
+        let announced = announced_severities(alarm);
+        if announced.is_empty() {
+            self.send_resolved_notification_at(alarm, detail, None)
+                .await;
+        }
+        for severity in announced {
+            self.send_resolved_notification_at(alarm, detail, Some(severity))
+                .await;
+        }
+    }
+
+    /// One recovery notification, routed at `severity` when given.
+    async fn send_resolved_notification_at(
+        &self,
+        alarm: &alarms::Model,
+        detail: Option<&str>,
+        severity: Option<AlarmSeverity>,
+    ) {
         let mut metadata = self
             .build_notification_metadata(alarm.project_id, alarm.service_id, alarm.environment_id)
             .await;
@@ -2216,7 +2338,7 @@ impl AlarmService {
             ),
             notification_type: NotificationType::Info,
             priority: NotificationPriority::Normal,
-            severity: None,
+            severity: severity.map(|severity| severity.as_str().to_string()),
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
@@ -2935,6 +3057,151 @@ mod tests {
         // Should send resolved notification + AlarmResolved job
         assert_eq!(notification_service.send_count(), 1);
         assert_eq!(job_queue.send_count(), 1);
+    }
+
+    fn last_sent(notifications: &TrackingNotificationService) -> NotificationData {
+        notifications
+            .last_notification
+            .lock()
+            .expect("notification mutex poisoned")
+            .clone()
+            .expect("a notification was sent")
+    }
+
+    /// `fire_alarm` lets a critical notification skip the backoff;
+    /// `fire_alarm_with_backoff` keeps it, so a flapping source cannot page
+    /// the same route again inside its backoff window.
+    #[tokio::test]
+    async fn a_critical_alarm_fired_with_backoff_keeps_the_notification_backoff() {
+        async fn fire(with_backoff: bool) -> (NotificationData, u32) {
+            let alarm = sample_alarm(1, "cron_job_failed", "critical", "firing");
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(0)),
+                }]])
+                .append_query_results(vec![vec![alarm]])
+                .into_connection();
+            let notifications = Arc::new(TrackingNotificationService::new());
+            let jobs = Arc::new(TrackingJobQueue::new());
+            let service = AlarmService::new(Arc::new(db), notifications.clone(), jobs.clone());
+            let request = FireAlarmRequest {
+                severity: AlarmSeverity::Critical,
+                ..sample_fire_request()
+            };
+            let fired = if with_backoff {
+                service.fire_alarm_with_backoff(request).await
+            } else {
+                service.fire_alarm(request).await
+            };
+            assert_eq!(fired.expect("fire"), Some(1));
+            assert_eq!(notifications.send_count(), 1);
+            (last_sent(&notifications), jobs.send_count())
+        }
+
+        let (kept, jobs) = fire(true).await;
+        assert!(!kept.bypass_throttling);
+        assert_eq!(kept.severity.as_deref(), Some("critical"));
+        assert_eq!(jobs, 1, "the alarm is still announced to job consumers");
+
+        let (bypassed, _) = fire(false).await;
+        assert!(bypassed.bypass_throttling);
+    }
+
+    /// An escalation notifies at the raised severity, keeps the backoff and
+    /// creates nothing: no query, no `AlarmFired` job.
+    #[tokio::test]
+    async fn an_escalated_alarm_notifies_at_its_new_severity_without_firing_again() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let notifications = Arc::new(TrackingNotificationService::new());
+        let jobs = Arc::new(TrackingJobQueue::new());
+        let service = AlarmService::new(Arc::new(db), notifications.clone(), jobs.clone());
+        let request = FireAlarmRequest {
+            project_id: None,
+            environment_id: None,
+            severity: AlarmSeverity::Critical,
+            ..sample_fire_request()
+        };
+        service.notify_alarm_escalated(7, &request).await;
+        assert_eq!(notifications.send_count(), 1);
+        let sent = last_sent(&notifications);
+        assert_eq!(sent.severity.as_deref(), Some("critical"));
+        assert!(!sent.bypass_throttling);
+        assert_eq!(sent.title, request.title);
+        assert_eq!(jobs.send_count(), 0);
+    }
+
+    /// An alarm that records the severities it was announced at recovers
+    /// once at each, so every route its failure reached hears the recovery;
+    /// an alarm that records none keeps one recovery routed as warning.
+    #[tokio::test]
+    async fn a_recovery_reaches_every_severity_its_alarm_was_announced_at() {
+        async fn resolve(metadata: Option<serde_json::Value>) -> Vec<NotificationData> {
+            let alarm = alarms::Model {
+                metadata,
+                ..sample_alarm(1, "cron_job_failed", "critical", "firing")
+            };
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![alarm.clone()]])
+                .append_query_results(vec![vec![alarm]])
+                .into_connection();
+            let notifications = Arc::new(RecordingNotificationService::default());
+            let service = AlarmService::new(
+                Arc::new(db),
+                notifications.clone(),
+                Arc::new(TrackingJobQueue::new()),
+            );
+            service.resolve_alarm(1, Some(1)).await.expect("resolve");
+            notifications.all()
+        }
+
+        let escalated = resolve(Some(serde_json::json!({
+            "cron_monitor_id": 3,
+            ANNOUNCED_SEVERITIES: ["critical", "warning", "critical", "unknown"],
+        })))
+        .await;
+        let severities: Vec<_> = escalated.iter().map(|sent| sent.severity.clone()).collect();
+        assert_eq!(
+            severities,
+            vec![Some("warning".to_string()), Some("critical".to_string())]
+        );
+        for sent in &escalated {
+            assert!(sent.title.starts_with("Resolved: "), "{sent:?}");
+            assert!(!sent.bypass_throttling);
+        }
+
+        let legacy = resolve(Some(serde_json::json!({"cron_monitor_id": 3}))).await;
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].severity, None);
+    }
+
+    /// Records every notification sent, in order.
+    #[derive(Default)]
+    struct RecordingNotificationService(std::sync::Mutex<Vec<NotificationData>>);
+
+    impl RecordingNotificationService {
+        fn all(&self) -> Vec<NotificationData> {
+            self.0.lock().expect("notification mutex poisoned").clone()
+        }
+    }
+
+    #[async_trait]
+    impl NotificationService for RecordingNotificationService {
+        async fn send_notification(
+            &self,
+            notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            self.0
+                .lock()
+                .expect("notification mutex poisoned")
+                .push(notification);
+            Ok(())
+        }
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
     }
 
     #[tokio::test]

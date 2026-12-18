@@ -2379,11 +2379,21 @@ impl NotificationService {
         }
     }
 
+    /// Notifications under one key share a backoff. Destinations are chosen
+    /// by severity, so an explicit severity is part of the key: otherwise a
+    /// notification routed at `warning` could hold back one routed at
+    /// `critical` that no critical route has received.
     fn get_batch_key(notification: &Notification) -> String {
-        format!(
-            "{}:{}:{}",
-            notification.notification_type, notification.priority, notification.title
-        )
+        match &notification.severity {
+            Some(severity) => format!(
+                "{}:{}:{}:{}",
+                notification.notification_type, notification.priority, severity, notification.title
+            ),
+            None => format!(
+                "{}:{}:{}",
+                notification.notification_type, notification.priority, notification.title
+            ),
+        }
     }
 
     async fn get_enabled_providers(
@@ -5002,6 +5012,25 @@ mod tests {
         let notification = create_test_notification();
         let key = NotificationService::get_batch_key(&notification);
         assert_eq!(key, "Info:Normal:Test Notification");
+    }
+
+    /// Two notifications that differ only in their routing severity reach
+    /// different routes, so neither may batch the other.
+    #[test]
+    fn notifications_routed_at_different_severities_do_not_share_a_backoff() {
+        let at = |severity| Notification {
+            severity: Some(severity),
+            ..create_test_notification()
+        };
+        let warning = NotificationService::get_batch_key(&at(NotificationSeverity::Warning));
+        let critical = NotificationService::get_batch_key(&at(NotificationSeverity::Critical));
+        assert_ne!(warning, critical);
+        assert_eq!(warning, "Info:Normal:warning:Test Notification");
+        assert_eq!(
+            NotificationService::get_batch_key(&at(NotificationSeverity::Warning)),
+            warning,
+            "one severity keeps one key"
+        );
     }
 
     /// Helper: assert `actual` falls within `expected ± tolerance_secs`.

@@ -119,9 +119,10 @@ function Setup({
   project: ProjectResponse
   monitor?: CronMonitorView
 }) {
+  // Routes filter by severity, so check the one this monitor's alarm uses.
   const coverage = useQuery({
     ...getNotificationDeliveryCoverageOptions({
-      query: { severity: 'warning' },
+      query: { severity: monitor?.config?.severity ?? 'warning' },
     }),
     retry: false,
   })
@@ -691,6 +692,7 @@ const cronFormSchema = z
     runtime: positiveInteger(40320),
     failures: positiveInteger(100),
     recoveries: positiveInteger(100),
+    severity: z.enum(['info', 'warning', 'critical']),
   })
   .superRefine((values, context) => {
     if (values.kind === 'interval') {
@@ -751,11 +753,12 @@ function CronForm({
       runtime: String(existing?.max_runtime ?? 30),
       failures: String(existing?.failure_issue_threshold ?? 1),
       recoveries: String(existing?.recovery_threshold ?? 1),
+      severity: existing?.severity ?? 'warning',
     },
   })
-  const [kind, environment, unit] = useWatch({
+  const [kind, environment, unit, severity] = useWatch({
     control: form.control,
-    name: ['kind', 'environment', 'unit'],
+    name: ['kind', 'environment', 'unit', 'severity'],
   })
   const error = form.formState.errors.root?.server?.message
   const save = useMutation({
@@ -774,6 +777,7 @@ function CronForm({
         max_runtime: Number(values.runtime),
         failure_issue_threshold: Number(values.failures),
         recovery_threshold: Number(values.recoveries),
+        severity: values.severity,
       }
       if (monitor) {
         const result = await updateCronMonitor({
@@ -999,6 +1003,28 @@ function CronForm({
         {numeric('Maximum runtime (minutes)', 'runtime', 40320)}
         {numeric('Failures before alert', 'failures', 100)}
         {numeric('Successes before recovery', 'recoveries', 100)}
+        <Field
+          label="Alarm severity"
+          description="Notification routes filter alarms by severity."
+        >
+          {(props) => (
+            <Select
+              value={severity}
+              onValueChange={(value) =>
+                form.setValue('severity', value as CronFormValues['severity'])
+              }
+            >
+              <SelectTrigger {...props}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="info">Info</SelectItem>
+                <SelectItem value="warning">Warning</SelectItem>
+                <SelectItem value="critical">Critical</SelectItem>
+              </SelectContent>
+            </Select>
+          )}
+        </Field>
       </div>
       <Callout tone="info" title="Managed in Temps">
         Saving makes this configuration authoritative over SDK settings and
