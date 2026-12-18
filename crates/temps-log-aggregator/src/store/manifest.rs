@@ -1526,6 +1526,37 @@ impl ManifestRepo {
             .map_err(LogAggregatorError::Database)
     }
 
+    /// Mark chunk `seq` indexed once rows written for it have landed, and
+    /// return whether it is still live. A chunk tombstoned meanwhile (a
+    /// compaction pass withdrew it, or a purge or retention took it) may
+    /// have had its forget run, and its tombstone in the index reclaimed,
+    /// before those rows landed, so its forget is queued again in the same
+    /// transaction: nothing else would ever mask them. Under the row's lock,
+    /// so a withdrawal committing at the same moment is seen either way.
+    pub async fn mark_indexed_if_live(&self, seq: i64) -> Result<bool, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        let live = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET indexed_at = COALESCE(indexed_at, now()) \
+                 WHERE seq = $1 AND deleted_at IS NULL RETURNING seq",
+                [seq.into()],
+            ))
+            .await?
+            .is_some();
+        if !live {
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) VALUES ($1) \
+                 ON CONFLICT (chunk_seq) DO NOTHING",
+                [seq.into()],
+            ))
+            .await?;
+        }
+        txn.commit().await?;
+        Ok(live)
+    }
+
     /// Live manifests not yet in the line index, newest first (ADR-047 §6:
     /// the reindexer works from the present backwards so the explorer's
     /// "index current to" watermark moves immediately), paged by `seq`.

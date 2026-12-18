@@ -128,12 +128,46 @@ impl ReindexService {
             .await?
         {
             IndexOutcome::Indexed => {
-                self.manifests.mark_indexed(m.seq).await?;
-                Ok(Some(count))
+                if self.manifests.mark_indexed_if_live(m.seq).await? {
+                    return Ok(Some(count));
+                }
+                // Withdrawn or purged while its rows were written: they may
+                // have landed after its forget did, so forget it again now
+                // (already queued for the forget sweeper if this fails).
+                info!(
+                    seq = m.seq,
+                    storage_key = %m.storage_key,
+                    "reindex: chunk was deleted while it was indexed; forgetting its rows again"
+                );
+                self.forget_again(m.seq).await;
+                Ok(None)
             }
             // Withdrawn: the chunk is no longer live, so it is not listed
             // again and there is nothing to mark.
             IndexOutcome::Skipped | IndexOutcome::Withdrawn => Ok(None),
+        }
+    }
+
+    /// The immediate attempt at forgetting `seq`, already queued in
+    /// `log_line_forget_backlog`: resolves the entry once the index
+    /// confirms, records the failure for the forget sweeper otherwise.
+    async fn forget_again(&self, seq: i64) {
+        match self.line_index.forget_chunks(&[seq]).await {
+            Ok(()) => {
+                if let Err(e) = self.manifests.resolve_forgets(&[seq]).await {
+                    warn!(seq, error = %e, "reindex: forget succeeded but its backlog entry could not be cleared");
+                }
+            }
+            Err(e) => {
+                warn!(seq, error = %e, "reindex: forget failed; queued for the forget sweeper to retry");
+                if let Err(record_err) = self
+                    .manifests
+                    .record_forget_failure(&[seq], &e.to_string())
+                    .await
+                {
+                    warn!(seq, error = %record_err, "reindex: could not record the failed forget attempt");
+                }
+            }
         }
     }
 }
@@ -165,37 +199,59 @@ mod tests {
         }
     }
 
-    /// A chunk the index declines (withdrawn while it was read) is neither
-    /// counted as indexed nor marked, so it is not reported as progress.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn withdrawn_chunks_are_not_counted_as_indexed() {
-        let db = match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-            {
-                eprintln!("Skipping reindex test: Docker unavailable: {error}");
-                return;
-            }
-            Err(error) => panic!("reindex test database setup failed: {error}"),
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn LogStorage> =
-            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
-        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+    /// Writes a chunk's rows while a compaction pass withdraws it: the
+    /// chunk is tombstoned before the write returns, as if the withdrawal's
+    /// forget ran (and its index tombstone was reclaimed) before the rows
+    /// landed. Records every forget it is asked for.
+    struct WithdrawnDuringWrite {
+        db: Arc<sea_orm::DatabaseConnection>,
+        forgotten: std::sync::Mutex<Vec<i64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for WithdrawnDuringWrite {
+        async fn index_chunk(
+            &self,
+            seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            use sea_orm::ConnectionTrait;
+            self.db
+                .execute(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "UPDATE log_chunks SET deleted_at = now() WHERE seq = $1",
+                    [seq.into()],
+                ))
+                .await
+                .unwrap();
+            Ok(IndexOutcome::Indexed)
+        }
+
+        async fn forget_chunks(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            self.forgotten.lock().unwrap().extend_from_slice(seqs);
+            Ok(())
+        }
+    }
+
+    async fn write_chunks(
+        storage: Arc<dyn LogStorage>,
+        manifests: Arc<ManifestRepo>,
+        wal: std::path::PathBuf,
+        container: &str,
+        chunks: usize,
+    ) {
         let writer = crate::services::ChunkWriterService::open_with_index(
-            storage.clone(),
-            manifests.clone(),
-            Some(tmp.path().join("wal")),
+            storage,
+            manifests,
+            Some(wal),
             None,
             Arc::new(NoLineIndex::default()),
         )
         .await
         .unwrap();
-        let container = "reindex-withdrawn-0000001";
         let mut ts = Utc::now() - chrono::Duration::hours(1);
-        for chunk in 0..2 {
+        for chunk in 0..chunks {
             for i in 0..10 {
                 ts += chrono::Duration::milliseconds(5);
                 writer
@@ -219,6 +275,84 @@ mod tests {
             }
             writer.flush_all().await;
         }
+    }
+
+    /// Rows written for a chunk that was withdrawn while they were being
+    /// written may land after its forget: the chunk is forgotten again, and
+    /// is neither marked nor counted as indexed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_chunk_withdrawn_during_its_write_is_forgotten_again() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping reindex test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("reindex test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        write_chunks(
+            storage.clone(),
+            manifests.clone(),
+            tmp.path().join("wal"),
+            "reindex-withdrawn-write-01",
+            1,
+        )
+        .await;
+        let seq = manifests.unindexed_before_seq(i64::MAX, 10).await.unwrap()[0].seq;
+
+        let sink = Arc::new(WithdrawnDuringWrite {
+            db: db.connection_arc(),
+            forgotten: std::sync::Mutex::new(Vec::new()),
+        });
+        let report = ReindexService::new(manifests.clone(), storage, sink.clone())
+            .run_once(DEFAULT_REINDEX_BATCH)
+            .await;
+        assert_eq!(
+            (report.indexed, report.lines, report.failed),
+            (0, 0, 0),
+            "{report:?}"
+        );
+        assert_eq!(*sink.forgotten.lock().unwrap(), [seq], "forgotten again");
+        assert!(
+            manifests.pending_forgets(10).await.unwrap().is_empty(),
+            "the confirmed forget leaves nothing queued"
+        );
+    }
+
+    /// A chunk the index declines (withdrawn while it was read) is neither
+    /// counted as indexed nor marked, so it is not reported as progress.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn withdrawn_chunks_are_not_counted_as_indexed() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping reindex test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("reindex test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        write_chunks(
+            storage.clone(),
+            manifests.clone(),
+            tmp.path().join("wal"),
+            "reindex-withdrawn-0000001",
+            2,
+        )
+        .await;
 
         let withdrawn = ReindexService::new(
             manifests.clone(),
