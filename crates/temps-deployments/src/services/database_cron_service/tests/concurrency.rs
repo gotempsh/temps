@@ -752,3 +752,142 @@ async fn a_run_that_waited_past_its_starting_deadline_misses_it() {
         "{missed:?}"
     );
 }
+
+/// A run that ended before claiming its occurrence (it could not read the
+/// cron again, say) ran nothing. A sweep that still reads that occurrence
+/// starts it again; taking it as just run left it to a later sweep, by
+/// which time a short starting deadline had passed and it was recorded as
+/// missed.
+#[tokio::test]
+async fn a_run_that_ended_before_claiming_its_occurrence_is_retried_at_once() {
+    let mut runs = CronRuns::new(1);
+    runs.begin_sweep();
+    let due = Some(Utc::now() - chrono::Duration::minutes(1));
+    let handle = runs.tasks.spawn(async {});
+    runs.hold(
+        handle.id(),
+        7,
+        due,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    ended(&handle).await;
+
+    assert_eq!(runs.admit(7, due), Admission::Start);
+}
+
+/// The starting deadline counts to when the run has read its cron again,
+/// not to when it got its slot: reading the cron can wait on the database
+/// (here, a lock held past the deadline), and the run must not then start
+/// late.
+#[tokio::test]
+async fn a_run_whose_cron_read_waited_past_its_starting_deadline_misses_it() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    crons::Entity::update_many()
+        .col_expr(crons::Column::StartingDeadlineSeconds, Expr::value(2))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("deadline update");
+    let due = Utc::now();
+    set_next_run(db.as_ref(), cron.id, due).await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let service = cron_service(&db);
+    let plane = nodeless_plane(&db);
+    service.set_workload_plane(plane.clone());
+
+    // Another session locks the crons table, so reading the cron again
+    // waits until the deadline has passed.
+    let lock = db.begin().await.expect("lock transaction");
+    lock.execute_unprepared("LOCK TABLE crons IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock crons");
+    let run = tokio::spawn(run_task(Arc::new(service), read, Utc::now()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    lock.commit().await.expect("release lock");
+    run.await.expect("run task");
+
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    assert!(
+        plane.list_active(&owner).await.expect("active").is_empty(),
+        "no run started after its deadline"
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [missed] = history.as_slice() else {
+        panic!("one record of the missed occurrence: {history:?}");
+    };
+    assert!(
+        missed
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("MissedStartingDeadline")),
+        "{missed:?}"
+    );
+}
+
+/// Two Temps servers sharing a database read the same due occurrence. One
+/// records it as skipped (its previous run is still going there) and moves
+/// the due time on; the other must then not call the endpoint for it. The
+/// HTTP claim used to move the due time whatever it was, so both acted on
+/// one occurrence: a skip and a call.
+#[tokio::test]
+async fn an_http_occurrence_another_server_skipped_is_not_called() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (_, _, cron) = cron_fixture_on_port(&db, endpoint.port).await;
+    set_next_run(
+        db.as_ref(),
+        cron.id,
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let (this_server, other_server) = (cron_service(&db), cron_service(&db));
+
+    other_server
+        .skip_in_flight(&read, Utc::now())
+        .await
+        .expect("skip");
+    let skipped_to = next_run_of(db.as_ref(), cron.id).await;
+    this_server
+        .process_cron(&read, Utc::now())
+        .await
+        .expect("run");
+
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 0, "not called");
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [skipped] = history.as_slice() else {
+        panic!("only the skip is recorded: {history:?}");
+    };
+    assert_eq!(
+        skipped.state.as_deref(),
+        Some(cron_executions::STATE_SKIPPED)
+    );
+    assert_eq!(next_run_of(db.as_ref(), cron.id).await, skipped_to);
+
+    // The occurrence the skip moved on to is still run, once.
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let now = read.next_run.expect("due") + chrono::Duration::seconds(1);
+    this_server.process_cron(&read, now).await.expect("run");
+    other_server.process_cron(&read, now).await.expect("run");
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 1, "called once");
+}

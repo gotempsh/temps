@@ -251,8 +251,8 @@ struct CronRuns {
     by_task: HashMap<task::Id, i32>,
     /// Crons with a task in `tasks`, with the occurrence that task holds.
     in_flight: HashMap<i32, HeldRun>,
-    /// Crons whose task was reaped since the sweep began, with the due time
-    /// of the occurrence it held.
+    /// Crons whose task was reaped since the sweep began after claiming its
+    /// occurrence, with the due time of that occurrence.
     finished: HashMap<i32, Option<UtcDateTime>>,
     permits: Arc<Semaphore>,
 }
@@ -317,8 +317,16 @@ impl CronRuns {
                 }
             };
             if let Some(cron_id) = self.by_task.remove(&task_id) {
+                // Only a run that claimed its occurrence ran it. One that
+                // ended before (the cron could not be read again, or nothing
+                // was due) ran nothing: a sweep still reading that occurrence
+                // starts it again rather than taking it as just run, which
+                // would leave it to a later sweep, possibly past its
+                // starting deadline.
                 if let Some(held) = self.in_flight.remove(&cron_id) {
-                    self.finished.insert(cron_id, held.due_at);
+                    if held.started.load(Ordering::Acquire) {
+                        self.finished.insert(cron_id, held.due_at);
+                    }
                 }
             }
         }
@@ -768,6 +776,42 @@ impl DatabaseCronConfigService {
         Ok(())
     }
 
+    /// Claim `cron`'s occurrence due at `due_at` for this scheduler: move
+    /// `next_run` to `upcoming`, or park the row on the terminal sentinel
+    /// when this is its final run, only while the row still names that
+    /// occurrence and the configuration that was read. Returns whether it
+    /// was claimed; `false` means another scheduler ran or skipped it, or a
+    /// redeploy changed or removed the cron, since it was read.
+    ///
+    /// Like [`Self::persist_next_run`], it leaves `updated_at` alone.
+    async fn claim_occurrence(
+        &self,
+        cron: &crons::Model,
+        due_at: UtcDateTime,
+        upcoming: Option<UtcDateTime>,
+    ) -> Result<bool, CronServiceError> {
+        let claimed = crons::Entity::update_many()
+            .col_expr(
+                crons::Column::NextRun,
+                Expr::value(upcoming.unwrap_or_else(Self::retired_sentinel)),
+            )
+            .filter(crons::Column::Id.eq(cron.id))
+            .filter(crons::Column::NextRun.eq(due_at))
+            .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
+            .filter(crons::Column::DeletedAt.is_null())
+            .exec(self.db.as_ref())
+            .await?;
+        let claimed = claimed.rows_affected > 0;
+        if claimed && upcoming.is_none() {
+            info!(
+                cron_id = cron.id,
+                schedule = %cron.schedule,
+                "Cron schedule has no further occurrences; retiring it (redeploy with a live schedule to resume)"
+            );
+        }
+        Ok(claimed)
+    }
+
     /// Terminal `next_run` for a cron that can never fire again.
     ///
     /// The `crons` table has no `enabled` column, so `next_run` is the only
@@ -918,9 +962,10 @@ impl DatabaseCronConfigService {
     /// `next_run` on, and the read would then find nothing due, losing that
     /// occurrence.
     ///
-    /// The run's clock is the time it got its slot (or the sweep's, if
-    /// later), so a run that waited past its starting deadline is recorded
-    /// as having missed it rather than started late.
+    /// The run's clock is the time it has its slot and has read the cron
+    /// again (or the sweep's, if later), so a run that waited past its
+    /// starting deadline is recorded as having missed it rather than
+    /// started late.
     async fn run_when_a_slot_is_free(
         self: Arc<Self>,
         cron: crons::Model,
@@ -932,7 +977,6 @@ impl DatabaseCronConfigService {
         let Ok(_permit) = permits.acquire_owned().await else {
             return;
         };
-        let now = swept_at.max(Utc::now());
         // The wait for a slot can be long: run what the cron is now, and
         // nothing if it was removed meanwhile.
         let cron = match crons::Entity::find_by_id(cron.id)
@@ -958,6 +1002,10 @@ impl DatabaseCronConfigService {
                 return;
             }
         };
+        // Read after the cron, not before: reading it can wait on the
+        // database, and a run that could only start past its starting
+        // deadline must be recorded as having missed it.
+        let now = swept_at.max(Utc::now());
         if let Err(e) = self.run_cron(&cron, now, Some(&started)).await {
             error!(
                 cron_id = cron.id,
@@ -1116,25 +1164,23 @@ impl DatabaseCronConfigService {
         let should_run = due_at <= now;
 
         if should_run {
+            // Advance the due time *before* executing, and only from the
+            // occurrence that was read. A failed execution returns early
+            // below, and leaving `next_run` in the past would then replay
+            // the same minute on every sweep. Only the scheduler that moves
+            // it runs the occurrence: another Temps server sharing this
+            // database may have run it or recorded it as skipped, or a
+            // redeploy may have changed the cron, since it was read.
+            if !self.claim_occurrence(cron, due_at, upcoming).await? {
+                debug!(
+                    cron_id = cron.id,
+                    "Cron occurrence was claimed, skipped or rescheduled elsewhere; not running it"
+                );
+                return Ok(());
+            }
+            claim();
+
             if cron.mode == crons::MODE_WORKFLOW {
-                // Only the scheduler holding this exact due occurrence may
-                // dispatch it. A concurrent scheduler or a reconfiguration
-                // must not repeat `replace` against newer workflow runs.
-                let claimed = crons::Entity::update_many()
-                    .col_expr(
-                        crons::Column::NextRun,
-                        Expr::value(upcoming.unwrap_or_else(Self::retired_sentinel)),
-                    )
-                    .filter(crons::Column::Id.eq(cron.id))
-                    .filter(crons::Column::NextRun.eq(due_at))
-                    .filter(crons::Column::UpdatedAt.eq(cron.updated_at))
-                    .filter(crons::Column::DeletedAt.is_null())
-                    .exec(self.db.as_ref())
-                    .await?;
-                if claimed.rows_affected == 0 {
-                    return Ok(());
-                }
-                claim();
                 return super::cron_workflows::dispatch_workflow(
                     self.db.as_ref(),
                     self.workflows.get(),
@@ -1145,18 +1191,6 @@ impl DatabaseCronConfigService {
                 .await
                 .map_err(CronServiceError::from);
             }
-
-            // Advance the due time *before* executing. A failed execution
-            // returns early below, and leaving `next_run` in the past would
-            // then replay the same minute on every sweep.
-            match upcoming {
-                Some(upcoming) => self.persist_next_run(cron.id, upcoming).await?,
-                // This is the final run. Park the row on the terminal
-                // sentinel *before* executing, for the same reason: a failure
-                // below must not replay it every minute forever.
-                None => self.retire_cron(cron).await?,
-            }
-            claim();
 
             // A `job` cron runs on the workload plane; everything below is
             // the `http` path, unchanged.
@@ -3578,6 +3612,23 @@ mod tests {
         }
     }
 
+    /// Wait (bounded) until the run holding `cron_id` has claimed its
+    /// occurrence: from then on, a sweep counts it as running.
+    async fn wait_until_claimed(runs: &CronRuns, cron_id: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !runs
+            .in_flight
+            .get(&cron_id)
+            .is_some_and(|held| held.started.load(std::sync::atomic::Ordering::Acquire))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cron {cron_id} did not claim its occurrence within 10s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// #2450: one cron whose endpoint does not answer must not hold up the
     /// scheduler. The other due cron runs on time every minute, and the slow
     /// one's own next occurrence is skipped (forbid), and recorded as such,
@@ -3631,6 +3682,10 @@ mod tests {
             "/slow is still waiting"
         );
         assert!(executions_of(db.as_ref(), slow.id).await.is_empty());
+        // Until `/slow` has claimed its occurrence, a sweep reads that same
+        // occurrence and leaves it to the waiting run: the skip below needs
+        // the call to be under way, not merely spawned.
+        wait_until_claimed(&runs, slow.id).await;
 
         // The next minutes: the fast cron runs again on time; the slow one is
         // still in flight, so its occurrence is skipped and recorded, not
