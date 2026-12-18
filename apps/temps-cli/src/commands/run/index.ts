@@ -31,15 +31,17 @@ import { readApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
 import { PathRewriter, RewriteChain } from './path-map.js'
 import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
-import { runAgentSession } from './session.js'
+import { runAgentSession, STOP_GRACE_MS } from './session.js'
 import {
   advanceScript,
   applyPatch,
   baselineScript,
+  branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
   chunk,
   identifyWorkspace,
+  LockTimeoutError,
   newTabId,
   parsePullOutput,
   pidFile,
@@ -48,6 +50,7 @@ import {
   readState,
   remoteDir,
   shq,
+  pullLockFile,
   updateState,
   withFileLock,
   workspaceLockFile,
@@ -112,10 +115,11 @@ async function getSandbox(a: Api, id: string): Promise<SandboxInfo | null> {
   return res?.sandbox ?? null
 }
 
-async function exec(a: Api, id: string, script: string): Promise<ExecResult> {
+async function exec(a: Api, id: string, script: string, signal?: AbortSignal): Promise<ExecResult> {
   const res = await request<ExecResult>(a, `/${encodeURIComponent(id)}/exec`, {
     method: 'POST',
     body: JSON.stringify({ cmd: ['sh', '-c', script] }),
+    signal,
   })
   if (!res) throw new Error(`Sandbox ${id} not found`)
   return res
@@ -246,14 +250,38 @@ async function findOrCreate(
   return { sbx, managed: true }
 }
 
-/** Apply the sandbox's changes to the local checkout. */
+/**
+ * Apply the sandbox's changes to the local checkout. One sync per workspace
+ * at a time across processes (see `pullLockFile`); a periodic sync that
+ * finds another one running skips this round instead of queueing.
+ */
 async function pull(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet = false): Promise<boolean> {
+  try {
+    return await withFileLock(pullLockFile(ws.key), () => pullLocked(a, sbx, ws, quiet), {
+      timeoutMs: quiet ? 0 : 10 * 60 * 1000,
+      onWait: quiet ? undefined : () => log('temps run: waiting for another sync of this workspace to finish…'),
+    })
+  } catch (e) {
+    if (quiet && e instanceof LockTimeoutError) return false
+    throw e
+  }
+}
+
+async function pullLocked(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet: boolean): Promise<boolean> {
   const res = await exec(a, sbx.id, pullScript(sbx.cwd))
   if (res.exit_code !== 0) {
     log(`temps run: could not read changes from ${sbx.id}: ${res.stderr.trim()}`)
     return false
   }
   const { tree, patch } = parsePullOutput(res.stdout)
+  // The sandbox holds work for one branch. If the checkout moved to another
+  // one meanwhile, applying would put that work on the wrong branch, and
+  // recording the sync point would lose it for the right one.
+  const moved = branchMismatch(ws, sbx.id)
+  if (moved) {
+    if (patch.length > 0) log(`temps run: not applying the sandbox's changes: ${moved}`)
+    return false
+  }
   const applied = applyPatch(ws.root, patch)
   if (!quiet || patch.length > 0) log(`temps run: ${applied.message}`)
   if (applied.ok && patch.length > 0) {
@@ -346,9 +374,12 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     mapErr: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     stopRemote: async () => {
-      await exec(a, sbx.id, `p=$(cat ${shq(pidFile(tab))} 2>/dev/null) && kill -TERM "$p" 2>/dev/null; true`).catch(
-        () => undefined,
-      )
+      await exec(
+        a,
+        sbx.id,
+        `p=$(cat ${shq(pidFile(tab))} 2>/dev/null) && kill -TERM "$p" 2>/dev/null; true`,
+        AbortSignal.timeout(STOP_GRACE_MS),
+      ).catch(() => undefined)
     },
   })
 

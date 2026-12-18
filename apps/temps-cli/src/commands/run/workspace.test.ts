@@ -22,6 +22,7 @@ import {
   advanceScript,
   applyPatch,
   baselineScript,
+  branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
   chunk,
@@ -370,12 +371,61 @@ describe('upload and pull round trip', () => {
     expect(readlinkSync(join(box, 'link.js'))).toBe('generated/out.js')
   })
 
+  test('a repository with no commit yet can be uploaded and synced', () => {
+    const root = scratch()
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root })
+    writeFileSync(join(root, 'first.txt'), 'draft\n')
+
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    expect(readFileSync(join(box, 'first.txt'), 'utf8')).toBe('draft\n')
+    expect(execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: box, encoding: 'utf8' }).trim()).toBe('main')
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+
+    writeFileSync(join(box, 'first.txt'), 'draft\nby the agent\n')
+    const { patch } = parsePullOutput(sh(box, pullScript(box)).stdout)
+    expect(applyPatch(root, patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'first.txt'), 'utf8')).toBe('draft\nby the agent\n')
+  })
+
+  test('the sync point survives git gc even when it holds uncommitted work', () => {
+    const root = gitRepo()
+    writeFileSync(join(root, 'a.txt'), 'uncommitted local edit\n')
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+
+    execFileSync('git', ['gc', '-q', '--prune=now'], { cwd: box })
+    writeFileSync(join(box, 'a.txt'), 'uncommitted local edit\nagent\n')
+    const out = sh(box, pullScript(box))
+    expect(out.stderr).toBe('')
+    expect(out.code).toBe(0)
+    expect(applyPatch(root, parsePullOutput(out.stdout).patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('uncommitted local edit\nagent\n')
+  })
+
+  test('changes are not applied once the checkout is on another branch', () => {
+    const root = gitRepo()
+    const ws = identifyWorkspace(root, 'u')
+    expect(branchMismatch(ws, 'sbx_1')).toBeNull()
+    execFileSync('git', ['switch', '-q', '-c', 'other'], { cwd: root })
+    const why = branchMismatch(ws, 'sbx_1')
+    expect(why).toContain('now on branch other')
+    expect(why).toContain('holds work for branch feature')
+    execFileSync('git', ['switch', '-q', 'feature'], { cwd: root })
+    expect(branchMismatch(ws, 'sbx_1')).toBeNull()
+  })
+
   test('pull refuses a sandbox that has no baseline', () => {
     const box = scratch()
     execFileSync('git', ['init', '-q'], { cwd: box })
     const r = sh(box, pullScript(box))
     expect(r.code).toBe(3)
-    expect(r.stderr).toContain('no baseline')
+    expect(r.stderr).toContain('no sync point')
   })
 
   test('parsePullOutput rejects output that does not start with a tree id', () => {

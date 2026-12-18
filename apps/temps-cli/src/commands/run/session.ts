@@ -40,6 +40,38 @@ import {
 import { describeUpgradeRejection, readRejectionBody, terminalSize, terminalWsUrl } from '../sandbox/shell.js'
 
 const HANDSHAKE_TIMEOUT_MS = 120_000
+/** After a stop signal, how long to wait for the agent's exit before leaving anyway. */
+export const STOP_GRACE_MS = 5_000
+
+const CTRL_P = 0x10
+const CTRL_Q = 0x11
+
+/**
+ * Spots the detach sequence (Ctrl-P Ctrl-Q, as in `docker attach`) in TTY
+ * input. Typed by hand the two keys arrive as separate chunks, so a trailing
+ * Ctrl-P is held back until the next chunk shows whether Ctrl-Q follows; if
+ * not, it is forwarded with that chunk.
+ */
+export class DetachDetector {
+  private heldCtrlP = false
+
+  push(chunk: Buffer): { forward: Buffer; detach: boolean } {
+    let data = chunk
+    if (this.heldCtrlP) {
+      this.heldCtrlP = false
+      data = Buffer.concat([Buffer.from([CTRL_P]), chunk])
+    }
+    for (let i = 0; i < data.length; i++) {
+      if (data[i] !== CTRL_P) continue
+      if (i + 1 === data.length) {
+        this.heldCtrlP = true
+        return { forward: data.subarray(0, i), detach: false }
+      }
+      if (data[i + 1] === CTRL_Q) return { forward: data.subarray(0, i), detach: true }
+    }
+    return { forward: data, detach: false }
+  }
+}
 /** Output before the ready marker kept for an error report; past this it is dropped. */
 const MAX_PRE_READY_BYTES = 64 * 1024
 
@@ -64,6 +96,8 @@ export interface SessionOptions {
   mapIn?: StreamRewriter
   mapOut?: StreamRewriter
   mapErr?: StreamRewriter
+  /** Override {@link STOP_GRACE_MS} (tests). */
+  stopGraceMs?: number
 }
 
 export interface SessionResult {
@@ -107,9 +141,16 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     const marker = opts.readyMarker ? Buffer.from(opts.readyMarker, 'utf8') : null
     const frames = new FrameDecoder()
 
+    // Backpressure: while a local reader is behind, stop reading the
+    // socket (TCP then pushes back on the sandbox) until it drains.
+    let blocked = 0
     const write = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined, buf: Buffer) => {
       const out = map ? map.push(buf) : buf
-      if (out.length > 0) stream.write(out)
+      if (out.length === 0 || stream.write(out)) return
+      if (blocked++ === 0) socket.pause()
+      stream.once('drain', () => {
+        if (--blocked === 0 && !settled) socket.resume()
+      })
     }
     const flush = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined) => {
       const rest = map?.flush()
@@ -128,22 +169,20 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       })
     }
 
+    const detach = new DetachDetector()
     const onStdin = (raw: Buffer) => {
       if (socket.readyState !== WebSocket.OPEN) return
-      const chunk = opts.mapIn ? opts.mapIn.push(raw) : raw
-      if (chunk.length === 0) return
       if (tty) {
-        // Ctrl-P Ctrl-Q detaches, as in `docker attach`.
-        const i = chunk.indexOf(0x10)
-        if (i !== -1 && chunk[i + 1] === 0x11) {
+        const { forward, detach: leave } = detach.push(raw)
+        if (forward.length > 0) sendAll(splitBytes(forward))
+        if (leave) {
           detached = true
           socket.close()
-          return
         }
-        sendAll(splitBytes(chunk))
         return
       }
-      sendAll(encodeStdin(chunk))
+      const chunk = opts.mapIn ? opts.mapIn.push(raw) : raw
+      if (chunk.length > 0) sendAll(encodeStdin(chunk))
     }
     const onStdinEnd = () => {
       stdinEnded = true
@@ -182,14 +221,19 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       const size = terminalSize()
       socket.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows }))
     }
+    let stopTimer: ReturnType<typeof setTimeout> | undefined
     const onSignal = (signal: NodeJS.Signals) => {
-      if (stopping) return
+      if (stopping) {
+        // A second signal: stop waiting.
+        socket.terminate()
+        return
+      }
       stopping = true
       code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
-      void opts.stopRemote().finally(() => {
-        // Give the exit event a moment to arrive, then leave regardless.
-        setTimeout(() => socket.terminate(), 3000).unref()
-      })
+      // The deadline starts now, not when the stop request returns: a server
+      // that stopped answering must not keep us here.
+      stopTimer = setTimeout(() => socket.terminate(), opts.stopGraceMs ?? STOP_GRACE_MS)
+      void opts.stopRemote().catch(() => undefined)
     }
     const signals: NodeJS.Signals[] = tty ? ['SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
 
@@ -201,13 +245,16 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       process.stdin.pause()
       process.stdout.removeListener('resize', onResize)
       for (const s of signals) process.removeListener(s, onSignal)
+      if (stopTimer) clearTimeout(stopTimer)
     }
-    const finish = (err?: Error) => {
+    const finish = async (err?: Error) => {
       if (settled) return
       settled = true
       flush(process.stdout, opts.mapOut)
       flush(process.stderr, opts.mapErr)
       cleanup()
+      // Everything the agent printed reaches the reader before we report back.
+      await Promise.all([drained(process.stdout), drained(process.stderr)])
       if (err) {
         reject(err)
         return
@@ -305,12 +352,24 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       const status = res.statusCode ?? 0
       void readRejectionBody(res).then((body) => {
         res.destroy()
-        finish(new Error(describeUpgradeRejection(status, body, opts.sandboxId)))
+        void finish(new Error(describeUpgradeRejection(status, body, opts.sandboxId)))
       })
     })
     socket.on('error', (err: Error) => {
-      finish(new Error(`Could not reach sandbox ${opts.sandboxId}: ${err.message}`))
+      void finish(new Error(`Could not reach sandbox ${opts.sandboxId}: ${err.message}`))
     })
-    socket.on('close', () => finish())
+    socket.on('close', () => void finish())
+  })
+}
+
+/** Resolves once `stream` has no queued writes (bounded, so a reader that never drains cannot hold us). */
+function drained(stream: NodeJS.WriteStream, timeoutMs = 10_000): Promise<void> {
+  if (!stream.writableNeedDrain) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs)
+    stream.once('drain', () => {
+      clearTimeout(timer)
+      resolve()
+    })
   })
 }

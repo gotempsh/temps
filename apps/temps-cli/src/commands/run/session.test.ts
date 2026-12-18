@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net'
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws'
 
 import { encodeFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDOUT } from './pipe.js'
-import { runAgentSession, type SessionResult } from './session.js'
+import { DetachDetector, runAgentSession, type SessionOptions, type SessionResult } from './session.js'
 import { READY_MARKER } from './workspace.js'
 
 /** A stand-in for the terminal endpoint that plays a script once the env frame arrives. */
@@ -28,7 +28,10 @@ afterEach(() => {
 })
 
 /** Run a piped session, capturing what it writes to stdout, stderr and the log. */
-async function session(script: (ws: ServerSocket) => void) {
+async function session(
+  script: (ws: ServerSocket) => void,
+  extra: Partial<SessionOptions> & { stdoutWrite?: (chunk: string) => boolean } = {},
+) {
   const server = await fakeTerminal(script)
   servers.push(server.close)
   const out: string[] = []
@@ -37,8 +40,9 @@ async function session(script: (ws: ServerSocket) => void) {
   const realOut = process.stdout.write.bind(process.stdout)
   const realErr = process.stderr.write.bind(process.stderr)
   process.stdout.write = ((chunk: string | Uint8Array) => {
-    out.push(Buffer.from(chunk).toString())
-    return true
+    const text = Buffer.from(chunk).toString()
+    out.push(text)
+    return extra.stdoutWrite ? extra.stdoutWrite(text) : true
   }) as typeof process.stdout.write
   process.stderr.write = ((chunk: string | Uint8Array) => {
     err.push(Buffer.from(chunk).toString())
@@ -56,6 +60,7 @@ async function session(script: (ws: ServerSocket) => void) {
       stopRemote: async () => undefined,
       log: (m) => logs.push(m),
       readyMarker: READY_MARKER,
+      ...extra,
     })
   } finally {
     process.stdout.write = realOut
@@ -114,5 +119,73 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     expect(r.result.code).toBe(1)
     expect(r.result.lost).toBe(false)
     expect(r.logs.join('\n')).toContain('already running')
+  })
+})
+
+describe('detach sequence', () => {
+  test('Ctrl-P and Ctrl-Q typed as separate keystrokes detach', () => {
+    const d = new DetachDetector()
+    expect(d.push(Buffer.from('ls\x10'))).toEqual({ forward: Buffer.from('ls'), detach: false })
+    expect(d.push(Buffer.from([0x11]))).toEqual({ forward: Buffer.alloc(0), detach: true })
+  })
+
+  test('a Ctrl-P not followed by Ctrl-Q reaches the agent with the next key', () => {
+    const d = new DetachDetector()
+    expect(d.push(Buffer.from([0x10])).forward.length).toBe(0)
+    expect(d.push(Buffer.from('x'))).toEqual({ forward: Buffer.from([0x10, 0x78]), detach: false })
+  })
+
+  test('both keys in one chunk still detach, and input before them is sent', () => {
+    expect(new DetachDetector().push(Buffer.from('ab\x10\x11cd'))).toEqual({ forward: Buffer.from('ab'), detach: true })
+  })
+})
+
+describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () => {
+  test('a slow reader pauses the socket until stdout drains', async () => {
+    let firstWrite = true
+    let released = false
+    const run = session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        ws.send(encodeFrame(FRAME_STDOUT, Buffer.from('first;')))
+        // Sent while the reader is still behind: must wait for the drain.
+        setTimeout(() => {
+          ws.send(encodeFrame(FRAME_STDOUT, Buffer.from('second;')))
+          ws.send(encodeFrame(FRAME_EXIT, Buffer.from('0')))
+          ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+          ws.close()
+        }, 100)
+      },
+      {
+        stdoutWrite: (text) => {
+          if (text === 'second;') expect(released).toBe(true)
+          if (!firstWrite) return true
+          firstWrite = false
+          setTimeout(() => {
+            released = true
+            process.stdout.emit('drain')
+          }, 400)
+          return false
+        },
+      },
+    )
+    const r = await run
+    expect(r.stdout).toBe('first;second;')
+    expect(r.result.code).toBe(0)
+  })
+
+  test('a stop signal leaves after the grace period even if the stop request never returns', async () => {
+    const started = Date.now()
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGTERM'), 50)
+        // The agent never exits and the socket stays open.
+      },
+      { stopRemote: () => new Promise<void>(() => undefined), stopGraceMs: 300 },
+    )
+    expect(r.result.code).toBe(143)
+    expect(r.result.lost).toBe(false)
+    expect(Date.now() - started).toBeLessThan(3000)
   })
 })

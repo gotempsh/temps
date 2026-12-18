@@ -43,6 +43,23 @@ import { dirname, join, relative, sep, posix } from 'node:path'
 
 import { PIPE_HELPER_PATH } from './pipe.js'
 
+/**
+ * Why changes for `ws` must not be applied to its checkout now, or null if
+ * they can be: the checkout has moved to another branch since the sandbox
+ * was set up for it, and applying there would put the work on the wrong
+ * branch.
+ */
+export function branchMismatch(ws: WorkspaceIdentity, sandboxId: string): string | null {
+  if (!ws.isGit) return null
+  const now = git(ws.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  if (now === ws.branch) return null
+  const name = (b: string | null) => (b ? `branch ${b}` : 'a detached HEAD')
+  return (
+    `${ws.root} is now on ${name(now)}, and sandbox ${sandboxId} holds work for ${name(ws.branch)}. ` +
+    `Switch back and run \`temps sandbox pull --sandbox ${sandboxId}\`.`
+  )
+}
+
 /** Where the CLI remembers which sandbox serves which directory. */
 export function stateFile(): string {
   return join(process.env.HOME || homedir(), '.temps', 'run-sandboxes.json')
@@ -115,6 +132,14 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** A lock file stayed held past the timeout. */
+export class LockTimeoutError extends Error {
+  constructor(readonly lock: string) {
+    super(`Timed out waiting for ${lock}; if no other temps run is active, delete that file and retry.`)
+    this.name = 'LockTimeoutError'
+  }
+}
+
 export interface LockOptions {
   /** Give up after this long. */
   timeoutMs?: number
@@ -158,7 +183,7 @@ export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, op
       continue
     }
     if (Date.now() > deadline) {
-      throw new Error(`Timed out waiting for ${lock}; if no other temps run is active, delete that file and retry.`)
+      throw new LockTimeoutError(lock)
     }
     if (!warned) {
       warned = true
@@ -196,6 +221,15 @@ export async function updateState(
 /** Held while a workspace's sandbox is looked up, created and seeded. */
 export function workspaceLockFile(key: string, file = stateFile()): string {
   return join(dirname(file), 'run-locks', `${key}.lock`)
+}
+
+/**
+ * Held across one whole sync (snapshot, apply, record), so two `temps run`s
+ * or a `temps sandbox pull` on the same workspace never apply the same
+ * changes twice or move the sync point backwards.
+ */
+export function pullLockFile(key: string, file = stateFile()): string {
+  return join(dirname(file), 'run-locks', `${key}.pull.lock`)
 }
 
 /**
@@ -324,17 +358,24 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
     let gitDir: Buffer | null = null
     if (id.isGit) {
       const clone = join(scratch, 'clone')
-      const src = `file://${id.root}`
-      const args = ['clone', '--quiet', '--no-checkout', '--depth', '1']
-      if (id.branch) args.push('--branch', id.branch)
-      execFileSync('git', [...args, src, clone], { stdio: 'ignore' })
       const origin = git(id.root, ['remote', 'get-url', 'origin'])
-      if (origin) {
-        execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', origin], {
-          stdio: 'ignore',
-        })
+      if (git(id.root, ['rev-parse', '-q', '--verify', 'HEAD']) !== null) {
+        const args = ['clone', '--quiet', '--no-checkout', '--depth', '1']
+        if (id.branch) args.push('--branch', id.branch)
+        execFileSync('git', [...args, `file://${id.root}`, clone], { stdio: 'ignore' })
+        if (origin) {
+          execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', origin], { stdio: 'ignore' })
+        } else {
+          execFileSync('git', ['-C', clone, 'remote', 'remove', 'origin'], { stdio: 'ignore' })
+        }
       } else {
-        execFileSync('git', ['-C', clone, 'remote', 'remove', 'origin'], { stdio: 'ignore' })
+        // No commit yet (a fresh `git init`): there is nothing to clone, so
+        // start an empty repository on the same unborn branch.
+        execFileSync('git', ['init', '--quiet', clone], { stdio: 'ignore' })
+        if (id.branch) {
+          execFileSync('git', ['-C', clone, 'symbolic-ref', 'HEAD', `refs/heads/${id.branch}`], { stdio: 'ignore' })
+        }
+        if (origin) execFileSync('git', ['-C', clone, 'remote', 'add', 'origin', origin], { stdio: 'ignore' })
       }
       gitDir = execFileSync('tar', ['-czf', '-', '.git'], {
         cwd: clone,
@@ -372,13 +413,29 @@ const SNAPSHOT_TREE = [
   'rm -f "$idx"',
 ]
 
+/**
+ * The sync point: a commit holding the tree last synced, under a ref of its
+ * own. A ref, not a file holding the tree id, because only refs keep
+ * objects alive: the tree usually includes uncommitted changes, so nothing
+ * else points at it and `git gc` in a long-lived sandbox would delete it.
+ * It shows up in `git log --all` as "temps run sync point".
+ */
+export const BASELINE_REF = 'refs/temps-run/baseline'
+
+/** Shell that records the tree in `$now` as the sync point. */
+const RECORD_BASELINE = [
+  'c=$(GIT_AUTHOR_NAME=temps-run GIT_AUTHOR_EMAIL=temps-run@localhost GIT_COMMITTER_NAME=temps-run GIT_COMMITTER_EMAIL=temps-run@localhost ' +
+    'git commit-tree --no-gpg-sign "$now" -m "temps run sync point") || { echo "could not record the sync point (git commit-tree failed)" >&2; exit 6; }',
+  `git update-ref -m "temps run sync" ${BASELINE_REF} "$c" || { echo "could not record the sync point (git update-ref failed)" >&2; exit 6; }`,
+]
+
 /** Script that records the tree a later `pull` diffs against. */
 export function baselineScript(dir: string): string {
   return [
     `cd ${shq(dir)} || exit 1`,
     'git rev-parse --git-dir >/dev/null 2>&1 || exit 0',
     ...SNAPSHOT_TREE,
-    'echo "$now" > .git/temps-run-baseline',
+    ...RECORD_BASELINE,
   ].join('\n')
 }
 
@@ -393,7 +450,7 @@ export function baselineScript(dir: string): string {
 export function pullScript(dir: string): string {
   return [
     `cd ${shq(dir)} || exit 1`,
-    'base=$(cat .git/temps-run-baseline 2>/dev/null) || { echo "no baseline: this sandbox was not set up by temps run" >&2; exit 3; }',
+    `base=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}') || { echo "no sync point: this sandbox was not set up by temps run" >&2; exit 3; }`,
     ...SNAPSHOT_TREE,
     'patch=$(mktemp) || exit 5',
     'git diff --binary --full-index "$base" "$now" > "$patch" || { rm -f "$patch"; echo "git diff failed" >&2; exit 5; }',
@@ -420,9 +477,9 @@ export function parsePullOutput(stdout: string): { tree: string; patch: Buffer }
   return { tree, patch: Buffer.from(encoded, 'base64') }
 }
 
-/** Script that moves the baseline to `tree` after a successful pull. */
+/** Script that moves the sync point to `tree` after a successful pull. */
 export function advanceScript(dir: string, tree: string): string {
-  return `cd ${shq(dir)} && echo ${shq(tree)} > .git/temps-run-baseline`
+  return [`cd ${shq(dir)} || exit 1`, `now=${shq(tree)}`, ...RECORD_BASELINE].join('\n')
 }
 
 /** Apply a patch from `pull` to the local checkout. */
