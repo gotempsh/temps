@@ -16,7 +16,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use std::collections::BTreeMap;
 
 use super::{OperationTrendService, MAX_BREAKDOWN_DAYS};
-use crate::error::OtelError;
+use crate::error::{CloudUnsupportedTraceFilter, OtelError};
 use crate::types::{SpanKind, SpanRecord, TraceQuery};
 
 /// Server spans read per attribute looked up.
@@ -172,7 +172,7 @@ impl OperationTrendService {
                     }),
                 )
             };
-            let spans = self
+            let spans = match self
                 .storage
                 .query_spans(TraceQuery {
                     project_id,
@@ -183,7 +183,30 @@ impl OperationTrendService {
                     limit: Some(PAGE_BACKEND_CANDIDATES),
                     ..Default::default()
                 })
-                .await?;
+                .await
+            {
+                Ok(spans) => spans,
+                // A window Temps Cloud serves, and a key outside the
+                // project's Cloud attribute allowlist: the path is not sent
+                // to Cloud, and Cloud holds no such attribute to match, so
+                // this key finds no requests. The page's vitals (local) and
+                // the other key still answer.
+                Err(OtelError::TraceFilterUnavailableInCloud {
+                    filter:
+                        CloudUnsupportedTraceFilter::Attribute { .. }
+                        | CloudUnsupportedTraceFilter::RequestPath { .. },
+                    ..
+                }) => {
+                    tracing::debug!(
+                        project_id,
+                        key,
+                        "Page backend: key not in the project's Cloud attribute allowlist; \
+                         no Cloud requests matched by it"
+                    );
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            };
             for span in spans {
                 if serves_path(&span, path) && seen.insert(span.span_id.clone()) {
                     matched.push(span);

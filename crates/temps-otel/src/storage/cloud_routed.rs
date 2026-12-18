@@ -2036,6 +2036,41 @@ mod tests {
         assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 1);
     }
 
+    /// A page's backend breakdown on a Cloud-primary project whose
+    /// allowlist lacks `http.target` still answers: the local vitals, and
+    /// the requests the allowlisted key finds. The refused key sends nothing
+    /// to Cloud and finds nothing, as Cloud holds no such attribute; before,
+    /// its refusal failed the whole breakdown, vitals included.
+    #[tokio::test]
+    async fn a_page_breakdown_skips_a_key_cloud_may_not_be_sent() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let (routed, cloud, now) = cloud_served_with_allowlist(2, &["url.path"]);
+        let vitals = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![BTreeMap::from([
+                    ("page_loads", Value::from(12_i64)),
+                    ("ttfb", Value::from(Some(400.0_f64))),
+                    ("fcp", Value::from(None::<f64>)),
+                    ("lcp", Value::from(None::<f64>)),
+                    ("inp", Value::from(None::<f64>)),
+                ])]])
+                .into_connection(),
+        );
+        let service = crate::services::OperationTrendService::new(vitals, Arc::new(routed));
+        let page = service
+            .page_backend(7, "/customers/4821", now - chrono::Duration::hours(1), now)
+            .await
+            .expect("the breakdown answers");
+        assert_eq!(page.vitals.page_loads, 12);
+        assert_eq!(page.requests, 0);
+        assert_eq!(
+            cloud.query_spans.load(Ordering::SeqCst),
+            1,
+            "only the allowlisted key is asked of Cloud"
+        );
+    }
+
     /// A routed store whose database answers one allowlist lookup with
     /// project 7's `allowlist`.
     fn global_routed(allowlist: &[&str]) -> (CloudRoutedOtelStorage, Arc<CountingCloudSource>) {
