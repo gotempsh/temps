@@ -630,6 +630,66 @@ async fn reclaim_keeps_a_tombstone_whose_chunk_day_entry_expired() {
     );
 }
 
+// ── 4b. a tombstone written during a reclaim pass survives it ───────────
+
+/// A forget written while a reclaim pass runs (a late reindex write was
+/// found to belong to a withdrawn chunk) masks rows that landed after the
+/// pass deleted the chunk's rows: the pass clears only the tombstones that
+/// existed when it started, even once the chunk has no chunk-day entry left.
+#[tokio::test]
+async fn reclaim_keeps_a_tombstone_written_after_the_pass_started() {
+    let Some(cfg) = shared_config().await else {
+        eprintln!("Skipping: Docker unavailable");
+        return;
+    };
+    let idx = ClickHouseLineIndex::connect(LineIndexTarget::Local(cfg.clone()))
+        .await
+        .expect("connect");
+
+    let chunk_labels = labels(9203, "tmp-svc", "prod", "ch-late", 23);
+    let seg = Arc::new(vec![mkline(
+        Utc::now(),
+        LogLevel::Info,
+        "x",
+        "hit",
+        "",
+        200,
+        1.0,
+    )]);
+    idx.index_chunk(603, &chunk_labels, std::slice::from_ref(&seg))
+        .await
+        .expect("index chunk");
+    // Stamped after any moment the pass can start at, as a forget written
+    // while it runs would be.
+    idx.client()
+        .expect("a local target owns its client")
+        .query(
+            "INSERT INTO log_forgotten_chunks (chunk_seq, forgotten_at) \
+             VALUES (603, now64(3, 'UTC') + INTERVAL 1 HOUR)",
+        )
+        .execute()
+        .await
+        .expect("write a tombstone newer than the pass");
+
+    idx.reclaim_forgotten().await.expect("reclaim_forgotten");
+
+    assert_eq!(
+        row_count(&idx, "chunk_seq = 603").await,
+        0,
+        "the pass reclaimed the chunk's rows"
+    );
+    assert_eq!(
+        table_count(&idx, "log_chunk_days", "chunk_seq = 603").await,
+        0,
+        "and its chunk-day entry"
+    );
+    assert_eq!(
+        table_count(&idx, "log_forgotten_chunks", "chunk_seq = 603").await,
+        1,
+        "a tombstone newer than the pass stays"
+    );
+}
+
 // ── 4. forget_chunks + set_retention_days ────────────────────────────────
 
 #[tokio::test]
