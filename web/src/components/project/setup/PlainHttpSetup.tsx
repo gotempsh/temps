@@ -170,9 +170,11 @@ const libraryTitles: Record<IngestSignalName, string> = {
 function LibraryStep({
   setup,
   serviceName,
+  cookieless,
 }: {
   setup: IngestSignalSetup
   serviceName: string
+  cookieless: boolean
 }) {
   const env = <InlineCode className="text-xs">${setup.auth.env_var}</InlineCode>
   switch (setup.signal) {
@@ -250,7 +252,7 @@ function LibraryStep({
           <CodeBlock
             defaultWrap
             language="javascript"
-            code={analyticsBrowserSnippet(setup)}
+            code={analyticsBrowserSnippet(setup, { cookieless })}
           />
         </>
       )
@@ -325,6 +327,7 @@ export function PlainHttpSetupView({
   defaultRawOpen = false,
   credentialValue,
   showCredentialStep = true,
+  cookieless = false,
 }: {
   project: ProjectRef
   setup: IngestSignalSetup
@@ -339,6 +342,11 @@ export function PlainHttpSetupView({
   credentialValue?: string
   /** False when the page already shows the credential above this view. */
   showCredentialStep?: boolean
+  /**
+   * The project's analytics store nothing on the device: the browser
+   * snippet then keeps and sends no ids.
+   */
+  cookieless?: boolean
 }) {
   const prompt = monitoringSetupPrompt(setup.signal, project, origin, setup)
   return (
@@ -410,7 +418,11 @@ export function PlainHttpSetupView({
             : libraryTitles[setup.signal]
         }
       >
-        <LibraryStep setup={setup} serviceName={project.slug} />
+        <LibraryStep
+          setup={setup}
+          serviceName={project.slug}
+          cookieless={cookieless}
+        />
       </Step>
 
       <Collapsible defaultOpen={defaultRawOpen} className="group/raw">
@@ -439,12 +451,15 @@ export function PlainHttpSetup({
   environmentId,
   credentialValue,
   showCredentialStep,
+  cookieless,
 }: {
   project: ProjectRef
   signal: IngestSignalName
   environmentId?: number
   credentialValue?: string
   showCredentialStep?: boolean
+  /** See `PlainHttpSetupView`. */
+  cookieless?: boolean
 }) {
   const query = useIngestSetup(project.id, environmentId)
   const setup = findSignal(query.data, signal)
@@ -500,6 +515,7 @@ export function PlainHttpSetup({
         origin={window.location.origin}
         credentialValue={credentialValue}
         showCredentialStep={showCredentialStep}
+        cookieless={cookieless}
       />
     </div>
   )

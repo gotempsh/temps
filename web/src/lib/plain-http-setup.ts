@@ -82,8 +82,29 @@ export function analyticsCurl(setup: IngestSignalSetup): string {
   ].join('\n')
 }
 
+/**
+ * How the browser snippet tells visitors apart. A persistent project keeps a
+ * visitor id in `localStorage` and a session id in `sessionStorage`; a
+ * cookieless one (ADR 109 D3) stores nothing on the device and sends no ids,
+ * since the server counts the visitor from the request.
+ */
+function browserIdsBlock(cookieless: boolean): string {
+  if (cookieless) {
+    return `// Cookieless project: nothing is stored on the device. The server tells
+// visitors apart from the request alone, so no ids are sent.
+const ids = {};`
+  }
+  return `const ids = (() => {
+  const get = (k, store) => store.getItem(k) || (store.setItem(k, crypto.randomUUID()), store.getItem(k));
+  return { visitor_id: get('temps_vid', localStorage), session_id: get('temps_sid', sessionStorage) };
+})();`
+}
+
 /** Browser snippet: `fetch` for page views and events, `sendBeacon` on unload. */
-export function analyticsBrowserSnippet(setup: IngestSignalSetup): string {
+export function analyticsBrowserSnippet(
+  setup: IngestSignalSetup,
+  { cookieless = false }: { cookieless?: boolean } = {}
+): string {
   const url = endpointUrl(setup, 'event')
   const param = setup.auth.query_param ?? 'temps_key'
   return `// The analytics key (pa_…) is public by design: it can only write
@@ -92,10 +113,7 @@ export function analyticsBrowserSnippet(setup: IngestSignalSetup): string {
 const TEMPS_URL = ${JSON.stringify(url)};
 const TEMPS_KEY = '<value of ${setup.auth.env_var}>';
 
-const ids = (() => {
-  const get = (k, store) => store.getItem(k) || (store.setItem(k, crypto.randomUUID()), store.getItem(k));
-  return { visitor_id: get('temps_vid', localStorage), session_id: get('temps_sid', sessionStorage) };
-})();
+${browserIdsBlock(cookieless)}
 
 function track(event_name, event_data = {}) {
   return fetch(TEMPS_URL, {

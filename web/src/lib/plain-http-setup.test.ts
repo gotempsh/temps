@@ -123,6 +123,25 @@ describe('curl examples', () => {
     expect(snippet).toContain("type: 'text/plain'")
   })
 
+  test('a persistent project’s browser snippet keeps its ids on the device', () => {
+    const snippet = analyticsBrowserSnippet(signalFixture('analytics'))
+    expect(snippet).toContain("get('temps_vid', localStorage)")
+    expect(snippet).toContain("get('temps_sid', sessionStorage)")
+  })
+
+  test('a cookieless project’s browser snippet stores and sends no ids', () => {
+    const snippet = analyticsBrowserSnippet(signalFixture('analytics'), {
+      cookieless: true,
+    })
+    expect(snippet).not.toContain('localStorage')
+    expect(snippet).not.toContain('sessionStorage')
+    expect(snippet).not.toContain('crypto.randomUUID')
+    expect(snippet).toContain('const ids = {};')
+    // Still a working tracker: page views and the page-leave beacon.
+    expect(snippet).toContain("track('page_view')")
+    expect(snippet).toContain('navigator.sendBeacon')
+  })
+
   test('errors post a Sentry envelope keyed from $SENTRY_DSN', () => {
     const curl = errorsCurl(signalFixture('errors'), NOW)
     expect(curl).toContain('"$SENTRY_DSN"')

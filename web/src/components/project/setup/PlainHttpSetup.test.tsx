@@ -267,3 +267,21 @@ test('the prompt button offers a retry when the setup failed to load', () => {
   expect(loaded).toContain('Hand off to agent')
   expect(loaded).not.toContain('Retry prompt')
 })
+
+test('the analytics browser example stores nothing for a cookieless project', () => {
+  const view = (cookieless: boolean) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <PlainHttpSetupView
+          project={project}
+          setup={signalFixture('analytics')}
+          origin="https://console.example.com"
+          nowMs={1_795_000_000_000}
+          cookieless={cookieless}
+        />
+      </MemoryRouter>
+    )
+  expect(view(false)).toContain('temps_vid')
+  expect(view(true)).not.toContain('temps_vid')
+  expect(view(true)).not.toContain('localStorage')
+})

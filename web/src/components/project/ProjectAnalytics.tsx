@@ -1928,6 +1928,7 @@ After implementation:
                 project={project}
                 signal="analytics"
                 showCredentialStep={false}
+                cookieless={cookieless}
               />
               <PlainHttpSetup
                 project={project}
