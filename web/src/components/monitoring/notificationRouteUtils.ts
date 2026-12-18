@@ -260,11 +260,11 @@ export function coverageQuery({
   }
 }
 
-// The environment a metric rule's notifications carry, as `coverageQuery` takes it. A rule created
-// in the console has none. A saved rule may have come from a deployment's config, scoped to that
-// deployment's environment, and the rule response does not say which: report it as unknown.
+// The environment a metric rule's notifications carry, as `coverageQuery` takes it: the saved
+// rule's own (a rule a deployment's config declares watches one environment), or none, which is
+// what a rule created in the console carries, new or reopened.
 export function metricRuleCoverageEnvironment(
-  saved: boolean
-): 'none' | undefined {
-  return saved ? undefined : 'none'
+  rule: { environment_id?: number | null } | null
+): number | 'none' {
+  return rule?.environment_id ?? 'none'
 }

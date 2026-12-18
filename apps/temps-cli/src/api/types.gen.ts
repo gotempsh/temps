@@ -29460,6 +29460,13 @@ export type OtelMetricAlertRuleResponse = {
     dynamic_alerts: boolean;
     enabled: boolean;
     /**
+     * The environment the rule watches and its alerts carry, which routes
+     * narrowed to an environment match on. `None` for a rule created through
+     * the API or console: its alerts carry no environment. A rule a
+     * deployment's config declares is scoped to that deployment's environment.
+     */
+    environment_id?: number | null;
+    /**
      * Currently-firing series for a dynamic rule, snapshotted from the evaluator's
      * in-memory firing map at read time. Empty for static/aggregate rules or when
      * nothing is firing.

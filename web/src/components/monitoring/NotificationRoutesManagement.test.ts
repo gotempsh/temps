@@ -277,8 +277,12 @@ describe('saving a route another operator changed meanwhile', () => {
 })
 
 describe('metric rule coverage environment', () => {
-  it('a new rule carries no environment; a saved one may carry its deployment environment', () => {
-    expect(metricRuleCoverageEnvironment(false)).toBe('none')
-    expect(metricRuleCoverageEnvironment(true)).toBeUndefined()
+  it('a new rule and a reopened console rule carry no environment, as their alerts do', () => {
+    expect(metricRuleCoverageEnvironment(null)).toBe('none')
+    expect(metricRuleCoverageEnvironment({ environment_id: null })).toBe('none')
+  })
+
+  it("a rule a deployment's config declares carries that environment", () => {
+    expect(metricRuleCoverageEnvironment({ environment_id: 31 })).toBe(31)
   })
 })

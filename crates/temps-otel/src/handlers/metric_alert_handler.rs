@@ -151,6 +151,11 @@ pub struct FiringSeriesEntry {
 pub struct OtelMetricAlertRuleResponse {
     pub id: i32,
     pub project_id: i32,
+    /// The environment the rule watches and its alerts carry, which routes
+    /// narrowed to an environment match on. `None` for a rule created through
+    /// the API or console: its alerts carry no environment. A rule a
+    /// deployment's config declares is scoped to that deployment's environment.
+    pub environment_id: Option<i32>,
     pub name: String,
     pub metric_name: String,
     pub aggregation: String,
@@ -248,6 +253,7 @@ impl From<Model> for OtelMetricAlertRuleResponse {
         Self {
             id: model.id,
             project_id: model.project_id,
+            environment_id: model.environment_id,
             name: model.name,
             metric_name: model.metric_name,
             aggregation: model.aggregation,
@@ -788,4 +794,56 @@ pub async fn preview_alert(
         baseline_samples: preview.baseline_samples,
         sufficient: preview.sufficient,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(environment_id: Option<i32>) -> Model {
+        Model {
+            id: 1,
+            project_id: 1,
+            environment_id,
+            name: "latency".to_string(),
+            metric_name: "http.latency".to_string(),
+            aggregation: "avg".to_string(),
+            detection_kind: "static".to_string(),
+            detection_config: serde_json::json!({"kind":"static","comparator":">","threshold":100.0}),
+            label_filters: serde_json::json!([]),
+            group_by: serde_json::json!([]),
+            dynamic_alerts: false,
+            max_series: 20,
+            grouped_notification_threshold: 5,
+            window_secs: 60,
+            for_duration_secs: 0,
+            severity: "warning".to_string(),
+            enabled: true,
+            last_state: "ok".to_string(),
+            last_value: None,
+            series_states: serde_json::json!({}),
+            last_dropped_series_count: 0,
+            config_revision: 0,
+            last_evaluated_at: None,
+            source: "metric".to_string(),
+            saved_search_id: None,
+            analytics_series: None,
+            analytics_goal_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    /// The console reports which routes a saved rule's alerts reach from the
+    /// environment they carry, so the response must say which that is.
+    #[test]
+    fn a_rule_response_names_the_environment_its_alerts_carry() {
+        assert_eq!(
+            OtelMetricAlertRuleResponse::from(rule(Some(31))).environment_id,
+            Some(31)
+        );
+        let console_rule = serde_json::to_value(OtelMetricAlertRuleResponse::from(rule(None)))
+            .expect("the response serializes");
+        assert_eq!(console_rule["environment_id"], serde_json::Value::Null);
+    }
 }

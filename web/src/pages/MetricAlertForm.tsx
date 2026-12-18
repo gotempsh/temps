@@ -898,14 +898,13 @@ function AlertFormBody({
         />
       )}
 
-      {/* A rule created here carries no environment. One that came from a
-          deployment's config can be scoped to its environment, which the rule
-          response does not say, so an existing rule's coverage is reported
-          as depending on the environment. */}
+      {/* Coverage for the environment the rule's alerts carry: none for a
+          rule created here, new or reopened; a rule a deployment's config
+          declares carries that deployment's environment. */}
       <NotificationCoverageNotice
         severity={watchedSeverity}
         projectId={project.id}
-        environment={metricRuleCoverageEnvironment(existing !== null)}
+        environment={metricRuleCoverageEnvironment(existing)}
         source="metric_alert"
         onLeave={() => {
           saveFormDraft(draftKey, form.getValues())

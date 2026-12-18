@@ -62789,6 +62789,14 @@
           "enabled": {
             "type": "boolean"
           },
+          "environment_id": {
+            "description": "The environment the rule watches and its alerts carry, which routes\nnarrowed to an environment match on. `None` for a rule created through\nthe API or console: its alerts carry no environment. A rule a\ndeployment's config declares is scoped to that deployment's environment.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "firing_series": {
             "description": "Currently-firing series for a dynamic rule, snapshotted from the evaluator's\nin-memory firing map at read time. Empty for static/aggregate rules or when\nnothing is firing.",
             "items": {
