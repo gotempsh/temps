@@ -234,24 +234,29 @@ BEGIN
    JOIN sandbox_access_services s ON s.id = r.service_id
    WHERE NOT r.recovered AND r.revision <> s.version;
   -- `up` recovers a revision from its earliest grant's snapshot.
+  -- Its date is that grant's, so a later grant with the same snapshot
+  -- would rebuild it with a different one.
   SELECT count(*) INTO services_lost FROM access_service_revisions r
-   WHERE r.recovered AND r.policy IS DISTINCT FROM (
-    SELECT g.policy_snapshot FROM sandbox_service_grants g
+   LEFT JOIN LATERAL (
+    SELECT g.policy_snapshot, g.created_at FROM sandbox_service_grants g
     JOIN sandbox_access_services s ON s.id = g.service_id
     WHERE g.service_id = r.service_id AND g.service_version = r.revision
       AND g.service_version < s.version
-    ORDER BY g.created_at, g.id LIMIT 1);
+    ORDER BY g.created_at, g.id LIMIT 1) first_grant ON true
+   WHERE r.recovered AND (
+    first_grant.policy_snapshot IS DISTINCT FROM r.policy
+    OR first_grant.created_at IS DISTINCT FROM r.recorded_at);
  END IF;
  IF to_regclass('access_bundle_revisions') IS NOT NULL THEN
   SELECT count(*) INTO bundles_recorded FROM access_bundle_revisions r
    JOIN access_bundles b ON b.id = r.bundle_id
    WHERE NOT r.recovered AND r.revision <> b.version;
   -- `up` recovers a revision from its earliest session: its name, vault,
-  -- and the services of that session's grants.
+  -- date, and the services of that session's grants.
   SELECT count(*) INTO bundles_lost FROM access_bundle_revisions r
    JOIN access_bundles b ON b.id = r.bundle_id
    LEFT JOIN LATERAL (
-    SELECT s.bundle_name, s.vault_id, s.grant_ids FROM access_sessions s
+    SELECT s.bundle_name, s.vault_id, s.grant_ids, s.created_at FROM access_sessions s
     WHERE s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
       AND s.bundle_version < b.version
     ORDER BY s.created_at, s.id LIMIT 1) first_session ON true
@@ -259,6 +264,7 @@ BEGIN
     first_session.grant_ids IS NULL
     OR first_session.bundle_name IS DISTINCT FROM r.name
     OR first_session.vault_id IS DISTINCT FROM r.vault_id
+    OR first_session.created_at IS DISTINCT FROM r.recorded_at
     OR ARRAY(SELECT DISTINCT g.service_id FROM sandbox_service_grants g
              WHERE g.id = ANY (first_session.grant_ids) ORDER BY 1)
        IS DISTINCT FROM
@@ -619,6 +625,45 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let refused = downgrade.await.unwrap().unwrap_err().to_string();
         assert!(
             refused.contains("1 service and 0 bundle revisions recovered at the upgrade"),
+            "{refused}"
+        );
+        assert_eq!(rows(&db, SERVICE_REVISIONS).await.len(), 4, "nothing was dropped");
+        test.cleanup().await;
+    }
+
+    /// The earliest source of a recovered revision is gone, but a later one
+    /// with the same content remains: `up` would rebuild the revision with
+    /// that later date, so the date it holds would be lost.
+    #[tokio::test]
+    async fn a_recovered_revision_whose_date_cannot_be_rebuilt_is_refused() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model recovered dates: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        db.execute_unprepared(
+            "INSERT INTO sandbox_service_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at,created_at) \
+             VALUES('grant_v2_later',9941,'svc_one',9941,2,'{\"v\":2}',9941,now()+interval '1 hour',now()+interval '1 minute'); \
+             DELETE FROM sandboxes WHERE id = 9942; \
+             INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at) \
+             VALUES('session_v1_later',9941,'vault_a','bundle_a','Old A',1,'sandbox','sbx_model_one',9941,9941,'{}',ARRAY['grant_v1'],now()+interval '1 minute',now()+interval '1 hour'); \
+             DELETE FROM access_sessions WHERE id = 'session_v1';",
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("1 service and 1 bundle revisions recovered at the upgrade"),
             "{refused}"
         );
         assert_eq!(rows(&db, SERVICE_REVISIONS).await.len(), 4, "nothing was dropped");
