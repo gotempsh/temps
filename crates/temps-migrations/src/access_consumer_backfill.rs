@@ -6,12 +6,14 @@
 //!
 //! Rows written since the migration get the reference from the service code
 //! or, for the previous binary, from a trigger, so only older rows are left.
-//! Each batch walks the next rows by primary key and fills the ones still
-//! missing the reference; it commits on its own, so a batch holds row locks on
-//! at most `BATCH_SIZE` rows for one short transaction, and an interrupted run
-//! loses at most one batch of work. A rerun starts from the beginning and skips
-//! the rows already filled through the primary key index; a no-op when
-//! everything is filled.
+//! Each batch takes the next rows still missing the reference, by primary key,
+//! and fills them; it commits on its own, so a batch holds row locks on at
+//! most `BATCH_SIZE` rows for one short transaction, and an interrupted run
+//! loses at most one batch of work. The rows left are found through partial
+//! indexes that hold only them (`access_sessions_consumer_unfilled` and
+//! `access_grants_consumer_unfilled`, built by the post-migration
+//! maintenance), so a run after the backfill finished reads one empty index
+//! per table and stops.
 //!
 //! Until a row is filled, readers derive its consumer from `sandbox_id`, so
 //! nothing waits for this to finish.
@@ -40,7 +42,9 @@ const TABLES: [(&str, &str); 2] = [
         "access_sessions",
         r#"
 WITH batch AS MATERIALIZED (
- SELECT id FROM access_sessions WHERE id > $1 ORDER BY id LIMIT $2
+ SELECT id FROM access_sessions
+ WHERE id > $1 AND access_consumer_id IS NULL AND sandbox_id IS NOT NULL
+ ORDER BY id LIMIT $2
 ), filled AS (
  UPDATE access_sessions s SET access_consumer_id = 'consumer_sandbox_' || s.sandbox_id
  FROM batch WHERE s.id = batch.id AND s.access_consumer_id IS NULL AND s.sandbox_id IS NOT NULL
@@ -53,7 +57,9 @@ SELECT (SELECT max(id) FROM batch) AS last_id, (SELECT count(*) FROM filled) AS 
         "access_grants",
         r#"
 WITH batch AS MATERIALIZED (
- SELECT id FROM access_grants WHERE id > $1 ORDER BY id LIMIT $2
+ SELECT id FROM access_grants
+ WHERE id > $1 AND access_consumer_id IS NULL AND sandbox_id IS NOT NULL
+ ORDER BY id LIMIT $2
 ), filled AS (
  UPDATE access_grants g SET access_consumer_id = 'consumer_sandbox_' || g.sandbox_id
  FROM batch WHERE g.id = batch.id AND g.access_consumer_id IS NULL AND g.sandbox_id IS NOT NULL
