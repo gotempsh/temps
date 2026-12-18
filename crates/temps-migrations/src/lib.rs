@@ -32,6 +32,8 @@ pub use vault_audit_backfill::{backfill_vault_audit_attribution, VaultAuditBackf
 mod migration;
 #[cfg(test)]
 mod migration_order;
+#[cfg(test)]
+mod rollback_order_tests;
 // Re-export for convenience
 // Re-export removed
 pub use migration::m20260805_000001_index_normalized_managed_domains::Migration as NormalizedManagedDomainIndexMigration;

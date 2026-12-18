@@ -116,7 +116,7 @@ rather than lose it. So the model changes in phases. Each phase is its own
 migration, compatible with the previous binary, with a guarded `down`.
 
 **Phase 1: the new tables, mirrored from the old ones (this ADR's
-migration, `m20261217_000001_access_data_model_foundation`).** Additive
+migration, `m20261221_000001_access_data_model_foundation`).** Additive
 only: no existing table is altered and no existing row is rewritten.
 
 - `access_consumers`:
@@ -147,7 +147,11 @@ recorded since the upgrade (a membership's `added_at` cannot be rebuilt); a
 recovered revision whose source grant or session has gone (a sandbox
 deletion cascades its grants away) or changed; or a vault whose membership
 rows no longer match its `service_ids`. It locks the tables its checks read
-against writes first, so nothing changes between a check and the drop.
+against writes first, so nothing changes between a check and the drop. It
+takes those locks all at once or not at all, retrying for up to 30 seconds,
+so it never waits holding one and cannot deadlock with a write under way.
+Its stamp sorts after every migration on `main`: Sea-ORM rolls back in
+registry order, so a one-step rollback must find it last.
 
 **Phase 2: the code reads and writes the new model
 (`m20261218_000001_access_data_model_references`).**
