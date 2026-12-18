@@ -37,7 +37,10 @@ use temps_service_access_runtime::{AuditEvent, AuditShipper, DataPlaneError, Ups
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    alerts::{AlarmSink, AlertAction, AlertWindow, FireVaultAlarm, SandboxRef, VaultAlarm},
+    alerts::{
+        AlarmSink, AlertAction, AlertWindow, FireVaultAlarm, SandboxRef, VaultAlarm,
+        ALERT_WINDOW_SECS,
+    },
     event::AccessEvent,
     resolve::GrantCache,
     store::{gap_marker, insert_rows, StoredEvent},
@@ -72,6 +75,10 @@ pub(super) const OPEN_ALARMS_HOLD: Duration = Duration::from_secs(600);
 /// while their grants cannot be looked up (each a few hundred bytes, without
 /// its path, host or details). Far above the alarm's threshold of 10.
 pub(super) const MAX_UNRESOLVED_REJECTIONS: usize = 1024;
+/// After a failed grant lookup, the kept rejections' grants are looked up
+/// again after this long, doubling up to [`UNRESOLVED_MAX_RETRY`].
+pub(super) const UNRESOLVED_FIRST_RETRY: Duration = Duration::from_secs(5);
+pub(super) const UNRESOLVED_MAX_RETRY: Duration = Duration::from_secs(60);
 
 /// Events the log has lost and not yet reported with a gap row, and the
 /// running total for the process.
@@ -207,7 +214,7 @@ fn spawn(
         feedback: Arc::clone(&feedback),
         alarms: Arc::clone(&alarms),
         open_alarms: OpenAlarmsRead::default(),
-        unresolved_rejections: Vec::new(),
+        unresolved_rejections: UnresolvedRejections::default(),
         upstream_seen: upstream(),
         upstream,
     };
@@ -353,6 +360,70 @@ impl OpenAlarmsRead {
     }
 }
 
+/// Credential rejections stored while their grants could not be looked up,
+/// and when to look them up again.
+#[derive(Default)]
+pub(super) struct UnresolvedRejections {
+    pub(super) events: Vec<AccessEvent>,
+    retry_at: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl UnresolvedRejections {
+    /// Keeps the credential rejections of a batch whose grants could not be
+    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`], without what counting
+    /// them does not need.
+    fn keep(&mut self, batch: &[AccessEvent]) {
+        let mut lost = 0usize;
+        for event in batch
+            .iter()
+            .filter(|e| e.is_credential_rejection() && e.grant_id.is_some())
+        {
+            if self.events.len() >= MAX_UNRESOLVED_REJECTIONS {
+                lost += 1;
+                continue;
+            }
+            self.events.push(AccessEvent {
+                host: None,
+                path: None,
+                detail: Default::default(),
+                ..event.clone()
+            });
+        }
+        if lost > 0 {
+            tracing::warn!(
+                lost,
+                cap = MAX_UNRESOLVED_REJECTIONS,
+                "Too many vault credential rejections wait for their grants to be looked up; these are stored but not counted toward the rejection alarm"
+            );
+        }
+        if !self.events.is_empty() && self.retry_at.is_none() {
+            self.delay = UNRESOLVED_FIRST_RETRY;
+            self.retry_at = Some(tokio::time::Instant::now() + self.delay);
+        }
+    }
+
+    /// Drops those too old to count: an alarm says how many happened within
+    /// one window.
+    fn drop_older_than_a_window(&mut self, now: DateTime<Utc>) {
+        let oldest = now - chrono::Duration::seconds(ALERT_WINDOW_SECS);
+        self.events.retain(|event| event.at >= oldest);
+        if self.events.is_empty() {
+            self.retry_at = None;
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.retry_at
+            .is_some_and(|at| tokio::time::Instant::now() >= at)
+    }
+
+    fn back_off(&mut self) {
+        self.delay = (self.delay * 2).min(UNRESOLVED_MAX_RETRY);
+        self.retry_at = Some(tokio::time::Instant::now() + self.delay);
+    }
+}
+
 pub(super) struct Writer {
     pub(super) db: Arc<DatabaseConnection>,
     pub(super) dropped: Arc<DropCounter>,
@@ -366,7 +437,7 @@ pub(super) struct Writer {
     /// Credential rejections stored while their grants could not be looked
     /// up. Only a grant names the service the alarm is about, so they are
     /// counted once a later lookup works, instead of never.
-    pub(super) unresolved_rejections: Vec<AccessEvent>,
+    pub(super) unresolved_rejections: UnresolvedRejections,
     /// Events the proxy dropped before shipping, and how many of them the
     /// log has already counted.
     pub(super) upstream: UpstreamDrops,
@@ -406,6 +477,7 @@ impl Writer {
     pub(super) async fn on_tick(&mut self, buffer: &mut Vec<AccessEvent>) {
         self.count_upstream_drops();
         self.flush(buffer).await;
+        self.retry_unresolved_rejections().await;
         self.apply_feedback();
         let actions = self.window.rotate(Utc::now());
         self.queue_alarms(actions);
@@ -529,44 +601,31 @@ impl Writer {
     /// last write), then counts it toward the alarms.
     pub(super) async fn flush(&mut self, buffer: &mut Vec<AccessEvent>) {
         let unreported = self.dropped.take_unreported();
-        let retrying = std::mem::take(&mut self.unresolved_rejections);
-        if buffer.is_empty() && unreported == 0 && retrying.is_empty() {
+        if buffer.is_empty() && unreported == 0 {
             return;
         }
         let events = std::mem::take(buffer);
-        let grant_ids = events
-            .iter()
-            .chain(&retrying)
-            .filter_map(|e| e.grant_id.clone());
+        let grant_ids = events.iter().filter_map(|e| e.grant_id.clone());
         let grants = match with_deadline(self.grants.resolve(self.db.as_ref(), grant_ids)).await {
-            Ok(Ok(grants)) => Some(grants),
+            Ok(Ok(grants)) => grants,
             Ok(Err(error)) => {
                 // Stored anyway, with what the event itself says.
-                tracing::warn!(%error, events = events.len(), unresolved_rejections = retrying.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
-                None
+                tracing::warn!(%error, events = events.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
+                self.unresolved_rejections.keep(&events);
+                Default::default()
             }
             Err(TimedOut) => {
-                tracing::warn!(events = events.len(), unresolved_rejections = retrying.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
-                None
+                tracing::warn!(events = events.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
+                self.unresolved_rejections.keep(&events);
+                Default::default()
             }
         };
-        let now = Utc::now();
-        let mut actions = Vec::new();
-        match &grants {
-            // Counted late, in the window open now.
-            Some(grants) => {
-                for event in retrying {
-                    let event = StoredEvent::resolve(event, grants);
-                    actions.extend(self.window.observe(&event, now));
-                }
-            }
-            None => self.keep_unresolved_rejections(retrying, &events),
-        }
-        let grants = grants.unwrap_or_default();
         let stored: Vec<StoredEvent> = events
             .into_iter()
             .map(|event| StoredEvent::resolve(event, &grants))
             .collect();
+        let now = Utc::now();
+        let mut actions = Vec::new();
         for event in &stored {
             actions.extend(self.window.observe(event, now));
         }
@@ -596,35 +655,48 @@ impl Writer {
         self.dropped.restore_unreported(unreported);
     }
 
-    /// Keeps the credential rejections of a batch whose grants could not be
-    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`], without what counting
-    /// them does not need.
-    fn keep_unresolved_rejections(&mut self, retrying: Vec<AccessEvent>, batch: &[AccessEvent]) {
-        let mut kept = retrying;
-        let mut lost = 0usize;
-        for event in batch
+    /// Looks up again, once due, the grants of credential rejections stored
+    /// while they could not be, apart from any batch so a failing lookup
+    /// holds up nothing else, and counts those still within a window toward
+    /// the rejection alarm. Only a grant names the service the alarm is
+    /// about. A failed lookup is retried with backoff.
+    pub(super) async fn retry_unresolved_rejections(&mut self) {
+        self.unresolved_rejections
+            .drop_older_than_a_window(Utc::now());
+        if !self.unresolved_rejections.due() {
+            return;
+        }
+        let grant_ids = self
+            .unresolved_rejections
+            .events
             .iter()
-            .filter(|e| e.is_credential_rejection() && e.grant_id.is_some())
-        {
-            if kept.len() >= MAX_UNRESOLVED_REJECTIONS {
-                lost += 1;
-                continue;
+            .filter_map(|e| e.grant_id.clone());
+        let grants = match with_deadline(self.grants.resolve(self.db.as_ref(), grant_ids)).await {
+            Ok(Ok(grants)) => grants,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, rejections = self.unresolved_rejections.events.len(), "Cannot look up the grants of vault credential rejections yet; retrying");
+                self.unresolved_rejections.back_off();
+                return;
             }
-            kept.push(AccessEvent {
-                host: None,
-                path: None,
-                detail: Default::default(),
-                ..event.clone()
-            });
+            Err(TimedOut) => {
+                tracing::warn!(
+                    rejections = self.unresolved_rejections.events.len(),
+                    deadline_secs = DB_DEADLINE.as_secs(),
+                    "Looking up the grants of vault credential rejections timed out; retrying"
+                );
+                self.unresolved_rejections.back_off();
+                return;
+            }
+        };
+        let retrying = std::mem::take(&mut self.unresolved_rejections);
+        let now = Utc::now();
+        let mut actions = Vec::new();
+        for event in retrying.events {
+            // Counted late, in the window open now.
+            let event = StoredEvent::resolve(event, &grants);
+            actions.extend(self.window.observe(&event, now));
         }
-        if lost > 0 {
-            tracing::warn!(
-                lost,
-                cap = MAX_UNRESOLVED_REJECTIONS,
-                "Too many vault credential rejections wait for their grants to be looked up; these are stored but not counted toward the rejection alarm"
-            );
-        }
-        self.unresolved_rejections = kept;
+        self.queue_alarms(actions);
     }
 
     /// Raises the held alarms once [`OPEN_ALARMS_HOLD`] has passed without a
@@ -775,16 +847,20 @@ pub(super) async fn run_alarms(
             if let AlertAction::Fire(fire) = &mut action {
                 name_sandbox(db.as_ref(), fire).await;
             }
-            let failed = apply_alarm(alarms.as_ref(), action, decided_at).await;
-            let stored = !resolving && failed.is_none();
-            if let Some(failed) = failed {
+            let applied = carry_out(alarms.as_ref(), action, decided_at).await;
+            let stored = !resolving && applied.changed;
+            let closed_nothing = resolving && !applied.changed;
+            if let Some(failed) = applied.failed {
                 feedback.report(failed);
             }
-            if let (true, Some(earlier)) = (resolving, still_running) {
-                // This resolution did not close a raise that had not stored
-                // its alarm yet. If it does, that alarm is open with nothing
-                // tracking it: report it, so the next quiet window closes it
-                // (with a cutoff after it was stored).
+            if let (true, Some(earlier)) = (closed_nothing, still_running) {
+                // This resolution closed nothing, so the raise had not stored
+                // its alarm yet. (One that closed an alarm closed the raise's:
+                // a raise goes out only for an alarm not known to be open,
+                // and it stores its alarm before it notifies.) If the raise
+                // stores it now, that alarm is open with nothing tracking it:
+                // report it, so the next quiet window closes it (with a
+                // cutoff after it was stored).
                 tokio::spawn(async move {
                     if earlier.await.unwrap_or(false) {
                         tracing::warn!(
@@ -843,15 +919,35 @@ pub(super) async fn name_sandbox(db: &DatabaseConnection, fire: &mut FireVaultAl
 }
 
 /// Carries out one alarm change, to completion. Returns what did not take
-/// effect, so the window can try it again.
-/// Carries out one alarm change. A resolution closes only alarms fired at or
-/// before `decided_at`, so one carried out late cannot close a newer
-/// occurrence.
+/// effect, so the window can try it again. A resolution closes only alarms
+/// fired at or before `decided_at`, so one carried out late cannot close a
+/// newer occurrence.
+#[cfg(test)]
 pub(super) async fn apply_alarm(
     alarms: &dyn AlarmSink,
     action: AlertAction,
     decided_at: DateTime<Utc>,
 ) -> Option<AlarmFeedback> {
+    carry_out(alarms, action, decided_at).await.failed
+}
+
+/// What one alarm change did.
+pub(super) struct Applied {
+    /// What did not take effect, for the window to try again.
+    pub(super) failed: Option<AlarmFeedback>,
+    /// A raise stored an alarm, or a resolution closed at least one.
+    pub(super) changed: bool,
+}
+
+async fn carry_out(
+    alarms: &dyn AlarmSink,
+    action: AlertAction,
+    decided_at: DateTime<Utc>,
+) -> Applied {
+    let failed = |feedback| Applied {
+        failed: Some(feedback),
+        changed: false,
+    };
     match action {
         AlertAction::Fire(fire) => {
             let alarm_type = fire.alarm.alarm_type().as_str();
@@ -865,7 +961,10 @@ pub(super) async fn apply_alarm(
                         count = fire.count,
                         "Vault access alarm fired"
                     );
-                    None
+                    Applied {
+                        failed: None,
+                        changed: true,
+                    }
                 }
                 Ok(None) => {
                     // No alarm row was created (one of this type was raised
@@ -877,11 +976,11 @@ pub(super) async fn apply_alarm(
                         project_id = ?fire.project_id,
                         "Vault access alarm suppressed by its cooldown; a later window tries again"
                     );
-                    Some(AlarmFeedback::FireFailed(fire.key(), fire.attempt))
+                    failed(AlarmFeedback::FireFailed(fire.key(), fire.attempt))
                 }
                 Err(error) => {
                     tracing::warn!(%error, alarm_type, project_id = ?fire.project_id, "Cannot fire vault access alarm; the next window over the threshold tries again");
-                    Some(AlarmFeedback::FireFailed(fire.key(), fire.attempt))
+                    failed(AlarmFeedback::FireFailed(fire.key(), fire.attempt))
                 }
             }
         }
@@ -895,11 +994,14 @@ pub(super) async fn apply_alarm(
                         resolved = ids.len(),
                         "Vault access alarm resolved after a window below its threshold"
                     );
-                    None
+                    Applied {
+                        failed: None,
+                        changed: !ids.is_empty(),
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, alarm_type = alarm_type.as_str(), ?project_id, "Cannot resolve vault access alarm; the next quiet window tries again");
-                    Some(AlarmFeedback::ResolveFailed((alarm, project_id)))
+                    failed(AlarmFeedback::ResolveFailed((alarm, project_id)))
                 }
             }
         }
