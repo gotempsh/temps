@@ -2939,6 +2939,42 @@ mod tests {
     use temps_test_utils::TestDatabase;
     use testcontainers::{core::ContainerPort, runners::AsyncRunner, ContainerAsync, GenericImage};
 
+    /// A digest whose data cannot be read answers 500, not "no activity".
+    #[tokio::test]
+    async fn a_digest_whose_data_cannot_be_read_answers_500() {
+        use sea_orm::ConnectionTrait;
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments RENAME TO deployments_unavailable")
+            .await
+            .expect("table should rename");
+        let (status, problem) = outcome(
+            trigger_weekly_digest(
+                State(state.clone()),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("digest deployments")),
+            "{problem}"
+        );
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments_unavailable RENAME TO deployments")
+            .await
+            .expect("table should rename back");
+        test_db.cleanup_all_tables().await.ok();
+    }
+
     #[test]
     fn a_digest_that_reached_nobody_is_not_reported_as_sent() {
         let undelivered = TriggerDigestResponse::from(crate::digest::DigestOutcome::Undelivered);

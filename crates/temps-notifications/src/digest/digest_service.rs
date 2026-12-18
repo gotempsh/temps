@@ -98,37 +98,33 @@ impl DigestService {
     ) -> Result<WeeklyDigestData> {
         let mut digest = WeeklyDigestData::new(week_start, week_end);
 
-        // Get project name (if available)
-        digest.project_name = self.get_project_name().await.ok();
+        // A section whose query fails fails the digest: dropping it would
+        // report the week as having no activity (and the scheduler would log a
+        // normal skip) when the data could not be read at all.
+        digest.project_name = Some(self.get_project_name().await?);
 
         // Aggregate data for each enabled section
         if sections.performance {
-            digest.performance = self
-                .aggregate_performance_data(week_start, week_end)
-                .await
-                .ok();
+            digest.performance = Some(
+                self.aggregate_performance_data(week_start, week_end)
+                    .await?,
+            );
         }
 
         if sections.deployments {
-            digest.deployments = self
-                .aggregate_deployment_data(week_start, week_end)
-                .await
-                .ok();
+            digest.deployments = Some(self.aggregate_deployment_data(week_start, week_end).await?);
         }
 
         if sections.errors {
-            digest.errors = self.aggregate_error_data(week_start, week_end).await.ok();
+            digest.errors = Some(self.aggregate_error_data(week_start, week_end).await?);
         }
 
         if sections.funnels {
-            digest.funnels = self.aggregate_funnel_data(week_start, week_end).await.ok();
+            digest.funnels = Some(self.aggregate_funnel_data(week_start, week_end).await?);
         }
 
         if sections.projects {
-            digest.projects = self
-                .aggregate_project_data(week_start, week_end)
-                .await
-                .unwrap_or_default();
+            digest.projects = self.aggregate_project_data(week_start, week_end).await?;
         }
 
         // Build executive summary
@@ -1124,6 +1120,44 @@ mod tests {
                 }
             }
         };
+    }
+
+    /// A section that cannot be read fails the digest instead of being left
+    /// out, which would report the week as having no activity.
+    #[tokio::test]
+    async fn a_failing_section_query_fails_the_digest() {
+        use sea_orm::ConnectionTrait;
+        let (service, mut test_db) = setup_test_service_or_skip!();
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments RENAME TO deployments_unavailable")
+            .await
+            .expect("table should rename");
+
+        let result = service
+            .generate_and_send_weekly_digest(DigestSections::default())
+            .await;
+        let error = result.expect_err("an unreadable section must fail the digest");
+        assert!(
+            error.to_string().contains("digest deployments"),
+            "the error says which section failed: {error}"
+        );
+
+        // Without that section the digest is generated as before.
+        service
+            .generate_and_send_weekly_digest(DigestSections {
+                deployments: false,
+                ..DigestSections::default()
+            })
+            .await
+            .expect("the other sections still read");
+
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments_unavailable RENAME TO deployments")
+            .await
+            .expect("table should rename back");
+        test_db.cleanup().await;
     }
 
     #[tokio::test]
