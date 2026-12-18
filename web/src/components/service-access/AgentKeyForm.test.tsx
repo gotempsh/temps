@@ -170,6 +170,7 @@ function routes(options: {
       options.onIssue
         ? options.onIssue((await request.json()) as Record<string, unknown>)
         : jsonResponse({ title: 'Unexpected' }, 500),
+    'POST /auth/step-up': () => jsonResponse({ verified: true }),
   })
 }
 
@@ -275,6 +276,59 @@ test('issuing from a vault sends the bundle and a bounded expiry, then shows the
     expect(
       ui.getByRole('link', { name: 'Back to vault' }).getAttribute('href')
     ).toBe('/vault/vaults/vault_fixture?tab=agent-keys')
+  } finally {
+    client.clear()
+    api.restore()
+  }
+})
+
+test('an administrator with MFA verifies once and the key is issued without a second submit', async () => {
+  let issues = 0
+  const api = routes({
+    onIssue: (body) => {
+      issues += 1
+      if (issues === 1)
+        return jsonResponse(
+          {
+            status: 428,
+            title: 'Verification required',
+            detail: 'Verify this sensitive action',
+            error_code: 'STEP_UP_REQUIRED',
+          },
+          428
+        )
+      return jsonResponse(
+        {
+          key: issuedKey(String(body.name), String(body.expires_at)),
+          api_key: SECRET,
+          command:
+            'TEMPS_URL=https://temps.test bunx @temps-sdk/cli vault run -- claude',
+        },
+        201
+      )
+    },
+  })
+  const client = mountIssuePage()
+  try {
+    const ui = within(document.body)
+    await waitFor(() => expect(ui.getByText('Model access')).toBeTruthy())
+    fireEvent.change(ui.getByLabelText('Name'), {
+      target: { value: 'laptop-claude' },
+    })
+    fireEvent.click(ui.getByRole('radio', { name: /Model access/ }))
+    fireEvent.click(ui.getByRole('button', { name: 'Create key' }))
+
+    const code = await waitFor(() => ui.getByLabelText('TOTP or recovery code'))
+    expect(ui.queryByText('Could not create agent key')).toBeNull()
+    fireEvent.change(code, { target: { value: '123456' } })
+    fireEvent.click(ui.getByRole('button', { name: 'Verify and continue' }))
+
+    await waitFor(() =>
+      expect((ui.getByLabelText('Agent key') as HTMLInputElement).value).toBe(
+        SECRET
+      )
+    )
+    expect(issues).toBe(2)
   } finally {
     client.clear()
     api.restore()

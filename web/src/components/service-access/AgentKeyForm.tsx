@@ -31,7 +31,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { problemDetail } from '@/lib/api-problem'
+import { isStepUpRequired } from '@/lib/sensitiveActionProblem'
 import { cn } from '@/lib/utils'
 import { earliestExpiryDate, expiryFromDateInput } from '@/pages/api-key-expiry'
 import { MAX_API_KEY_NAME_LENGTH } from '@/pages/api-key-link'
@@ -206,6 +208,10 @@ export function AgentKeyForm({
     (s) => !!s.policy.github_repository
   )
 
+  // Issuing a key is a sensitive action: an administrator with MFA verifies
+  // it in a dialog, and the key is then issued without a second submit.
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
   const issue = useMutation({
     mutationFn: (values: FormValues) =>
       issueAgentKey({
@@ -228,7 +234,8 @@ export function AgentKeyForm({
         bundleName: issued.key.bundle_name,
       })
     },
-    onError: (error) => {
+    onError: (error, values) => {
+      if (handleSensitiveActionError(error, () => issue.mutate(values))) return
       if (problemStatus(error) === 409)
         form.setError('name', {
           message: problemDetail(error, 'A key with this name exists'),
@@ -271,265 +278,282 @@ export function AgentKeyForm({
 
   const errors = form.formState.errors
   const submitError =
-    issue.isError && problemStatus(issue.error) !== 409 ? issue.error : null
+    issue.isError &&
+    problemStatus(issue.error) !== 409 &&
+    !isStepUpRequired(issue.error)
+      ? issue.error
+      : null
 
   return (
-    <form
-      className="space-y-6"
-      noValidate
-      onSubmit={form.handleSubmit((values) => {
-        if (!issue.isPending) issue.mutate(values)
-      })}
-    >
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Agent vault access</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-6">
-          <AgentProxyNotice active={active} />
-          <Field label="Name" error={errors.name?.message}>
-            {(props) => (
-              <Input
-                {...form.register('name')}
-                {...props}
-                placeholder="laptop-claude"
-                maxLength={MAX_API_KEY_NAME_LENGTH}
-                className="md:max-w-md"
-                autoComplete="off"
-              />
-            )}
-          </Field>
+    <>
+      {/* Outside the form: the dialog's own submit must not reach it. */}
+      {verificationDialog}
+      <form
+        className="space-y-6"
+        noValidate
+        onSubmit={form.handleSubmit((values) => {
+          if (!issue.isPending) issue.mutate(values)
+        })}
+      >
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Agent vault access</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <AgentProxyNotice active={active} />
+            <Field label="Name" error={errors.name?.message}>
+              {(props) => (
+                <Input
+                  {...form.register('name')}
+                  {...props}
+                  placeholder="laptop-claude"
+                  maxLength={MAX_API_KEY_NAME_LENGTH}
+                  className="md:max-w-md"
+                  autoComplete="off"
+                />
+              )}
+            </Field>
 
-          {!vaultId && (
-            <section aria-label="Vault" className="space-y-2">
-              <h3 className="text-sm font-medium">Vault</h3>
-              {vaults.isError ? (
-                <Callout tone="error" title="Could not load vaults">
-                  <Button type="button" onClick={() => void vaults.refetch()}>
-                    Retry
-                  </Button>
-                </Callout>
-              ) : vaults.isPending ? (
-                <CardsSkeleton label="Loading vaults" />
-              ) : (
-                <Controller
-                  control={form.control}
-                  name="vault_id"
-                  render={({ field }) => (
-                    <div
-                      role="radiogroup"
-                      aria-label="Vault"
-                      className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
-                    >
-                      {vaults.data.items.map(({ vault: v, services: vs }) => (
-                        <button
-                          key={v.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={field.value === v.id}
-                          onClick={() => {
-                            if (field.value === v.id) return
-                            field.onChange(v.id)
-                            form.setValue('bundle_id', '')
-                            setBundlePage(1)
-                          }}
-                          className={cardClass(field.value === v.id)}
-                        >
-                          <span className="flex items-center justify-between gap-2 font-medium [overflow-wrap:anywhere]">
-                            {v.name}
-                            {field.value === v.id && (
-                              <Check aria-hidden="true" className="size-4" />
-                            )}
-                          </span>
-                          <span className="mt-2 block">
-                            <ServiceLogoStrip
-                              services={vs}
-                              total={v.service_ids.length}
-                            />
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                />
-              )}
-              {(vaults.data?.total ?? 0) > PAGE_SIZE && (
-                <ResponsivePagination
-                  page={vaultPage}
-                  pageSize={PAGE_SIZE}
-                  total={vaults.data?.total ?? 0}
-                  totalPages={Math.ceil((vaults.data?.total ?? 0) / PAGE_SIZE)}
-                  onPageChange={setVaultPage}
-                />
-              )}
-              {errors.vault_id && (
-                <p className="text-xs text-destructive">
-                  {errors.vault_id.message}
-                </p>
-              )}
-            </section>
-          )}
-
-          {selectedVault !== '' && (
-            <section aria-label="Access bundle" className="space-y-2">
-              <h3 className="text-sm font-medium">Access bundle</h3>
-              {bundles.isError ? (
-                <Callout tone="error" title="Could not load access bundles">
-                  <Button type="button" onClick={() => void bundles.refetch()}>
-                    Retry
-                  </Button>
-                </Callout>
-              ) : bundles.isPending ? (
-                <CardsSkeleton label="Loading access bundles" />
-              ) : bundles.data.total === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  This vault has no access bundle.{' '}
-                  <Link
-                    className="font-medium text-foreground underline"
-                    to={`/vault/vaults/${encodeURIComponent(selectedVault)}/bundles/new`}
-                  >
-                    Create access bundle
-                  </Link>
-                </p>
-              ) : (
-                <Controller
-                  control={form.control}
-                  name="bundle_id"
-                  render={({ field }) => (
-                    <div
-                      role="radiogroup"
-                      aria-label="Access bundle"
-                      className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
-                    >
-                      {bundles.data.items.map((b) => (
-                        <button
-                          key={b.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={field.value === b.id}
-                          onClick={() => field.onChange(b.id)}
-                          className={cardClass(field.value === b.id)}
-                        >
-                          <span className="flex items-center justify-between gap-2 font-medium [overflow-wrap:anywhere]">
-                            {b.name}
-                            {field.value === b.id && (
-                              <Check aria-hidden="true" className="size-4" />
-                            )}
-                          </span>
-                          <span className="mt-2 block">
-                            <ServiceLogoStrip
-                              services={services.filter((s) =>
-                                b.service_ids.includes(s.id)
-                              )}
-                              total={b.service_ids.length}
-                            />
-                          </span>
-                          <span className="mt-2 block text-xs text-muted-foreground">
-                            Sessions up to {formatLifetime(b.ttl_seconds)}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                />
-              )}
-              {(bundles.data?.total ?? 0) > PAGE_SIZE && (
-                <ResponsivePagination
-                  page={bundlePage}
-                  pageSize={PAGE_SIZE}
-                  total={bundles.data?.total ?? 0}
-                  totalPages={Math.ceil((bundles.data?.total ?? 0) / PAGE_SIZE)}
-                  onPageChange={setBundlePage}
-                />
-              )}
-              {errors.bundle_id && (
-                <p className="text-xs text-destructive">
-                  {errors.bundle_id.message}
-                </p>
-              )}
-              {bundleHasGithub ? (
-                <Callout tone="warning" title="Agents cannot use this bundle">
-                  It holds a GitHub repository service, which uses this
-                  instance&apos;s GitHub connection. Choose a bundle without
-                  one.
-                </Callout>
-              ) : (
-                bundleBlocked && (
-                  <Callout tone="warning" title="Sessions will be refused">
-                    Sessions are refused until every service in this bundle is
-                    enabled and has a credential.
+            {!vaultId && (
+              <section aria-label="Vault" className="space-y-2">
+                <h3 className="text-sm font-medium">Vault</h3>
+                {vaults.isError ? (
+                  <Callout tone="error" title="Could not load vaults">
+                    <Button type="button" onClick={() => void vaults.refetch()}>
+                      Retry
+                    </Button>
                   </Callout>
-                )
-              )}
-            </section>
-          )}
-
-          <Field
-            label="Expires in"
-            description="Required. 90 days at most."
-            error={errors.custom_date?.message}
-          >
-            {(props) => (
-              <div className="space-y-2">
-                <Controller
-                  control={form.control}
-                  name="expiry"
-                  render={({ field }) => (
-                    <Select
-                      value={field.value}
-                      onValueChange={(value) =>
-                        field.onChange(
-                          value as AgentKeyExpiryPreset | typeof CUSTOM_DATE
-                        )
-                      }
-                    >
-                      <SelectTrigger
-                        id={props.id}
-                        aria-describedby={props['aria-describedby']}
-                        className="w-full sm:w-[240px]"
+                ) : vaults.isPending ? (
+                  <CardsSkeleton label="Loading vaults" />
+                ) : (
+                  <Controller
+                    control={form.control}
+                    name="vault_id"
+                    render={({ field }) => (
+                      <div
+                        role="radiogroup"
+                        aria-label="Vault"
+                        className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
                       >
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {AGENT_KEY_EXPIRY_PRESETS.map((preset) => (
-                          <SelectItem key={preset} value={preset}>
-                            {AGENT_KEY_EXPIRY_LABELS[preset]}
-                          </SelectItem>
+                        {vaults.data.items.map(({ vault: v, services: vs }) => (
+                          <button
+                            key={v.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={field.value === v.id}
+                            onClick={() => {
+                              if (field.value === v.id) return
+                              field.onChange(v.id)
+                              form.setValue('bundle_id', '')
+                              setBundlePage(1)
+                            }}
+                            className={cardClass(field.value === v.id)}
+                          >
+                            <span className="flex items-center justify-between gap-2 font-medium [overflow-wrap:anywhere]">
+                              {v.name}
+                              {field.value === v.id && (
+                                <Check aria-hidden="true" className="size-4" />
+                              )}
+                            </span>
+                            <span className="mt-2 block">
+                              <ServiceLogoStrip
+                                services={vs}
+                                total={v.service_ids.length}
+                              />
+                            </span>
+                          </button>
                         ))}
-                        <SelectItem value={CUSTOM_DATE}>Custom date</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  )}
-                />
-                {expiry === CUSTOM_DATE && (
-                  <Input
-                    aria-label="Expiration date"
-                    aria-invalid={props['aria-invalid']}
-                    type="date"
-                    min={earliestExpiryDate()}
-                    max={agentKeyMaxDate()}
-                    className="w-full sm:w-[240px]"
-                    {...form.register('custom_date')}
+                      </div>
+                    )}
                   />
                 )}
-              </div>
+                {(vaults.data?.total ?? 0) > PAGE_SIZE && (
+                  <ResponsivePagination
+                    page={vaultPage}
+                    pageSize={PAGE_SIZE}
+                    total={vaults.data?.total ?? 0}
+                    totalPages={Math.ceil(
+                      (vaults.data?.total ?? 0) / PAGE_SIZE
+                    )}
+                    onPageChange={setVaultPage}
+                  />
+                )}
+                {errors.vault_id && (
+                  <p className="text-xs text-destructive">
+                    {errors.vault_id.message}
+                  </p>
+                )}
+              </section>
             )}
-          </Field>
-        </CardContent>
-      </Card>
 
-      {submitError !== null && (
-        <Callout tone="error" title="Could not create agent key">
-          {problemDetail(submitError, 'Check the form and retry.')}
-        </Callout>
-      )}
+            {selectedVault !== '' && (
+              <section aria-label="Access bundle" className="space-y-2">
+                <h3 className="text-sm font-medium">Access bundle</h3>
+                {bundles.isError ? (
+                  <Callout tone="error" title="Could not load access bundles">
+                    <Button
+                      type="button"
+                      onClick={() => void bundles.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  </Callout>
+                ) : bundles.isPending ? (
+                  <CardsSkeleton label="Loading access bundles" />
+                ) : bundles.data.total === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    This vault has no access bundle.{' '}
+                    <Link
+                      className="font-medium text-foreground underline"
+                      to={`/vault/vaults/${encodeURIComponent(selectedVault)}/bundles/new`}
+                    >
+                      Create access bundle
+                    </Link>
+                  </p>
+                ) : (
+                  <Controller
+                    control={form.control}
+                    name="bundle_id"
+                    render={({ field }) => (
+                      <div
+                        role="radiogroup"
+                        aria-label="Access bundle"
+                        className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
+                      >
+                        {bundles.data.items.map((b) => (
+                          <button
+                            key={b.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={field.value === b.id}
+                            onClick={() => field.onChange(b.id)}
+                            className={cardClass(field.value === b.id)}
+                          >
+                            <span className="flex items-center justify-between gap-2 font-medium [overflow-wrap:anywhere]">
+                              {b.name}
+                              {field.value === b.id && (
+                                <Check aria-hidden="true" className="size-4" />
+                              )}
+                            </span>
+                            <span className="mt-2 block">
+                              <ServiceLogoStrip
+                                services={services.filter((s) =>
+                                  b.service_ids.includes(s.id)
+                                )}
+                                total={b.service_ids.length}
+                              />
+                            </span>
+                            <span className="mt-2 block text-xs text-muted-foreground">
+                              Sessions up to {formatLifetime(b.ttl_seconds)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  />
+                )}
+                {(bundles.data?.total ?? 0) > PAGE_SIZE && (
+                  <ResponsivePagination
+                    page={bundlePage}
+                    pageSize={PAGE_SIZE}
+                    total={bundles.data?.total ?? 0}
+                    totalPages={Math.ceil(
+                      (bundles.data?.total ?? 0) / PAGE_SIZE
+                    )}
+                    onPageChange={setBundlePage}
+                  />
+                )}
+                {errors.bundle_id && (
+                  <p className="text-xs text-destructive">
+                    {errors.bundle_id.message}
+                  </p>
+                )}
+                {bundleHasGithub ? (
+                  <Callout tone="warning" title="Agents cannot use this bundle">
+                    It holds a GitHub repository service, which uses this
+                    instance&apos;s GitHub connection. Choose a bundle without
+                    one.
+                  </Callout>
+                ) : (
+                  bundleBlocked && (
+                    <Callout tone="warning" title="Sessions will be refused">
+                      Sessions are refused until every service in this bundle is
+                      enabled and has a credential.
+                    </Callout>
+                  )
+                )}
+              </section>
+            )}
 
-      <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-        {cancel}
-        <Button type="submit" aria-disabled={issue.isPending}>
-          {issue.isPending ? 'Creating…' : 'Create key'}
-        </Button>
-      </div>
-    </form>
+            <Field
+              label="Expires in"
+              description="Required. 90 days at most."
+              error={errors.custom_date?.message}
+            >
+              {(props) => (
+                <div className="space-y-2">
+                  <Controller
+                    control={form.control}
+                    name="expiry"
+                    render={({ field }) => (
+                      <Select
+                        value={field.value}
+                        onValueChange={(value) =>
+                          field.onChange(
+                            value as AgentKeyExpiryPreset | typeof CUSTOM_DATE
+                          )
+                        }
+                      >
+                        <SelectTrigger
+                          id={props.id}
+                          aria-describedby={props['aria-describedby']}
+                          className="w-full sm:w-[240px]"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {AGENT_KEY_EXPIRY_PRESETS.map((preset) => (
+                            <SelectItem key={preset} value={preset}>
+                              {AGENT_KEY_EXPIRY_LABELS[preset]}
+                            </SelectItem>
+                          ))}
+                          <SelectItem value={CUSTOM_DATE}>
+                            Custom date
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    )}
+                  />
+                  {expiry === CUSTOM_DATE && (
+                    <Input
+                      aria-label="Expiration date"
+                      aria-invalid={props['aria-invalid']}
+                      type="date"
+                      min={earliestExpiryDate()}
+                      max={agentKeyMaxDate()}
+                      className="w-full sm:w-[240px]"
+                      {...form.register('custom_date')}
+                    />
+                  )}
+                </div>
+              )}
+            </Field>
+          </CardContent>
+        </Card>
+
+        {submitError !== null && (
+          <Callout tone="error" title="Could not create agent key">
+            {problemDetail(submitError, 'Check the form and retry.')}
+          </Callout>
+        )}
+
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          {cancel}
+          <Button type="submit" aria-disabled={issue.isPending}>
+            {issue.isPending ? 'Creating…' : 'Create key'}
+          </Button>
+        </div>
+      </form>
+    </>
   )
 }
