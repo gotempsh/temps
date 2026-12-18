@@ -713,20 +713,40 @@ impl Writer {
 
     /// Counts events toward the alarms by the window they happened in, not
     /// the one open when they reach the writer (a backlog behind a slow
-    /// database, or a grant lookup that failed, can hold them for minutes):
-    /// those of the window open now with it, those of the window just closed
-    /// with that window's counts, so the events an alarm reports span less
-    /// than a window. Older ones are stored but not counted, and logged.
+    /// database, or a grant lookup that failed, can hold them for minutes),
+    /// so the events an alarm reports span less than a window. Those of the
+    /// window open until now, and of the one before it, are counted before
+    /// it closes, so its resolution sees them; the rest after. Older ones are
+    /// stored but not counted, and logged.
     fn count_by_window(&mut self, events: &[StoredEvent], now: DateTime<Utc>) -> Vec<AlertAction> {
-        let mut actions = self.window.rotate(now);
-        let since = self.window.started();
-        let previous_since = since - chrono::Duration::seconds(ALERT_WINDOW_SECS);
-        let mut previous = Vec::new();
+        let window = chrono::Duration::seconds(ALERT_WINDOW_SECS);
+        let open_since = self.window.started();
+        let open_until = open_since + window;
+        let mut actions = Vec::new();
+        let mut before_open = Vec::new();
+        let mut after_open = Vec::new();
         let mut too_old = 0usize;
         for event in events {
+            let at = event.event.at;
+            if at >= open_since && (at < open_until || now < open_until) {
+                actions.extend(self.window.count(event));
+            } else if at >= open_until {
+                after_open.push(event);
+            } else if at >= open_since - window {
+                before_open.push(event);
+            } else {
+                too_old += 1;
+            }
+        }
+        actions.extend(self.window.observe_previous_window(before_open));
+        actions.extend(self.window.rotate(now));
+        // Only after the window open until now closed: what happened since.
+        let since = self.window.started();
+        let mut previous = Vec::new();
+        for event in after_open {
             if event.event.at >= since {
-                actions.extend(self.window.observe(event, now));
-            } else if event.event.at >= previous_since {
+                actions.extend(self.window.count(event));
+            } else if event.event.at >= since - window {
                 previous.push(event);
             } else {
                 too_old += 1;

@@ -269,8 +269,16 @@ impl AlertWindow {
     }
 
     /// Counts one stored event, closing the window first if it has ended.
+    #[cfg(test)]
     pub fn observe(&mut self, event: &StoredEvent, now: DateTime<Utc>) -> Vec<AlertAction> {
         let mut actions = self.rotate(now);
+        actions.extend(self.count(event));
+        actions
+    }
+
+    /// Counts one stored event in the window open now, without closing it.
+    pub fn count(&mut self, event: &StoredEvent) -> Vec<AlertAction> {
+        let mut actions = Vec::new();
         let Some((alarm, key)) = Self::counted(event) else {
             return actions;
         };
@@ -298,7 +306,9 @@ impl AlertWindow {
     /// Counts events from the window before this one, found only now (their
     /// grant could not be looked up in time), with that window's own counts:
     /// counted with this one's they could span more than a window. Raises the
-    /// alarms they bring to the threshold.
+    /// alarms they bring to the threshold, and keeps an alarm over it open
+    /// through this window too: its events may be just as late, and the
+    /// problem is not over because they have not arrived yet.
     pub fn observe_previous_window<'a>(
         &mut self,
         events: impl IntoIterator<Item = &'a StoredEvent>,
@@ -315,6 +325,9 @@ impl AlertWindow {
             let count = self.previous.entry(counter).or_insert(0);
             *count = count.saturating_add(1);
             let count = *count;
+            if count >= alarm.threshold() {
+                self.over.insert((alarm, key.project_id));
+            }
             if count == alarm.threshold() {
                 actions.extend(self.raise(alarm, key, event, count));
             }

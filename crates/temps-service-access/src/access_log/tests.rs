@@ -2154,7 +2154,8 @@ async fn flush_backlog(ago: Duration) -> Option<AlertAction> {
     );
     let (mut writer, _, mut alarm_rx) = writer(db);
     let now = Utc::now();
-    writer.window = AlertWindow::new(now - Duration::seconds(ALERT_WINDOW_SECS + 10));
+    // The window counting now began 10 s ago; the one before it, 310 s ago.
+    writer.window = AlertWindow::new(now - Duration::seconds(10));
     writer.flush(&mut rejections(now - ago)).await;
     alarm_rx.try_recv().ok()
 }
@@ -2174,4 +2175,69 @@ async fn a_backlog_counts_by_when_its_events_happened() {
             .is_none(),
         "one older than that cannot be counted with any window"
     );
+}
+
+#[test]
+fn a_breach_found_late_keeps_its_alarm_open_through_the_next_window() {
+    let start = Utc::now();
+    let mut window = AlertWindow::new(start);
+    let rejected = stored(brokered("proxy.response").detail("status", "401"));
+    let key = (VaultAlarm::CredentialRejected, rejected.project_id);
+    window.reopen(key);
+
+    // A lagging writer: the window before's rejections arrive only now and
+    // reach the threshold. The alarm is open, so nothing is raised.
+    let late = vec![&rejected; REJECTED_THRESHOLD as usize];
+    assert!(fires(&window.observe_previous_window(late)).is_empty());
+    assert!(
+        window
+            .rotate(start + Duration::seconds(ALERT_WINDOW_SECS))
+            .is_empty(),
+        "the problem was still on: not resolved"
+    );
+    assert!(window.is_firing(key));
+    assert_eq!(
+        window.rotate(start + Duration::seconds(2 * ALERT_WINDOW_SECS)),
+        [AlertAction::Resolve {
+            alarm: key.0,
+            project_id: key.1
+        }],
+        "a quiet window after it resolves it"
+    );
+}
+
+#[tokio::test]
+async fn the_event_that_brings_a_window_to_the_threshold_counts_before_it_closes() {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![grant_row()]])
+            .append_exec_results([inserted(1)])
+            .into_connection(),
+    );
+    let (mut writer, _, mut alarm_rx) = writer(db);
+    let now = Utc::now();
+    // The window ended 5 s ago and has not closed yet; its alarm is open and
+    // it counted one rejection short of the threshold.
+    writer.window = AlertWindow::new(now - Duration::seconds(ALERT_WINDOW_SECS + 5));
+    let rejected = stored(brokered("proxy.response").detail("status", "401"));
+    let key = (VaultAlarm::CredentialRejected, rejected.project_id);
+    writer.window.reopen(key);
+    for _ in 0..REJECTED_THRESHOLD - 1 {
+        assert!(writer.window.count(&rejected).is_empty());
+    }
+
+    // The last one happened in it, but reaches the writer after it ended.
+    writer
+        .flush(
+            &mut rejections(now - Duration::seconds(10))
+                .into_iter()
+                .take(1)
+                .collect(),
+        )
+        .await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "the window was over the threshold: its alarm is not resolved"
+    );
+    assert!(writer.window.is_firing(key));
 }
