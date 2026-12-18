@@ -619,13 +619,21 @@ fn build(
     if let Some(attrs) = &f.attributes {
         for (k, v) in attrs {
             if cloud {
-                return Err(invalid(
-                    "Attribute filters are unavailable for Cloud traces",
+                // Cloud keeps attributes as a Map, whose lookup gives `''`
+                // for a missing key: the key must be present too, as with
+                // `->>`, which is NULL for one. Qualified, because the
+                // projection aliases a constant as `attributes`.
+                let present = bind(Bind::Text(k.clone()));
+                let key = bind(Bind::Text(k.clone()));
+                let value = bind(Bind::Text(v.clone()));
+                predicates.push(format!(
+                    "(mapContains(telemetry_spans.attributes, {present}) AND telemetry_spans.attributes[{key}] = {value})"
                 ));
+            } else {
+                let key = bind(Bind::Text(k.clone()));
+                let value = bind(Bind::Text(v.clone()));
+                predicates.push(format!("attributes->>{key} = {value}"));
             }
-            let key = bind(Bind::Text(k.clone()));
-            let value = bind(Bind::Text(v.clone()));
-            predicates.push(format!("attributes->>{key} = {value}"));
         }
     }
     let projection = format!("SELECT {project} AS project_id, trace_id, span_id, COALESCE(parent_span_id, '') AS parent_span_id, name, service_name, COALESCE({env}, '') AS environment, {kind} AS kind, upper(status_code) AS status, {ts} AS start_ms, duration_ms AS duration, {attrs} AS attributes, {events} AS events, {message} AS status_message FROM {table} WHERE {}", predicates.join(" AND "));

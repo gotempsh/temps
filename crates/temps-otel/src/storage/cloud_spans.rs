@@ -343,8 +343,10 @@ fn trace_filters(query: &TraceQuery) -> String {
     if query.name_pattern.is_some() {
         clauses.push("name ILIKE ?".into());
     }
+    // A Map lookup gives `''` for a missing key, so the key must be present
+    // too: `key=` matches an empty value, not every span without the key.
     for _ in query.attributes.iter().flatten() {
-        clauses.push("attributes[?] = ?".into());
+        clauses.push("(mapContains(attributes, ?) AND attributes[?] = ?)".into());
     }
     if query.attribute_path.is_some() {
         // The path itself, or it followed by a query or a fragment
@@ -386,7 +388,10 @@ fn bind_trace_filters(
         cursor = cursor.bind(format!("%{}%", escape_like(pattern)));
     }
     for (key, value) in query.attributes.iter().flatten() {
-        cursor = cursor.bind(key.clone()).bind(value.clone());
+        cursor = cursor
+            .bind(key.clone())
+            .bind(key.clone())
+            .bind(value.clone());
     }
     if let Some(wanted) = &query.attribute_path {
         let [query_prefix, fragment_prefix] = wanted.suffixed();
@@ -989,6 +994,71 @@ mod tests {
             .await
             .expect("attribute-filtered Cloud trace count");
         assert_eq!(count, 1);
+
+        // `key=` matches an empty value, not every span without the key
+        // (a Map lookup of a missing key is also `''`).
+        let empty_value = TraceQuery {
+            attributes: Some(BTreeMap::from([(
+                "gen_ai.request.model".into(),
+                String::new(),
+            )])),
+            ..window.clone()
+        };
+        let count_sql = format!(
+            "SELECT uniqExact(trace_id) FROM telemetry_spans WHERE {}",
+            trace_filters(&empty_value)
+        );
+        let count = bind_trace_filters(client.query(&count_sql), "synthetic-ref", &empty_value)
+            .fetch_one::<u64>()
+            .await
+            .expect("empty-value Cloud trace count");
+        assert_eq!(count, 0, "no span has an empty model");
+
+        // The trace summaries (the Traces page's list) apply the same
+        // attribute filter as the count, instead of refusing it.
+        let summaries = |filter: TraceQuery| crate::storage::global_traces::GlobalTraceQuery {
+            source_offset: 0,
+            scopes: vec![crate::storage::global_traces::TraceReadScope {
+                project_id: 7,
+                from: filter.start_time.expect("window start"),
+                to: filter.end_time.expect("window end"),
+                cloud: true,
+                window_clamped_at: None,
+            }],
+            filter: TraceQuery {
+                limit: Some(10),
+                offset: Some(0),
+                ..filter
+            },
+            summaries: true,
+            use_preaggregated_summaries: false,
+            lifetime_candidate_total: None,
+        };
+        let refs = BTreeMap::from([(7, "synthetic-ref".to_string())]);
+        for (filter, expected) in [
+            (by_attribute.clone(), vec!["trace-mixed"]),
+            (empty_value.clone(), Vec::new()),
+        ] {
+            let q = summaries(filter);
+            let stream = crate::storage::global_traces::clickhouse(&client, &q, Some(&refs))
+                .await
+                .expect("Cloud trace summary query");
+            let page = crate::storage::global_traces::merge(vec![stream], &q)
+                .await
+                .expect("Cloud trace summary page");
+            assert_eq!(
+                page.data
+                    .iter()
+                    .map(|r| r.trace_id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                page.total,
+                expected.len() as u64,
+                "the page and its total agree"
+            );
+        }
     }
 
     #[test]
@@ -1010,8 +1080,13 @@ mod tests {
         assert!(clause.contains("name ILIKE ?"), "{clause}");
         assert_eq!(clause.matches("attributes[?] = ?").count(), 3, "{clause}");
         assert!(clause.contains("startsWith(attributes[?], ?)"), "{clause}");
-        // project_ref, name, two attributes of two binds each, and the path's
-        // three key/value pairs: the bind order must line up with these.
-        assert_eq!(clause.matches('?').count(), 1 + 1 + 4 + 6, "{clause}");
+        assert_eq!(
+            clause.matches("mapContains(attributes, ?)").count(),
+            2,
+            "{clause}"
+        );
+        // project_ref, name, two attributes of three binds each, and the
+        // path's three key/value pairs: the bind order must line up.
+        assert_eq!(clause.matches('?').count(), 1 + 1 + 6 + 6, "{clause}");
     }
 }
