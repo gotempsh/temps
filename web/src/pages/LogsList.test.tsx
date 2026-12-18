@@ -376,3 +376,38 @@ test('filters that match nothing anywhere in the project still blame the filters
   expect(await screen.findByText('No logs found')).toBeTruthy()
   expect(screen.queryByText('No logs in Staging')).toBeNull()
 })
+
+const allSelection = {
+  environment: undefined,
+  all: true,
+  source: 'url',
+} as unknown as ProjectEnvironmentContextValue['selection']
+
+test('every environment loads the logs while the environment list is still loading', async () => {
+  const requests = renderWithBar(
+    allSelection,
+    '/logs?env=all&service=sentry.nel',
+    () => logsResponse(1),
+    { isPending: true }
+  )
+
+  expect(await screen.findByText('line 0')).toBeTruthy()
+  expect(requests.some((url) => url.searchParams.has('environment_id'))).toBe(
+    false
+  )
+})
+
+test('every environment still shows the logs when the environment list fails', async () => {
+  // A 403 or 503 on the list must not hide logs that need no environment.
+  renderWithBar(
+    allSelection,
+    '/logs?env=all&service=sentry.nel',
+    () => logsResponse(1),
+    {
+      isError: true,
+    }
+  )
+
+  expect(await screen.findByText('line 0')).toBeTruthy()
+  expect(screen.queryByText('Could not load environments')).toBeNull()
+})

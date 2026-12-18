@@ -133,12 +133,15 @@ export default function LogsList({ project }: LogsListProps) {
   // environment filter.
   const pinned = !!workload || !!traceId
   const logsEnvironmentId = pinned ? undefined : environmentId
-  // The bar resolves `?env=` only once the environment list has loaded;
-  // querying before then would list every environment under a URL that
-  // names one, so the list waits (and says so if the list cannot load).
-  const environmentPending = !pinned && !!environmentBar?.isPending
+  // The bar resolves an environment's slug (`?env=staging`) only once the
+  // environment list has loaded; querying before then would list every
+  // environment under a URL that names one, so the list waits (and says so
+  // if the list cannot load). "All environments" needs no lookup, so it
+  // never waits on the list, nor fails with it.
+  const needsEnvironmentList = !pinned && !environmentBar?.selection.all
+  const environmentPending = needsEnvironmentList && !!environmentBar?.isPending
   const environmentFailed =
-    !pinned && !environmentPending && !!environmentBar?.isError
+    needsEnvironmentList && !environmentPending && !!environmentBar?.isError
   const environmentReady = !environmentPending && !environmentFailed
   const attributeFilter = useMemo<LogAttributePredicate | undefined>(() => {
     return state.attribute_key
