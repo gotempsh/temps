@@ -30,7 +30,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails;
 use temps_core::RequestMetadata;
-use temps_flags::handlers::public::{check_context, implicit_context, merge};
+use temps_flags::handlers::public::{anonymous_subject, check_context, implicit_context, merge};
 use temps_flags::handlers::rate_limit::SlotRateLimiter;
 use temps_flags::{AttributeValue, EvalContext, FlagService};
 use temps_geo::GeoIpService;
@@ -52,6 +52,9 @@ pub struct PublicSurveysState {
     pub survey_service: Arc<SurveyService>,
     pub flag_service: Arc<FlagService>,
     pub route_table: Arc<CachedPeerTable>,
+    /// A cookieless project's daily visitor id, which survey sampling and
+    /// flag conditions use as the subject when there is no cookie.
+    pub cookieless_identity: Arc<temps_analytics::cookieless::CookielessIdentity>,
     pub geoip: Option<Arc<GeoIpService>>,
     pub project_limiter: SlotRateLimiter,
     pub address_limiter: SlotRateLimiter,
@@ -240,8 +243,16 @@ pub async fn public_surveys(
         );
     }
 
+    let subject = anonymous_subject(
+        &state.cookieless_identity,
+        project.id,
+        project.analytics_identity_mode,
+        &metadata,
+    )
+    .await;
     let implicit = implicit_context(
         &metadata,
+        &subject,
         host,
         environment.id,
         &environment.slug,

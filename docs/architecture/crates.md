@@ -188,7 +188,7 @@ Analytics, error tracking, OpenTelemetry, metrics and logs: ingest, storage and 
 
 | Crate | Description | Consumers | Binaries |
 |---|---|---|---|
-| [`temps-analytics`](../../crates/temps-analytics) | Web analytics read side: visitors, sessions, channels and UTM attribution, API traffic, instance-wide stats, ingest keys and retention | **7**: analytics-events, analytics-performance, analytics-session-replay, cli, error-tracking, insights, proxy |  |
+| [`temps-analytics`](../../crates/temps-analytics) | Web analytics read side: visitors, sessions, channels and UTM attribution, API traffic, instance-wide stats, ingest keys and retention | **9**: analytics-events, analytics-performance, analytics-session-replay, cli, error-tracking, flags, insights, proxy, surveys |  |
 | [`temps-analytics-backend`](../../crates/temps-analytics-backend) | Analytics storage abstraction: the AnalyticsBackend trait with TimescaleDB and ClickHouse implementations, migrations and retention | **3**: analytics, analytics-events, insights |  |
 | [`temps-analytics-events`](../../crates/temps-analytics-events) | Web analytics event ingest and queries: page and custom events, traffic filters, ingest rate limiting and ClickHouse fan-out | **3**: analytics-performance, cli, insights |  |
 | [`temps-analytics-funnels`](../../crates/temps-analytics-funnels) | Funnel analytics: define multi-step conversion funnels over analytics events and compute per-step conversion | **2**: cli, insights |  |

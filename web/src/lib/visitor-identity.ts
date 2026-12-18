@@ -35,6 +35,7 @@ export const IDENTITY_MODE_OPTIONS: IdentityModeOption[] = [
       'A returning visitor counts as a new visitor the next day.',
       'Unique visitors over several days are the sum of daily uniques.',
       'Visitor profiles and journeys cover one day; session replay is off.',
+      'Flag rollouts and sampled surveys can place a visitor differently each day.',
     ],
   },
 ]

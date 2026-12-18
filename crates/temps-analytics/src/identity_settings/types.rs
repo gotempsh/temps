@@ -66,6 +66,7 @@ pub const COOKIELESS_LIMITATIONS: &[&str] = &[
     "Visitor profiles and journeys cover a single day.",
     "Session replay is off: a replay needs an id stored on the device.",
     "Identify stores nothing: a user id on a daily visitor would link its days together.",
+    "Feature flag rollouts and sampled surveys place an anonymous visitor by the day's id, so their group can change from one day to the next.",
 ];
 
 impl AnalyticsIdentitySettings {

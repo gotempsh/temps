@@ -33,9 +33,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use temps_analytics::cookieless::CookielessIdentity;
 use temps_authz::{permission_guard, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::RequestMetadata;
+use temps_entities::analytics_identity_mode::AnalyticsIdentityMode;
 use temps_geo::GeoIpService;
 use temps_routes::CachedPeerTable;
 use tracing::{debug, warn};
@@ -70,6 +72,9 @@ pub const ADDRESS_LIMIT_PER_MINUTE: u32 = 600;
 pub struct PublicFlagsState {
     pub flag_service: Arc<FlagService>,
     pub route_table: Arc<CachedPeerTable>,
+    /// Today's visitor id of a cookieless project's request, the subject a
+    /// rollout buckets an anonymous visitor by when there is no cookie.
+    pub cookieless_identity: Arc<CookielessIdentity>,
     /// In-memory GeoIP lookup for the implicit `country` attribute. `None`
     /// when the geo plugin is not registered; the attribute is then absent.
     pub geoip: Option<Arc<GeoIpService>>,
@@ -489,8 +494,16 @@ async fn resolve_public_scope(
             )
         })?;
 
+    let subject = anonymous_subject(
+        &state.cookieless_identity,
+        project.id,
+        project.analytics_identity_mode,
+        metadata,
+    )
+    .await;
     let implicit = implicit_context(
         metadata,
+        &subject,
         host,
         environment.id,
         &environment.slug,
@@ -505,13 +518,63 @@ async fn resolve_public_scope(
     })
 }
 
+/// Who a same-origin request is when the page names no subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnonymousSubject {
+    pub visitor_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// The anonymous subject of a request to `project_id`'s site.
+///
+/// A persistent project's is the visitor and session the proxy keeps in its
+/// cookies. A cookieless project has no cookie (ADR 109 D3): its visitor is
+/// today's id derived from the request, the same one analytics counts, so a
+/// partial rollout or a sampled survey still reaches anonymous visitors and
+/// serves each one the same answer all day. The bucket can change the next
+/// day, when the id does. No session is derived: a flag check is not a
+/// visit, and deriving one would reserve it. A stale cookie the browser
+/// still sends is ignored. If the id cannot be derived the request has no
+/// subject, and a partial rollout is skipped as it is without a cookie.
+pub async fn anonymous_subject(
+    cookieless: &CookielessIdentity,
+    project_id: i32,
+    mode: AnalyticsIdentityMode,
+    metadata: &RequestMetadata,
+) -> AnonymousSubject {
+    if !mode.is_cookieless() {
+        return AnonymousSubject {
+            visitor_id: metadata.visitor_id_cookie.clone(),
+            session_id: metadata.session_id_cookie.clone(),
+        };
+    }
+    match cookieless
+        .visitor_id(project_id, &metadata.ip_address, &metadata.user_agent)
+        .await
+    {
+        Ok(visitor_id) => AnonymousSubject {
+            visitor_id: Some(visitor_id),
+            session_id: None,
+        },
+        Err(error) => {
+            warn!(
+                project_id,
+                %error,
+                "Could not derive the cookieless visitor a flag rollout buckets by; evaluating without a subject"
+            );
+            AnonymousSubject::default()
+        }
+    }
+}
+
 /// The attributes a same-origin request carries without the page sending
-/// them: environment, deployment, host, visitor and session cookies, browser,
-/// OS and device from the user agent, and (with GeoIP) country. Also used by
-/// the surveys endpoint, so a survey's flag condition evaluates exactly as
-/// the flag does on `/api/_temps/flags`.
+/// them: environment, deployment, host, the anonymous visitor and session
+/// ([`anonymous_subject`]), browser, OS and device from the user agent, and
+/// (with GeoIP) country. Also used by the surveys endpoint, so a survey's
+/// flag condition evaluates exactly as the flag does on `/api/_temps/flags`.
 pub async fn implicit_context(
     metadata: &RequestMetadata,
+    subject: &AnonymousSubject,
     host: &str,
     environment_id: i32,
     environment_slug: &str,
@@ -519,7 +582,7 @@ pub async fn implicit_context(
     geoip: Option<&GeoIpService>,
 ) -> EvalContext {
     let mut implicit = EvalContext {
-        key: metadata.visitor_id_cookie.clone(),
+        key: subject.visitor_id.clone(),
         attributes: HashMap::new(),
     };
     let attributes = &mut implicit.attributes;
@@ -538,10 +601,10 @@ pub async fn implicit_context(
         );
     }
     attributes.insert("host".into(), AttributeValue::String(host.to_string()));
-    if let Some(visitor) = &metadata.visitor_id_cookie {
+    if let Some(visitor) = &subject.visitor_id {
         attributes.insert("visitor_id".into(), AttributeValue::String(visitor.clone()));
     }
-    if let Some(session) = &metadata.session_id_cookie {
+    if let Some(session) = &subject.session_id {
         attributes.insert("session_id".into(), AttributeValue::String(session.clone()));
     }
     if !metadata.user_agent.is_empty() {
@@ -1129,5 +1192,172 @@ mod tests {
         let parsed: PublicFlagsRequest = parse_body(&Bytes::from_static(b"  ")).unwrap();
         assert!(parsed.key.is_none() && parsed.attributes.is_empty());
         assert!(parse_body::<PublicFlagsRequest>(&Bytes::from_static(b"{nope")).is_err());
+    }
+
+    fn browser_request(client_ip: &str, visitor_cookie: Option<&str>) -> RequestMetadata {
+        RequestMetadata {
+            ip_address: client_ip.to_string(),
+            user_agent: "Mozilla/5.0 (flags subject test)".to_string(),
+            headers: HeaderMap::new(),
+            visitor_id_cookie: visitor_cookie.map(str::to_string),
+            session_id_cookie: visitor_cookie.map(|_| "session-from-cookie".to_string()),
+            base_url: "https://site.example.test".to_string(),
+            scheme: "https".to_string(),
+            host: "site.example.test".to_string(),
+            is_secure: true,
+        }
+    }
+
+    fn half_rollout() -> crate::eval::FlagSnapshot {
+        let mut flag = delivered("new-checkout", true, 1.0).snapshot;
+        flag.environment_value = Some(serde_json::json!(false));
+        flag.rules[0].conditions.clear();
+        flag.rules[0].rollout_percentage = Some(50.0);
+        flag
+    }
+
+    /// The implicit subject is whatever `anonymous_subject` found, not the
+    /// cookie: a cookieless project's request still has one, so a 50%
+    /// rollout buckets it instead of skipping the rule for everyone.
+    #[tokio::test]
+    async fn a_cookieless_subject_reaches_a_partial_rollout() {
+        let metadata = browser_request("203.0.113.5", None);
+        let subject = AnonymousSubject {
+            visitor_id: Some("cl_daily_visitor".to_string()),
+            session_id: None,
+        };
+        let ctx = implicit_context(
+            &metadata,
+            &subject,
+            "site.example.test",
+            3,
+            "production",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(ctx.key.as_deref(), Some("cl_daily_visitor"));
+        assert_eq!(
+            ctx.attributes.get("visitor_id"),
+            Some(&AttributeValue::String("cl_daily_visitor".into()))
+        );
+        assert!(!ctx.attributes.contains_key("session_id"));
+        // Half of the daily visitors land in the rollout; without a subject
+        // none would.
+        let mut in_rollout = 0;
+        for i in 0..40 {
+            let subject = AnonymousSubject {
+                visitor_id: Some(format!("cl_daily_visitor_{i}")),
+                session_id: None,
+            };
+            let ctx = implicit_context(
+                &metadata,
+                &subject,
+                "site.example.test",
+                3,
+                "production",
+                None,
+                None,
+            )
+            .await;
+            if crate::eval::evaluate(&half_rollout(), &ctx).reason
+                == (EvalReason::PercentageRollout { index: 0 })
+            {
+                in_rollout += 1;
+            }
+        }
+        assert!(
+            (5..=35).contains(&in_rollout),
+            "a 50% rollout must bucket cookieless visitors, got {in_rollout} of 40"
+        );
+
+        let none = implicit_context(
+            &metadata,
+            &AnonymousSubject::default(),
+            "site.example.test",
+            3,
+            "production",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            crate::eval::evaluate(&half_rollout(), &none).reason,
+            EvalReason::EnvironmentValue
+        );
+    }
+
+    fn test_cookieless_identity(db: Arc<sea_orm::DatabaseConnection>) -> CookielessIdentity {
+        CookielessIdentity::new(
+            db,
+            Arc::new(
+                temps_core::EncryptionService::new(
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                )
+                .expect("valid test key"),
+            ),
+        )
+    }
+
+    /// A cookieless project's anonymous subject is today's derived visitor:
+    /// the same for one client all day, different for another client, and
+    /// never the stale cookie a browser still sends. A persistent project's
+    /// is its cookies.
+    #[tokio::test]
+    async fn the_anonymous_subject_follows_the_identity_mode() {
+        let mut test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let cookieless = test_cookieless_identity(test_db.connection_arc());
+
+        let first = anonymous_subject(
+            &cookieless,
+            7,
+            AnalyticsIdentityMode::Cookieless,
+            &browser_request("203.0.113.5", Some("stale-cookie-visitor")),
+        )
+        .await;
+        let again = anonymous_subject(
+            &cookieless,
+            7,
+            AnalyticsIdentityMode::Cookieless,
+            &browser_request("203.0.113.5", None),
+        )
+        .await;
+        let other = anonymous_subject(
+            &cookieless,
+            7,
+            AnalyticsIdentityMode::Cookieless,
+            &browser_request("198.51.100.9", None),
+        )
+        .await;
+        let derived = cookieless
+            .visitor_id(7, "203.0.113.5", "Mozilla/5.0 (flags subject test)")
+            .await
+            .expect("deriving the visitor must succeed");
+        assert_eq!(first.visitor_id.as_deref(), Some(derived.as_str()));
+        assert_eq!(first.session_id, None, "a flag check derives no session");
+        assert_eq!(first, again, "one client keeps its subject through the day");
+        assert_ne!(first.visitor_id, other.visitor_id);
+
+        let persistent = anonymous_subject(
+            &cookieless,
+            7,
+            AnalyticsIdentityMode::Persistent,
+            &browser_request("203.0.113.5", Some("cookie-visitor")),
+        )
+        .await;
+        assert_eq!(
+            persistent,
+            AnonymousSubject {
+                visitor_id: Some("cookie-visitor".to_string()),
+                session_id: Some("session-from-cookie".to_string()),
+            }
+        );
+        test_db.cleanup().await;
     }
 }
