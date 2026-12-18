@@ -252,7 +252,7 @@ impl ServiceAccessService {
                 .filter(bundles::Column::RetiredAt.is_null())
                 .filter(bundles::Column::VaultId.eq(&id))
                 .filter(Expr::cust_with_values(
-                    "NOT (service_ids <@ $1::text[])",
+                    "EXISTS (SELECT 1 FROM access_bundle_revision_services r WHERE r.bundle_id=access_bundles.id AND r.revision=access_bundles.version AND r.service_id <> ALL($1::text[]))",
                     [sea_orm::Value::from(request.service_ids.clone())],
                 ))
                 .select_only()
@@ -373,12 +373,17 @@ impl ServiceAccessService {
             .map_err(|e| AccessError::database("begin bundle save", project_id, e))?;
         self.lock_vault_management(&tx).await?;
         self.project(&tx, project_id).await?;
-        let vault = self.vault(&tx, project_id, vault_id, true).await?;
-        if request
-            .service_ids
-            .iter()
-            .any(|id| !vault.service_ids.contains(id))
-        {
+        self.vault(&tx, project_id, vault_id, true).await?;
+        // Membership rows, read under the vault lock that serializes them.
+        let members: BTreeSet<String> = temps_entities::access_vault_services::Entity::find()
+            .filter(temps_entities::access_vault_services::Column::VaultId.eq(vault_id))
+            .all(&tx)
+            .await
+            .map_err(|e| AccessError::database("read vault services", project_id, e))?
+            .into_iter()
+            .map(|row| row.service_id)
+            .collect();
+        if request.service_ids.iter().any(|id| !members.contains(id)) {
             return Err(invalid(
                 "service_ids",
                 "every service must belong to this vault",

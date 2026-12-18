@@ -371,7 +371,7 @@ async fn problem_mapping_never_leaks_database_sources() {
 async fn create_returns_masked_service_and_audits_only_metadata() {
     use std::collections::BTreeMap;
     let now = chrono::Utc::now();
-    let model = temps_entities::sandbox_access_services::Model {
+    let model = temps_entities::access_services::Model {
         retired_at: None,
         id: "svc_test".into(),
         project_id: Some(7),
@@ -417,9 +417,7 @@ async fn create_returns_masked_service_and_audits_only_metadata() {
 }
 
 use chrono::{Duration, Utc};
-use temps_entities::{
-    sandbox_access_services as services, sandbox_service_grants as grants, sandboxes,
-};
+use temps_entities::{access_grants as grants, access_services as services, sandboxes};
 
 fn policy() -> SandboxAccessPolicy {
     SandboxAccessPolicy {
@@ -461,6 +459,7 @@ fn grant() -> grants::Model {
         created_at: now,
         expires_at: now + Duration::seconds(60),
         revoked_at: None,
+        access_consumer_id: Some("consumer_sandbox_42".into()),
     }
 }
 fn sandbox() -> sandboxes::Model {
@@ -497,6 +496,20 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
     use std::collections::BTreeMap;
     let project = || BTreeMap::from([("id".to_string(), sea_orm::Value::Int(Some(7)))]);
     let count = || BTreeMap::from([("num_items".to_string(), sea_orm::Value::BigInt(Some(1)))]);
+    let revision = || {
+        BTreeMap::from([
+            ("service_id".to_string(), sea_orm::Value::from("svc_test")),
+            ("revision".to_string(), sea_orm::Value::from(1_i32)),
+            ("policy".to_string(), sea_orm::Value::from(row().policy)),
+        ])
+    };
+    let consumer = || temps_entities::access_consumers::Model {
+        id: "consumer_sandbox_42".into(),
+        kind: "sandbox".into(),
+        sandbox_id: Some(42),
+        api_key_id: None,
+        created_at: Utc::now(),
+    };
     let mut updated = row();
     updated.version = 2;
     let mut revoked = grant();
@@ -530,6 +543,7 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
                 .append_query_results([vec![sandbox()]])
                 .append_query_results([vec![count()]])
                 .append_query_results([vec![(grant(), row())]])
+                .append_query_results([vec![revision()]])
                 .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]),
             200,
             false,
@@ -539,6 +553,7 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![row()]])
                 .append_query_results([vec![sandbox()]])
+                .append_query_results([vec![consumer()]])
                 .append_query_results([vec![grant()]]),
             201,
             true,
@@ -549,7 +564,8 @@ async fn management_routes_return_typed_success_and_audit_each_write() {
                 .append_query_results([vec![sandbox()]])
                 .append_query_results([vec![grant()]])
                 .append_query_results([vec![row()]])
-                .append_query_results([vec![revoked]]),
+                .append_query_results([vec![revoked]])
+                .append_query_results([vec![revision()]]),
             200,
             true,
         ),
@@ -945,7 +961,7 @@ async fn postgres_approval_route_is_fresh_scoped_idempotent_and_audited() {
         }
     }
     assert_eq!(
-        temps_entities::sandbox_service_grants::Entity::find()
+        temps_entities::access_grants::Entity::find()
             .count(db.as_ref())
             .await
             .unwrap(),

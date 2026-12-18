@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A principal that can hold vault access (ADR-131). Only sandboxes today,
-//! one row each with the ID `consumer_sandbox_<sandbox id>`.
+//! A principal that can hold vault access (ADR-131): a sandbox
+//! (`consumer_sandbox_<sandbox id>`) or an API key scoped to an access bundle
+//! (`consumer_api_key_<api key id>`, ADR-130). Exactly one target column is
+//! set, matching the kind.
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -10,9 +12,10 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
-    /// `sandbox`.
+    /// `sandbox` or `api_key`.
     pub kind: String,
     pub sandbox_id: Option<i32>,
+    pub api_key_id: Option<i32>,
     pub created_at: temps_core::DBDateTime,
 }
 

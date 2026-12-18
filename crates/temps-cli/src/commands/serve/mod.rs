@@ -1024,6 +1024,38 @@ impl ServeCommand {
                 }
             });
 
+            // Sessions and grants older than ADR-131 phase 2 get their consumer
+            // reference in committed batches. Readers derive it from the
+            // sandbox meanwhile, so this only has to finish eventually.
+            let consumer_db = db.clone();
+            rt.spawn(async move {
+                let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
+                loop {
+                    match temps_schema::run_access_consumer_backfill(consumer_db.as_ref()).await {
+                        Ok(summary) => {
+                            if summary.sessions > 0 || summary.grants > 0 {
+                                tracing::info!(
+                                    batches = summary.batches,
+                                    sessions = summary.sessions,
+                                    grants = summary.grants,
+                                    "Filled the consumer reference of existing access sessions and grants"
+                                );
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                retry_in = ?retry_delay,
+                                error = %e,
+                                "Access consumer reference backfill failed; retrying"
+                            );
+                            tokio::time::sleep(retry_delay).await;
+                            retry_delay = next_post_migration_index_retry(retry_delay);
+                        }
+                    }
+                }
+            });
+
             let backfill_db = db.clone();
             rt.spawn(async move {
                 if let Err(e) =

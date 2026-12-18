@@ -229,7 +229,7 @@ erDiagram
     api_keys |o--o| access_consumers : "api_key_id (NEW kind)"
     sandboxes |o--o| access_consumers : "sandbox_id"
     access_consumers ||--o{ access_vault_links : "consumer_id"
-    access_consumers ||--o{ access_sessions : "consumer_id"
+    access_consumers ||--o{ access_sessions : "access_consumer_id"
     access_vault_links ||--o{ access_sessions : "link_id"
     access_bundle_revisions ||--o{ access_sessions : "approved revision"
     access_sessions ||--|{ access_grants : "session_id"

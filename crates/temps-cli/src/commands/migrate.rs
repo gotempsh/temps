@@ -360,6 +360,53 @@ async fn run_post_migration_maintenance(
         }
     }
 
+    // Sessions and grants older than ADR-131 phase 2 get their consumer
+    // reference in committed batches; an interrupted run resumes at startup.
+    match race_maintenance(
+        temps_schema::run_access_consumer_backfill(db),
+        tokio::signal::ctrl_c(),
+    )
+    .await
+    {
+        MaintenanceRace::Completed(Ok(summary)) => {
+            if summary.sessions > 0 || summary.grants > 0 {
+                info!(
+                    batches = summary.batches,
+                    sessions = summary.sessions,
+                    grants = summary.grants,
+                    "Filled the consumer reference of existing access sessions and grants"
+                );
+                if !use_json {
+                    println!(
+                        "  {} Linked {} access sessions and {} grants to their consumers",
+                        "✓".green(),
+                        summary.sessions,
+                        summary.grants
+                    );
+                }
+            }
+        }
+        MaintenanceRace::Completed(Err(error)) => {
+            info!("Access consumer backfill skipped/failed (the server resumes it at startup): {error}");
+            if !use_json {
+                println!(
+                    "  {} {}",
+                    "!".yellow(),
+                    format!("Access consumer backfill skipped: {error} (the server resumes it at startup)")
+                        .yellow()
+                );
+            }
+        }
+        MaintenanceRace::Interrupted => {
+            return Err(interrupted_maintenance_error(
+                database_url,
+                current_pid(),
+                "access consumer backfill",
+            )
+            .await)
+        }
+    }
+
     Ok(outcome)
 }
 

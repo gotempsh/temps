@@ -578,11 +578,29 @@ async fn postgres_planner_rechecks_consent_and_preserves_other_services_on_revoc
             "healthy bearer grant survives GitHub outage"
         );
     }
+    // The policy enforced is the service revision a grant references, never
+    // the copy the grant row carries (ADR-131).
+    db.execute_unprepared(
+        r#"UPDATE access_grants SET policy_snapshot='{"origin":"https://copy.invalid","path_prefixes":["/"],"methods":["GET"]}'"#,
+    )
+    .await
+    .unwrap();
     let plan = planner.prepare(identity.boot_id).await.unwrap();
     assert_eq!(plan.bindings.len(), 1);
     assert_eq!(plan.bindings[0].plan.grants().len(), 2);
     assert_eq!(plan.bindings[0].credentials.len(), 2);
     assert!(!format!("{plan:?}").contains("upstream-fixture-token"));
+    let rules = format!(
+        "{:?}",
+        plan.bindings[0]
+            .plan
+            .grants()
+            .iter()
+            .map(|g| g.rule())
+            .collect::<Vec<_>>()
+    );
+    assert!(rules.contains("api.example.com"), "{rules}");
+    assert!(!rules.contains("copy.invalid"), "{rules}");
     for grant in &grants {
         let prepared = plan.bindings[0]
             .plan

@@ -16,7 +16,7 @@ pub(super) async fn capture_service_audit_scope<C: ConnectionTrait>(
 ) -> Result<(), AccessError> {
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "INSERT INTO access_service_audit_scopes(scope_key,vault_id) SELECT $1,id FROM access_vaults WHERE retired_at IS NULL AND service_ids @> ARRAY[$2] ON CONFLICT DO NOTHING",
+        "INSERT INTO access_service_audit_scopes(scope_key,vault_id) SELECT $1,v.id FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=$2 ON CONFLICT DO NOTHING",
         [service_audit_scope_key(id, version).into(), id.into()],
     )).await.map_err(|source| AccessError::resource_database("capture service audit scope", id, source))?;
     Ok(())

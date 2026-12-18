@@ -10,6 +10,7 @@ mod credential_links;
 pub use catalog::{ServiceCatalog, ServiceCatalogEntry, ServiceCatalogQuery};
 mod consent;
 mod links;
+mod revisions;
 pub(crate) mod sessions;
 mod status;
 mod vaults;
@@ -28,9 +29,7 @@ use sea_orm::{
 };
 use std::sync::Arc;
 use temps_core::EncryptionService;
-use temps_entities::{
-    projects, sandbox_access_services as services, sandbox_service_grants as grants, sandboxes,
-};
+use temps_entities::{access_grants as grants, access_services as services, projects, sandboxes};
 
 pub struct ServiceAccessService {
     db: Arc<DatabaseConnection>,
@@ -88,7 +87,7 @@ impl ServiceAccessService {
             .filter(services::Column::RetiredAt.is_null())
             .apply_if(project_id, |q, id| {
                 q.filter(services::Column::ProjectId.eq(id)).filter(sea_orm::sea_query::Expr::cust_with_values(
-                    "(NOT EXISTS (SELECT 1 FROM access_vaults v WHERE v.retired_at IS NULL AND v.service_ids @> ARRAY[sandbox_access_services.id]) OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_links l ON l.vault_id=v.id WHERE v.retired_at IS NULL AND v.service_ids @> ARRAY[sandbox_access_services.id] AND l.project_id=$1 AND l.revoked_at IS NULL))",
+                    "(NOT EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id) OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id JOIN access_vault_links l ON l.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id AND l.project_id=$1 AND l.revoked_at IS NULL))",
                     [id],
                 ))
             })
@@ -111,7 +110,7 @@ impl ServiceAccessService {
             .filter(services::Column::RetiredAt.is_null())
             .apply_if(project_id, |q, id| {
                 q.filter(services::Column::ProjectId.eq(id)).filter(sea_orm::sea_query::Expr::cust_with_values(
-                    "(NOT EXISTS (SELECT 1 FROM access_vaults v WHERE v.retired_at IS NULL AND v.service_ids @> ARRAY[sandbox_access_services.id]) OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_links l ON l.vault_id=v.id WHERE v.retired_at IS NULL AND v.service_ids @> ARRAY[sandbox_access_services.id] AND l.project_id=$1 AND l.revoked_at IS NULL))",
+                    "(NOT EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id) OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id JOIN access_vault_links l ON l.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id AND l.project_id=$1 AND l.revoked_at IS NULL))",
                     [id],
                 ))
             })
@@ -355,12 +354,19 @@ impl ServiceAccessService {
             .await
             .map_err(|e| AccessError::database("list grants", project_id, e))?;
         let now = Utc::now();
+        let policies = Self::grant_policies(
+            self.db.as_ref(),
+            &rows.iter().map(|(grant, _)| grant).collect::<Vec<_>>(),
+            project_id,
+        )
+        .await?;
         let mut items: Vec<ServiceGrantResponse> = rows
             .into_iter()
             .map(|(grant, service)| {
                 let service = service
                     .ok_or_else(|| not_found("service", grant.service_id.clone(), project_id))?;
-                grant_response(grant, &service, sandbox_id, now)
+                let policy = enforced_policy(&policies, &grant)?;
+                grant_response(grant, policy, &service, sandbox_id, now)
             })
             .collect::<Result<_, _>>()?;
         self.observe_grants(project_id, sandbox.id, &mut items)
@@ -420,6 +426,7 @@ impl ServiceAccessService {
                 "a destroyed sandbox cannot request access",
             ));
         }
+        let consumer = Self::sandbox_consumer(&tx, sandbox.id, project_id).await?;
         let now = Utc::now();
         let grant = grants::ActiveModel {
             assignment_id: Set(None),
@@ -434,11 +441,14 @@ impl ServiceAccessService {
             created_at: Set(now),
             expires_at: Set(now + Duration::seconds(i64::from(request.ttl_seconds))),
             revoked_at: Set(None),
+            access_consumer_id: Set(Some(consumer)),
         }
         .insert(&tx)
         .await
         .map_err(|e| AccessError::database("save grant request", project_id, e))?;
-        let result = grant_response(grant, &service, sandbox_id, now)?;
+        // The grant enforces the revision recorded for `service.version`, which
+        // holds exactly this policy.
+        let result = grant_response(grant, service.policy.clone(), &service, sandbox_id, now)?;
         tx.commit()
             .await
             .map_err(|e| AccessError::database("commit grant request", project_id, e))?;
@@ -502,7 +512,9 @@ impl ServiceAccessService {
         } else {
             grant
         };
-        let mut result = grant_response(grant, &service, sandbox_id, now)?;
+        let policies = Self::grant_policies(&tx, &[&grant], project_id).await?;
+        let policy = enforced_policy(&policies, &grant)?;
+        let mut result = grant_response(grant, policy, &service, sandbox_id, now)?;
         // This mutation acknowledges intent only. The list endpoint resolves
         // whether the worker has removed it or its signed lease has expired.
         result.enforcement = GrantEnforcement::Stopping;
@@ -599,8 +611,25 @@ fn service_response(model: services::Model) -> Result<AccessServiceResponse, Acc
     })
 }
 
+/// The policy a grant enforces: its service revision's, read in one query for
+/// the page by `grant_policies`.
+fn enforced_policy(
+    policies: &std::collections::HashMap<(String, i32), serde_json::Value>,
+    grant: &grants::Model,
+) -> Result<serde_json::Value, AccessError> {
+    policies
+        .get(&(grant.service_id.clone(), grant.service_version))
+        .cloned()
+        .ok_or_else(|| AccessError::RevisionMissing {
+            kind: "service",
+            id: grant.service_id.clone(),
+            revision: grant.service_version,
+        })
+}
+
 fn grant_response(
     grant: grants::Model,
+    policy: serde_json::Value,
     service: &services::Model,
     sandbox_id: &str,
     now: chrono::DateTime<Utc>,
@@ -631,12 +660,10 @@ fn grant_response(
             "This request has not been approved. Review the service and lifetime before granting access.",
         )
     };
-    let policy = serde_json::from_value(grant.policy_snapshot).map_err(|source| {
-        AccessError::StoredPolicy {
-            id: grant.id.clone(),
-            project_id: grant.project_id,
-            source,
-        }
+    let policy = serde_json::from_value(policy).map_err(|source| AccessError::StoredPolicy {
+        id: grant.id.clone(),
+        project_id: grant.project_id,
+        source,
     })?;
     Ok(ServiceGrantResponse {
         id: grant.id,

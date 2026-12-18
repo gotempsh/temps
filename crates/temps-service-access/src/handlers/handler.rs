@@ -226,6 +226,14 @@ impl From<AccessError> for Problem {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Stored service access policy is invalid",
             ),
+            AccessError::RevisionMissing { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Service access revision is missing",
+            ),
+            AccessError::ConsumerMissing { .. } => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Service access consumer is missing",
+            ),
             AccessError::BrokerUnavailable { .. } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Service access integration unavailable",

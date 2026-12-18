@@ -145,19 +145,43 @@ binary and existing tests behave exactly as before. `down` refuses once a
 revision has been recorded since the upgrade, because that history cannot
 be rebuilt.
 
-**Phase 2: the code reads and writes the new model.**
+**Phase 2: the code reads and writes the new model
+(`m20261218_000001_access_data_model_references`).**
 - The service layer reads revisions, consumers and membership from the new
-  tables.
-- Sessions and grants get `consumer_id`, `bundle_revision` and
-  `service_revision` references, filled in for existing rows in committed
-  batches.
+  tables:
+  - a session approves the services, name and lifetime of the pinned bundle
+    revision, and lists show the name that revision had;
+  - a grant enforces, and responses show, the policy of the service
+    revision it references, never its `policy_snapshot` copy;
+  - membership checks (bundle contents, retirement, audit scopes, project
+    visibility) read `access_vault_services`. Vault responses still list
+    `service_ids` in their saved order until phase 3, since membership rows
+    have no order and the trigger keeps both identical.
+- Sessions and grants get a consumer reference and revision references:
+  - `access_consumer_id`, a foreign key to `access_consumers`. Sessions
+    already have a `consumer_id` column (the sandbox's public ID, read by the
+    previous binary), hence the longer name on both tables. A trigger fills
+    it for rows the previous binary writes. Existing rows are filled after
+    the migration in committed batches, by `temps migrate` and at startup;
+    until then readers derive it from `sandbox_id`.
+  - The revision references are composite foreign keys on the columns the
+    rows already have: `(service_id, service_version)` to
+    `access_service_revisions` and `(bundle_id, bundle_version)` to
+    `access_bundle_revisions`. No new columns are needed, and the previous
+    binary writes them unchanged. Phase 1 recorded a revision for every
+    version in use, so they hold for all history; they are added `NOT VALID`
+    and validated by the post-migration maintenance.
+  - `access_grants.session_id` is left to phase 3, with the arrays.
 - `sandbox_service_grants` is renamed to `access_grants` and
   `sandbox_access_services` to `access_services`. A writable view keeps the
-  old names for the previous binary, as ADR-103 did for runtime records.
+  old names, with the old columns, for the previous binary, as ADR-103 did
+  for runtime records. Trigger functions that named the old tables are
+  rewritten to the new names.
 - Revisions become strict: a content change without a new version is
-  refused.
+  refused (SQLSTATE 23000), from the service code and from manual SQL alike.
 - ADR-130's API key consumers land here, as a second kind in
-  `access_consumers`.
+  `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
+  issues one until ADR-130 phase 2. The downgrade refuses while one exists.
 
 **Phase 3: arrays become derived.**
 - The service code stops writing `service_ids` and `grant_ids`.
@@ -211,6 +235,15 @@ be rebuilt.
 - **Each later phase:** the previous binary runs against the new schema; a
   downgrade refuses instead of losing data; the backfill runs in committed
   batches.
+- **Phase 2** (in the migration's test, against a real database): the old
+  names read, insert (with `RETURNING`), lock and update rows; rows written
+  through them get their consumer; the batched backfill fills history and
+  is idempotent; the revision references validate on existing history; a
+  same-version content change is refused; a downgrade refuses while an API
+  key consumer exists and otherwise restores the previous schema. The
+  previous release's access test suite also runs against the new schema;
+  the only test it fails is one whose fixture edits a bundle with manual SQL
+  without moving its version, which phase 2 refuses on purpose.
 
 ## References
 

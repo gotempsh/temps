@@ -81,7 +81,28 @@ fn grant() -> grants::Model {
         created_at: now,
         expires_at: now + Duration::seconds(60),
         revoked_at: None,
+        access_consumer_id: Some("consumer_sandbox_42".into()),
     }
+}
+fn consumer() -> temps_entities::access_consumers::Model {
+    temps_entities::access_consumers::Model {
+        id: "consumer_sandbox_42".into(),
+        kind: "sandbox".into(),
+        sandbox_id: Some(42),
+        api_key_id: None,
+        created_at: Utc::now(),
+    }
+}
+/// The service revision a grant references, as `grant_policies` reads it.
+fn revision_policy() -> BTreeMap<String, sea_orm::Value> {
+    BTreeMap::from([
+        ("service_id".to_string(), "svc_test".into()),
+        ("revision".to_string(), 1_i32.into()),
+        (
+            "policy".to_string(),
+            serde_json::to_value(policy()).unwrap().into(),
+        ),
+    ])
 }
 fn sandbox() -> sandboxes::Model {
     sandboxes::Model {
@@ -210,38 +231,69 @@ fn intent_status_does_not_claim_enforcement_and_expiry_is_exact() {
     let s = row();
     let g = grant();
     let now = g.created_at;
-    let result = grant_response(g.clone(), &s, "sbx_test", now).unwrap();
+    let result = grant_response(
+        g.clone(),
+        serde_json::to_value(policy()).unwrap(),
+        &s,
+        "sbx_test",
+        now,
+    )
+    .unwrap();
     assert!(!result.connected);
     assert_eq!(result.status, ServiceGrantStatus::PendingApproval);
     assert!(result.reason.contains("has not been approved"));
     assert_eq!(
-        grant_response(g.clone(), &s, "sbx_test", g.expires_at)
-            .unwrap()
-            .status,
+        grant_response(
+            g.clone(),
+            serde_json::to_value(policy()).unwrap(),
+            &s,
+            "sbx_test",
+            g.expires_at
+        )
+        .unwrap()
+        .status,
         ServiceGrantStatus::Expired
     );
     let mut disabled = s.clone();
     disabled.enabled = false;
     assert_eq!(
-        grant_response(g.clone(), &disabled, "sbx_test", now)
-            .unwrap()
-            .status,
+        grant_response(
+            g.clone(),
+            serde_json::to_value(policy()).unwrap(),
+            &disabled,
+            "sbx_test",
+            now
+        )
+        .unwrap()
+        .status,
         ServiceGrantStatus::ServiceDisabled
     );
     let mut changed = s;
     changed.version = 2;
     assert_eq!(
-        grant_response(g.clone(), &changed, "sbx_test", now)
-            .unwrap()
-            .status,
+        grant_response(
+            g.clone(),
+            serde_json::to_value(policy()).unwrap(),
+            &changed,
+            "sbx_test",
+            now
+        )
+        .unwrap()
+        .status,
         ServiceGrantStatus::PolicyChanged
     );
     let mut revoked = g;
     revoked.revoked_at = Some(now);
     assert_eq!(
-        grant_response(revoked, &changed, "sbx_test", now)
-            .unwrap()
-            .status,
+        grant_response(
+            revoked,
+            serde_json::to_value(policy()).unwrap(),
+            &changed,
+            "sbx_test",
+            now
+        )
+        .unwrap()
+        .status,
         ServiceGrantStatus::Revoked
     );
 }
@@ -343,6 +395,7 @@ async fn grant_creation_pins_policy_and_never_provisions() {
     let s = service(
         db().append_query_results([vec![row()]])
             .append_query_results([vec![sandbox()]])
+            .append_query_results([vec![consumer()]])
             .append_query_results([vec![grant()]]),
     );
     let result = s
@@ -389,7 +442,8 @@ async fn revoke_is_scoped_versioned_and_idempotent() {
         db().append_query_results([vec![sandbox()]])
             .append_query_results([vec![g]])
             .append_query_results([vec![row()]])
-            .append_query_results([vec![revoked.clone()]]),
+            .append_query_results([vec![revoked.clone()]])
+            .append_query_results([vec![revision_policy()]]),
     );
     let response = s
         .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
@@ -402,7 +456,8 @@ async fn revoke_is_scoped_versioned_and_idempotent() {
     let s = service(
         db().append_query_results([vec![sandbox()]])
             .append_query_results([vec![revoked]])
-            .append_query_results([vec![row()]]),
+            .append_query_results([vec![row()]])
+            .append_query_results([vec![revision_policy()]]),
     );
     assert_eq!(
         s.revoke_grant(7, "sbx_test", "grant_test", 1, false, 2)
@@ -448,6 +503,7 @@ async fn list_grants_joins_services_without_n_plus_one() {
                 1_i64.into(),
             )])]])
             .append_query_results([vec![(grant(), row())]])
+            .append_query_results([vec![revision_policy()]])
             .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]),
     );
     let result = s

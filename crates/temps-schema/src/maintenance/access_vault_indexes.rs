@@ -3,21 +3,18 @@
 
 use super::{build_index_with_retry, MaintenanceProgress, SchemaError, SchemaResult};
 
+// The tables keep the names they had when each constraint was added; ADR-131
+// phase 2 renamed `sandbox_service_grants` and `sandbox_access_services` to
+// `access_grants` and `access_services`, leaving views under the old names.
 // NOT VALID enforces every new write immediately. Existing rows were already
 // protected by the former project-qualified foreign keys. Validate history
 // after DDL commits, under PostgreSQL's write-compatible validation locks.
 const CONSTRAINTS: &[(&str, &str)] = &[
     ("access_vaults_project_id_fkey", "access_vaults"),
-    (
-        "sandbox_access_services_project_id_fkey",
-        "sandbox_access_services",
-    ),
+    ("sandbox_access_services_project_id_fkey", "access_services"),
     ("access_bundles_vault_id_fkey", "access_bundles"),
     ("access_sessions_vault_id_fkey", "access_sessions"),
-    (
-        "sandbox_service_grants_service_id_fkey",
-        "sandbox_service_grants",
-    ),
+    ("sandbox_service_grants_service_id_fkey", "access_grants"),
     (
         "sandbox_access_authorizations_grant_consumer",
         "sandbox_access_authorizations",
@@ -36,11 +33,7 @@ const INDEXES: &[(&str, &str, &str)] = &[
         "access_sessions",
         "((COALESCE(link_id, CASE WHEN legacy_project_link THEN 'link_legacy_' || vault_id END)))",
     ),
-    (
-        "sandbox_service_grants_service",
-        "sandbox_service_grants",
-        "(service_id)",
-    ),
+    ("sandbox_service_grants_service", "access_grants", "(service_id)"),
     (
         "access_sessions_grants",
         "access_sessions",
@@ -78,8 +71,20 @@ const INDEXES: &[(&str, &str, &str)] = &[
     ),
     (
         "sandbox_access_services_page",
-        "sandbox_access_services",
+        "access_services",
         "(created_at DESC,id DESC)",
+    ),
+    // ADR-131 phase 2: what a consumer holds, for consumer deletion and the
+    // per-key session reads of ADR-130.
+    (
+        "access_grants_consumer",
+        "access_grants",
+        "(access_consumer_id)",
+    ),
+    (
+        "access_sessions_consumer",
+        "access_sessions",
+        "(access_consumer_id,created_at DESC,id DESC)",
     ),
 ];
 
@@ -124,7 +129,10 @@ where
             elapsed: started.elapsed(),
         });
     }
-    for &(constraint, table) in CONSTRAINTS {
+    for &(constraint, table) in CONSTRAINTS
+        .iter()
+        .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
+    {
         sqlx::query(&format!(
             "ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
         ))
@@ -177,18 +185,26 @@ pub(crate) async fn prepare_consumer_constraints(
                 reason: error.to_string(),
             })?;
         for &(name, table) in temps_migrations::GENERAL_VAULT_CONSUMER_INDEXES {
-            let table = if table == "sandbox_access_runtimes" {
-                let renamed: bool = sqlx::query_scalar("SELECT to_regclass(quote_ident(current_schema()) || '.sandbox_access_runtime_records') IS NOT NULL")
-                    .fetch_one(&mut *connection).await.map_err(|error| SchemaError::VaultIndex {
-                        index: name, operation: "resolve runtime storage for", reason: error.to_string(),
-                    })?;
-                if renamed {
-                    "sandbox_access_runtime_records"
-                } else {
-                    table
+            // Later migrations moved these tables and left views under the
+            // old names; an index belongs on the storage table.
+            let storage = match table {
+                "sandbox_access_runtimes" => Some("sandbox_access_runtime_records"),
+                "sandbox_service_grants" => Some("access_grants"),
+                _ => None,
+            };
+            let table = match storage {
+                Some(storage) => {
+                    let renamed: bool = sqlx::query_scalar("SELECT to_regclass(quote_ident(current_schema()) || '.' || quote_ident($1)) IS NOT NULL")
+                        .bind(storage).fetch_one(&mut *connection).await.map_err(|error| SchemaError::VaultIndex {
+                            index: name, operation: "resolve storage table for", reason: error.to_string(),
+                        })?;
+                    if renamed {
+                        storage
+                    } else {
+                        table
+                    }
                 }
-            } else {
-                table
+                None => table,
             };
             let exists = sqlx::query_scalar::<_, bool>("SELECT to_regclass(quote_ident(current_schema()) || '.' || quote_ident($1)) IS NOT NULL")
                 .bind(table).fetch_one(&mut *connection).await.map_err(|error| SchemaError::VaultIndex {
@@ -284,13 +300,17 @@ mod tests {
             before, 0,
             "the migration must not scan retained history to build indexes"
         );
-        let constraints: Vec<&str> = CONSTRAINTS.iter().map(|c| c.0).collect();
+        let constraints: Vec<&str> = CONSTRAINTS
+            .iter()
+            .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
+            .map(|c| c.0)
+            .collect();
         let unvalidated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND NOT c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();
-        assert_eq!(unvalidated, CONSTRAINTS.len() as i64);
+        assert_eq!(unvalidated, constraints.len() as i64);
         build(&mut connection, &|_| {}).await.unwrap();
         build(&mut connection, &|_| {}).await.unwrap();
         let validated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();
-        assert_eq!(validated, CONSTRAINTS.len() as i64);
+        assert_eq!(validated, constraints.len() as i64);
         let valid=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname=ANY($1) AND i.indisvalid").bind(&names).fetch_one(&mut *connection).await.unwrap();
         assert_eq!(valid, INDEXES.len() as i64);
         drop(connection);

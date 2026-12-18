@@ -21,6 +21,10 @@ pub use error_tracking_backfill::{
     index_unnumbered_error_groups, release_order_batch, short_id_batch, Batch,
     UNNUMBERED_GROUPS_INDEX,
 };
+mod access_consumer_backfill;
+pub use access_consumer_backfill::{
+    backfill_access_consumer_references, AccessConsumerBackfillSummary,
+};
 mod general_vault_backfill;
 pub use general_vault_backfill::backfill_legacy_vault_links;
 mod vault_audit_backfill;
@@ -113,3 +117,7 @@ pub use migration::m20261105_000001_project_data_purges::{
 pub use migration::m20261113_000002_general_access_vaults::{
     GENERAL_VAULT_CONSUMER_INDEXES, GENERAL_VAULT_MIGRATION,
 };
+
+/// Constraints the access data model references migration adds `NOT VALID`;
+/// `temps_schema`'s post-migration maintenance validates them.
+pub use migration::m20261218_000001_access_data_model_references::ACCESS_REFERENCE_CONSTRAINTS;

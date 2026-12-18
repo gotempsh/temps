@@ -1,0 +1,514 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Phase 2 of ADR-131: sessions and grants reference the consolidated access
+//! model, and the tables lose their `sandbox_` prefix.
+//!
+//! - `sandbox_service_grants` becomes `access_grants` and
+//!   `sandbox_access_services` becomes `access_services`. The old names stay as
+//!   automatically updatable views with the previous column list, so the
+//!   previous binary keeps reading, writing and locking rows through them
+//!   (ADR-103 did the same for runtime records). Triggers, indexes and foreign
+//!   keys follow the renamed tables; the trigger functions that named the old
+//!   tables are rewritten to the new names.
+//! - `access_grants` and `access_sessions` get `access_consumer_id`, a foreign
+//!   key to `access_consumers`. Sessions already have a `consumer_id` column
+//!   (the sandbox's public ID, still read by the previous binary), hence the
+//!   longer name. A trigger fills it for rows the previous binary inserts;
+//!   existing rows are filled afterwards in committed batches
+//!   (`backfill_access_consumer_references`), never under this migration's
+//!   locks.
+//! - A grant's `(service_id, service_version)` references the service
+//!   revision it enforces and a session's `(bundle_id, bundle_version)` the
+//!   bundle revision it was approved for. Phase 1 recorded a revision for every
+//!   version an existing grant or session uses, and the foreign keys protect
+//!   every existing row from deletion, so both hold for all history. They are
+//!   added `NOT VALID` (enforced for every new write at once) and validated by
+//!   the post-migration maintenance, under write-compatible locks.
+//! - Revisions become strict: a content change without a new version is
+//!   refused instead of amending the recorded revision.
+//! - `access_consumers` gains the `api_key` kind (ADR-130). Nothing issues
+//!   one yet.
+//!
+//! `down` restores the previous schema. It refuses while a consumer of kind
+//! `api_key` exists, since that history has no place in the old schema.
+
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+/// Constraints added `NOT VALID` here and validated after the migration
+/// commits, as (constraint, table).
+pub const ACCESS_REFERENCE_CONSTRAINTS: &[(&str, &str)] = &[
+    ("access_grants_service_revision", "access_grants"),
+    ("access_grants_consumer_matches", "access_grants"),
+    ("access_sessions_bundle_revision", "access_sessions"),
+    ("access_sessions_consumer_matches", "access_sessions"),
+];
+
+/// The columns of the old tables, exactly as the previous binary knows them.
+const GRANT_COLUMNS: &str = "id, project_id, service_id, sandbox_id, service_version, \
+     policy_snapshot, created_by, version, created_at, expires_at, revoked_at, assignment_id";
+const SERVICE_COLUMNS: &str = "id, project_id, name, policy, max_ttl_seconds, enabled, \
+     credential_encrypted, version, created_at, updated_at, retired_at";
+
+/// Functions whose bodies named the old tables. Renaming leaves their text
+/// untouched, so they are rewritten to the storage tables.
+const RENAMED_IN_FUNCTIONS: &str = "'access_vault_link_revoked','sandbox_access_service_changed',\
+     'revoke_legacy_vault_standalone_consent','fence_vault_membership_consent',\
+     'access_vault_audit_attribute'";
+
+/// The grant columns whose change wakes the workers. Every column except
+/// `access_consumer_id`, so the backfill does not replan every worker.
+const GRANT_CHANGE_COLUMNS: &str = "project_id, service_id, sandbox_id, service_version, \
+     policy_snapshot, created_by, version, created_at, expires_at, revoked_at, assignment_id";
+
+fn up_sql() -> String {
+    format!(
+        r#"
+ALTER TABLE access_consumers ADD COLUMN IF NOT EXISTS api_key_id integer UNIQUE REFERENCES api_keys(id) ON DELETE CASCADE;
+ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumer_target;
+ALTER TABLE access_consumers ADD CONSTRAINT access_consumer_target CHECK (
+ (kind = 'sandbox' AND sandbox_id IS NOT NULL AND api_key_id IS NULL)
+ OR (kind = 'api_key' AND api_key_id IS NOT NULL AND sandbox_id IS NULL));
+ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumer_id;
+ALTER TABLE access_consumers ADD CONSTRAINT access_consumer_id
+ CHECK (id = 'consumer_' || kind || '_' || COALESCE(sandbox_id, api_key_id));
+
+DO $$ BEGIN
+ IF to_regclass('access_grants') IS NULL THEN
+  ALTER TABLE sandbox_service_grants RENAME TO access_grants;
+ END IF;
+ IF to_regclass('access_services') IS NULL THEN
+  ALTER TABLE sandbox_access_services RENAME TO access_services;
+ END IF;
+END $$;
+CREATE OR REPLACE VIEW sandbox_service_grants AS SELECT {GRANT_COLUMNS} FROM access_grants;
+CREATE OR REPLACE VIEW sandbox_access_services AS SELECT {SERVICE_COLUMNS} FROM access_services;
+DO $$ DECLARE definition text; BEGIN
+ FOR definition IN SELECT pg_get_functiondef(p.oid) FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = current_schema() AND p.proname IN ({RENAMED_IN_FUNCTIONS})
+ LOOP
+  EXECUTE replace(replace(definition, 'sandbox_service_grants', 'access_grants'),
+                  'sandbox_access_services', 'access_services');
+ END LOOP;
+END $$;
+
+ALTER TABLE access_grants ADD COLUMN IF NOT EXISTS access_consumer_id text
+ REFERENCES access_consumers(id) ON DELETE CASCADE;
+ALTER TABLE access_sessions ADD COLUMN IF NOT EXISTS access_consumer_id text
+ REFERENCES access_consumers(id) ON DELETE CASCADE;
+ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_consumer_matches;
+ALTER TABLE access_grants ADD CONSTRAINT access_grants_consumer_matches CHECK (
+ access_consumer_id IS NULL OR sandbox_id IS NULL
+ OR access_consumer_id = 'consumer_sandbox_' || sandbox_id) NOT VALID;
+ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_consumer_matches;
+ALTER TABLE access_sessions ADD CONSTRAINT access_sessions_consumer_matches CHECK (
+ access_consumer_id IS NULL OR sandbox_id IS NULL
+ OR access_consumer_id = 'consumer_sandbox_' || sandbox_id) NOT VALID;
+ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_service_revision;
+ALTER TABLE access_grants ADD CONSTRAINT access_grants_service_revision
+ FOREIGN KEY (service_id, service_version)
+ REFERENCES access_service_revisions(service_id, revision) NOT VALID;
+ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_bundle_revision;
+ALTER TABLE access_sessions ADD CONSTRAINT access_sessions_bundle_revision
+ FOREIGN KEY (bundle_id, bundle_version)
+ REFERENCES access_bundle_revisions(bundle_id, revision) NOT VALID;
+
+-- Rows the previous binary inserts name only their sandbox.
+CREATE OR REPLACE FUNCTION access_fill_consumer() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ IF NEW.access_consumer_id IS NULL AND NEW.sandbox_id IS NOT NULL THEN
+  NEW.access_consumer_id := 'consumer_sandbox_' || NEW.sandbox_id;
+ END IF;
+ RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS access_grants_fill_consumer ON access_grants;
+CREATE TRIGGER access_grants_fill_consumer BEFORE INSERT ON access_grants
+ FOR EACH ROW EXECUTE FUNCTION access_fill_consumer();
+DROP TRIGGER IF EXISTS access_sessions_fill_consumer ON access_sessions;
+CREATE TRIGGER access_sessions_fill_consumer BEFORE INSERT ON access_sessions
+ FOR EACH ROW EXECUTE FUNCTION access_fill_consumer();
+
+-- Filling the consumer reference changes nothing a worker enforces.
+DROP TRIGGER IF EXISTS sandbox_access_grant_revision ON access_grants;
+CREATE TRIGGER sandbox_access_grant_revision AFTER UPDATE OF {GRANT_CHANGE_COLUMNS} ON access_grants
+ FOR EACH ROW EXECUTE FUNCTION sandbox_access_grant_changed();
+
+-- A recorded revision never changes: new content needs a new version.
+CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds)
+  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds)
+  ON CONFLICT (service_id, revision) DO NOTHING;
+ IF NOT FOUND AND EXISTS (
+  SELECT 1 FROM access_service_revisions r
+  WHERE r.service_id = NEW.id AND r.revision = NEW.version
+    AND (r.policy IS DISTINCT FROM NEW.policy OR r.max_ttl_seconds IS DISTINCT FROM NEW.max_ttl_seconds))
+ THEN
+  RAISE EXCEPTION 'Access service % revision % is already recorded with a different policy or lifetime; save the change as a new version', NEW.id, NEW.version
+   USING ERRCODE = 'integrity_constraint_violation';
+ END IF;
+ RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds)
+  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds)
+  ON CONFLICT (bundle_id, revision) DO NOTHING;
+ IF FOUND THEN
+  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
+   SELECT NEW.id, NEW.version, service_id FROM unnest(NEW.service_ids) AS service_id
+   ON CONFLICT DO NOTHING;
+ ELSIF EXISTS (
+  SELECT 1 FROM access_bundle_revisions r
+  WHERE r.bundle_id = NEW.id AND r.revision = NEW.version
+    AND (r.vault_id IS DISTINCT FROM NEW.vault_id OR r.name IS DISTINCT FROM NEW.name
+         OR r.ttl_seconds IS DISTINCT FROM NEW.ttl_seconds))
+  OR ARRAY(SELECT s.service_id FROM access_bundle_revision_services s
+           WHERE s.bundle_id = NEW.id AND s.revision = NEW.version ORDER BY 1)
+     IS DISTINCT FROM ARRAY(SELECT DISTINCT unnest(NEW.service_ids) ORDER BY 1)
+ THEN
+  RAISE EXCEPTION 'Access bundle % revision % is already recorded with a different name, lifetime or services; save the change as a new version', NEW.id, NEW.version
+   USING ERRCODE = 'integrity_constraint_violation';
+ END IF;
+ RETURN NULL;
+END $$;
+"#
+    )
+}
+
+fn down_sql() -> String {
+    format!(
+        r#"
+DO $$ DECLARE agents bigint; BEGIN
+ SELECT count(*) INTO agents FROM access_consumers WHERE kind = 'api_key';
+ IF agents > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade the access data model references: % API key consumers exist and the previous schema has no place for them', agents;
+ END IF;
+END $$;
+
+-- Phase 1's amending revision triggers.
+CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds)
+  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds)
+  ON CONFLICT (service_id, revision) DO UPDATE
+   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false
+   WHERE access_service_revisions.policy IS DISTINCT FROM EXCLUDED.policy
+      OR access_service_revisions.max_ttl_seconds IS DISTINCT FROM EXCLUDED.max_ttl_seconds;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds)
+  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds)
+  ON CONFLICT (bundle_id, revision) DO UPDATE
+   SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name,
+       ttl_seconds = EXCLUDED.ttl_seconds, recovered = false;
+ DELETE FROM access_bundle_revision_services
+  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (NEW.service_ids);
+ INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
+  SELECT NEW.id, NEW.version, service_id FROM unnest(NEW.service_ids) AS service_id
+  ON CONFLICT DO NOTHING;
+ RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS sandbox_access_grant_revision ON access_grants;
+CREATE TRIGGER sandbox_access_grant_revision AFTER UPDATE ON access_grants
+ FOR EACH ROW EXECUTE FUNCTION sandbox_access_grant_changed();
+DROP TRIGGER IF EXISTS access_grants_fill_consumer ON access_grants;
+DROP TRIGGER IF EXISTS access_sessions_fill_consumer ON access_sessions;
+DROP FUNCTION IF EXISTS access_fill_consumer();
+ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_bundle_revision;
+ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_service_revision;
+ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_consumer_matches;
+ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_consumer_matches;
+DROP INDEX IF EXISTS access_sessions_consumer;
+DROP INDEX IF EXISTS access_grants_consumer;
+ALTER TABLE access_sessions DROP COLUMN IF EXISTS access_consumer_id;
+ALTER TABLE access_grants DROP COLUMN IF EXISTS access_consumer_id;
+
+DO $$ DECLARE definition text; BEGIN
+ FOR definition IN SELECT pg_get_functiondef(p.oid) FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = current_schema() AND p.proname IN ({RENAMED_IN_FUNCTIONS})
+ LOOP
+  EXECUTE replace(replace(definition, 'access_grants', 'sandbox_service_grants'),
+                  'access_services', 'sandbox_access_services');
+ END LOOP;
+END $$;
+DROP VIEW IF EXISTS sandbox_service_grants;
+DROP VIEW IF EXISTS sandbox_access_services;
+ALTER TABLE access_grants RENAME TO sandbox_service_grants;
+ALTER TABLE access_services RENAME TO sandbox_access_services;
+
+ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumer_id;
+ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumer_target;
+ALTER TABLE access_consumers DROP COLUMN IF EXISTS api_key_id;
+ALTER TABLE access_consumers ADD CONSTRAINT access_consumer_target CHECK (kind = 'sandbox' AND sandbox_id IS NOT NULL);
+ALTER TABLE access_consumers ADD CONSTRAINT access_consumer_id CHECK (id = 'consumer_' || kind || '_' || sandbox_id);
+"#
+    )
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(&up_sql())
+            .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(&down_sql())
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    /// Written by the previous binary before the upgrade: a service at version
+    /// 2 whose older grant still holds version 1, a bundle with a session, and
+    /// the grants of that session.
+    const PRE_UPGRADE: &str = r#"
+INSERT INTO users(id,name,email) VALUES(9951,'Fixture','access-references-fixture@example.com');
+INSERT INTO projects(id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at)
+ VALUES(9951,'Fixture','repo','owner','/','main','nodejs','access-references-fixture',now(),now());
+INSERT INTO sandboxes(id,public_id,name,user_id,project_id,status,backend) VALUES
+ (9951,'sbx_refs_one','One',9951,9951,'running','docker'),
+ (9952,'sbx_refs_two','Two',9951,9951,'running','docker');
+INSERT INTO sandbox_access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version)
+ VALUES('svc_refs',9951,'Refs','{"v":1}',600,true,'encrypted-fixture',1);
+UPDATE sandbox_access_services SET policy='{"v":2}', version=2 WHERE id='svc_refs';
+INSERT INTO access_vaults(id,name,service_ids) VALUES('vault_refs','Refs',ARRAY['svc_refs']);
+INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
+ VALUES('bundle_refs','vault_refs','Refs',ARRAY['svc_refs'],600,1);
+INSERT INTO sandbox_service_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at) VALUES
+ ('grant_refs_a',9951,'svc_refs',9951,1,'{"v":1}',9951,now()+interval '1 hour'),
+ ('grant_refs_b',9951,'svc_refs',9952,2,'{"v":2}',9951,now()+interval '1 hour'),
+ ('grant_refs_c',9951,'svc_refs',9952,2,'{"v":2}',9951,now()+interval '1 hour');
+INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at)
+ VALUES('session_refs','vault_refs','bundle_refs','Refs',1,'sandbox','sbx_refs_two',9952,9951,'{}',ARRAY['grant_refs_b'],now(),now()+interval '1 hour');
+"#;
+
+    async fn strings(db: &sea_orm::DatabaseConnection, sql: &str) -> Vec<String> {
+        db.query_all(Statement::from_string(DbBackend::Postgres, sql))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect()
+    }
+
+    async fn relkind(db: &sea_orm::DatabaseConnection, name: &str) -> String {
+        strings(
+            db,
+            &format!("SELECT coalesce((SELECT relkind::text FROM pg_class WHERE oid = to_regclass('{name}')), '-')"),
+        )
+        .await
+        .remove(0)
+    }
+
+    #[tokio::test]
+    async fn previous_binary_keeps_working_and_references_hold() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model references: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+
+        // Start from the schema before this migration, with existing history.
+        Migration.down(&manager).await.unwrap();
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        // The tables moved; the old names are views over them.
+        assert_eq!(relkind(&db, "access_grants").await, "r");
+        assert_eq!(relkind(&db, "access_services").await, "r");
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "v");
+        assert_eq!(relkind(&db, "sandbox_access_services").await, "v");
+
+        // History is not rewritten under the migration's locks: the batched
+        // backfill fills it, one committed batch per row here.
+        let unfilled = "SELECT id FROM access_grants WHERE access_consumer_id IS NULL \
+             UNION ALL SELECT id FROM access_sessions WHERE access_consumer_id IS NULL ORDER BY 1";
+        assert_eq!(strings(&db, unfilled).await.len(), 4);
+        let summary = crate::access_consumer_backfill::backfill_in_batches(&db, 1)
+            .await
+            .unwrap();
+        assert_eq!((summary.sessions, summary.grants), (1, 3));
+        assert_eq!(summary.batches, 4);
+        assert!(strings(&db, unfilled).await.is_empty());
+        assert_eq!(
+            strings(&db, "SELECT id || ' ' || access_consumer_id FROM access_grants ORDER BY 1").await,
+            [
+                "grant_refs_a consumer_sandbox_9951",
+                "grant_refs_b consumer_sandbox_9952",
+                "grant_refs_c consumer_sandbox_9952",
+            ]
+        );
+        // A second run finds nothing to do.
+        let again = crate::access_consumer_backfill::backfill_in_batches(&db, 1000)
+            .await
+            .unwrap();
+        assert_eq!((again.sessions, again.grants), (0, 0));
+
+        // The references hold for all history, so maintenance can validate them.
+        for (constraint, table) in ACCESS_REFERENCE_CONSTRAINTS {
+            db.execute_unprepared(&format!("ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"))
+                .await
+                .unwrap();
+        }
+
+        // The previous binary writes through the old names, without the new
+        // column; its rows get their consumer, and RETURNING and row locks work.
+        let returned = strings(
+            &db,
+            r#"INSERT INTO sandbox_service_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,version,created_at,expires_at)
+               VALUES('grant_refs_new',9951,'svc_refs',9951,2,'{"v":2}',9951,1,now(),now()+interval '1 hour') RETURNING id"#,
+        )
+        .await;
+        assert_eq!(returned, ["grant_refs_new"]);
+        assert_eq!(
+            strings(&db, "SELECT access_consumer_id FROM access_grants WHERE id='grant_refs_new'").await,
+            ["consumer_sandbox_9951"]
+        );
+        db.execute_unprepared(
+            "BEGIN; SELECT id FROM sandbox_service_grants WHERE id='grant_refs_new' FOR UPDATE; \
+             UPDATE sandbox_service_grants SET revoked_at=now(), version=version+1 WHERE id='grant_refs_new'; COMMIT",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            r#"INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at)
+               VALUES('session_refs_new','vault_refs','bundle_refs','Refs',1,'sandbox','sbx_refs_one',9951,9951,'{}',ARRAY['grant_refs_new'],now(),now()+interval '1 hour')"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            strings(&db, "SELECT access_consumer_id FROM access_sessions WHERE id='session_refs_new'").await,
+            ["consumer_sandbox_9951"]
+        );
+        let service = strings(
+            &db,
+            r#"INSERT INTO sandbox_access_services(id,name,policy,max_ttl_seconds) VALUES('svc_refs_new','New','{"n":1}',60) RETURNING id || ' ' || enabled::text || ' ' || version"#,
+        )
+        .await;
+        assert_eq!(service, ["svc_refs_new true 1"]);
+        assert_eq!(
+            strings(&db, "SELECT service_id || ' ' || revision FROM access_service_revisions WHERE service_id='svc_refs_new'").await,
+            ["svc_refs_new 1"]
+        );
+        // The trigger functions follow the renamed tables.
+        assert!(strings(
+            &db,
+            "SELECT proname::text FROM pg_proc WHERE prosrc LIKE '%sandbox_service_grants%' OR prosrc LIKE '%sandbox_access_services%'"
+        )
+        .await
+        .is_empty());
+
+        // A grant must enforce a recorded revision, and a session be approved
+        // for one.
+        let unrecorded = db
+            .execute_unprepared(
+                r#"INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,expires_at)
+                   VALUES('grant_refs_bad',9951,'svc_refs',9951,7,'{}',now()+interval '1 hour')"#,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(unrecorded.contains("access_grants_service_revision"), "{unrecorded}");
+        // A consumer reference must name the grant's own sandbox.
+        let mismatched = db
+            .execute_unprepared(
+                r#"INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,expires_at,access_consumer_id)
+                   VALUES('grant_refs_bad',9951,'svc_refs',9951,2,'{}',now()+interval '1 hour','consumer_sandbox_9952')"#,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(mismatched.contains("access_grants_consumer_matches"), "{mismatched}");
+
+        // Revisions are strict: changed content needs a new version.
+        for refused in [
+            r#"UPDATE sandbox_access_services SET policy='{"v":"edited"}' WHERE id='svc_refs'"#,
+            "UPDATE access_services SET max_ttl_seconds=300 WHERE id='svc_refs'",
+            "UPDATE access_bundles SET name='Renamed' WHERE id='bundle_refs'",
+            "UPDATE access_bundles SET service_ids=ARRAY['svc_refs','svc_refs_new'] WHERE id='bundle_refs'",
+        ] {
+            let error = db.execute_unprepared(refused).await.unwrap_err().to_string();
+            assert!(error.contains("save the change as a new version"), "{refused}: {error}");
+        }
+        // Rewriting identical content, and every versioned edit, still works.
+        db.execute_unprepared(
+            r#"UPDATE access_services SET policy='{"v":2}', updated_at=now() WHERE id='svc_refs';
+               UPDATE access_bundles SET service_ids=ARRAY['svc_refs'] WHERE id='bundle_refs';
+               UPDATE access_services SET policy='{"v":3}', version=3 WHERE id='svc_refs';
+               UPDATE access_bundles SET name='Renamed', version=2 WHERE id='bundle_refs'"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            strings(&db, "SELECT revision || ' ' || policy::text FROM access_service_revisions WHERE service_id='svc_refs' ORDER BY revision").await,
+            [r#"1 {"v": 1}"#, r#"2 {"v": 2}"#, r#"3 {"v": 3}"#]
+        );
+
+        // An API key is a second kind of consumer, with exactly one target.
+        db.execute_unprepared(
+            "INSERT INTO api_keys(id,name,key_hash,key_prefix,user_id,role_type) VALUES(9951,'Agent','hash-refs-fixture','tk_refs',9951,'admin'); \
+             INSERT INTO access_consumers(id,kind,api_key_id) VALUES('consumer_api_key_9951','api_key',9951)",
+        )
+        .await
+        .unwrap();
+        for invalid in [
+            "INSERT INTO access_consumers(id,kind,api_key_id,sandbox_id) VALUES('consumer_api_key_9951','api_key',9951,9951)",
+            "INSERT INTO access_consumers(id,kind,api_key_id) VALUES('consumer_api_key_1','api_key',9951)",
+            "INSERT INTO access_consumers(id,kind,sandbox_id) VALUES('consumer_api_key_9952','api_key',9952)",
+        ] {
+            assert!(db.execute_unprepared(invalid).await.is_err(), "{invalid}");
+        }
+
+        // The previous schema has no place for it, so the downgrade refuses.
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(refused.contains("1 API key consumers exist"), "{refused}");
+
+        // Without it, down restores the previous schema and up is repeatable.
+        db.execute_unprepared("DELETE FROM api_keys WHERE id=9951").await.unwrap();
+        assert!(strings(&db, "SELECT id FROM access_consumers WHERE kind='api_key'").await.is_empty());
+        Migration.down(&manager).await.unwrap();
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
+        assert_eq!(relkind(&db, "access_grants").await, "-");
+        assert_eq!(
+            strings(&db, "SELECT count(*)::text FROM sandbox_service_grants").await,
+            ["4"]
+        );
+        // Phase 1's amending triggers are back.
+        db.execute_unprepared("UPDATE access_bundles SET name='Amended' WHERE id='bundle_refs'")
+            .await
+            .unwrap();
+        Migration.up(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+        assert_eq!(relkind(&db, "sandbox_access_services").await, "v");
+
+        test.cleanup().await;
+    }
+}

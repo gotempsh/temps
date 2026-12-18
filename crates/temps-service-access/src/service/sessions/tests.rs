@@ -321,6 +321,213 @@ async fn sessions_are_atomic_scoped_expiring_revocable_and_retry_safe() {
     test.cleanup().await;
 }
 
+/// ADR-131 phase 2: a session and its grants reference their consumer, and
+/// what was approved is read from the recorded revisions, not from the copies
+/// the rows carry or from the live bundle and vault rows.
+#[tokio::test]
+async fn sessions_reference_their_consumer_and_read_approved_revisions() {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping Vault session references: Docker unavailable");
+        return;
+    }
+    let mut test = temps_test_utils::TestDatabase::with_migrations()
+        .await
+        .unwrap();
+    let db = test.connection_arc();
+    db.execute_unprepared("INSERT INTO users (id,name,email) VALUES (9711,'Revision user','session-revisions@example.com'); INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at) VALUES (9711,'Revision tests','repo','owner','/','main','nodejs','session-revision-tests',now(),now()); INSERT INTO sandboxes (id,public_id,name,user_id,project_id,status,backend) VALUES (9711,'sbx_revisions','revisions',9711,9711,'running','docker')").await.unwrap();
+    let encryption = super::super::tests::encryption();
+    let service = ServiceAccessService::new(
+        db.clone(),
+        encryption.clone(),
+        Arc::new(UnavailableTokenlessBroker),
+    );
+    let vault = service
+        .save_vault(
+            9711,
+            None,
+            SaveAccessVault {
+                name: "Revisions".into(),
+                service_ids: vec![],
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for index in 0..2 {
+        let saved = service
+            .save_service(
+                9711,
+                None,
+                SaveAccessService {
+                    vault_id: Some(vault.id.clone()),
+                    name: format!("API {index}"),
+                    policy: SandboxAccessPolicy {
+                        provider: None,
+                        origin: "https://api.example.com".into(),
+                        path_prefixes: vec!["/v1".into()],
+                        methods: vec![AccessMethod::Get],
+                        github_repository: None,
+                        delivery: None,
+                    },
+                    max_ttl_seconds: 900,
+                    enabled: true,
+                    credential: Some(SecretString::new("fixture-token")),
+                    clear_credential: false,
+                    expected_version: None,
+                },
+            )
+            .await
+            .unwrap();
+        ids.push(saved.id);
+    }
+    let bundle = service
+        .save_bundle(
+            9711,
+            &vault.id,
+            None,
+            SaveAccessBundle {
+                name: "Approved name".into(),
+                service_ids: ids.clone(),
+                ttl_seconds: 300,
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    let worker = WorkerControl::new(Arc::new(HostAudit));
+    AuthorityStore::new(db.clone(), encryption, Arc::new(NoopAuditLogger))
+        .register(None, &worker.identity())
+        .await
+        .unwrap();
+    let observed = HostObservation {
+        worker: worker.identity(),
+        incarnation: Uuid::new_v4(),
+        node_id: None,
+        container_id: "immutable-revision-container".into(),
+        container_name: "temps-sandbox-revisions".into(),
+        backend: "docker".into(),
+    };
+    let mut input = request();
+    input.bundle_id = bundle.id.clone();
+    input.consumer = AccessSessionConsumer::Sandbox {
+        sandbox_id: "sbx_revisions".into(),
+    };
+    input.services = ids
+        .iter()
+        .map(|id| SessionServiceVersion {
+            service_id: id.clone(),
+            version: 1,
+        })
+        .collect();
+    let issued = service
+        .authorize_session(9711, &vault.id, 9711, false, input, observed)
+        .await
+        .unwrap();
+
+    // The session and every grant name the sandbox's consumer row.
+    let row = sessions::Entity::find_by_id(&issued.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.access_consumer_id.as_deref(),
+        Some("consumer_sandbox_9711")
+    );
+    let held = grants::Entity::find()
+        .filter(grants::Column::Id.is_in(row.grant_ids.clone()))
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 2);
+    assert!(held
+        .iter()
+        .all(|g| g.access_consumer_id.as_deref() == Some("consumer_sandbox_9711")));
+
+    // Copies on the rows no longer answer what was approved: the bundle name
+    // and each grant's policy come from the revisions they reference.
+    db.execute_unprepared(&format!(
+        r#"UPDATE access_sessions SET bundle_name='Stale copy' WHERE id='{}';
+           UPDATE access_grants SET policy_snapshot='{{"origin":"https://copy.invalid","path_prefixes":["/"],"methods":["GET"]}}'"#,
+        issued.id
+    ))
+    .await
+    .unwrap();
+    let detail = service
+        .get_session(9711, &issued.id, 9711, false)
+        .await
+        .unwrap();
+    assert_eq!(detail.session.bundle_name, "Approved name");
+    assert!(detail
+        .grants
+        .iter()
+        .all(|g| g.policy.origin == "https://api.example.com"));
+    let listed = service
+        .list_sessions(9711, 9711, false, AccessSessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.items[0].bundle_name, "Approved name");
+
+    // Renaming the bundle is a new revision; the session keeps the name it
+    // was approved under.
+    service
+        .save_bundle(
+            9711,
+            &vault.id,
+            Some(bundle.id.clone()),
+            SaveAccessBundle {
+                name: "Renamed later".into(),
+                service_ids: ids.clone(),
+                ttl_seconds: 300,
+                expected_version: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    let listed = service
+        .list_sessions(9711, 9711, false, AccessSessionQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.items[0].bundle_name, "Approved name");
+
+    // Vault membership is read from its rows: a bundle can only hold a
+    // service that is a member there.
+    db.execute_unprepared(&format!(
+        "DELETE FROM access_vault_services WHERE vault_id='{}' AND service_id='{}'",
+        vault.id, ids[1]
+    ))
+    .await
+    .unwrap();
+    let refused = service
+        .save_bundle(
+            9711,
+            &vault.id,
+            None,
+            SaveAccessBundle {
+                name: "Needs a member".into(),
+                service_ids: vec![ids[1].clone()],
+                ttl_seconds: 300,
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            AccessError::Validation {
+                field: "service_ids",
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    test.cleanup().await;
+}
+
 // Exercise the public session path with a query budget, using the integration
 // fixture's real rows. Increasing bundle size must not add database round trips.
 async fn assert_batched_session_query_budget(
@@ -383,6 +590,31 @@ async fn assert_batched_session_query_budget(
             .collect();
         let mut bundle = bundle.clone();
         bundle.service_ids = selected.iter().map(|s| s.id.clone()).collect();
+        // What the session approves is read from the bundle's revision.
+        let revision = temps_entities::access_bundle_revisions::Model {
+            bundle_id: bundle.id.clone(),
+            revision: bundle.version,
+            vault_id: bundle.vault_id.clone(),
+            name: bundle.name.clone(),
+            ttl_seconds: Some(bundle.ttl_seconds),
+            recovered: false,
+            recorded_at: Utc::now(),
+        };
+        let revision_services: Vec<_> = selected
+            .iter()
+            .map(|s| temps_entities::access_bundle_revision_services::Model {
+                bundle_id: bundle.id.clone(),
+                revision: bundle.version,
+                service_id: s.id.clone(),
+            })
+            .collect();
+        let consumer = temps_entities::access_consumers::Model {
+            id: format!("consumer_sandbox_{}", sandbox.id),
+            kind: "sandbox".into(),
+            sandbox_id: Some(sandbox.id),
+            api_key_id: None,
+            created_at: Utc::now(),
+        };
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![scalar("id", session.project_id.into())]])
             .append_query_results([vec![vault.clone()]])
@@ -397,7 +629,10 @@ async fn assert_batched_session_query_budget(
             }]])
             .append_query_results([Vec::<sessions::Model>::new()])
             .append_query_results([vec![bundle]])
+            .append_query_results([vec![revision]])
+            .append_query_results([revision_services])
             .append_query_results([selected])
+            .append_query_results([vec![consumer]])
             .append_query_results([vec![sandbox.clone()]])
             .append_query_results([vec![authority.clone()]])
             .append_query_results([vec![runtime.clone()]])
@@ -437,7 +672,9 @@ async fn assert_batched_session_query_budget(
             .iter()
             .filter(|s| s.sql.starts_with("SELECT"))
             .count();
-        assert!(selects <= 11, "batch {size} used {selects} reads");
+        // A fixed number of reads, whatever the batch size: the bundle
+        // revision, its services and the consumer add three.
+        assert!(selects <= 14, "batch {size} used {selects} reads");
         counts.push(statements.len());
     }
     assert_eq!(
