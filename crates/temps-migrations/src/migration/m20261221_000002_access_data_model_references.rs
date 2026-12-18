@@ -193,20 +193,22 @@ END $$;
 fn down_sql() -> String {
     format!(
         r#"
--- Take every table the steps below alter before any of them, so no new
--- consumer is created between the check and the drop of the column it
--- needs. The locks are taken all at once or not at all: holding one table
--- while waiting for another could deadlock with a write under way (an
--- approval writes a session, then its grants), and Postgres would fail one
--- of the two. A failed attempt rolls back to the savepoint, which releases
--- what it took, and is retried.
+-- Take every table the steps below alter, and every table their foreign
+-- keys point at, before any of them, so no new consumer is created between
+-- the check and the drop of the column it needs. The locks are taken all at
+-- once or not at all: holding one table while waiting for another could
+-- deadlock with a write under way (an approval writes a session, then its
+-- grants; a key change locks its row, then writes), and Postgres would fail
+-- one of the two. A failed attempt rolls back to the savepoint, which
+-- releases what it took, and is retried.
 DO $$
 DECLARE
  attempts integer := 0;
 BEGIN
  LOOP
   BEGIN
-   LOCK TABLE access_consumers, access_sessions, access_grants, access_services
+   LOCK TABLE access_consumers, access_sessions, access_grants, access_services,
+    api_keys, access_service_revisions, access_bundle_revisions
     IN ACCESS EXCLUSIVE MODE NOWAIT;
    RETURN;
   EXCEPTION WHEN lock_not_available THEN
@@ -624,6 +626,52 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
 
         downgrade.await.unwrap().unwrap();
         assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_never_deadlocks_with_a_writer_holding_a_referenced_table() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model references referenced lock: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
+
+        // The downgrade drops a foreign key to api_keys, which needs a lock
+        // on api_keys too. A writer that share-locked a key and then writes
+        // a grant must not meet a downgrade holding the grants.
+        let writer = db.begin().await.unwrap();
+        writer
+            .execute_unprepared("SELECT id FROM api_keys WHERE false FOR SHARE")
+            .await
+            .unwrap();
+        let downgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.down(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!downgrade.is_finished(), "the downgrade waits for the writer");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.execute_unprepared("UPDATE access_grants SET id = id WHERE false"),
+        )
+        .await
+        .expect("the writer is not held up by a lock the downgrade took")
+        .unwrap();
+        writer.commit().await.unwrap();
+
+        downgrade.await.unwrap().unwrap();
         test.cleanup().await;
     }
 }
