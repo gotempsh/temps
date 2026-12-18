@@ -133,6 +133,14 @@ pub enum AlarmType {
     /// The app may well be answering: that is the uptime monitor's `Outage`.
     /// One per environment until every such address is reachable again.
     AddressUnreachable,
+    /// One sandbox's requests through the credential proxy were refused
+    /// often in a short window: it is probing for services it was not
+    /// granted, or its grants no longer cover what it does (ADR-130 §5).
+    VaultAccessDenied,
+    /// An upstream answered 401 or 403 to many requests carrying a vault
+    /// credential in a short window: the stored credential was most likely
+    /// revoked or rotated at the provider (ADR-130 §5).
+    VaultCredentialRejected,
 }
 
 impl AlarmType {
@@ -174,6 +182,8 @@ impl AlarmType {
             Self::ControlPlaneUnreachable => "control_plane_unreachable",
             Self::ServiceAddressDrift => "service_address_drift",
             Self::AddressUnreachable => "address_unreachable",
+            Self::VaultAccessDenied => "vault_access_denied",
+            Self::VaultCredentialRejected => "vault_credential_rejected",
         }
     }
 
@@ -230,6 +240,8 @@ impl AlarmType {
             "control_plane_unreachable" => Some(Self::ControlPlaneUnreachable),
             "service_address_drift" => Some(Self::ServiceAddressDrift),
             "address_unreachable" => Some(Self::AddressUnreachable),
+            "vault_access_denied" => Some(Self::VaultAccessDenied),
+            "vault_credential_rejected" => Some(Self::VaultCredentialRejected),
             _ => None,
         }
     }
@@ -1014,6 +1026,69 @@ impl AlarmService {
             .all(self.db.as_ref())
             .await?;
         self.resolve_firing_alarms(open_alarms, alarm_type).await
+    }
+
+    /// Resolve the open (firing or acknowledged) alarms of `alarm_type` raised
+    /// about a project as a whole (no environment, deployment, container or
+    /// service): an operator acknowledging such an alarm does not stop it
+    /// closing once its condition ends. Only alarms fired at or before
+    /// `fired_before` close, so a resolution carried out late cannot close a
+    /// newer occurrence raised after its condition ended. Returns the IDs this
+    /// call closed.
+    pub async fn resolve_open_project_alarms(
+        &self,
+        project_id: Option<i32>,
+        alarm_type: AlarmType,
+        fired_before: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open_alarms = alarms::Entity::find()
+            .filter(project_id_filter(project_id))
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::FiredAt.lte(fired_before))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(alarms::Column::EnvironmentId.is_null())
+            .filter(alarms::Column::DeploymentId.is_null())
+            .filter(alarms::Column::ContainerId.is_null())
+            .filter(alarms::Column::ServiceId.is_null())
+            .all(self.db.as_ref())
+            .await?;
+        self.resolve_firing_alarms(open_alarms, alarm_type).await
+    }
+
+    /// The projects with an open (firing or acknowledged) project-wide alarm
+    /// of `alarm_type`, at most `limit` of them, so an in-memory alerter
+    /// that restarted knows which alarms it raised are still open.
+    pub async fn open_project_alarm_scopes(
+        &self,
+        alarm_type: AlarmType,
+        limit: u64,
+    ) -> Result<Vec<Option<i32>>, AlarmError> {
+        use sea_orm::{QuerySelect, SelectColumns};
+        let projects: Vec<Option<i32>> = alarms::Entity::find()
+            .select_only()
+            .select_column(alarms::Column::ProjectId)
+            .distinct()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(alarms::Column::EnvironmentId.is_null())
+            .filter(alarms::Column::DeploymentId.is_null())
+            .filter(alarms::Column::ContainerId.is_null())
+            .filter(alarms::Column::ServiceId.is_null())
+            .limit(limit)
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await
+            .map_err(|e| AlarmError::Database {
+                operation: format!("list open {} alarm projects", alarm_type.as_str()),
+                reason: e.to_string(),
+            })?;
+        Ok(projects)
     }
 
     /// Whether a firing or acknowledged alarm of `alarm_type` is open about
@@ -2317,6 +2392,23 @@ mod tests {
     use temps_core::jobs::QueueError;
     use temps_core::notifications::{EmailMessage, NotificationError};
     use temps_entities::external_services;
+
+    /// The vault alarms are stored and filtered by these names; the alarms
+    /// list's type filter parses them back.
+    #[test]
+    fn vault_alarm_types_round_trip_through_their_stored_names() {
+        for (alarm_type, name) in [
+            (AlarmType::VaultAccessDenied, "vault_access_denied"),
+            (
+                AlarmType::VaultCredentialRejected,
+                "vault_credential_rejected",
+            ),
+        ] {
+            assert_eq!(alarm_type.as_str(), name);
+            assert_eq!(AlarmType::parse_alarm_type(name), Some(alarm_type));
+            assert!(!alarm_type.is_node_scoped());
+        }
+    }
 
     // ── Test helpers ──────────────────────────────────────────────────
 
@@ -4147,6 +4239,90 @@ mod tests {
             assert_eq!(f.status_of(id).await, "firing");
         }
         assert!(f.service.open_system_alarm(kind).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn open_project_alarms_include_acknowledged_ones_and_only_project_wide_alarms() {
+        let Some(f) = bulk_fixture().await else {
+            return;
+        };
+        let kind = AlarmType::VaultCredentialRejected;
+        let firing = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        let acknowledged = f
+            .alarm(Some(f.project_a), kind.as_str(), "acknowledged")
+            .await;
+        let other_project = f.alarm(Some(f.project_b), kind.as_str(), "firing").await;
+        let other_type = f
+            .alarm(Some(f.project_a), "vault_access_denied", "firing")
+            .await;
+        let closed = f.alarm(Some(f.project_b), kind.as_str(), "resolved").await;
+        // About one service, not the project as a whole.
+        let service: i32 = f
+            .db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO external_services (name, service_type, status, created_at, updated_at) \
+                 VALUES ('alarm-scope', 'postgres', 'running', now(), now()) RETURNING id",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "id")
+            .unwrap();
+        let scoped = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        alarms::Entity::update_many()
+            .col_expr(
+                alarms::Column::ServiceId,
+                sea_orm::sea_query::Expr::value(service),
+            )
+            .filter(alarms::Column::Id.eq(scoped))
+            .exec(f.db.as_ref())
+            .await
+            .unwrap();
+
+        let mut open = f.service.open_project_alarm_scopes(kind, 10).await.unwrap();
+        open.sort_unstable();
+        let mut expected = vec![Some(f.project_a), Some(f.project_b)];
+        expected.sort_unstable();
+        assert_eq!(
+            open, expected,
+            "one entry per project, resolved ones left out"
+        );
+        assert_eq!(
+            f.service
+                .open_project_alarm_scopes(kind, 1)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "bounded by the limit"
+        );
+
+        // Raised after the resolution was decided: a new occurrence it must
+        // not close.
+        let cutoff = Utc::now();
+        let successor = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        alarms::Entity::update_many()
+            .col_expr(
+                alarms::Column::FiredAt,
+                sea_orm::sea_query::Expr::value(cutoff + chrono::Duration::seconds(30)),
+            )
+            .filter(alarms::Column::Id.eq(successor))
+            .exec(f.db.as_ref())
+            .await
+            .unwrap();
+
+        let mut ended = f
+            .service
+            .resolve_open_project_alarms(Some(f.project_a), kind, cutoff)
+            .await
+            .unwrap();
+        ended.sort_unstable();
+        assert_eq!(ended, vec![firing, acknowledged]);
+        for id in [other_project, other_type, scoped, successor] {
+            assert_eq!(f.status_of(id).await, "firing");
+        }
+        assert_eq!(f.status_of(closed).await, "resolved");
     }
 
     #[tokio::test]

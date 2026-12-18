@@ -33,6 +33,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "create_access_service_general", "update_access_service_general",
             "create_access_session", "create_access_vault", "get_access_session", "get_access_vault",
             "list_access_bundles", "list_access_sessions", "list_access_vaults", "revoke_access_session", "update_access_bundle", "update_access_vault",
+            "list_vault_access_events",
         ],
     ),
     (
