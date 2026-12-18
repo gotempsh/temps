@@ -17,6 +17,7 @@ use super::audit::{
 use super::image_upload::stage_image_tarball;
 use super::types::AppState;
 use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
+use crate::services::uploaded_source::{abandon_uploaded_source, rollback_uploaded_source};
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -25,7 +26,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
+use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use temps_auth::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
@@ -181,85 +182,6 @@ async fn read_bounded_multipart_text(
             .with_title("Invalid Multipart Text")
             .with_detail(format!("{label} is not valid UTF-8: {error}"))
     })
-}
-
-async fn rollback_uploaded_source(
-    state: &AppState,
-    deployment_id: Option<i32>,
-    bundle_id: Option<i32>,
-    archive_path: &std::path::Path,
-) {
-    if let Some(deployment_id) = deployment_id {
-        if let Err(error) = deployments::Entity::delete_by_id(deployment_id)
-            .exec(state.db.as_ref())
-            .await
-        {
-            error!(deployment_id, %error, "Failed to roll back uploaded-source deployment");
-        }
-    }
-    if let Some(bundle_id) = bundle_id {
-        if let Err(error) = source_bundles::Entity::delete_by_id(bundle_id)
-            .exec(state.db.as_ref())
-            .await
-        {
-            error!(bundle_id, %error, "Failed to roll back source-bundle row");
-        }
-    }
-    if let Err(error) = tokio::fs::remove_file(archive_path).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            error!(path = %archive_path.display(), %error, "Failed to roll back source archive");
-        }
-    }
-}
-
-/// What is left of a committed source upload that could not be planned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AbandonedSourceUpload {
-    /// Removed, with its bundle and archive: no caller can have seen it.
-    Removed,
-    /// Kept, failed, under its `upload_request_id`: a retry or a lookup may
-    /// already hold that ID, which must keep naming what happened.
-    KeptAsFailed,
-}
-
-fn abandoned_source_upload(deployment: &deployments::Model) -> AbandonedSourceUpload {
-    if deployment.upload_request_id.is_some() {
-        AbandonedSourceUpload::KeptAsFailed
-    } else {
-        AbandonedSourceUpload::Removed
-    }
-}
-
-/// Undo or settle a source upload whose deployment was committed but could
-/// not be planned or queued (see [`AbandonedSourceUpload`]). A deployment
-/// that cannot be marked failed is removed instead, so it is never left
-/// pending with nothing to run it.
-async fn abandon_uploaded_source(
-    state: &AppState,
-    deployment: &deployments::Model,
-    bundle_id: i32,
-    archive_path: &std::path::Path,
-    reason: String,
-) {
-    if abandoned_source_upload(deployment) == AbandonedSourceUpload::KeptAsFailed {
-        match crate::services::job_processor::JobProcessorService::update_deployment_status_with_message(
-            &state.db,
-            deployment.id,
-            PipelineStatus::Failed,
-            Some(reason),
-        )
-        .await
-        {
-            Ok(()) => return,
-            Err(error) => error!(
-                deployment_id = deployment.id,
-                upload_request_id = ?deployment.upload_request_id,
-                %error,
-                "Could not mark the unplanned source deployment failed; removing it instead"
-            ),
-        }
-    }
-    rollback_uploaded_source(state, Some(deployment.id), Some(bundle_id), archive_path).await;
 }
 
 /// A failed project or environment lookup for a deployment request.
@@ -601,7 +523,7 @@ pub async fn deploy_from_uploaded_source(
     .await
     {
         let _ = transaction.rollback().await;
-        rollback_uploaded_source(&state, None, None, &absolute_path).await;
+        rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
         return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
             .with_title("Deployment Creation Failed")
             .with_detail(error.to_string()));
@@ -626,7 +548,7 @@ pub async fn deploy_from_uploaded_source(
     {
         Ok(bundle) => bundle,
         Err(error) => {
-            rollback_uploaded_source(&state, None, None, &absolute_path).await;
+            rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
             return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Source Registration Failed")
                 .with_detail(error.to_string()));
@@ -663,7 +585,7 @@ pub async fn deploy_from_uploaded_source(
         Ok(deployment) => deployment,
         Err(error) => {
             let _ = transaction.rollback().await;
-            rollback_uploaded_source(&state, None, None, &absolute_path).await;
+            rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
             // A concurrent request with the same upload_request_id inserted
             // first: this upload's bundle and archive are gone, and the
             // caller gets the deployment that request started.
@@ -705,7 +627,7 @@ pub async fn deploy_from_uploaded_source(
     };
 
     if let Err(error) = transaction.commit().await {
-        rollback_uploaded_source(&state, None, None, &absolute_path).await;
+        rollback_uploaded_source(&state.db, None, None, &absolute_path).await;
         return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
             .with_title("Source Registration Failed")
             .with_detail(format!("Failed to commit source deployment: {error}")));
@@ -717,7 +639,8 @@ pub async fn deploy_from_uploaded_source(
         .await
     {
         abandon_uploaded_source(
-            &state,
+            &state.db,
+            &state.log_service,
             &deployment,
             bundle.id,
             &absolute_path,
@@ -740,7 +663,8 @@ pub async fn deploy_from_uploaded_source(
         .await
     {
         abandon_uploaded_source(
-            &state,
+            &state.db,
+            &state.log_service,
             &deployment,
             bundle.id,
             &absolute_path,
@@ -3244,6 +3168,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::services::uploaded_source::{abandoned_source_upload, AbandonedSourceUpload};
 
     fn problem_parts(problem: Problem) -> (StatusCode, serde_json::Value) {
         let body = serde_json::to_value(&problem.body).expect("problem serializes");
@@ -3672,7 +3597,7 @@ mod tests {
         let body = &body[..body[1..].find("\npub async fn ").unwrap_or(body.len())];
         assert_eq!(body.matches("abandon_uploaded_source(").count(), 2);
         assert!(
-            !body.contains("rollback_uploaded_source(&state, Some(deployment.id)"),
+            !body.contains("rollback_uploaded_source(&state.db, Some(deployment.id)"),
             "a committed deployment is settled through abandon_uploaded_source"
         );
     }
