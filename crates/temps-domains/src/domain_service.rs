@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::acme_order_budget::AcmeOrderBudget;
@@ -1173,9 +1173,7 @@ impl DomainService {
         target: DomainLookup<'_>,
     ) -> Result<domains::Model, DomainServiceError> {
         match target {
-            DomainLookup::Name(name) => domains::Entity::find()
-                .filter(domains::Column::Domain.eq(name))
-                .one(self.db.as_ref())
+            DomainLookup::Name(name) => find_domain_row_by_name(self.db.as_ref(), name)
                 .await?
                 .ok_or_else(|| DomainServiceError::NotFound(name.to_string())),
             DomainLookup::Id(id) => domains::Entity::find_by_id(id)
@@ -1550,11 +1548,7 @@ impl DomainService {
         &self,
         domain_name: &str,
     ) -> Result<Option<domains::Model>, DomainServiceError> {
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
-            .await?;
-        Ok(domain)
+        find_domain_row_by_name(self.db.as_ref(), domain_name).await
     }
 
     /// Get domain by ID
@@ -1614,10 +1608,7 @@ impl DomainService {
         domain_name: &str,
     ) -> Result<Option<ChallengeData>, DomainServiceError> {
         // Get domain to find its ID
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
-            .await?;
+        let domain = find_domain_row_by_name(self.db.as_ref(), domain_name).await?;
 
         if let Some(domain) = domain {
             // Find ACME order
@@ -1647,7 +1638,7 @@ impl DomainService {
                 };
 
                 return Ok(Some(ChallengeData {
-                    domain: domain_name.to_string(),
+                    domain: domain.domain.clone(),
                     challenge_type: authorizations["challenge_type"]
                         .as_str()
                         .unwrap_or("http-01")
@@ -1670,9 +1661,12 @@ impl DomainService {
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
-        // Delete from domains table
-        let result = domains::Entity::delete_many()
-            .filter(domains::Column::Domain.eq(domain_name))
+        // Resolve the one row meant (any spelling of a canonical name finds
+        // it), then delete that row by its primary key.
+        let domain = find_domain_row_by_name(self.db.as_ref(), domain_name)
+            .await?
+            .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
+        let result = domains::Entity::delete_by_id(domain.id)
             .exec(self.db.as_ref())
             .await?;
 
@@ -1682,7 +1676,7 @@ impl DomainService {
 
         // Clean up related data - acme_orders will be deleted via ON DELETE CASCADE
         tls_acme_certificates::Entity::delete_many()
-            .filter(tls_acme_certificates::Column::Domain.eq(domain_name))
+            .filter(tls_acme_certificates::Column::Domain.eq(domain.domain.as_str()))
             .exec(self.db.as_ref())
             .await?;
 
@@ -1699,9 +1693,7 @@ impl DomainService {
         info!("Canceling order and resetting domain: {}", domain_name);
 
         // Find the domain
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain_name))
-            .one(self.db.as_ref())
+        let domain = find_domain_row_by_name(self.db.as_ref(), domain_name)
             .await?
             .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
 
@@ -2662,6 +2654,59 @@ impl DomainService {
         }
 
         true
+    }
+}
+
+/// Find the `domains` row a caller means by `name`, the way every by-name
+/// lookup resolves it:
+///
+/// 1. the row stored with exactly `name` (rows written before names were
+///    normalized keep their original spelling and stay reachable by it);
+/// 2. the row stored under the canonical form of `name`
+///    ([`normalize_domain_name`]), so `App.Example.com` finds the
+///    `app.example.com` row `create_domain` wrote;
+/// 3. the one row whose name equals the canonical form ignoring case (a
+///    legacy `APP.example.com` row asked for as `App.Example.com`).
+///
+/// Several rows matching step 3 is refused rather than guessed: acting on
+/// the wrong row would order or replace another domain's certificate.
+pub async fn find_domain_row_by_name<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<Option<domains::Model>, DomainServiceError> {
+    if let Some(row) = domains::Entity::find()
+        .filter(domains::Column::Domain.eq(name))
+        .one(db)
+        .await?
+    {
+        return Ok(Some(row));
+    }
+    let canonical = normalize_domain_name(name);
+    if canonical.is_empty() {
+        return Ok(None);
+    }
+    if canonical != name {
+        if let Some(row) = domains::Entity::find()
+            .filter(domains::Column::Domain.eq(canonical.as_str()))
+            .one(db)
+            .await?
+        {
+            return Ok(Some(row));
+        }
+    }
+    let mut variants = domains::Entity::find()
+        .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(canonical.as_str()))
+        .order_by_asc(domains::Column::Id)
+        .limit(2)
+        .all(db)
+        .await?;
+    match variants.len() {
+        0 | 1 => Ok(variants.pop()),
+        _ => Err(DomainServiceError::InvalidDomain(format!(
+            "Domain name {} matches several stored domains ({} and {}, maybe more); \
+             use the exact stored name",
+            name, variants[0].domain, variants[1].domain
+        ))),
     }
 }
 
@@ -5517,6 +5562,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(other.domain, "other.example.test");
+    }
+
+    /// Every by-name lookup finds a row `create_domain` stored in canonical
+    /// form under any spelling of its name, still finds a legacy row by its
+    /// exact spelling, and refuses to guess between several legacy spellings.
+    #[tokio::test]
+    async fn test_by_name_lookups_resolve_canonical_and_legacy_rows() {
+        let Some((test_db, service)) =
+            normalization_test_service("by-name lookup resolution").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let legacy_row = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+
+        let created = service
+            .create_domain("App.Example.TEST", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "app.example.test");
+        for spelling in ["App.Example.TEST", "app.example.test", "APP.EXAMPLE.TEST."] {
+            let found = service.get_domain(spelling).await.unwrap();
+            assert_eq!(
+                found.map(|row| row.id),
+                Some(created.id),
+                "get_domain({spelling:?}) finds the canonical row"
+            );
+        }
+
+        // A legacy spelling next to the canonical row: its exact spelling
+        // reaches it, every other spelling reaches the canonical row.
+        let legacy = legacy_row("APP.Example.TEST").insert(db).await.unwrap();
+        assert_eq!(
+            service
+                .get_domain("APP.Example.TEST")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(legacy.id)
+        );
+        assert_eq!(
+            service
+                .get_domain("App.Example.TEST")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(created.id)
+        );
+
+        // A lone legacy row is found by any spelling of its name.
+        let lone = legacy_row("Lone.Example.TEST").insert(db).await.unwrap();
+        assert_eq!(
+            service
+                .get_domain("lone.example.test")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(lone.id)
+        );
+
+        // Two legacy spellings and no canonical row: refused, not guessed.
+        let first = legacy_row("Twin.Example.TEST").insert(db).await.unwrap();
+        legacy_row("TWIN.Example.TEST").insert(db).await.unwrap();
+        let err = service.get_domain("twin.example.test").await.unwrap_err();
+        assert!(
+            matches!(&err, DomainServiceError::InvalidDomain(m) if m.contains("several stored domains")),
+            "{err:?}"
+        );
+        assert_eq!(
+            service
+                .get_domain("Twin.Example.TEST")
+                .await
+                .unwrap()
+                .map(|r| r.id),
+            Some(first.id)
+        );
+
+        // A name nobody stored is not found.
+        assert!(service
+            .get_domain("absent.example.test")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Deleting by another spelling removes only the canonical row; the
+        // legacy row sharing its name ignoring case survives.
+        service.delete_domain("App.Example.TEST").await.unwrap();
+        assert!(domains::Entity::find_by_id(created.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(domains::Entity::find_by_id(legacy.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     /// Two concurrent creates of one canonical name can both pass the

@@ -1156,7 +1156,7 @@ async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
         .extensions_mut()
         .insert(auth(vec![temps_auth::Permission::DomainsCreate]));
     request.extensions_mut().insert(metadata());
-    let response = router.oneshot(request).await.unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -1176,4 +1176,22 @@ async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
         .last_error
         .as_deref()
         .is_some_and(|error| error.contains("simulated provisioning failure")));
+
+    // A later, separate lookup with the spelling the operator typed (what
+    // `temps domains status --domain` sends) still finds the stored row.
+    let mut lookup = Request::builder()
+        .method(Method::GET)
+        .uri("/domains/by-host/Example.COM")
+        .body(Body::empty())
+        .unwrap();
+    lookup
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsRead]));
+    lookup.extensions_mut().insert(metadata());
+    let response = router.oneshot(lookup).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["id"], row.id);
+    assert_eq!(json["domain"], "example.com");
 }

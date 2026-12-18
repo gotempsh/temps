@@ -31,8 +31,9 @@ pub use handlers::{configure_routes, DomainAppState};
 
 // Export domain service
 pub use domain_service::{
-    normalize_domain_name, ChallengeData, Dns01Automation, Dns01ManualReason, Dns01Outcome,
-    Dns01Policy, Dns01PropagationCheck, Dns01ProviderSource, DomainService, DomainServiceError,
+    find_domain_row_by_name, normalize_domain_name, ChallengeData, Dns01Automation,
+    Dns01ManualReason, Dns01Outcome, Dns01Policy, Dns01PropagationCheck, Dns01ProviderSource,
+    DomainService, DomainServiceError,
 };
 pub use failure_cause::CertFailureCause;
 
