@@ -85,21 +85,26 @@ fn deleted_user_email(deleted_at_unix: i64, email: &str) -> String {
 /// The email a soft-deleted user held before deletion, read back from the
 /// value [`delete_user`](UserService::delete_user) stored.
 ///
-/// Exactly one `deleted_<digits>_` layer is removed: the one
-/// [`deleted_user_email`] added. A stored value without that layer was written
-/// by an older release, which let an administrator set a plain address on a
-/// deleted account; it is kept when it is a usable address. Either way the
-/// address is normalized as every address written now is (an older release
-/// stored `Alice@example.test` as given, and sign-in looks the lowercase form
-/// up). Anything that is not a usable address is `None`: the original cannot
-/// be told apart, and guessing could hand the account an address that is not
-/// its own.
-fn original_email_of_deleted_user(stored: &str) -> Option<String> {
-    if let Some(rest) = stored.strip_prefix(DELETED_EMAIL_PREFIX) {
-        if let Some((timestamp, original)) = rest.split_once('_') {
-            if !timestamp.is_empty() && timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
-                return normalize_user_email(original);
-            }
+/// `deleted_at_unix` is the row's `deleted_at` in unix seconds. Every value
+/// [`deleted_user_email`] writes carries exactly those seconds (the delete
+/// stamps both from one clock reading, and an edit of the deleted account
+/// reuses `deleted_at`), so a `deleted_<digits>_` layer is removed only when
+/// its digits match: that is the proof the delete wrote it. Exactly one
+/// layer is removed. Any other stored value was written by an older release,
+/// which let an administrator set a plain address on a deleted account, and
+/// is kept as it is when it is a usable address, even one shaped like
+/// `deleted_<digits>_<email>`. Either way the address is normalized as every
+/// address written now is (an older release stored `Alice@example.test` as
+/// given, and sign-in looks the lowercase form up). Anything that is not a
+/// usable address is `None`: the original cannot be told apart, and guessing
+/// could hand the account an address that is not its own.
+fn original_email_of_deleted_user(stored: &str, deleted_at_unix: i64) -> Option<String> {
+    if let Some((timestamp, original)) = stored
+        .strip_prefix(DELETED_EMAIL_PREFIX)
+        .and_then(|rest| rest.split_once('_'))
+    {
+        if timestamp == deleted_at_unix.to_string() {
+            return normalize_user_email(original);
         }
     }
     normalize_user_email(stored)
@@ -1396,11 +1401,12 @@ impl UserService {
             .await?
             .ok_or_else(|| UserServiceError::NotFound(format!("User {} not found", user_id)))?;
 
-        if user.deleted_at.is_none() {
+        let Some(deleted_at) = user.deleted_at else {
             return Err(UserServiceError::NotDeleted(user_id));
-        }
+        };
 
-        let Some(email) = original_email_of_deleted_user(&user.email) else {
+        let Some(email) = original_email_of_deleted_user(&user.email, deleted_at.timestamp())
+        else {
             warn!(
                 user_id,
                 stored_email = %user.email,
@@ -2819,54 +2825,63 @@ mod tests {
 
     #[test]
     fn a_deleted_users_original_email_is_read_back_from_the_stored_value() {
-        let stored = deleted_user_email(1_765_000_000, "alice@example.test");
+        const DELETED_AT: i64 = 1_765_000_000;
+        let stored = deleted_user_email(DELETED_AT, "alice@example.test");
         assert_eq!(stored, "deleted_1765000000_alice@example.test");
         assert_eq!(
-            original_email_of_deleted_user(&stored).as_deref(),
+            original_email_of_deleted_user(&stored, DELETED_AT).as_deref(),
             Some("alice@example.test")
         );
 
         // Only the layer one delete added is removed.
         assert_eq!(
-            original_email_of_deleted_user("deleted_2_deleted_1_bob@example.test").as_deref(),
+            original_email_of_deleted_user("deleted_2_deleted_1_bob@example.test", 2).as_deref(),
             Some("deleted_1_bob@example.test")
         );
 
         // An address that was never rewritten (an administrator set it on the
         // deleted account) is kept as it is, even one starting `deleted_`.
         assert_eq!(
-            original_email_of_deleted_user("carol@example.test").as_deref(),
+            original_email_of_deleted_user("carol@example.test", DELETED_AT).as_deref(),
             Some("carol@example.test")
         );
         assert_eq!(
-            original_email_of_deleted_user("deleted_dan@example.test").as_deref(),
+            original_email_of_deleted_user("deleted_dan@example.test", DELETED_AT).as_deref(),
             Some("deleted_dan@example.test")
+        );
+        // Including one shaped exactly like the delete's layer: its digits are
+        // not the row's deletion time, so the delete did not write it.
+        assert_eq!(
+            original_email_of_deleted_user("deleted_123_grace@example.test", DELETED_AT).as_deref(),
+            Some("deleted_123_grace@example.test")
         );
         // One an older release stored as given comes back the way every
         // address is written now, with or without the delete's layer: sign-in
         // looks up the lowercase form.
         assert_eq!(
-            original_email_of_deleted_user("Erin@Example.test").as_deref(),
+            original_email_of_deleted_user("Erin@Example.test", DELETED_AT).as_deref(),
             Some("erin@example.test")
         );
         assert_eq!(
-            original_email_of_deleted_user("deleted_1765000000_Frank@Example.test").as_deref(),
+            original_email_of_deleted_user("deleted_1765000000_Frank@Example.test", DELETED_AT)
+                .as_deref(),
             Some("frank@example.test")
         );
 
         // Not a usable address once the delete's layer is removed, or no
         // usable address at all: nothing to recover.
         for unrecoverable in [
+            "deleted_1765000000_",
+            "deleted_1765000000_not an email",
+            "deleted_1765000000_@example.test",
             "deleted_123_",
-            "deleted_123_not an email",
-            "deleted_123_@example.test",
             "deleted_12a_x",
             "deleted_",
             "not an email",
             "",
         ] {
             assert_eq!(
-                original_email_of_deleted_user(unrecoverable),
+                original_email_of_deleted_user(unrecoverable, DELETED_AT),
                 None,
                 "{unrecoverable:?}"
             );
@@ -3029,6 +3044,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_keeps_a_legacy_plain_address_shaped_like_the_deletion_marker() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = UserService::new(db.db.clone(), crate::mfa_guard::test_support::encryption());
+        // An older release let an administrator set a plain address on a
+        // deleted account; this one happens to look like the delete's layer,
+        // but its digits are not the row's deletion time.
+        let legacy = "deleted_123_legacy@example.test";
+        let deleted = temps_entities::users::ActiveModel {
+            email: Set(legacy.to_string()),
+            name: Set("Legacy".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            deleted_at: Set(Some(Utc::now())),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let restored = service.restore_user(deleted.id).await.unwrap();
+
+        assert!(restored.user.deleted_at.is_none());
+        assert_eq!(restored.user.email, legacy, "not stripped to legacy@...");
+    }
+
+    #[tokio::test]
     async fn restore_is_refused_when_another_account_holds_the_email_in_another_case() {
         let Some(db) = email_update_db().await else {
             return;
@@ -3047,12 +3090,16 @@ mod tests {
         .insert(db.db.as_ref())
         .await
         .unwrap();
+        let deleted_at = Utc::now();
         let deleted = temps_entities::users::ActiveModel {
-            email: Set(deleted_user_email(1_765_000_000, "shared@example.test")),
+            email: Set(deleted_user_email(
+                deleted_at.timestamp(),
+                "shared@example.test",
+            )),
             name: Set("Deleted".to_string()),
             email_verified: Set(true),
             mfa_enabled: Set(false),
-            deleted_at: Set(Some(Utc::now())),
+            deleted_at: Set(Some(deleted_at)),
             ..Default::default()
         }
         .insert(db.db.as_ref())
@@ -3217,8 +3264,9 @@ mod tests {
         edit.commit().await.unwrap();
 
         let deleted = delete.await.unwrap().unwrap();
+        let deleted_at = deleted.deleted_at.expect("the account is deleted");
         assert_eq!(
-            original_email_of_deleted_user(&deleted.email).as_deref(),
+            original_email_of_deleted_user(&deleted.email, deleted_at.timestamp()).as_deref(),
             Some("new@example.test"),
             "stored {:?}",
             deleted.email
