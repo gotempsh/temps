@@ -39,9 +39,12 @@ import {
   branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
+  commandFile,
+  commandScript,
   explicitSandboxMismatch,
   filePieces,
   identifyWorkspace,
+  launchCommand,
   linkSandbox,
   LockTimeoutError,
   newTabId,
@@ -532,6 +535,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // The pipe helper is written on every piped run, so a sandbox always has
   // the version this CLI speaks.
   if (!tty) await writeFile(a, sbx.id, PIPE_HELPER_PATH, Buffer.from(PIPE_HELPER))
+  await writeFile(a, sbx.id, commandFile(tab), Buffer.from(commandScript(cmd)))
 
   // Started only now that the agent is about to run, so no sync touches the
   // checkout for a run that never started. Nothing between here and
@@ -559,7 +563,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     apiKey: a.apiKey,
     sandboxId: sbx.id,
     tab,
-    cmd,
+    cmd: launchCommand(tab),
     env,
     log,
     readyMarker: tty ? undefined : READY_MARKER,

@@ -17,7 +17,7 @@
  * runs in tests against a local directory.
  */
 
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -31,6 +31,7 @@ import {
   pullOutDir,
   pullScript,
   type WorkspaceIdentity,
+  writeAll,
 } from './workspace.js'
 
 export interface SandboxOps {
@@ -55,24 +56,6 @@ export interface SyncOptions {
   superseded?: () => string | null
   /** Where the sandbox writes the pieces (default: a fresh dir under its home). */
   outDir?: string
-}
-
-/**
- * Write all of `buf`: `writeSync` may write less (a full disk), and the
- * size and checksum checks cover what was received, not what reached the
- * file. A short write that makes no progress is an error.
- */
-export function writeAll(
-  fd: number,
-  buf: Buffer,
-  write: (fd: number, buf: Buffer, offset: number, length: number) => number = (f, b, o, l) => writeSync(f, b, o, l),
-): void {
-  let off = 0
-  while (off < buf.length) {
-    const n = write(fd, buf, off, buf.length - off)
-    if (n <= 0) throw new Error(`could not write the patch to disk (${off} of ${buf.length} bytes of a piece written)`)
-    off += n
-  }
 }
 
 /** Where a patch that did not apply is kept: one copy per sandbox, next to its pending sync point. */

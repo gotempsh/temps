@@ -432,6 +432,27 @@ export function stopScript(tab: string, signal: 'TERM' | 'KILL'): string {
   ].join('\n')
 }
 
+/** Where the command a tab runs is staged (see {@link launchCommand}). */
+export function commandFile(tab: string): string {
+  return `/home/temps/.cache/temps-run/cmd/${tab}.sh`
+}
+
+/** The staged script for {@link commandFile}: it removes itself, then runs `cmd`. */
+export function commandScript(cmd: string): string {
+  return `rm -f "$0"\n${cmd}\n`
+}
+
+/**
+ * What the terminal is asked to run: the staged command file, not the
+ * command itself. The command holds the agent's whole argument list (a
+ * long prompt, a launcher's configuration), and in the upgrade URL that
+ * could exceed the server's or a proxy's URI limit. `exec`, so the tab's
+ * pid stays the one the command records.
+ */
+export function launchCommand(tab: string): string {
+  return `exec sh ${shq(commandFile(tab))}`
+}
+
 /** A fresh tab id for one `temps run` invocation. */
 export function newTabId(): string {
   return `run-${randomBytes(5).toString('hex')}`
@@ -482,13 +503,68 @@ export function buildRemoteCommand(opts: {
   ].join('')
 }
 
-/** Files to upload: tracked plus untracked-but-not-ignored, NUL separated. */
-function listFiles(root: string, isGit: boolean): Buffer | null {
-  if (!isGit) return null
-  return execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
-    cwd: root,
-    maxBuffer: 256 * 1024 * 1024,
-  })
+/**
+ * Write the files to upload (tracked, plus untracked but not ignored) to
+ * `out`, NUL separated, leaving out paths that no longer exist (deleted but
+ * not staged), which tar would fail on. Streamed: git writes its list to a
+ * file and it is filtered a piece at a time, so a checkout with millions of
+ * files never has its list in memory. Names stay bytes, so a name that is not
+ * UTF-8 is checked and archived as git spelt it.
+ */
+function writeUploadList(root: string, out: string): void {
+  const raw = `${out}.all`
+  const rawFd = openSync(raw, 'w', 0o600)
+  try {
+    execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+      cwd: root,
+      stdio: ['ignore', rawFd, 'inherit'],
+    })
+  } finally {
+    closeSync(rawFd)
+  }
+  const outFd = openSync(out, 'w', 0o600)
+  const prefix = Buffer.from(`${root}/`)
+  const sep = Buffer.from([0])
+  const keep = (name: Buffer) => {
+    // `lstat`, not `exists`: a symlink whose target is missing is still a
+    // tracked file and must be uploaded.
+    if (name.length === 0 || !entryExists(Buffer.concat([prefix, name]))) return
+    writeAll(outFd, name)
+    writeAll(outFd, sep)
+  }
+  try {
+    let rest = Buffer.alloc(0)
+    for (const piece of filePieces(raw, 1024 * 1024)) {
+      const buf = rest.length > 0 ? Buffer.concat([rest, piece]) : piece
+      let start = 0
+      for (let end = buf.indexOf(0); end !== -1; end = buf.indexOf(0, start)) {
+        keep(buf.subarray(start, end))
+        start = end + 1
+      }
+      rest = Buffer.from(buf.subarray(start))
+    }
+    keep(rest)
+  } finally {
+    closeSync(outFd)
+    rmSync(raw, { force: true })
+  }
+}
+
+/**
+ * Write all of `buf`: `writeSync` may write less (a full disk). A write that
+ * makes no progress is an error.
+ */
+export function writeAll(
+  fd: number,
+  buf: Buffer,
+  write: (fd: number, buf: Buffer, offset: number, length: number) => number = (f, b, o, l) => writeSync(f, b, o, l),
+): void {
+  let off = 0
+  while (off < buf.length) {
+    const n = write(fd, buf, off, buf.length - off)
+    if (n <= 0) throw new Error(`could not write to disk (${off} of ${buf.length} bytes written)`)
+    off += n
+  }
 }
 
 /**
@@ -517,7 +593,7 @@ export function sanitizeRemoteUrl(url: string): string | null {
 }
 
 /** Whether a directory entry exists, without following a symlink. */
-export function entryExists(path: string): boolean {
+export function entryExists(path: string | Buffer): boolean {
   try {
     lstatSync(path)
     return true
@@ -579,17 +655,9 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
   const dispose = () => rmSync(scratch, { recursive: true, force: true })
   try {
     const tree = join(scratch, 'tree.tgz')
-    const files = listFiles(id.root, id.isGit)
-    if (files) {
-      // Drop paths that no longer exist (deleted but not staged): tar would
-      // fail on them. `lstat`, not `exists`: a symlink whose target is
-      // missing is still a tracked file and must be uploaded.
-      const existing = files
-        .toString('utf8')
-        .split('\0')
-        .filter((p) => p !== '' && entryExists(join(id.root, p)))
+    if (id.isGit) {
       const list = join(scratch, 'files')
-      writeFileSync(list, existing.join('\0'))
+      writeUploadList(id.root, list)
       // `--no-recursion`: a listed directory (a populated submodule, or a
       // tracked file replaced by a directory) is archived as an empty
       // directory, never with its contents, which `ls-files` did not select

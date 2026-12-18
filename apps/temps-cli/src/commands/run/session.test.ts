@@ -114,18 +114,42 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
   })
 
   test('a session whose remote command never gets ready fails after the startup deadline', async () => {
-    let stopped = false
+    const signals: string[] = []
     const r = await session((ws) => ws.send(Buffer.from('starting slowly\n')), {
       readyTimeoutMs: 200,
-      stopRemote: async () => {
-        stopped = true
+      stopGraceMs: 300,
+      // It never exits on TERM, so it is killed.
+      stopRemote: async (signal = 'TERM') => {
+        signals.push(signal)
+        return signal === 'KILL'
       },
     })
     expect(r.result.code).toBe(1)
     expect(r.result.lost).toBe(false)
-    expect(stopped).toBe(true)
+    expect(signals[0]).toBe('TERM')
+    expect(signals.at(-1)).toBe('KILL')
+    expect(r.logs.join('\n')).toContain('killed it')
     expect(r.stderr).toContain('starting slowly')
     expect(r.logs.join('\n')).toContain('did not start in sandbox sbx_test within 0s')
+  })
+
+  test('an agent that ignores the stop after a gap in its output is killed', async () => {
+    const signals: string[] = []
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        ws.send(encodeOutputFrame(FRAME_STDOUT, 1, Buffer.from('skipped one')))
+      },
+      {
+        stopGraceMs: 300,
+        stopRemote: async (signal = 'TERM') => {
+          signals.push(signal)
+          return signal === 'KILL'
+        },
+      },
+    )
+    expect(r.result.code).toBe(1)
+    expect(signals.at(-1)).toBe('KILL')
   })
 
   test('a gap in the output stops the agent and fails instead of printing corrupt output', async () => {
@@ -135,14 +159,21 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
         ws.send(Buffer.from(READY_MARKER))
         ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('{"n":0}\n')))
         ws.send(encodeOutputFrame(FRAME_STDOUT, 2, Buffer.from('{"n":2}\n')))
+        // The agent then exits cleanly, as far as the server knows.
+        setTimeout(() => {
+          ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+          ws.close()
+        }, 50)
       },
       {
+        stopGraceMs: 2000,
         stopRemote: async () => {
           stopped = true
         },
       },
     )
     expect(r.stdout).toBe('{"n":0}\n')
+    // The clean exit does not hide that output was lost.
     expect(r.result.code).toBe(1)
     expect(r.result.lost).toBe(false)
     expect(stopped).toBe(true)

@@ -233,6 +233,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     }
 
     const onFrames = (data: Buffer) => {
+      // After a gap nothing that follows can be trusted, or decoded.
+      if (outputLost) return
       let decoded
       try {
         decoded = frames.push(data)
@@ -242,8 +244,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         opts.log(`temps run: ${(e as Error).message} Stopping the agent.`)
         outputLost = true
         code = 1
-        void opts.stopRemote().catch(() => undefined)
-        socket.close()
+        stopAgent()
         return
       }
       for (const f of decoded) {
@@ -267,26 +268,15 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let cancelledBeforeStart = false
     let stoppingSince = 0
     let rejectedReattach = false
-    const onSignal = (signal: NodeJS.Signals) => {
-      if (stopping) {
-        // The same signal can arrive twice at once (a dependency re-raising
-        // it); only a later one is the user insisting.
-        if (Date.now() - stoppingSince < SAME_SIGNAL_MS) return
-        // A second signal: stop waiting, and do not leave the agent behind.
-        void opts.stopRemote('KILL').catch(() => undefined)
-        socket.terminate()
-        return
-      }
+    /**
+     * Ask the agent to stop, repeatedly while its tab may still be starting,
+     * and kill it if it has not exited after the grace period: a
+     * disconnected tab keeps running, so leaving without this could leave it
+     * changing the sandbox after we report that it stopped.
+     */
+    const stopAgent = () => {
       stopping = true
-      stoppingSince = Date.now()
-      code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
-      if (socket.readyState === WebSocket.CONNECTING) {
-        // Nothing runs remotely yet: the tab opens only after the env frame
-        // that `open` sends. Abandoning the connection is the whole stop.
-        cancelledBeforeStart = true
-        socket.terminate()
-        return
-      }
+      if (!stoppingSince) stoppingSince = Date.now()
       // The deadline starts now, not when the stop request returns: a server
       // that stopped answering must not keep us here.
       const grace = opts.stopGraceMs ?? STOP_GRACE_MS
@@ -316,6 +306,28 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       const stop = () => void opts.stopRemote().catch(() => undefined)
       stop()
       stopRetry = setInterval(stop, Math.max(50, Math.min(STOP_RETRY_MS, grace / 3)))
+    }
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (stopping) {
+        // The same signal can arrive twice at once (a dependency re-raising
+        // it); only a later one is the user insisting.
+        if (Date.now() - stoppingSince < SAME_SIGNAL_MS) return
+        // A second signal: stop waiting, and do not leave the agent behind.
+        void opts.stopRemote('KILL').catch(() => undefined)
+        socket.terminate()
+        return
+      }
+      stopping = true
+      stoppingSince = Date.now()
+      code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
+      if (socket.readyState === WebSocket.CONNECTING) {
+        // Nothing runs remotely yet: the tab opens only after the env frame
+        // that `open` sends. Abandoning the connection is the whole stop.
+        cancelledBeforeStart = true
+        socket.terminate()
+        return
+      }
+      stopAgent()
     }
     const signals: NodeJS.Signals[] = tty ? ['SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
 
@@ -380,8 +392,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           `temps run: the agent did not start in sandbox ${opts.sandboxId} within ${Math.round(limit / 1000)}s ` +
             `(tab ${opts.tab}); stopping it.`,
         )
-        void opts.stopRemote().catch(() => undefined)
-        socket.terminate()
+        stopAgent()
       }, limit)
     })
 
@@ -440,7 +451,9 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         // Exited before the helper started (a missing directory or perl):
         // what it printed explains why.
         if (!ready && preReady.length > 0) process.stderr.write(preReady)
-        if (!programExited && !stopping) {
+        // Not after we stopped it or lost its output: a clean exit status
+        // must not hide that the output is incomplete.
+        if (!programExited && !stopping && !outputLost) {
           code = typeof event.code === 'number' ? event.code : event.signal ? 128 + event.signal : 1
         }
         if (piped && ready && !exitFrameSeen && !stopping && !outputLost) {

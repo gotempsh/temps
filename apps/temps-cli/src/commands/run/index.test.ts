@@ -24,6 +24,7 @@ import {
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
+const upgradeUrls: string[] = []
 /** Called on each upload write (lets a test act in the middle of an upload). */
 let onUploadWrite: (() => void) | undefined
 /** Make every `/fs/write` fail. */
@@ -65,6 +66,7 @@ const server = createServer((req: IncomingMessage, res) => {
 // The terminal endpoint: the connection breaks during the upgrade.
 server.on('upgrade', (req: IncomingMessage, socket) => {
   calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
+  upgradeUrls.push(req.url ?? '')
   socket.destroy()
 })
 await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
@@ -222,8 +224,15 @@ test('a connection error during the session still runs the final sync, then repo
   process.env.TEMPS_API_URL = apiUrl
   process.env.TEMPS_TOKEN = api.apiKey
   try {
-    const r = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo }))
+    // A prompt far longer than any URI limit.
+    const prompt = 'p'.repeat(200_000)
+    const r = await quietly(() => runAction('sh', ['-c', 'true', prompt], { workspace: repo }))
     expect(r.error?.message).toContain('Could not reach sandbox sbx_new')
+    // The command went in a staged file, not in the upgrade URL.
+    expect(calls).toContain('POST /v1/sandboxes/sbx_new/fs/write')
+    const url = upgradeUrls.at(-1) ?? ''
+    expect(url.length).toBeLessThan(2000)
+    expect(decodeURIComponent(url)).toContain('/home/temps/.cache/temps-run/cmd/')
     const upgrade = calls.indexOf('UPGRADE /v1/sandboxes/sbx_new/terminal')
     expect(upgrade).toBeGreaterThan(-1)
     // The final sync ran after the session broke.

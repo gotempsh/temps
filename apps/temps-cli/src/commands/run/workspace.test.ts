@@ -31,8 +31,10 @@ import {
   branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
+  commandScript,
   filePieces,
   identifyWorkspace,
+  launchCommand,
   parsePullOutput,
   PATCH_PART_BYTES,
   pullScript,
@@ -49,10 +51,11 @@ import {
   UPLOAD_TRANSPORT_LIMIT_BYTES,
   withFileLock,
   workspaceKey,
+  writeAll,
   writeState,
 } from './workspace'
 import { FRAME_EXIT, FRAME_STDOUT, FrameDecoder, PIPE_HELPER } from './pipe'
-import { type SandboxOps, syncOnce, writeAll } from './sync'
+import { type SandboxOps, syncOnce } from './sync'
 
 const dirs: string[] = []
 function scratch(): string {
@@ -274,6 +277,17 @@ describe('file lock', () => {
   })
 })
 
+test('a staged command runs from its file and removes it', () => {
+  const d = scratch()
+  const file = join(d, 'cmd.sh')
+  writeFileSync(file, commandScript(`printf '%s|' ${shq('a b')} "$$" > ${shq(join(d, 'out'))}`))
+  const r = spawnSync('sh', ['-c', `exec sh ${shq(file)}`], { encoding: 'utf8' })
+  expect(r.status).toBe(0)
+  expect(existsSync(file)).toBe(false)
+  expect(readFileSync(join(d, 'out'), 'utf8')).toMatch(/^a b\|\d+\|$/)
+  expect(launchCommand('run-abc')).toBe("exec sh '/home/temps/.cache/temps-run/cmd/run-abc.sh'")
+})
+
 describe('stopping a tab', () => {
   test('KILL ends a program that ignores TERM and confirms it', async () => {
     const tab = `t${Date.now()}${Math.floor(Math.random() * 1000)}`
@@ -424,6 +438,22 @@ describe('upload and pull round trip', () => {
       execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: box, encoding: 'utf8' }).trim(),
     ).toBe('https://git.example.test/org/repo.git')
   })
+
+  test('a file list longer than one read piece is uploaded whole, minus deleted files', () => {
+    const root = gitRepo()
+    const dir = join(root, 'many')
+    mkdirSync(dir)
+    const long = 'x'.repeat(80)
+    for (let i = 0; i < 15000; i++) writeFileSync(join(dir, `${long}-${i}.txt`), '')
+    rmSync(join(root, 'src', 'b.txt')) // tracked, deleted, not staged
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(existsSync(join(box, 'many', `${long}-0.txt`))).toBe(true)
+    expect(existsSync(join(box, 'many', `${long}-14999.txt`))).toBe(true)
+    expect(readdirSync(join(box, 'many')).length).toBe(15000)
+    expect(existsSync(join(box, 'src', 'b.txt'))).toBe(false)
+  }, 60_000)
 
   test('never copies credentials from the origin URL into the sandbox clone', () => {
     const root = gitRepo()
@@ -745,7 +775,7 @@ test('writeAll keeps writing after a short write and fails when nothing is writt
     // A disk that takes at most 3 bytes per write.
     writeAll(fd, Buffer.from('0123456789'), (f, b, off, len) => writeSync(f, b, off, Math.min(3, len)))
     expect(readFileSync(file, 'utf8')).toBe('0123456789')
-    expect(() => writeAll(fd, Buffer.from('abc'), () => 0)).toThrow('0 of 3 bytes')
+    expect(() => writeAll(fd, Buffer.from('abc'), () => 0)).toThrow('0 of 3 bytes written')
   } finally {
     closeSync(fd)
   }
