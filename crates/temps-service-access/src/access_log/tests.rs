@@ -268,7 +268,7 @@ fn a_fire_that_never_reached_the_alarm_service_is_raised_again_next_window() {
     let AlertAction::Fire(fire) = &first[0] else {
         panic!("expected a fire")
     };
-    window.forget(fire.key());
+    window.forget(fire.key(), fire.attempt);
     let next = start + Duration::seconds(ALERT_WINDOW_SECS);
     let mut again = Vec::new();
     for _ in 0..DENIED_THRESHOLD {
@@ -369,6 +369,7 @@ impl AlarmSink for RecordingAlarms {
         &self,
         project_id: Option<i32>,
         alarm_type: AlarmType,
+        _fired_before: chrono::DateTime<Utc>,
     ) -> Result<Vec<i32>, AlarmError> {
         self.resolved.lock().unwrap().push((project_id, alarm_type));
         Ok(vec![1])
@@ -401,7 +402,7 @@ async fn alert_actions_fire_and_resolve_by_project_and_type() {
         project_id: Some(7),
     });
     for action in actions {
-        assert_eq!(apply_alarm(&alarms, action).await, None);
+        assert_eq!(apply_alarm(&alarms, action, Utc::now()).await, None);
     }
     let fired = alarms.fired.lock().unwrap();
     assert_eq!(fired.len(), 1);
@@ -427,7 +428,12 @@ impl AlarmSink for FailingAlarms {
     async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
         Err(unavailable())
     }
-    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
         Err(unavailable())
     }
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
@@ -448,8 +454,8 @@ async fn a_fire_that_fails_is_handed_back_and_the_writer_forgets_it() {
         actions.extend(window.observe(&refused, Utc::now()));
     }
     let key = (VaultAlarm::AccessDenied, Some(7));
-    let failed = apply_alarm(&FailingAlarms, actions.remove(0)).await;
-    assert_eq!(failed, Some(AlarmFeedback::FireFailed(key)));
+    let failed = apply_alarm(&FailingAlarms, actions.remove(0), Utc::now()).await;
+    assert_eq!(failed, Some(AlarmFeedback::FireFailed(key, 1)));
 
     let (mut writer, _, _alarms, feedback) = writer_with_queue(mock_db(), 1);
     writer.window = window;
@@ -467,7 +473,7 @@ async fn a_resolve_that_fails_stays_open_and_the_next_quiet_window_tries_again()
         alarm: key.0,
         project_id: key.1,
     };
-    let failed = apply_alarm(&FailingAlarms, resolve.clone()).await;
+    let failed = apply_alarm(&FailingAlarms, resolve.clone(), Utc::now()).await;
     assert_eq!(failed, Some(AlarmFeedback::ResolveFailed(key)));
 
     let (mut writer, _, _alarms, feedback) = writer_with_queue(mock_db(), 4);
@@ -568,7 +574,12 @@ impl AlarmSink for FlakyAlarms {
     async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
         Ok(Some(1))
     }
-    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
         Ok(vec![1])
     }
     async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
@@ -595,7 +606,7 @@ async fn read_open_alarms_now(writer: &mut Writer) {
     writer.start_open_alarms_read();
     settle().await;
     writer.retry_open_alarms().await;
-    assert!(writer.open_alarms.held.is_none(), "the first read is done");
+    assert!(writer.open_alarms.running.is_none(), "the read is done");
 }
 
 fn fire(alarm: VaultAlarm, project_id: Option<i32>) -> AlertAction {
@@ -608,6 +619,7 @@ fn fire(alarm: VaultAlarm, project_id: Option<i32>) -> AlertAction {
         service_name: None,
         vault_id: None,
         count: DENIED_THRESHOLD,
+        attempt: 1,
     })
 }
 
@@ -619,7 +631,12 @@ impl AlarmSink for SlowReadAlarms {
     async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
         Ok(Some(1))
     }
-    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
         Ok(vec![1])
     }
     async fn open_projects(
@@ -1167,6 +1184,7 @@ async fn the_log_lists_newest_first_with_names_filters_and_pages() {
         service_name: None,
         vault_id: None,
         count: DENIED_THRESHOLD,
+        attempt: 1,
     };
     name_sandbox(db.as_ref(), &mut fire).await;
     let request = fire.request();
@@ -1224,7 +1242,12 @@ impl AlarmSink for SlowAlarms {
         self.finished.lock().unwrap().push("fire");
         Err(unavailable())
     }
-    async fn resolve(&self, _: Option<i32>, _: AlarmType) -> Result<Vec<i32>, AlarmError> {
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
         self.finished.lock().unwrap().push("resolve");
         Ok(vec![1])
     }
@@ -1248,6 +1271,7 @@ async fn a_slow_alarm_change_is_left_to_finish_while_later_ones_go_ahead() {
         service_name: None,
         vault_id: None,
         count: REJECTED_THRESHOLD,
+        attempt: 1,
     }))
     .await
     .unwrap();
@@ -1262,10 +1286,173 @@ async fn a_slow_alarm_change_is_left_to_finish_while_later_ones_go_ahead() {
     // The slow fire was not cancelled: it finished after the resolve that
     // was queued behind it, and reported its failure back.
     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-    let (mut writer, _, _alarms, _) = writer_with_queue(mock_db(), 4);
-    writer.feedback = feedback;
-    writer.window.reopen(key);
-    writer.apply_feedback();
-    assert_eq!(writer.window.firing(), 0, "the failed fire is forgotten");
+    assert_eq!(feedback.take(), [AlarmFeedback::FireFailed(key, 1)]);
     assert_eq!(*alarms.finished.lock().unwrap(), ["resolve", "fire"]);
+}
+
+#[test]
+fn a_late_failure_of_an_old_raise_leaves_a_newer_raise_tracked() {
+    let start = Utc::now();
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let raise = |window: &mut AlertWindow, at| {
+        let mut actions = Vec::new();
+        for _ in 0..DENIED_THRESHOLD {
+            actions.extend(window.observe(&refused, at));
+        }
+        match actions.pop() {
+            Some(AlertAction::Fire(fire)) => fire.attempt,
+            other => panic!("expected a fire, got {other:?}"),
+        }
+    };
+    let mut window = AlertWindow::new(start);
+    let first = raise(&mut window, start);
+    // A quiet window resolves it, and a new breach raises it again while
+    // the first raise is still stuck in the alarm service.
+    let quiet = start + Duration::seconds(ALERT_WINDOW_SECS);
+    window.rotate(quiet);
+    window.rotate(quiet + Duration::seconds(ALERT_WINDOW_SECS));
+    let breach = quiet + Duration::seconds(ALERT_WINDOW_SECS);
+    let second = raise(&mut window, breach);
+    assert_ne!(first, second);
+
+    window.forget(key, first);
+    assert!(window.is_firing(key), "the newer raise is still tracked");
+    window.forget(key, second);
+    assert!(!window.is_firing(key));
+}
+
+#[test]
+fn the_feedback_box_keeps_the_newest_failed_raise_of_an_alarm() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let feedback = AlarmFeedbackBox::default();
+    feedback.report(AlarmFeedback::FireFailed(key, 2));
+    feedback.report(AlarmFeedback::FireFailed(key, 1));
+    assert_eq!(feedback.take(), [AlarmFeedback::FireFailed(key, 2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_read_does_not_bring_back_an_alarm_resolved_while_it_ran() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
+    // Its snapshot, taken before the resolution, still lists project 7.
+    writer.alarms = Arc::new(SlowReadAlarms);
+    writer.open_alarms.unread = vec![VaultAlarm::AccessDenied];
+    writer.open_alarms.next_at = Some(tokio::time::Instant::now());
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.running.is_some());
+    writer.queue_alarms(vec![AlertAction::Resolve {
+        alarm: key.0,
+        project_id: key.1,
+    }]);
+    assert!(alarm_rx.try_recv().is_ok(), "the resolution goes ahead");
+
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.running.is_none(), "the read is done");
+    assert!(
+        !writer.window.is_firing(key),
+        "a new breach can raise it again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn alarms_wait_for_a_read_of_their_type_that_works() {
+    // The first read of `VaultAccessDenied` fails; every later read lists
+    // project 7 as open for both types.
+    let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 8);
+    writer.alarms = Arc::new(FlakyAlarms { failures: 1.into() });
+    writer.start_open_alarms_read();
+    writer.queue_alarms(vec![
+        fire(VaultAlarm::AccessDenied, Some(7)),
+        fire(VaultAlarm::CredentialRejected, Some(7)),
+        fire(VaultAlarm::CredentialRejected, Some(8)),
+    ]);
+    settle().await;
+    writer.retry_open_alarms().await;
+    // The type that was read: project 8 is raised, project 7 is already open.
+    let raised = alarm_rx.try_recv().unwrap();
+    assert!(matches!(
+        raised,
+        AlertAction::Fire(ref fire) if fire.key() == (VaultAlarm::CredentialRejected, Some(8))
+    ));
+    assert!(alarm_rx.try_recv().is_err());
+    // The type that was not read keeps its alarm until a read works.
+    assert_eq!(writer.open_alarms.held.len(), 1);
+
+    tokio::time::advance(OPEN_ALARMS_FIRST_RETRY).await;
+    writer.retry_open_alarms().await;
+    settle().await;
+    writer.retry_open_alarms().await;
+    assert!(writer.open_alarms.held.is_empty());
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "already open: not raised again"
+    );
+    assert!(writer.window.is_firing((VaultAlarm::AccessDenied, Some(7))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_alarms_are_raised_when_their_type_cannot_be_read_in_time() {
+    let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
+    writer.alarms = Arc::new(FailingAlarms);
+    writer.start_open_alarms_read();
+    writer.queue_alarms(vec![fire(VaultAlarm::AccessDenied, Some(7))]);
+    settle().await;
+    writer.retry_open_alarms().await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "held while the read is retried"
+    );
+
+    tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
+    writer.retry_open_alarms().await;
+    assert!(alarm_rx.try_recv().is_ok(), "raised rather than never");
+    // From now on alarms of that type go straight to the queue.
+    writer.queue_alarms(vec![fire(VaultAlarm::AccessDenied, Some(8))]);
+    assert!(alarm_rx.try_recv().is_ok());
+}
+
+/// Records the cutoff each resolution was given.
+#[derive(Default)]
+struct CutoffAlarms {
+    cutoffs: Mutex<Vec<chrono::DateTime<Utc>>>,
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for CutoffAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        Ok(Some(1))
+    }
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        fired_before: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.cutoffs.lock().unwrap().push(fired_before);
+        Ok(vec![1])
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_resolution_closes_only_alarms_fired_before_it_was_carried_out() {
+    let alarms = Arc::new(CutoffAlarms::default());
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(AlertAction::Resolve {
+        alarm: VaultAlarm::AccessDenied,
+        project_id: Some(7),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let before = Utc::now();
+    run_alarms(rx, alarms.clone(), mock_db(), Arc::default()).await;
+    let after = Utc::now();
+    let cutoffs = alarms.cutoffs.lock().unwrap();
+    assert_eq!(cutoffs.len(), 1);
+    assert!(before <= cutoffs[0] && cutoffs[0] <= after);
 }

@@ -92,6 +92,9 @@ pub struct FireVaultAlarm {
     /// consumer's refusals often have no vault at all (no rule matched).
     pub vault_id: Option<String>,
     pub count: u32,
+    /// Which raise of this alarm this is, so a failure that comes back late
+    /// cannot stop the tracking of a newer raise of the same alarm.
+    pub attempt: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,11 +180,14 @@ pub struct AlertWindow {
     counts: HashMap<(VaultAlarm, AlertKey), u32>,
     /// (alarm, project) that reached a threshold in the current window.
     over: HashSet<(VaultAlarm, Option<i32>)>,
-    /// Alarms this writer fired, or found open, and has not resolved. Not
-    /// capped: it holds at most one entry per alarm type and project (12
-    /// bytes each), and a cap here would leave an open alarm that nothing
-    /// closes.
-    firing: HashSet<(VaultAlarm, Option<i32>)>,
+    /// Alarms this writer fired, or found open, and has not resolved, with
+    /// the raise that owns each ([`FireVaultAlarm::attempt`], 0 for one found
+    /// open). Not capped: it holds at most one entry per alarm type and
+    /// project (20 bytes each), and a cap here would leave an open alarm that
+    /// nothing closes.
+    firing: HashMap<(VaultAlarm, Option<i32>), u64>,
+    /// The last raise numbered.
+    attempts: u64,
     /// Events not counted this window because the key cap was reached.
     uncounted: u64,
 }
@@ -192,7 +198,8 @@ impl AlertWindow {
             started: now,
             counts: HashMap::new(),
             over: HashSet::new(),
-            firing: HashSet::new(),
+            firing: HashMap::new(),
+            attempts: 0,
             uncounted: 0,
         }
     }
@@ -247,7 +254,11 @@ impl AlertWindow {
             self.over.insert((alarm, key.project_id));
             // Already open: the alarm stays as it is until a quiet window
             // resolves it, rather than a new alarm every window.
-            if self.firing.insert((alarm, key.project_id)) {
+            if let std::collections::hash_map::Entry::Vacant(open) =
+                self.firing.entry((alarm, key.project_id))
+            {
+                self.attempts += 1;
+                open.insert(self.attempts);
                 actions.push(AlertAction::Fire(FireVaultAlarm {
                     alarm,
                     project_id: key.project_id,
@@ -260,6 +271,7 @@ impl AlertWindow {
                         VaultAlarm::CredentialRejected => event.vault_id.clone(),
                     },
                     count: *count,
+                    attempt: self.attempts,
                 }));
             }
         }
@@ -279,7 +291,7 @@ impl AlertWindow {
         let idle_window_passed = elapsed >= Self::window() * 2;
         let resolved: Vec<_> = self
             .firing
-            .iter()
+            .keys()
             .filter(|key| idle_window_passed || !self.over.contains(*key))
             .copied()
             .collect();
@@ -302,21 +314,24 @@ impl AlertWindow {
 
     /// Stops tracking an alarm whose fire never reached the alarm service
     /// (queue full, error, timeout), so the next window over the threshold
-    /// raises it again instead of assuming it is open.
-    pub fn forget(&mut self, key: (VaultAlarm, Option<i32>)) {
-        self.firing.remove(&key);
+    /// raises it again instead of assuming it is open. Only while that raise
+    /// still owns the alarm: a newer raise keeps its tracking.
+    pub fn forget(&mut self, key: (VaultAlarm, Option<i32>), attempt: u64) {
+        if self.firing.get(&key) == Some(&attempt) {
+            self.firing.remove(&key);
+        }
     }
 
     /// Tracks an alarm as open: one raised before a restart, or one whose
     /// resolution did not take effect, so the next quiet window closes it
     /// (again) and a lasting problem does not raise a second one.
     pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) {
-        self.firing.insert(key);
+        self.firing.entry(key).or_insert(0);
     }
 
     #[cfg(test)]
     pub(super) fn is_firing(&self, key: (VaultAlarm, Option<i32>)) -> bool {
-        self.firing.contains(&key)
+        self.firing.contains_key(&key)
     }
 
     #[cfg(test)]
@@ -330,11 +345,13 @@ impl AlertWindow {
 #[async_trait::async_trait]
 pub trait AlarmSink: Send + Sync {
     async fn fire(&self, request: FireAlarmRequest) -> Result<Option<i32>, AlarmError>;
-    /// Closes the project's open alarms of this type, acknowledged ones too.
+    /// Closes the project's open alarms of this type fired at or before
+    /// `fired_before`, acknowledged ones too.
     async fn resolve(
         &self,
         project_id: Option<i32>,
         alarm_type: AlarmType,
+        fired_before: DateTime<Utc>,
     ) -> Result<Vec<i32>, AlarmError>;
     /// The projects with an open alarm of this type, at most `limit`.
     async fn open_projects(
@@ -354,8 +371,9 @@ impl AlarmSink for AlarmService {
         &self,
         project_id: Option<i32>,
         alarm_type: AlarmType,
+        fired_before: DateTime<Utc>,
     ) -> Result<Vec<i32>, AlarmError> {
-        self.resolve_open_project_alarms(project_id, alarm_type)
+        self.resolve_open_project_alarms(project_id, alarm_type, fired_before)
             .await
     }
 

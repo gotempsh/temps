@@ -1031,15 +1031,20 @@ impl AlarmService {
     /// Resolve the open (firing or acknowledged) alarms of `alarm_type` raised
     /// about a project as a whole (no environment, deployment, container or
     /// service): an operator acknowledging such an alarm does not stop it
-    /// closing once its condition ends. Returns the IDs this call closed.
+    /// closing once its condition ends. Only alarms fired at or before
+    /// `fired_before` close, so a resolution carried out late cannot close a
+    /// newer occurrence raised after its condition ended. Returns the IDs this
+    /// call closed.
     pub async fn resolve_open_project_alarms(
         &self,
         project_id: Option<i32>,
         alarm_type: AlarmType,
+        fired_before: chrono::DateTime<Utc>,
     ) -> Result<Vec<i32>, AlarmError> {
         let open_alarms = alarms::Entity::find()
             .filter(project_id_filter(project_id))
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::FiredAt.lte(fired_before))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
                 AlarmStatus::Acknowledged.as_str(),
@@ -4293,21 +4298,31 @@ mod tests {
             "bounded by the limit"
         );
 
+        // Raised after the resolution was decided: a new occurrence it must
+        // not close.
+        let cutoff = Utc::now();
+        let successor = f.alarm(Some(f.project_a), kind.as_str(), "firing").await;
+        alarms::Entity::update_many()
+            .col_expr(
+                alarms::Column::FiredAt,
+                sea_orm::sea_query::Expr::value(cutoff + chrono::Duration::seconds(30)),
+            )
+            .filter(alarms::Column::Id.eq(successor))
+            .exec(f.db.as_ref())
+            .await
+            .unwrap();
+
         let mut ended = f
             .service
-            .resolve_open_project_alarms(Some(f.project_a), kind)
+            .resolve_open_project_alarms(Some(f.project_a), kind, cutoff)
             .await
             .unwrap();
         ended.sort_unstable();
         assert_eq!(ended, vec![firing, acknowledged]);
-        for id in [other_project, other_type, scoped] {
+        for id in [other_project, other_type, scoped, successor] {
             assert_eq!(f.status_of(id).await, "firing");
         }
         assert_eq!(f.status_of(closed).await, "resolved");
-        assert_eq!(
-            f.service.open_project_alarm_scopes(kind, 10).await.unwrap(),
-            vec![Some(f.project_b)]
-        );
     }
 
     #[tokio::test]

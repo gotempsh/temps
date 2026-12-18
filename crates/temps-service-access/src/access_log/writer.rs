@@ -23,14 +23,14 @@
 //! reported back through [`AlarmFeedbackBox`], one entry per alarm and
 //! project, so a burst of failures cannot lose one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, OnceLock, PoisonError,
 };
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use temps_entities::sandboxes;
 use temps_service_access_runtime::{AuditEvent, AuditShipper, DataPlaneError, UpstreamDrops};
@@ -60,6 +60,10 @@ pub(super) const OPEN_ALARMS_MAX_RETRY: Duration = Duration::from_secs(300);
 /// before a restart (8 bytes each). Far above the projects one instance
 /// runs; a read that reaches it is logged.
 pub(super) const MAX_OPEN_ALARMS_READ: u64 = 32_768;
+/// Longest an alarm raised after a restart waits for the read of its type's
+/// open alarms. Past it the alarm is raised anyway: a possible duplicate is
+/// better than an alarm never raised.
+pub(super) const OPEN_ALARMS_HOLD: Duration = Duration::from_secs(600);
 
 /// Events the log has lost and not yet reported with a gap row, and the
 /// running total for the process.
@@ -210,8 +214,9 @@ fn spawn(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlarmFeedback {
     /// Never raised: forget it, so the next window over the threshold raises
-    /// it again.
-    FireFailed((VaultAlarm, Option<i32>)),
+    /// it again. Carries the raise's attempt, so a late failure leaves a
+    /// newer raise of the same alarm tracked.
+    FireFailed((VaultAlarm, Option<i32>), u64),
     /// Not closed: keep it open, so the next quiet window closes it again.
     ResolveFailed((VaultAlarm, Option<i32>)),
 }
@@ -219,7 +224,7 @@ pub enum AlarmFeedback {
 impl AlarmFeedback {
     fn key(self) -> (VaultAlarm, Option<i32>) {
         match self {
-            Self::FireFailed(key) | Self::ResolveFailed(key) => key,
+            Self::FireFailed(key, _) | Self::ResolveFailed(key) => key,
         }
     }
 }
@@ -236,13 +241,20 @@ pub struct AlarmFeedbackBox {
 
 impl AlarmFeedbackBox {
     pub(super) fn report(&self, feedback: AlarmFeedback) {
-        self.reports
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(feedback.key(), feedback);
+        let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = reports.entry(feedback.key()).or_insert(feedback);
+        // Two failed raises of one alarm: the newer one is what the writer
+        // may still be tracking.
+        let newer = match (*entry, feedback) {
+            (AlarmFeedback::FireFailed(_, kept), AlarmFeedback::FireFailed(_, new)) => new > kept,
+            _ => true,
+        };
+        if newer {
+            *entry = feedback;
+        }
     }
 
-    fn take(&self) -> Vec<AlarmFeedback> {
+    pub(super) fn take(&self) -> Vec<AlarmFeedback> {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -308,10 +320,24 @@ pub(super) struct OpenAlarmsRead {
     pub(super) next_at: Option<tokio::time::Instant>,
     pub(super) delay: Duration,
     pub(super) running: Option<JoinHandle<OpenAlarms>>,
-    /// Alarms raised before the first read finished, held so one already
-    /// open is not raised a second time. `None` once that read is done. At
-    /// most one per alarm type and project.
-    pub(super) held: Option<Vec<FireVaultAlarm>>,
+    /// Alarms raised after the restart whose type has not been read yet,
+    /// held so one already open is not raised a second time. At most one
+    /// per alarm type and project.
+    pub(super) held: Vec<FireVaultAlarm>,
+    /// Until when alarms are held ([`OPEN_ALARMS_HOLD`] after the restart);
+    /// `None` once every type is read or the time is up.
+    pub(super) hold_until: Option<tokio::time::Instant>,
+    /// Alarms resolved while a read ran: its snapshot may predate the
+    /// resolution, so it must not bring them back.
+    pub(super) resolved_meanwhile: HashSet<(VaultAlarm, Option<i32>)>,
+}
+
+impl OpenAlarmsRead {
+    fn holds(&self, alarm: VaultAlarm) -> bool {
+        self.hold_until
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+            && self.unread.contains(&alarm)
+    }
 }
 
 pub(super) struct Writer {
@@ -370,11 +396,12 @@ impl Writer {
     /// it. A read that fails is retried with backoff.
     pub(super) fn start_open_alarms_read(&mut self) {
         self.open_alarms.unread = vec![VaultAlarm::AccessDenied, VaultAlarm::CredentialRejected];
-        self.open_alarms.held = Some(Vec::new());
+        self.open_alarms.hold_until = Some(tokio::time::Instant::now() + OPEN_ALARMS_HOLD);
         self.spawn_open_alarms_read();
     }
 
     fn spawn_open_alarms_read(&mut self) {
+        self.open_alarms.resolved_meanwhile.clear();
         let alarms = Arc::clone(&self.alarms);
         let types = self.open_alarms.unread.clone();
         self.open_alarms.running = Some(tokio::spawn(async move {
@@ -383,26 +410,32 @@ impl Writer {
     }
 
     pub(super) fn apply_open_alarms(&mut self, read: OpenAlarms) {
+        let resolved_meanwhile = std::mem::take(&mut self.open_alarms.resolved_meanwhile);
         for &key in &read.open {
-            self.window.reopen(key);
+            if !resolved_meanwhile.contains(&key) {
+                self.window.reopen(key);
+            }
         }
-        if let Some(held) = self.open_alarms.held.take() {
-            let raise: Vec<_> = held
-                .into_iter()
-                .filter(|fire| {
-                    let open = read.open.contains(&fire.key());
-                    if open {
-                        tracing::debug!(
-                            alarm = ?fire.alarm,
-                            project_id = ?fire.project_id,
-                            "Vault access alarm already open from before a restart; not raised again"
-                        );
-                    }
-                    !open
-                })
-                .map(AlertAction::Fire)
-                .collect();
-            self.queue_alarms(raise);
+        // Held alarms are raised unless the read shows them open; those of a
+        // type still unread are held again by `queue_alarms` until a read of
+        // their type works.
+        let raise: Vec<_> = std::mem::take(&mut self.open_alarms.held)
+            .into_iter()
+            .filter(|fire| {
+                let open = read.open.contains(&fire.key());
+                if open {
+                    tracing::debug!(
+                        alarm = ?fire.alarm,
+                        project_id = ?fire.project_id,
+                        "Vault access alarm already open from before a restart; not raised again"
+                    );
+                }
+                !open
+            })
+            .map(AlertAction::Fire)
+            .collect();
+        if read.unread.is_empty() {
+            self.open_alarms.hold_until = None;
         }
         let retry = &mut self.open_alarms;
         retry.unread = read.unread;
@@ -417,12 +450,15 @@ impl Writer {
             };
             retry.next_at = Some(tokio::time::Instant::now() + retry.delay);
         }
+        // After `unread` is updated, so these are not held again.
+        self.queue_alarms(raise);
     }
 
     /// Takes the result of a retried read once it has finished, and starts
     /// the next one when it is due. Never waits: it awaits only a read that
     /// has already finished.
     pub(super) async fn retry_open_alarms(&mut self) {
+        self.release_held_alarms_when_overdue();
         if let Some(running) = self.open_alarms.running.take() {
             if !running.is_finished() {
                 self.open_alarms.running = Some(running);
@@ -518,14 +554,45 @@ impl Writer {
         self.dropped.restore_unreported(unreported);
     }
 
+    /// Raises the held alarms once [`OPEN_ALARMS_HOLD`] has passed without a
+    /// read of their type: a possible duplicate is better than none.
+    fn release_held_alarms_when_overdue(&mut self) {
+        let overdue = self
+            .open_alarms
+            .hold_until
+            .is_some_and(|until| tokio::time::Instant::now() >= until);
+        if !overdue {
+            return;
+        }
+        self.open_alarms.hold_until = None;
+        let held = std::mem::take(&mut self.open_alarms.held);
+        if !held.is_empty() {
+            tracing::warn!(
+                alarms = held.len(),
+                hold_secs = OPEN_ALARMS_HOLD.as_secs(),
+                "Open vault access alarms from before the restart still cannot be read; raising \
+                 the held alarms, which may repeat one already open"
+            );
+        }
+        self.queue_alarms(held.into_iter().map(AlertAction::Fire).collect());
+    }
+
     pub(super) fn queue_alarms(&mut self, actions: Vec<AlertAction>) {
         for action in actions {
-            let action = match (action, self.open_alarms.held.as_mut()) {
-                (AlertAction::Fire(fire), Some(held)) => {
-                    held.push(fire);
+            let action = match action {
+                AlertAction::Fire(fire) if self.open_alarms.holds(fire.alarm) => {
+                    self.open_alarms.held.push(fire);
                     continue;
                 }
-                (action, _) => action,
+                AlertAction::Resolve { alarm, project_id } => {
+                    if self.open_alarms.running.is_some() {
+                        self.open_alarms
+                            .resolved_meanwhile
+                            .insert((alarm, project_id));
+                    }
+                    AlertAction::Resolve { alarm, project_id }
+                }
+                action => action,
             };
             if let Err(error) = self.alarm_tx.try_send(action) {
                 let action = error.into_inner();
@@ -534,7 +601,7 @@ impl Writer {
                     "Vault access alarm queue is full or stopped; the change is tried again later"
                 );
                 match action {
-                    AlertAction::Fire(fire) => self.window.forget(fire.key()),
+                    AlertAction::Fire(fire) => self.window.forget(fire.key(), fire.attempt),
                     AlertAction::Resolve { alarm, project_id } => {
                         self.window.reopen((alarm, project_id));
                     }
@@ -546,7 +613,7 @@ impl Writer {
     pub(super) fn apply_feedback(&mut self) {
         for feedback in self.feedback.take() {
             match feedback {
-                AlarmFeedback::FireFailed(key) => self.window.forget(key),
+                AlarmFeedback::FireFailed(key, attempt) => self.window.forget(key, attempt),
                 AlarmFeedback::ResolveFailed(key) => {
                     self.window.reopen(key);
                 }
@@ -581,6 +648,9 @@ pub(super) async fn run_alarms(
     feedback: Arc<AlarmFeedbackBox>,
 ) {
     while let Some(action) = rx.recv().await {
+        // Taken before the change starts: a fire queued after a resolution
+        // is inserted later, so the resolution cannot close it.
+        let decided_at = Utc::now();
         let alarms = Arc::clone(&alarms);
         let db = Arc::clone(&db);
         let feedback = Arc::clone(&feedback);
@@ -589,7 +659,7 @@ pub(super) async fn run_alarms(
             if let AlertAction::Fire(fire) = &mut action {
                 name_sandbox(db.as_ref(), fire).await;
             }
-            if let Some(failed) = apply_alarm(alarms.as_ref(), action).await {
+            if let Some(failed) = apply_alarm(alarms.as_ref(), action, decided_at).await {
                 feedback.report(failed);
             }
         });
@@ -634,9 +704,13 @@ pub(super) async fn name_sandbox(db: &DatabaseConnection, fire: &mut FireVaultAl
 
 /// Carries out one alarm change, to completion. Returns what did not take
 /// effect, so the window can try it again.
+/// Carries out one alarm change. A resolution closes only alarms fired at or
+/// before `decided_at`, so one carried out late cannot close a newer
+/// occurrence.
 pub(super) async fn apply_alarm(
     alarms: &dyn AlarmSink,
     action: AlertAction,
+    decided_at: DateTime<Utc>,
 ) -> Option<AlarmFeedback> {
     match action {
         AlertAction::Fire(fire) => {
@@ -663,13 +737,13 @@ pub(super) async fn apply_alarm(
                 }
                 Err(error) => {
                     tracing::warn!(%error, alarm_type, project_id = ?fire.project_id, "Cannot fire vault access alarm; the next window over the threshold tries again");
-                    Some(AlarmFeedback::FireFailed(fire.key()))
+                    Some(AlarmFeedback::FireFailed(fire.key(), fire.attempt))
                 }
             }
         }
         AlertAction::Resolve { alarm, project_id } => {
             let alarm_type = alarm.alarm_type();
-            match alarms.resolve(project_id, alarm_type).await {
+            match alarms.resolve(project_id, alarm_type, decided_at).await {
                 Ok(ids) => {
                     tracing::info!(
                         alarm_type = alarm_type.as_str(),
