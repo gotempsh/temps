@@ -143,6 +143,9 @@ describe('workspace identity', () => {
       '/home/temps/workspace/src/x',
     )
     expect(remoteDir('/home/temps/workspace', '/u/repo', '/elsewhere')).toBe('/home/temps/workspace')
+    // A directory whose name starts with two dots is still inside.
+    expect(remoteDir('/home/temps/workspace', '/u/repo', '/u/repo/..cache')).toBe('/home/temps/workspace/..cache')
+    expect(remoteDir('/home/temps/workspace', '/u/repo', '/u')).toBe('/home/temps/workspace')
   })
 
   test('state round-trips and a corrupt file reads as empty', () => {
@@ -726,6 +729,44 @@ describe('upload and pull round trip', () => {
     const second = identifyWorkspace(root, 'u')
     expect(second.key).not.toBe(first.key)
     expect(branchMismatch(first, 'sbx_1')).toContain('now on a detached HEAD at')
+
+    // A branch git allows to be named like a detached commit is another workspace.
+    execFileSync('git', ['switch', '-q', '-c', `@${first.detachedAt}`, first.detachedAt as string], { cwd: root })
+    expect(identifyWorkspace(root, 'u').key).not.toBe(first.key)
+  })
+
+  test('a checkout under a directory whose name holds %20 uploads its own history', () => {
+    const parent = join(scratch(), 'test%20dir')
+    mkdirSync(parent)
+    const root = join(parent, 'repo')
+    execFileSync('git', ['init', '-q', '-b', 'main', root])
+    writeFileSync(join(root, 'a.txt'), 'one\n')
+    execFileSync('git', ['-C', root, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'add', '-A'])
+    execFileSync('git', ['-C', root, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-qm', 'mine'])
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(execFileSync('git', ['-C', box, 'log', '-1', '--format=%s'], { encoding: 'utf8' }).trim()).toBe('mine')
+  })
+
+  test('an edit to a file the agent marked assume-unchanged still syncs', () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    execFileSync('git', ['-C', box, 'update-index', '--assume-unchanged', 'a.txt'])
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    writeFileSync(join(box, 'a.txt'), 'one\nhidden edit\n')
+    const out = pullFrom(box)
+    expect(out.patch.toString()).toContain('+hidden edit')
+  })
+
+  test('marking a sandbox synced requires its git repository', () => {
+    const plain = scratch()
+    expect(sh(plain, baselineScript(plain)).code).toBe(0)
+    const strict = sh(plain, baselineScript(plain, { requireGit: true }))
+    expect(strict.code).toBe(3)
+    expect(strict.stderr).toContain('no git repository')
   })
 
   test('changes are not applied once the checkout is on another branch', () => {

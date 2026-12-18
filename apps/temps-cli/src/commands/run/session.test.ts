@@ -422,6 +422,40 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     expect(stops).toBe(after)
   })
 
+  test('Ctrl-C reaches the agent as SIGINT', async () => {
+    const signals: string[] = []
+    await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGINT', 'SIGINT'), 50)
+        setTimeout(() => {
+          ws.send(encodeOutputFrame(FRAME_EXIT, 0, Buffer.from('130')))
+          ws.send(JSON.stringify({ type: 'exit', code: 130 }))
+          ws.close()
+        }, 150)
+      },
+      {
+        stopGraceMs: 2000,
+        stopRemote: async (signal = 'TERM') => {
+          signals.push(signal)
+        },
+      },
+    )
+    expect(signals[0]).toBe('INT')
+    expect(signals).not.toContain('TERM')
+  })
+
+  test('a clean exit without the start signal is a failure, not empty success', async () => {
+    const r = await session((ws) => {
+      // The marker was lost; the agent's frames look like startup noise.
+      ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('{"result":"all of it"}\n')))
+      ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+      ws.close()
+    })
+    expect(r.result.code).toBe(1)
+    expect(r.logs.join('\n')).toContain('never arrived')
+  })
+
   test('a kill that cannot be confirmed is reported', async () => {
     const r = await session(
       (ws) => {

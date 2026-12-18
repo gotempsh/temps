@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -50,6 +50,16 @@ describe('findTemps', () => {
     writeFileSync(join(b, 'temps'), '#!/bin/sh\n')
     chmodSync(join(b, 'temps'), 0o755)
     expect(findTemps(['relative/dir', a, b].join(':'))).toBe(join(b, 'temps'))
+  })
+
+  test('skips a directory named temps', () => {
+    const a = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
+    const b = mkdtempSync(join(tmpdir(), 'paseo-temps-'))
+    dirs.push(a, b)
+    mkdirSync(join(a, 'temps'))
+    writeFileSync(join(b, 'temps'), '#!/bin/sh\n')
+    chmodSync(join(b, 'temps'), 0o755)
+    expect(findTemps([a, b].join(':'))).toBe(join(b, 'temps'))
   })
 
   test('returns null when there is none', () => {

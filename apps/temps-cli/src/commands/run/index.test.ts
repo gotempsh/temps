@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { parseSyncEvery, processControl, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
+import { parseSyncEvery, plaintextCredentialProblem, processControl, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
 import {
   buildUploadBundle,
   explicitSandboxMismatch,
@@ -397,4 +397,45 @@ test('an interruption while the sandbox is still being created waits for it and 
   } finally {
     processControl.exit = realExit
   }
+})
+
+test('an interrupted setup never replaces the link to the previous sandbox', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_old', root: ws.root, branch: 'main', apiUrl: api.baseUrl, createdAt: '' } })
+  const realExit = processControl.exit
+  let exited: (code: number) => void = () => undefined
+  const exitCode = new Promise<number>((r) => {
+    exited = r
+  })
+  processControl.exit = (code: number) => exited(code)
+  onUploadWrite = () => {
+    onUploadWrite = undefined
+    process.emit('SIGTERM', 'SIGTERM')
+    // The rest of the upload fails, as against a sandbox being removed.
+    failWrites = true
+  }
+  try {
+    // --new: replacing sbx_old, then interrupted mid-upload.
+    const r = await quietly(() => resolveSandbox(api, ws, { new: true }))
+    expect(await exitCode).toBe(143)
+    expect(r.error?.message).toBe('temps run: setup was interrupted')
+    expect(calls.filter((c) => c === 'POST /v1/sandboxes/sbx_new/stop').length).toBe(1)
+    expect(readState()[ws.key]?.sandboxId).toBe('sbx_old')
+  } finally {
+    processControl.exit = realExit
+  }
+})
+
+test('credentials are not sent over plain HTTP to another host', () => {
+  expect(plaintextCredentialProblem('http://10.0.0.5:8080/api', ['ANTHROPIC_API_KEY'])).toContain(
+    'Refusing to send ANTHROPIC_API_KEY',
+  )
+  expect(plaintextCredentialProblem('https://temps.example.test/api', ['ANTHROPIC_API_KEY'])).toBeNull()
+  expect(plaintextCredentialProblem('http://127.0.0.1:8180/api', ['ANTHROPIC_API_KEY'])).toBeNull()
+  expect(plaintextCredentialProblem('http://localhost/api', ['X'])).toBeNull()
+  expect(plaintextCredentialProblem('http://[::1]:80/api', ['X'])).toBeNull()
+  expect(plaintextCredentialProblem('http://10.0.0.5/api', [])).toBeNull()
 })

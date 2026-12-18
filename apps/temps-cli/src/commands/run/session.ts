@@ -37,6 +37,7 @@ import {
   FrameDecoder,
   splitBytes,
 } from './pipe.js'
+import type { StopSignal } from './workspace.js'
 import { describeUpgradeRejection, readRejectionBody, terminalSize, terminalWsUrl } from '../sandbox/shell.js'
 
 const HANDSHAKE_TIMEOUT_MS = 120_000
@@ -110,7 +111,7 @@ export interface SessionOptions {
    * and everything it started. Resolves true when the program is known to
    * be gone.
    */
-  stopRemote: (signal?: 'TERM' | 'KILL') => Promise<boolean | void>
+  stopRemote: (signal?: StopSignal) => Promise<boolean | void>
   /** Status lines; always stderr. */
   log: (msg: string) => void
   /**
@@ -276,7 +277,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
      * disconnected tab keeps running, so leaving without this could leave it
      * changing the sandbox after we report that it stopped.
      */
-    const stopAgent = () => {
+    const stopAgent = (signal: Exclude<StopSignal, 'KILL'> = 'TERM') => {
       // Once: a second cause (a gap in the output while stopping for a
       // signal) must not schedule a second set of timers.
       if (stopScheduled) return
@@ -309,7 +310,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       }, grace)
       // The tab may still be starting, before the remote command has written
       // the pid the stop request kills by; ask again until we leave.
-      const stop = () => void opts.stopRemote().catch(() => undefined)
+      const stop = () => void opts.stopRemote(signal).catch(() => undefined)
       stop()
       stopRetry = setInterval(stop, Math.max(50, Math.min(STOP_RETRY_MS, grace / 3)))
     }
@@ -333,7 +334,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         socket.terminate()
         return
       }
-      stopAgent()
+      stopAgent(signal === 'SIGINT' ? 'INT' : signal === 'SIGHUP' ? 'HUP' : 'TERM')
     }
     const signals: NodeJS.Signals[] = tty ? ['SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
 
@@ -461,6 +462,12 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         // must not hide that the output is incomplete.
         if (!programExited && !stopping && !outputLost) {
           code = typeof event.code === 'number' ? event.code : event.signal ? 128 + event.signal : 1
+        }
+        if (piped && !ready && code === 0 && !stopping) {
+          // A clean exit, but the sandbox never said the agent started: its
+          // whole output was taken for startup noise. Not a success.
+          opts.log("temps run: the agent's output never arrived from the sandbox (no start signal); treating the run as failed.")
+          code = 1
         }
         if (piped && ready && !exitFrameSeen && !stopping && !outputLost) {
           // The helper always sends its exit frame last; without it the end

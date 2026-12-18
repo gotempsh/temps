@@ -69,8 +69,14 @@ pub(crate) enum SessionEnvError {
     Closed,
     #[error("the first message must be a text frame {{\"type\":\"env\",\"vars\":{{…}}}}")]
     NotText,
-    #[error("the session environment frame is not valid JSON of the form {{\"type\":\"env\",\"vars\":{{…}}}}: {reason}")]
-    Malformed { reason: String },
+    #[error("the session environment frame is not valid JSON of the form {{\"type\":\"env\",\"vars\":{{…}}}}: {category} error at line {line}, column {column}")]
+    Malformed {
+        /// serde's error class only: its full message can quote the input,
+        /// which may be a credential sent in the wrong shape.
+        category: &'static str,
+        line: usize,
+        column: usize,
+    },
     #[error("expected a message of type \"env\" first, got \"{kind}\"")]
     WrongType { kind: String },
     #[error("too many session variables: {count} (at most {max})")]
@@ -119,8 +125,14 @@ where
 /// Parse and validate one `env` frame.
 pub(crate) fn parse_session_env(text: &str) -> Result<Vec<(String, String)>, SessionEnvError> {
     let frame: EnvFrame = serde_json::from_str(text).map_err(|e| SessionEnvError::Malformed {
-        // serde's message names the position, not the content.
-        reason: e.to_string(),
+        category: match e.classify() {
+            serde_json::error::Category::Io => "read",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "shape",
+            serde_json::error::Category::Eof => "truncated input",
+        },
+        line: e.line(),
+        column: e.column(),
     })?;
     if frame.kind != "env" {
         return Err(SessionEnvError::WrongType { kind: frame.kind });
@@ -278,6 +290,9 @@ mod tests {
             frame(&[("BAD-KEY", secret)]),
             frame(&[("PATH", secret)]),
             serde_json::json!({"type":"env","vars":{"K": format!("{secret}\u{0}")}}).to_string(),
+            // The wrong shape: serde's own message would quote the string.
+            serde_json::json!({"type":"env","vars": secret}).to_string(),
+            serde_json::json!({"type":"env","vars":{"K": [secret]}}).to_string(),
         ];
         for case in cases {
             let err = parse_session_env(&case).unwrap_err().to_string();

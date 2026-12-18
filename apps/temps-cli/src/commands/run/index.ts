@@ -93,6 +93,7 @@ export interface RunOptions {
   workspace?: string
   syncEvery?: string
   pathMap?: boolean
+  allowPlaintext?: boolean
 }
 
 const log = (msg: string) => process.stderr.write(`${msg}\n`)
@@ -266,9 +267,12 @@ async function findOrCreate(
   // From here until the sandbox is linked, nothing else would ever reuse or
   // remove it: an interruption (Ctrl-C, a launcher closing) removes it
   // before exiting, even while it is still being created.
-  const setup: SetupProgress = { created: undefined, creating: Promise.resolve() }
+  const setup: SetupProgress = { created: undefined, creating: Promise.resolve(), cancelled: false }
   const guard = onInterrupt(
     async () => {
+      // First, so the setup still running alongside stops at its next step
+      // and never links this directory to the sandbox being removed.
+      setup.cancelled = true
       log('temps run: interrupted while setting up the sandbox; removing it…')
       if (!setup.created) {
         // Still being created: wait for it (bounded by the create request's
@@ -287,6 +291,14 @@ async function findOrCreate(
   )
   try {
     return await createAndSeed(a, ws, opts, setup)
+  } catch (err) {
+    // Interrupted: the handler is removing the sandbox and then exits; do
+    // not let this error end the process first.
+    if (setup.cancelled) {
+      await guard.cleanedUp
+      throw new SetupCancelled()
+    }
+    throw err
   } finally {
     guard.dispose()
   }
@@ -296,6 +308,15 @@ async function findOrCreate(
 interface SetupProgress {
   created: SandboxInfo | undefined
   creating: Promise<unknown>
+  /** Set by the interrupt handler: setup stops and publishes nothing. */
+  cancelled: boolean
+}
+
+/** Thrown inside setup once it was interrupted; the interrupt handler removes the sandbox. */
+class SetupCancelled extends Error {
+  constructor() {
+    super('temps run: setup was interrupted')
+  }
 }
 
 /** Remove a sandbox this run created and never linked; the same call as `temps sandbox rm`. */
@@ -320,7 +341,11 @@ export const processControl = {
  * Run `cleanup` and exit on SIGINT, SIGTERM or SIGHUP until disposed: the
  * setup steps before the agent's session installs its own handlers.
  */
-function onInterrupt(cleanup: () => Promise<void>, onGiveUp: () => void): { dispose(): void } {
+function onInterrupt(cleanup: () => Promise<void>, onGiveUp: () => void): { dispose(): void; cleanedUp: Promise<void> } {
+  let markCleanedUp: () => void = () => undefined
+  const cleanedUp = new Promise<void>((r) => {
+    markCleanedUp = r
+  })
   const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']
   let firedAt = 0
   let code = 1
@@ -336,13 +361,17 @@ function onInterrupt(cleanup: () => Promise<void>, onGiveUp: () => void): { disp
     code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
     void cleanup()
       .catch(() => undefined)
-      .finally(() => processControl.exit(code))
+      .finally(() => {
+        markCleanedUp()
+        processControl.exit(code)
+      })
   }
   for (const s of signals) process.on(s, handler)
   return {
     dispose() {
       for (const s of signals) process.removeListener(s, handler)
     },
+    cleanedUp,
   }
 }
 
@@ -369,6 +398,10 @@ async function createAndSeed(
   const created = await creating
   if (!created) throw new Error('Creating the sandbox returned 404; is this server new enough?')
   const sbx = created.sandbox
+  const notCancelled = () => {
+    if (setup.cancelled) throw new SetupCancelled()
+  }
+  notCancelled()
   if (opts.upload === false) {
     // Not seeded: no checkout and no sync point, so it is neither linked to
     // this directory (a later run would reuse it instead of uploading) nor
@@ -398,10 +431,14 @@ async function createAndSeed(
     await withFileLock(
       pullLockFile(ws.key),
       async () => {
+        notCancelled()
         stillOnRevision()
         await upload(a, sbx, ws)
+        notCancelled()
         stillOnRevision()
         await updateState((state) => {
+          // Checked under the state lock, the last moment before publishing.
+          notCancelled()
           state[ws.key] = linkSandbox(state[ws.key], {
             sandboxId: sbx.id,
             root: ws.root,
@@ -417,6 +454,10 @@ async function createAndSeed(
       },
     )
   } catch (err) {
+    // An interrupted setup is cleaned up by the interrupt handler, once;
+    // a step it cut short (an upload to a sandbox being removed) fails as
+    // part of that, not as an error of its own.
+    if (setup.cancelled) throw new SetupCancelled()
     throw new Error(`${(err as Error).message}\n${await removeNewSandbox(a, sbx.id)}`)
   }
   return { sbx, managed: true }
@@ -499,6 +540,29 @@ export function remoteAgentName(agent: string): string {
   return agent.startsWith('/') ? basename(agent) : agent
 }
 
+/**
+ * Why the agent's credentials must not be sent to `baseUrl`, or null when
+ * they may: over plain HTTP to another machine they would cross the network
+ * readable by anyone on the path. Loopback is fine (a local or tunnelled
+ * server).
+ */
+export function plaintextCredentialProblem(baseUrl: string, names: string[]): string | null {
+  if (names.length === 0) return null
+  let url: URL
+  try {
+    url = new URL(baseUrl)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:') return null
+  const host = url.hostname.replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host === '::1' || /^127\./.test(host)) return null
+  return (
+    `Refusing to send ${names.join(', ')} to ${url.origin} over plain HTTP: anyone on the network path could ` +
+    'read them. Use an https:// API URL, or pass --allow-plaintext if this network is trusted.'
+  )
+}
+
 /** Largest delay `setInterval` honours; anything above it fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1
 
@@ -528,6 +592,8 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // Checked before anything is created: a bad option must not leave a
   // sandbox behind or replace this directory's link.
   const syncSecs = parseSyncEvery(opts.syncEvery)
+  const plaintext = plaintextCredentialProblem(a.baseUrl, Object.keys(env))
+  if (plaintext && !opts.allowPlaintext) throw new Error(plaintext)
   const { sbx, managed, unseeded } = await resolveSandbox(a, ws, opts)
   const tab = opts.tab ?? newTabId()
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
@@ -652,7 +718,7 @@ export async function pullAction(opts: { sandbox?: string; markSynced?: boolean 
  */
 async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
   await withFileLock(pullLockFile(ws.key), async () => {
-    const res = await exec(a, sbx.id, baselineScript(sbx.cwd))
+    const res = await exec(a, sbx.id, baselineScript(sbx.cwd, { requireGit: true }))
     if (res.exit_code !== 0) {
       throw new Error(`Could not record the sync point in ${sbx.id} (exit ${res.exit_code}): ${res.stderr.trim()}`)
     }
@@ -683,6 +749,7 @@ export function registerRunCommand(program: Command): void {
     .option('--workspace <dir>', 'Local directory to run in (default: the current directory)')
     .option('--sync-every <seconds>', "Also apply the sandbox's changes locally every N seconds while the agent runs")
     .option('--no-path-map', 'In piped mode, do not translate between local and sandbox paths')
+    .option('--allow-plaintext', "Send the agent's credentials even over a plain http:// API URL to another host")
     .allowUnknownOption()
     .addHelpText(
       'after',

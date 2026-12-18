@@ -22265,6 +22265,7 @@ Run a coding agent (claude, codex, …) in this directory's sandbox as if it wer
 | `--workspace <dir>` | Local directory to run in (default: the current directory) | - | No |
 | `--sync-every <seconds>` | Also apply the sandbox's changes locally every N seconds while the agent runs | - | No |
 | `--no-path-map` | In piped mode, do not translate between local and sandbox paths | - | No |
+| `--allow-plaintext` | Send the agent's credentials even over a plain http:// API URL to another host | - | No |
 
 ## `workflow` (alias: `wf`)
 

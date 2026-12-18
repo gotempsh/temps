@@ -40,7 +40,8 @@ import {
   writeSync,
 } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import { dirname, join, relative, resolve, sep, posix } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep, posix } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { PIPE_HELPER_PATH } from './pipe.js'
 
@@ -191,7 +192,9 @@ export function identifyWorkspace(cwd: string, apiUrl: string): WorkspaceIdentit
   }
   const { branch, detachedAt } = checkoutState(top)
   // Every detached checkout has no branch; the commit tells them apart.
-  const revision = branch ?? (detachedAt ? `@${detachedAt}` : null)
+  // `detached:` cannot be a branch name (refs may not contain `:`), so a
+  // branch never shares a key with a detached checkout.
+  const revision = branch ?? (detachedAt ? `detached:${detachedAt}` : null)
   return { root: top, branch, detachedAt, isGit: true, key: workspaceKey(apiUrl, top, revision) }
 }
 
@@ -396,7 +399,8 @@ export function pendingSyncFile(sandboxId: string, file = stateFile()): string {
  */
 export function remoteDir(workDir: string, root: string, cwd: string): string {
   const rel = relative(root, cwd)
-  if (rel === '' || rel.startsWith('..')) return workDir
+  // `..` or `../x` is outside the root; `..cache` is a directory inside it.
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return workDir
   return posix.join(workDir, ...rel.split(sep))
 }
 
@@ -417,9 +421,13 @@ export function pidFile(tab: string): string {
  * pipe helper), then prints `stopped` once it is gone or `running` if it is
  * still there after two seconds. Without a pid file nothing can be said.
  */
-export function stopScript(tab: string, signal: 'TERM' | 'KILL'): string {
+export type StopSignal = 'TERM' | 'INT' | 'HUP' | 'KILL'
+
+export function stopScript(tab: string, signal: StopSignal): string {
   const pid = shq(pidFile(tab))
-  if (signal === 'TERM') return `p=$(cat ${pid} 2>/dev/null) || exit 0; kill -TERM "$p" 2>/dev/null; exit 0`
+  // The signal the caller got goes on to the agent (the pipe helper passes
+  // TERM, INT and HUP through), so it runs the matching handler.
+  if (signal !== 'KILL') return `p=$(cat ${pid} 2>/dev/null) || exit 0; kill -${signal} "$p" 2>/dev/null; exit 0`
   return [
     `p=$(cat ${pid} 2>/dev/null) || { echo unknown; exit 0; }`,
     'kill -0 "$p" 2>/dev/null || { echo stopped; exit 0; }',
@@ -696,7 +704,8 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
       if (git(id.root, ['rev-parse', '-q', '--verify', 'HEAD']) !== null) {
         const args = ['clone', '--quiet', '--no-checkout', '--depth', '1']
         if (id.branch) args.push('--branch', id.branch)
-        execFileSync('git', [...args, `file://${id.root}`, clone], { stdio: 'ignore' })
+        // Encoded: a directory literally named `a%20b` must not become `a b`.
+        execFileSync('git', [...args, pathToFileURL(id.root).href, clone], { stdio: 'ignore' })
         if (origin) {
           execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', origin], { stdio: 'ignore' })
         } else {
@@ -786,10 +795,13 @@ export const BASELINE_REF = 'refs/temps-run/baseline'
 const SNAPSHOT_TREE = [
   'idx=$(mktemp) || exit 4',
   'rm -f "$idx"',
-  `if b=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}'); then`,
+  // Built from a tree, never copied from the agent's index: flags such as
+  // assume-unchanged in it would hide edits from `git add`.
+  `if b=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}'); then :;`,
+  "elif b=$(git rev-parse -q --verify 'HEAD^{tree}'); then :;",
+  'else b=""; fi',
+  'if [ -n "$b" ]; then',
   '  GIT_INDEX_FILE="$idx" git read-tree "$b" || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git read-tree failed)" >&2; exit 4; }',
-  'else',
-  '  cp .git/index "$idx" 2>/dev/null || true',
   'fi',
   'GIT_INDEX_FILE="$idx" git add -A >/dev/null || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git add failed)" >&2; exit 4; }',
   // Listed into a file first: on the left of a pipe a failed listing would
@@ -810,10 +822,14 @@ const RECORD_BASELINE = [
 ]
 
 /** Script that records the tree a later `pull` diffs against. */
-export function baselineScript(dir: string): string {
+export function baselineScript(dir: string, opts: { requireGit?: boolean } = {}): string {
   return [
     `cd ${shq(dir)} || exit 1`,
-    'git rev-parse --git-dir >/dev/null 2>&1 || exit 0',
+    // A plain directory has nothing to sync, unless git is required (marking
+    // a sandbox synced), where its absence is an error.
+    opts.requireGit
+      ? `git rev-parse --git-dir >/dev/null 2>&1 || { echo "no git repository in ${dir.replace(/[`"$\\]/g, '')}" >&2; exit 3; }`
+      : 'git rev-parse --git-dir >/dev/null 2>&1 || exit 0',
     ...SNAPSHOT_TREE,
     ...RECORD_BASELINE,
   ].join('\n')

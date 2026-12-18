@@ -17,7 +17,7 @@
  * process cwd does not say which workspace an agent belongs to.
  */
 
-import { accessSync, constants } from 'node:fs'
+import { accessSync, constants, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 
 /** Opt in per provider: any provider id ending in this suffix. */
@@ -54,7 +54,10 @@ export function findTemps(path: string | undefined): string | null {
     if (!dir || !isAbsolute(dir)) continue
     const candidate = join(dir, 'temps')
     try {
+      // A directory named `temps` is searchable (X_OK) but not the CLI;
+      // `statSync` follows a symlink to the real binary.
       accessSync(candidate, constants.X_OK)
+      if (!statSync(candidate).isFile()) continue
       return candidate
     } catch {
       // not here
