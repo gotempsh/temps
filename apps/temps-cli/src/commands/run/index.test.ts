@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { parseSyncEvery, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
+import { parseSyncEvery, processControl, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
 import {
   buildUploadBundle,
   explicitSandboxMismatch,
@@ -319,4 +319,29 @@ test('a new sandbox is seeded only after a sync of the same checkout has finishe
   expect(r.error).toBeUndefined()
   expect(firstWrite).toBeGreaterThanOrEqual(syncDone)
   expect(r.stderr).toContain('waiting for a sync of this workspace')
+})
+
+test('an interruption while the new sandbox is uploading removes it before exiting', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  const realExit = processControl.exit
+  let exited: (code: number) => void = () => undefined
+  const exitCode = new Promise<number>((r) => {
+    exited = r
+  })
+  processControl.exit = (code: number) => exited(code)
+  onUploadWrite = () => {
+    onUploadWrite = undefined
+    process.emit('SIGTERM')
+  }
+  try {
+    const run = quietly(() => resolveSandbox(api, ws, {}))
+    expect(await exitCode).toBe(143)
+    await run
+    expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+  } finally {
+    processControl.exit = realExit
+  }
 })

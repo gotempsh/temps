@@ -5,6 +5,9 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  closeSync,
+  openSync,
+  writeSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -49,7 +52,7 @@ import {
   writeState,
 } from './workspace'
 import { FRAME_EXIT, FRAME_STDOUT, FrameDecoder, PIPE_HELPER } from './pipe'
-import { type SandboxOps, syncOnce } from './sync'
+import { type SandboxOps, syncOnce, writeAll } from './sync'
 
 const dirs: string[] = []
 function scratch(): string {
@@ -201,6 +204,23 @@ describe('file lock', () => {
       writeFileSync(lock, '999999:someone-else')
     })
     expect(readFileSync(lock, 'utf8')).toBe('999999:someone-else')
+  })
+
+  test('an old lock whose owner is alive is never taken over', async () => {
+    const lock = join(scratch(), 'x.lock')
+    writeFileSync(lock, `${process.pid}:busy-owner`)
+    const old = new Date(Date.now() - 24 * 3600 * 1000)
+    utimesSync(lock, old, old)
+    await expect(withFileLock(lock, () => 'ran', { timeoutMs: 300, staleMs: 1 })).rejects.toThrow(lock)
+    expect(readFileSync(lock, 'utf8')).toBe(`${process.pid}:busy-owner`)
+  })
+
+  test('an old lock that names no owner is taken over', async () => {
+    const lock = join(scratch(), 'x.lock')
+    writeFileSync(lock, '')
+    const old = new Date(Date.now() - 24 * 3600 * 1000)
+    utimesSync(lock, old, old)
+    expect(await withFileLock(lock, () => 'ran', { timeoutMs: 300 })).toBe('ran')
   })
 
   test('a stale lock replaced before the takeover is left alone', () => {
@@ -715,6 +735,20 @@ test('a full upload piece fits both transports with room for the envelope', () =
   const room = 1024 * 1024
   expect(httpBody.length + room).toBeLessThan(UPLOAD_TRANSPORT_LIMIT_BYTES)
   expect(vmFrame.length + room).toBeLessThan(UPLOAD_TRANSPORT_LIMIT_BYTES)
+})
+
+test('writeAll keeps writing after a short write and fails when nothing is written', () => {
+  const d = scratch()
+  const file = join(d, 'out')
+  const fd = openSync(file, 'w')
+  try {
+    // A disk that takes at most 3 bytes per write.
+    writeAll(fd, Buffer.from('0123456789'), (f, b, off, len) => writeSync(f, b, off, Math.min(3, len)))
+    expect(readFileSync(file, 'utf8')).toBe('0123456789')
+    expect(() => writeAll(fd, Buffer.from('abc'), () => 0)).toThrow('0 of 3 bytes')
+  } finally {
+    closeSync(fd)
+  }
 })
 
 test('filePieces reads a file in pieces and never yields nothing', () => {

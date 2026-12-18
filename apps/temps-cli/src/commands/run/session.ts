@@ -391,7 +391,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       if (rejectedReattach) return
       if (isBinary) {
         if (!piped) {
-          process.stdout.write(data)
+          // Same bound as piped output: a slow terminal pauses the socket.
+          write(process.stdout, undefined, data)
           return
         }
         if (ready) {

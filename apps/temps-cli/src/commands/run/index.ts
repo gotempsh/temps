@@ -30,7 +30,7 @@ import { normalizeApiUrl } from '../../lib/api-client.js'
 import { readApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
 import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
-import { PathRewriter, RewriteChain } from './path-map.js'
+import { PathRewriter, RewriteChain, sameInJsonString } from './path-map.js'
 import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
 import { runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
 import { conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
@@ -260,16 +260,93 @@ async function findOrCreate(
     log(`temps run: sandbox ${known.sandboxId} for this directory is gone; creating a new one`)
   }
 
+  // From here until the sandbox is linked, nothing else would ever reuse or
+  // remove it: an interruption (Ctrl-C, a launcher closing) removes it
+  // before exiting, even while it is still being created.
+  const setup: SetupProgress = { created: undefined, creating: Promise.resolve() }
+  const guard = onInterrupt(async () => {
+    log('temps run: interrupted while setting up the sandbox; removing it…')
+    await Promise.race([setup.creating.catch(() => undefined), new Promise((r) => setTimeout(r, INTERRUPT_WAIT_MS))])
+    if (setup.created) log(`temps run: ${await removeNewSandbox(a, setup.created.id)}`)
+  })
+  try {
+    return await createAndSeed(a, ws, opts, setup)
+  } finally {
+    guard.dispose()
+  }
+}
+
+/** What {@link createAndSeed} has done so far, for cleaning up after an interruption. */
+interface SetupProgress {
+  created: SandboxInfo | undefined
+  creating: Promise<unknown>
+}
+
+/** How long an interrupted setup waits for a create request in flight, to remove what it made. */
+const INTERRUPT_WAIT_MS = 30_000
+
+/** Remove a sandbox this run created and never linked; the same call as `temps sandbox rm`. */
+async function removeNewSandbox(a: Api, id: string): Promise<string> {
+  const removed = await request(a, `/${encodeURIComponent(id)}/stop`, { method: 'POST' }).then(
+    () => true,
+    () => false,
+  )
+  return removed
+    ? `Removed the new sandbox ${id}.`
+    : `Could not remove the new sandbox ${id}; remove it with \`temps sandbox rm ${id}\`.`
+}
+
+/** Exits the process; replaced in tests. */
+export const processControl = {
+  exit(code: number): void {
+    process.exit(code)
+  },
+}
+
+/**
+ * Run `cleanup` and exit on SIGINT, SIGTERM or SIGHUP until disposed: the
+ * setup steps before the agent's session installs its own handlers.
+ */
+function onInterrupt(cleanup: () => Promise<void>): { dispose(): void } {
+  const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP']
+  let fired = false
+  const handler = (signal: NodeJS.Signals) => {
+    if (fired) return
+    fired = true
+    const code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
+    void cleanup()
+      .catch(() => undefined)
+      .finally(() => processControl.exit(code))
+  }
+  for (const s of signals) process.on(s, handler)
+  return {
+    dispose() {
+      for (const s of signals) process.removeListener(s, handler)
+    },
+  }
+}
+
+async function createAndSeed(
+  a: Api,
+  ws: WorkspaceIdentity,
+  opts: RunOptions,
+  setup: SetupProgress,
+): Promise<{ sbx: SandboxInfo; managed: boolean; unseeded?: boolean }> {
   log(`temps run: creating a sandbox for ${ws.root}${ws.branch ? ` (${ws.branch})` : ''}…`)
   const body: Record<string, unknown> = { lifecycle: 'workspace', name: sandboxName(ws) }
   if (opts.image) body.image = opts.image
   if (opts.backend) body.backend = opts.backend
-  const created = await request<{ sandbox: SandboxInfo }>(
+  const creating = request<{ sandbox: SandboxInfo }>(
     a,
     '',
     { method: 'POST', body: JSON.stringify(body) },
     CREATE_TIMEOUT_MS,
-  )
+  ).then((created) => {
+    setup.created = created?.sandbox
+    return created
+  })
+  setup.creating = creating
+  const created = await creating
   if (!created) throw new Error('Creating the sandbox returned 404; is this server new enough?')
   const sbx = created.sandbox
   if (opts.upload === false) {
@@ -282,9 +359,6 @@ async function findOrCreate(
     )
     return { sbx, managed: false, unseeded: true }
   }
-  // The directory is linked to it only once it is ready to use. Until then
-  // nothing would ever reuse or remove it, so a failure in either step
-  // removes it and lets the next run start clean.
   // The checkout must stay on the revision this sandbox is for: switching
   // branches meanwhile would seed it with one branch's files under the
   // other's name. Checked before the upload reads it and again before the
@@ -293,6 +367,8 @@ async function findOrCreate(
     const moved = branchMismatch(ws, sbx.id)
     if (moved) throw new Error(`The checkout changed while the sandbox was being set up: ${moved}`)
   }
+  // The directory is linked to it only once it is ready to use, so a
+  // failure in any step removes it and lets the next run start clean.
   try {
     // Under the workspace's sync lock, so no sync from the sandbox being
     // replaced (`--new`) changes the checkout between the snapshot uploaded
@@ -321,15 +397,7 @@ async function findOrCreate(
       },
     )
   } catch (err) {
-    // Same call as `temps sandbox rm`.
-    const removed = await request(a, `/${encodeURIComponent(sbx.id)}/stop`, { method: 'POST' }).then(
-      () => true,
-      () => false,
-    )
-    const tail = removed
-      ? `Removed the new sandbox ${sbx.id}.`
-      : `Could not remove the new sandbox ${sbx.id}; remove it with \`temps sandbox rm ${sbx.id}\`.`
-    throw new Error(`${(err as Error).message}\n${tail}`)
+    throw new Error(`${(err as Error).message}\n${await removeNewSandbox(a, sbx.id)}`)
   }
   return { sbx, managed: true }
 }
@@ -443,7 +511,14 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   const { sbx, managed, unseeded } = await resolveSandbox(a, ws, opts)
   const tab = opts.tab ?? newTabId()
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
-  const mapPaths = !tty && opts.pathMap !== false && ws.root !== sbx.cwd
+  const unsafeRoot = [ws.root, logicalRoot(cwd, ws.root), real(ws.root), sbx.cwd].find((p) => !sameInJsonString(p))
+  const mapPaths = !tty && opts.pathMap !== false && ws.root !== sbx.cwd && unsafeRoot === undefined
+  if (!tty && opts.pathMap !== false && unsafeRoot !== undefined) {
+    log(
+      `temps run: not translating paths between this machine and the sandbox: ${JSON.stringify(unsafeRoot)} ` +
+        'contains a character JSON escapes (", \\ or a control character), so the agent sees and prints sandbox paths.',
+    )
+  }
   const cmd = buildRemoteCommand({
     // Nothing was uploaded to an unseeded sandbox, so a subdirectory of the
     // checkout does not exist there; start in its own directory.

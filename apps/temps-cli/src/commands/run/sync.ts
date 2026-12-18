@@ -57,6 +57,24 @@ export interface SyncOptions {
   outDir?: string
 }
 
+/**
+ * Write all of `buf`: `writeSync` may write less (a full disk), and the
+ * size and checksum checks cover what was received, not what reached the
+ * file. A short write that makes no progress is an error.
+ */
+export function writeAll(
+  fd: number,
+  buf: Buffer,
+  write: (fd: number, buf: Buffer, offset: number, length: number) => number = (f, b, o, l) => writeSync(f, b, o, l),
+): void {
+  let off = 0
+  while (off < buf.length) {
+    const n = write(fd, buf, off, buf.length - off)
+    if (n <= 0) throw new Error(`could not write the patch to disk (${off} of ${buf.length} bytes of a piece written)`)
+    off += n
+  }
+}
+
 /** Where a patch that did not apply is kept: one copy per sandbox, next to its pending sync point. */
 export function conflictPatchFile(pendingFile: string): string {
   return `${pendingFile.replace(/\.tree$/, '')}.conflict.patch`
@@ -93,7 +111,7 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
     try {
       for (const part of header.parts) {
         const piece = await ops.readFile(`${outDir}/${part}`)
-        writeSync(fd, piece)
+        writeAll(fd, piece)
         hash.update(piece)
         received += piece.length
       }

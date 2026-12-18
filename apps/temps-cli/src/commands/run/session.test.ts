@@ -203,6 +203,37 @@ describe('detach sequence', () => {
 })
 
 describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () => {
+  test('an interactive session also pauses the socket for a slow terminal', async () => {
+    let firstWrite = true
+    let released = false
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from('first;'))
+        setTimeout(() => {
+          ws.send(Buffer.from('second;'))
+          ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+          ws.close()
+        }, 100)
+      },
+      {
+        readyMarker: undefined,
+        outputHighWater: 0,
+        stdoutWrite: (text) => {
+          if (text === 'second;') expect(released).toBe(true)
+          if (!firstWrite) return true
+          firstWrite = false
+          setTimeout(() => {
+            released = true
+            process.stdout.emit('drain')
+          }, 400)
+          return false
+        },
+      },
+    )
+    expect(r.stdout).toBe('first;second;')
+    expect(r.result.code).toBe(0)
+  })
+
   test('a slow reader pauses the socket until stdout drains', async () => {
     let firstWrite = true
     let released = false

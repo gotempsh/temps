@@ -36,7 +36,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
@@ -234,14 +233,16 @@ export class LockTimeoutError extends Error {
 export interface LockOptions {
   /** Give up after this long. */
   timeoutMs?: number
-  /** A lock older than this is taken over even if its owner looks alive. */
+  /**
+   * A lock whose owner cannot be read from it (an empty or garbled file)
+   * is taken over once it is older than this. A lock naming a live process
+   * is never taken over, however old: a long upload or a suspended laptop
+   * still owns it.
+   */
   staleMs?: number
   /** Called once if the lock is busy, to say what we are waiting for. */
   onWait?: () => void
 }
-
-/** How often a held lock's mtime is refreshed, so a long hold never looks stale by age. */
-const LOCK_HEARTBEAT_MS = 30_000
 
 /** A takeover guard older than this was left by a process that died mid-takeover. */
 const TAKEOVER_GUARD_STALE_MS = 10_000
@@ -288,9 +289,9 @@ export function takeOverStale(lock: string, seen: string): boolean {
 /**
  * Run `fn` holding an exclusive lock file (`O_EXCL`, so it works across
  * processes). The file holds an owner token (`pid:random`): only the owner
- * removes it, and a lock whose owner has exited, or that has not been
- * refreshed for `staleMs` (holders refresh it every 30 s), is taken over
- * with {@link takeOverStale}, so a crashed run never wedges later ones.
+ * removes it, and a lock whose owner has exited (or, for a file naming no
+ * owner, one older than `staleMs`) is taken over with {@link takeOverStale},
+ * so a crashed run never wedges later ones.
  */
 export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, opts: LockOptions = {}): Promise<T> {
   const timeoutMs = opts.timeoutMs ?? 30_000
@@ -313,9 +314,13 @@ export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, op
     try {
       seen = readFileSync(lock, 'utf8')
       const owner = Number(seen.split(':')[0])
-      const age = Date.now() - statSync(lock).mtimeMs
-      // An empty file is a lock being written right now, not a dead one.
-      stale = age > staleMs || (Number.isInteger(owner) && owner > 0 && !pidAlive(owner))
+      if (Number.isInteger(owner) && owner > 0) {
+        stale = !pidAlive(owner)
+      } else {
+        // No owner to ask: an empty file is usually a lock being written
+        // right now, so only an old one is abandoned.
+        stale = Date.now() - statSync(lock).mtimeMs > staleMs
+      }
     } catch (e) {
       // Released between our open and our read: try again at once. Anything
       // else (a directory, no permission) will not go away by retrying.
@@ -339,20 +344,9 @@ export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, op
       return false
     }
   }
-  const heartbeat = setInterval(() => {
-    if (!ours()) return
-    const now = new Date()
-    try {
-      utimesSync(lock, now, now)
-    } catch {
-      // removed meanwhile; nothing to refresh
-    }
-  }, LOCK_HEARTBEAT_MS)
-  heartbeat.unref()
   try {
     return await fn()
   } finally {
-    clearInterval(heartbeat)
     // Only our own: after a takeover the file belongs to someone else.
     if (ours()) rmSync(lock, { force: true })
   }

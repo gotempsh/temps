@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { PathRewriter, RewriteChain } from './path-map'
+import { PathRewriter, RewriteChain, sameInJsonString } from './path-map'
 
 function run(from: string, to: string, chunks: string[]): string {
   const r = new PathRewriter(from, to)
@@ -89,4 +89,12 @@ describe('RewriteChain', () => {
       'cd /w',
     )
   })
+})
+
+test('a root JSON would escape is not used for translation', () => {
+  expect(sameInJsonString('/Users/dev/code/app')).toBe(true)
+  expect(sameInJsonString('/home/temps/workspace')).toBe(true)
+  expect(sameInJsonString('/tmp/my "app"')).toBe(false)
+  expect(sameInJsonString('/tmp/back\\slash')).toBe(false)
+  expect(sameInJsonString('/tmp/new\nline')).toBe(false)
 })

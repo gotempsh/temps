@@ -133,3 +133,14 @@ function isBoundary(byte: number): boolean {
     byte < 0x20
   )
 }
+
+/**
+ * Whether `path` reads the same inside a JSON string as outside: no `"`,
+ * `\` or control characters, which a JSON encoder escapes. A root with one
+ * of those would never match the escaped form in the agent's JSON output,
+ * and substituting it raw would break the JSON, so it is not translated.
+ */
+export function sameInJsonString(path: string): boolean {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+  return !/["\\\u0000-\u001f\u007f]/.test(path)
+}
