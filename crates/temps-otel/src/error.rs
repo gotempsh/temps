@@ -9,6 +9,12 @@ pub enum OtelError {
     #[error("Authentication failed for project: {reason}")]
     AuthFailed { reason: String },
 
+    /// The token is valid, but the request names an environment or
+    /// deployment outside what it may write to: its own scope, or the
+    /// project and environment the request names.
+    #[error("Ingest outside the token's scope: {reason}")]
+    OutsideTokenScope { reason: String },
+
     #[error(
         "Authentication failed for claimed project '{claimed_project_slug}': Missing token in Authorization or X-Temps-Api-Key header"
     )]
@@ -285,6 +291,7 @@ impl OtelError {
             OtelError::AuthFailed { .. }
             | OtelError::MissingAuthToken { .. }
             | OtelError::InvalidApiKey => "auth_failed",
+            OtelError::OutsideTokenScope { .. } => "outside_token_scope",
             OtelError::ProjectNotFound { .. }
             | OtelError::DashboardNotFound { .. }
             | OtelError::DeploymentNotFound { .. }
@@ -315,6 +322,7 @@ impl OtelError {
             OtelError::AuthFailed { .. }
             | OtelError::MissingAuthToken { .. }
             | OtelError::InvalidApiKey
+            | OtelError::OutsideTokenScope { .. }
             | OtelError::ProjectNotFound { .. }
             | OtelError::RateLimitExceeded { .. }
             | OtelError::ServiceRateLimitExceeded { .. }

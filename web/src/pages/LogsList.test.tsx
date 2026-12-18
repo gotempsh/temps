@@ -411,3 +411,56 @@ test('every environment still shows the logs when the environment list fails', a
   expect(await screen.findByText('line 0')).toBeTruthy()
   expect(screen.queryByText('Could not load environments')).toBeNull()
 })
+
+const rememberedAll = {
+  environment: undefined,
+  all: true,
+  source: 'remembered',
+} as unknown as ProjectEnvironmentContextValue['selection']
+
+test('a remembered "all" does not stand in for an environment the URL names while the list loads', async () => {
+  // Before the list loads the bar cannot resolve the URL's environment and
+  // falls back to the remembered "All environments": querying now would
+  // list every environment under a link that names one.
+  for (const path of ['/logs?env=staging', '/logs?environment=5']) {
+    const requests = renderWithBar(rememberedAll, path, () => logsResponse(1), {
+      isPending: true,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(requests.length).toBe(0)
+    expect(screen.queryByText('line 0')).toBeNull()
+    cleanup()
+  }
+})
+
+test('a remembered "all" with no environment in the URL loads without the list', async () => {
+  const requests = renderWithBar(
+    rememberedAll,
+    '/logs?service=sentry.nel',
+    () => logsResponse(1),
+    { isPending: true }
+  )
+
+  expect(await screen.findByText('line 0')).toBeTruthy()
+  expect(requests.some((url) => url.searchParams.has('environment_id'))).toBe(
+    false
+  )
+})
+
+test('a failed environment list still offers every environment', async () => {
+  const selected: string[] = []
+  renderWithBar(
+    {
+      environment: undefined,
+      all: false,
+      source: 'fallback',
+    } as unknown as ProjectEnvironmentContextValue['selection'],
+    '/logs?env=staging',
+    () => logsResponse(1),
+    { isError: true, select: (value: string) => void selected.push(value) }
+  )
+
+  expect(await screen.findByText('Could not load environments')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'All environments' }))
+  expect(selected).toEqual(['all'])
+})

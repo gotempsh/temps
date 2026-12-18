@@ -44,11 +44,12 @@ import {
   X,
 } from 'lucide-react'
 import { useContext, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useNavigate, useSearchParams } from 'react-router'
 import { useUrlSearchText, useUrlState } from '@temps-sdk/ds'
 import { LogsEmptyState } from '@/components/observability/LogsEmptyState'
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { ProjectEnvironmentContext } from '@/components/project-frame/project-environment-context'
+import { selectsEveryEnvironment } from '@/lib/project-environment-selection'
 
 interface LogsListProps {
   project: ProjectResponse
@@ -106,6 +107,7 @@ export default function LogsList({ project }: LogsListProps) {
   // The project bar picks the environment (and owns `?env=`).
   const [environmentId, setEnvironmentId] = useEnvironmentFilter()
   const environmentBar = useContext(ProjectEnvironmentContext)
+  const [searchParams] = useSearchParams()
   const { setBreadcrumbs } = useBreadcrumbs()
   usePageTitle(`Logs - ${project.name}`)
 
@@ -137,8 +139,14 @@ export default function LogsList({ project }: LogsListProps) {
   // environment list has loaded; querying before then would list every
   // environment under a URL that names one, so the list waits (and says so
   // if the list cannot load). "All environments" needs no lookup, so it
-  // never waits on the list, nor fails with it.
-  const needsEnvironmentList = !pinned && !environmentBar?.selection.all
+  // never waits on the list, nor fails with it; but a remembered "all" the
+  // bar falls back to while it cannot resolve the URL's slug is not one.
+  const needsEnvironmentList =
+    !pinned &&
+    !(
+      environmentBar &&
+      selectsEveryEnvironment(environmentBar.selection, searchParams)
+    )
   const environmentPending = needsEnvironmentList && !!environmentBar?.isPending
   const environmentFailed =
     needsEnvironmentList && !environmentPending && !!environmentBar?.isError
@@ -456,9 +464,17 @@ export default function LogsList({ project }: LogsListProps) {
       {environmentFailed ? (
         <Callout tone="error" title="Could not load environments">
           The logs are filtered by the environment picked above.
-          <Button variant="outline" onClick={() => environmentBar?.retry()}>
-            Retry
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => environmentBar?.retry()}>
+              Retry
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setEnvironmentId(undefined)}
+            >
+              All environments
+            </Button>
+          </div>
         </Callout>
       ) : isError ? (
         <Callout tone="error" title="Could not load logs">

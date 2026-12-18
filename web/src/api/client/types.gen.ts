@@ -84390,6 +84390,10 @@ export type IngestLogsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -84445,6 +84449,10 @@ export type IngestMetricsByPathErrors = {
      */
     401: ProblemDetails;
     /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
+    /**
      * Storage quota exceeded
      */
     413: ProblemDetails;
@@ -84499,6 +84507,10 @@ export type IngestTracesByPathErrors = {
      * Missing or invalid API key
      */
     401: ProblemDetails;
+    /**
+     * The path's environment or deployment is outside the token's scope, or not where the path says
+     */
+    403: ProblemDetails;
     /**
      * Storage quota exceeded
      */

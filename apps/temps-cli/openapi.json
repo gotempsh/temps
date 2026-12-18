@@ -163088,6 +163088,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163201,6 +163211,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163313,6 +163333,16 @@
               }
             },
             "description": "Missing or invalid API key"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
           },
           "413": {
             "content": {

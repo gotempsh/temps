@@ -454,6 +454,19 @@ impl OtelService {
             .await
     }
 
+    /// Whether a path-based ingest route's environment belongs to its
+    /// project and, when given, its deployment to both.
+    pub async fn path_target_exists(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: Option<i32>,
+    ) -> Result<bool, OtelError> {
+        self.auth_service
+            .path_target_exists(project_id, environment_id, deployment_id)
+            .await
+    }
+
     /// Authenticate any ingest token — project (`tk_`/`dt_`) or service (`si_`).
     ///
     /// Routes `si_` tokens to the service auth path; all others fall through

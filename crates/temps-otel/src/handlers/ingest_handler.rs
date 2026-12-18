@@ -62,6 +62,12 @@ impl From<OtelError> for Problem {
                     .with_title("Authentication Failed")
                     .with_detail(error.to_string())
             }
+            OtelError::OutsideTokenScope { .. } => {
+                warn!(error = %error, "OTel ingest refused outside the token's scope");
+                problemdetails::new(StatusCode::FORBIDDEN)
+                    .with_title("Outside Token Scope")
+                    .with_detail(error.to_string())
+            }
             OtelError::RateLimitExceeded { .. } | OtelError::ServiceRateLimitExceeded { .. } => {
                 warn!(error = %error, "OTel ingest rate limited");
                 problemdetails::new(StatusCode::TOO_MANY_REQUESTS)
@@ -464,9 +470,13 @@ impl FromRequestParts<OtelAppState> for IngestPermit {
 /// Authenticate the request and resolve the ingest context.
 ///
 /// For header-only requests the IDs come from the `ProjectAuth` returned
-/// by `authenticate()`.  For path-based requests the path IDs take
-/// precedence — if a `dt_` token is used, we validate that the path IDs
-/// match the token record.
+/// by `authenticate()`: the token's own scope, nothing the client names.
+/// For path-based requests the path names them, and is held to the same
+/// rule: the path's environment and deployment must be inside the token's
+/// scope ([`resolve_authenticated_ingest_context`]) and must exist where the
+/// path says, the deployment in that environment of that project. Anything
+/// else is refused with 403, so telemetry is never filed under an
+/// environment or deployment the token could not write to.
 async fn resolve_ingest_context(
     state: &OtelAppState,
     token: &str,
@@ -484,9 +494,66 @@ async fn resolve_ingest_context(
         .authenticate(token, effective_project_id)
         .await?;
 
-    resolve_authenticated_ingest_context(auth, path_ids)
+    resolve_scoped_ingest_context(state, auth, path_ids).await
 }
 
+/// The ingest context of an authenticated project token, every route's one
+/// rule: the token's scope ([`resolve_authenticated_ingest_context`]), and
+/// for a path-based route, the path's environment in its project and its
+/// deployment in that environment.
+async fn resolve_scoped_ingest_context(
+    state: &OtelAppState,
+    auth: ProjectAuth,
+    path_ids: Option<(i32, i32, i32)>,
+) -> Result<IngestContext, OtelError> {
+    let context = resolve_authenticated_ingest_context(auth, path_ids)?;
+    if path_ids.is_some() {
+        if let Some(environment_id) = context.environment_id {
+            if !state
+                .otel_service
+                .path_target_exists(context.project_id, environment_id, context.deployment_id)
+                .await?
+            {
+                return Err(path_target_outside_project(
+                    context.project_id,
+                    environment_id,
+                    context.deployment_id,
+                ));
+            }
+        }
+    }
+    Ok(context)
+}
+
+/// The 403 for a path whose environment is not in its project, or whose
+/// deployment is not in that environment.
+fn path_target_outside_project(
+    project_id: i32,
+    environment_id: i32,
+    deployment_id: Option<i32>,
+) -> OtelError {
+    OtelError::OutsideTokenScope {
+        reason: match deployment_id {
+            Some(deployment_id) => format!(
+                "path deployment {deployment_id} is not a deployment of environment \
+                 {environment_id} in project {project_id}"
+            ),
+            None => format!(
+                "path environment {environment_id} is not an environment of project {project_id}"
+            ),
+        },
+    }
+}
+
+/// The path segment an External project's setup used for "no deployment"
+/// (`/otel/v1/{project_id}/{environment_id}/0/...`).
+const NO_DEPLOYMENT_PATH_ID: i32 = 0;
+
+/// Check a path-based request's IDs against the token's scope: its
+/// project, and the environment or deployment it is bound to, if any.
+/// A path deployment of [`NO_DEPLOYMENT_PATH_ID`] names none. Whether the
+/// IDs exist where the path says is checked against the database by
+/// [`resolve_ingest_context`].
 fn resolve_authenticated_ingest_context(
     auth: ProjectAuth,
     path_ids: Option<(i32, i32, i32)>,
@@ -504,10 +571,10 @@ fn resolve_authenticated_ingest_context(
                 });
             }
 
-            // For dt_ tokens, also validate environment_id if the token has one.
+            // A token bound to an environment writes to that one only.
             if let Some(token_env) = auth.environment_id {
                 if token_env != path_environment_id {
-                    return Err(OtelError::AuthFailed {
+                    return Err(OtelError::OutsideTokenScope {
                         reason: format!(
                             "Token is bound to environment {} but path specifies environment {}",
                             token_env, path_environment_id
@@ -516,10 +583,25 @@ fn resolve_authenticated_ingest_context(
                 }
             }
 
+            let path_deployment_id =
+                (path_deployment_id != NO_DEPLOYMENT_PATH_ID).then_some(path_deployment_id);
+            // A token bound to a deployment writes as that one only.
+            if let Some(token_deployment) = auth.deployment_id {
+                if path_deployment_id != Some(token_deployment) {
+                    return Err(OtelError::OutsideTokenScope {
+                        reason: format!(
+                            "Token is bound to deployment {} but path specifies deployment {}",
+                            token_deployment,
+                            path_deployment_id.unwrap_or(NO_DEPLOYMENT_PATH_ID)
+                        ),
+                    });
+                }
+            }
+
             Ok(IngestContext {
                 project_id: path_project_id,
                 environment_id: Some(path_environment_id),
-                deployment_id: Some(path_deployment_id),
+                deployment_id: path_deployment_id,
             })
         }
         None => Ok(IngestContext {
@@ -633,7 +715,7 @@ async fn do_ingest_metrics(
         IngestAuth::Project(auth) => auth,
     };
 
-    let ctx = resolve_authenticated_ingest_context(project_auth, path_ids)?;
+    let ctx = resolve_scoped_ingest_context(state, project_auth, path_ids).await?;
     state.otel_service.check_rate_limit(ctx.project_id)?;
     state.otel_service.check_quota(ctx.project_id).await?;
 
@@ -1054,6 +1136,7 @@ type IngestPathParams = (i32, i32, i32);
         (status = 200, description = "Metrics accepted (OTLP protobuf response)"),
         (status = 400, description = "Invalid payload", body = ProblemDetails),
         (status = 401, description = "Missing or invalid API key", body = ProblemDetails),
+        (status = 403, description = "The path's environment or deployment is outside the token's scope, or not where the path says", body = ProblemDetails),
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
@@ -1090,6 +1173,7 @@ pub async fn ingest_metrics_by_path(
         (status = 200, description = "Traces accepted (OTLP protobuf response)"),
         (status = 400, description = "Invalid payload", body = ProblemDetails),
         (status = 401, description = "Missing or invalid API key", body = ProblemDetails),
+        (status = 403, description = "The path's environment or deployment is outside the token's scope, or not where the path says", body = ProblemDetails),
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
@@ -1126,6 +1210,7 @@ pub async fn ingest_traces_by_path(
         (status = 200, description = "Logs accepted (OTLP protobuf response)"),
         (status = 400, description = "Invalid payload", body = ProblemDetails),
         (status = 401, description = "Missing or invalid API key", body = ProblemDetails),
+        (status = 403, description = "The path's environment or deployment is outside the token's scope, or not where the path says", body = ProblemDetails),
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
@@ -1649,6 +1734,63 @@ mod tests {
             resolve_authenticated_ingest_context(auth, Some((11, 20, 30))),
             Err(OtelError::AuthFailed { .. })
         ));
+    }
+
+    fn scoped_auth(environment_id: Option<i32>, deployment_id: Option<i32>) -> ProjectAuth {
+        ProjectAuth {
+            project_id: 10,
+            environment_id,
+            deployment_id,
+            token_id: 40,
+            project_name: "project".into(),
+        }
+    }
+
+    /// A token bound to an environment cannot name another one in the path:
+    /// 403, not a context filed under the path's environment.
+    #[test]
+    fn authenticated_context_refuses_an_environment_outside_the_token() {
+        let error = match resolve_authenticated_ingest_context(
+            scoped_auth(Some(20), None),
+            Some((10, 21, 0)),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("environment 21 is outside the token's environment 20"),
+        };
+        assert!(
+            matches!(error, OtelError::OutsideTokenScope { .. }),
+            "{error:?}"
+        );
+        assert_eq!(Problem::from(error).status_code, StatusCode::FORBIDDEN);
+    }
+
+    /// A token bound to a deployment cannot name another one, nor none.
+    #[test]
+    fn authenticated_context_refuses_a_deployment_outside_the_token() {
+        for path_deployment in [31, 0] {
+            let error = match resolve_authenticated_ingest_context(
+                scoped_auth(Some(20), Some(30)),
+                Some((10, 20, path_deployment)),
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("deployment {path_deployment} is outside the token's 30"),
+            };
+            assert!(
+                matches!(error, OtelError::OutsideTokenScope { .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// Deployment `0` in the path is "no deployment", what an External
+    /// project's setup sent, not a deployment with id 0.
+    #[test]
+    fn a_path_deployment_of_zero_names_none() {
+        let context =
+            resolve_authenticated_ingest_context(scoped_auth(None, None), Some((10, 20, 0)))
+                .unwrap();
+        assert_eq!(context.environment_id, Some(20));
+        assert_eq!(context.deployment_id, None);
     }
 
     // ── otlp_to_store_point tests ────────────────────────────────────

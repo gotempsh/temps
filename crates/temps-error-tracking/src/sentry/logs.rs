@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use temps_otel::ingest::decode::INGEST_ENVIRONMENT_ATTRIBUTE;
 use temps_otel::types::{LogAttributeType, LogRecord, LogSeverity, ResourceInfo};
 
 use super::envelope::{EnvelopeError, ItemHeader};
@@ -170,7 +171,11 @@ pub(super) fn decode_attributes_with_arrays(
 ) -> Result<BTreeMap<String, String>, EnvelopeError> {
     let mut attributes = BTreeMap::new();
     for (key, raw) in values {
-        if key.starts_with(RESERVED_PREFIX) {
+        // The OTLP ingest environment is Temps' to write, like
+        // `temps.sentry.*`: the logs environment filter trusts it, so a DSN
+        // bound to one environment could otherwise file its logs under
+        // another environment of the project.
+        if key.starts_with(RESERVED_PREFIX) || key == INGEST_ENVIRONMENT_ATTRIBUTE {
             return Err(invalid("reserved attribute namespace"));
         }
         let attribute: Attribute<'_> = serde_json::from_str(raw.get()).map_err(json_error)?;
@@ -531,6 +536,22 @@ mod tests {
             let error = decode_logs(&header(1), &payload, &auth()).unwrap_err();
             assert!(!error.to_string().contains("SECRET_SYNTHETIC"));
         }
+    }
+
+    /// The environment attribute OTLP ingest writes is not the sender's to
+    /// set through Sentry either: the logs environment filter trusts it
+    /// before the DSN's own environment.
+    #[test]
+    fn rejects_a_claimed_otlp_ingest_environment() {
+        let mut value_log = log();
+        value_log["attributes"] =
+            serde_json::json!({INGEST_ENVIRONMENT_ATTRIBUTE:{"type":"integer", "value":5}});
+        let payload = serde_json::to_vec(&serde_json::json!({"items":[value_log]})).unwrap();
+        let error = decode_logs(&header(1), &payload, &auth()).unwrap_err();
+        assert!(
+            error.to_string().contains("reserved attribute namespace"),
+            "{error}"
+        );
     }
 
     #[test]

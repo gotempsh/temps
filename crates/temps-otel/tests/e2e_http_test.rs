@@ -1215,10 +1215,11 @@ async fn test_e2e_deployment_token_ingests_every_signal() {
         }
     }
 
-    // The path-based route, with the token's own project and environment.
+    // The path-based route, with the token's own project and environment
+    // and no deployment (the `0` an External project's setup used).
     let (status, body) = post_otlp(
         &router,
-        &format!("/otel/v1/{project_id}/{environment_id}/1/traces"),
+        &format!("/otel/v1/{project_id}/{environment_id}/0/traces"),
         &format!("Bearer {token}"),
         build_trace_request(&[0xD8; 16], "deployed-app").encode_to_vec(),
     )
@@ -1226,8 +1227,9 @@ async fn test_e2e_deployment_token_ingests_every_signal() {
     assert_eq!(status, StatusCode::OK, "path route: {body}");
 }
 
-/// A deployment token stays confined to its project and environment, and
-/// stops working once revoked or expired.
+/// A deployment token stays confined to its project, and stops working
+/// once revoked or expired. Its environment is covered with the other
+/// scope checks in `test_e2e_path_ingest_refuses_targets_outside_the_token_scope`.
 #[tokio::test]
 async fn test_e2e_deployment_token_refused_outside_its_binding() {
     let Some((db, router, project_id)) = setup_e2e().await else {
@@ -1235,16 +1237,6 @@ async fn test_e2e_deployment_token_refused_outside_its_binding() {
     };
     let conn = db.db.as_ref();
     let environment_id = insert_environment(conn, project_id, "production").await;
-    let other_environment_id = insert_environment(conn, project_id, "staging").await;
-    let token = insert_deployment_token(
-        conn,
-        project_id,
-        environment_id,
-        "dt_BoundToProductionOnly0123456789abcdefAB",
-        true,
-        None,
-    )
-    .await;
 
     let other_project_id = insert_project(conn, "other-project").await;
     let other_project_environment_id =
@@ -1279,17 +1271,10 @@ async fn test_e2e_deployment_token_refused_outside_its_binding() {
 
     let cases = [
         (
-            format!("/otel/v1/{project_id}/{environment_id}/1/traces"),
+            format!("/otel/v1/{project_id}/{environment_id}/0/traces"),
             other_project_token.clone(),
             format!(
                 "Token is bound to project {other_project_id} but path specifies project {project_id}"
-            ),
-        ),
-        (
-            format!("/otel/v1/{project_id}/{other_environment_id}/1/traces"),
-            token.clone(),
-            format!(
-                "Token is bound to environment {environment_id} but path specifies environment {other_environment_id}"
             ),
         ),
         (
@@ -1320,6 +1305,149 @@ async fn test_e2e_deployment_token_refused_outside_its_binding() {
                 .is_some_and(|text| text.contains(&detail)),
             "{uri}: expected detail containing {detail:?}, got {body}"
         );
+    }
+}
+
+/// A deployment of `environment_id` in `project_id`.
+async fn insert_deployment(
+    db: &sea_orm::DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    slug: &str,
+) -> i32 {
+    temps_entities::deployments::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(environment_id),
+        slug: Set(slug.to_string()),
+        state: Set("completed".to_string()),
+        metadata: Set(Some(
+            temps_entities::deployments::DeploymentMetadata::default(),
+        )),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert deployment")
+    .id
+}
+
+/// The path-based ingest routes name an environment and a deployment, and
+/// the telemetry is filed under them. Neither may lie outside what the
+/// token can write to: a token scoped to staging naming a production
+/// deployment, or to production naming staging, and a project-wide key
+/// naming a deployment of another environment or an environment of another
+/// project, are all refused with 403 on every signal. What is inside the
+/// scope, with or without a deployment, is accepted.
+#[tokio::test]
+async fn test_e2e_path_ingest_refuses_targets_outside_the_token_scope() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let production = insert_environment(conn, project_id, "production").await;
+    let staging = insert_environment(conn, project_id, "staging").await;
+    let production_deployment = insert_deployment(conn, project_id, production, "prod-1").await;
+    let staging_deployment = insert_deployment(conn, project_id, staging, "staging-1").await;
+    let other_project = insert_project(conn, "elsewhere").await;
+    let other_project_environment = insert_environment(conn, other_project, "production").await;
+    let staging_token = insert_deployment_token(
+        conn,
+        project_id,
+        staging,
+        "dt_ScopedToStagingOnly0123456789abcdefABCD",
+        true,
+        None,
+    )
+    .await;
+
+    let signals = |prefix: String| {
+        [
+            (
+                format!("{prefix}/traces"),
+                build_trace_request(&[0xDA; 16], "scoped-app").encode_to_vec(),
+            ),
+            (
+                format!("{prefix}/metrics"),
+                build_metrics_request("scoped-app").encode_to_vec(),
+            ),
+            (
+                format!("{prefix}/logs"),
+                build_logs_request("scoped-app", "scoped log line", 17).encode_to_vec(),
+            ),
+        ]
+    };
+
+    let refused = [
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{staging}/{production_deployment}"),
+            format!(
+                "path deployment {production_deployment} is not a deployment of environment \
+                 {staging} in project {project_id}"
+            ),
+        ),
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{production}/{production_deployment}"),
+            format!(
+                "Token is bound to environment {staging} but path specifies environment {production}"
+            ),
+        ),
+        (
+            TEST_API_KEY.to_string(),
+            format!("/otel/v1/{project_id}/{production}/{staging_deployment}"),
+            format!(
+                "path deployment {staging_deployment} is not a deployment of environment \
+                 {production} in project {project_id}"
+            ),
+        ),
+        (
+            TEST_API_KEY.to_string(),
+            format!("/otel/v1/{project_id}/{other_project_environment}/0"),
+            format!(
+                "path environment {other_project_environment} is not an environment of project \
+                 {project_id}"
+            ),
+        ),
+    ];
+    for (credential, prefix, detail) in refused {
+        for (uri, body) in signals(prefix.clone()) {
+            let (status, body) =
+                post_otlp(&router, &uri, &format!("Bearer {credential}"), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+            assert_eq!(problem["title"], "Outside Token Scope", "{uri}: {body}");
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&detail)),
+                "{uri}: expected detail containing {detail:?}, got {body}"
+            );
+        }
+    }
+
+    let accepted = [
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{staging}/{staging_deployment}"),
+        ),
+        (
+            staging_token.clone(),
+            format!("/otel/v1/{project_id}/{staging}/0"),
+        ),
+        (
+            TEST_API_KEY.to_string(),
+            format!("/otel/v1/{project_id}/{production}/{production_deployment}"),
+        ),
+    ];
+    for (credential, prefix) in accepted {
+        for (uri, body) in signals(prefix.clone()) {
+            let (status, body) =
+                post_otlp(&router, &uri, &format!("Bearer {credential}"), body).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
     }
 }
 

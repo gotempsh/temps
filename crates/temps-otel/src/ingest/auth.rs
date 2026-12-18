@@ -204,6 +204,10 @@ impl LastUsedTracker {
 pub struct OtelAuthService {
     db: Arc<DatabaseConnection>,
     auth_cache: Cache<AuthCacheKey, CachedAuth>,
+    /// Whether a path-based ingest route's `(project_id, environment_id,
+    /// deployment_id)` exist and belong together, so a batch costs no query
+    /// while the answer is fresh. Answers expire like `auth_cache`'s.
+    path_target_cache: Cache<(i32, i32, Option<i32>), bool>,
     last_used_tracker: LastUsedTracker,
     /// ADR-028 team-based project access checker, injected after plugin
     /// registration (see `set_project_access_checker`). `tk_` keys carry a
@@ -223,9 +227,51 @@ impl OtelAuthService {
                 .max_capacity(AUTH_CACHE_CAPACITY)
                 .time_to_live(AUTH_CACHE_TTL)
                 .build(),
+            path_target_cache: Cache::builder()
+                .max_capacity(AUTH_CACHE_CAPACITY)
+                .time_to_live(AUTH_CACHE_TTL)
+                .build(),
             last_used_tracker: LastUsedTracker::default(),
             project_access_checker: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Whether environment `environment_id` belongs to project `project_id`
+    /// and, when given, deployment `deployment_id` to both: what a
+    /// path-based ingest route names must exist where it says, or the
+    /// telemetry would be filed under another environment's deployment.
+    pub async fn path_target_exists(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: Option<i32>,
+    ) -> Result<bool, OtelError> {
+        let key = (project_id, environment_id, deployment_id);
+        if let Some(exists) = self.path_target_cache.get(&key).await {
+            return Ok(exists);
+        }
+        let statement = match deployment_id {
+            Some(deployment_id) => Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS present FROM deployments d \
+                 JOIN environments e ON e.id = d.environment_id \
+                 WHERE d.id = $1 AND d.environment_id = $2 \
+                   AND d.project_id = $3 AND e.project_id = $3",
+                [
+                    deployment_id.into(),
+                    environment_id.into(),
+                    project_id.into(),
+                ],
+            ),
+            None => Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS present FROM environments WHERE id = $1 AND project_id = $2",
+                [environment_id.into(), project_id.into()],
+            ),
+        };
+        let exists = self.db.query_one(statement).await?.is_some();
+        self.path_target_cache.insert(key, exists).await;
+        Ok(exists)
     }
 
     /// Inject the ADR-028 project access checker once plugins have registered.
