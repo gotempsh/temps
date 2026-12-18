@@ -30,6 +30,7 @@ import { normalizeApiUrl } from '../../lib/api-client.js'
 import { readApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
 import { PathRewriter, RewriteChain } from './path-map.js'
+import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
 import { runAgentSession } from './session.js'
 import {
   advanceScript,
@@ -47,7 +48,9 @@ import {
   readState,
   remoteDir,
   shq,
-  writeState,
+  updateState,
+  withFileLock,
+  workspaceLockFile,
   type WorkspaceIdentity,
 } from './workspace.js'
 
@@ -183,8 +186,20 @@ async function resolveSandbox(
     if (!sbx) throw new Error(`Sandbox ${opts.sandbox} not found`)
     return { sbx, managed: false }
   }
-  const state = readState()
-  const known = state[ws.key]
+  // One setup per workspace at a time: a second `temps run` started while
+  // the first is still uploading waits for it and reuses its sandbox.
+  return withFileLock(workspaceLockFile(ws.key), () => findOrCreate(a, ws, opts), {
+    timeoutMs: 30 * 60 * 1000,
+    onWait: () => log('temps run: another temps run is setting up this directory\'s sandbox; waiting for it…'),
+  })
+}
+
+async function findOrCreate(
+  a: Api,
+  ws: WorkspaceIdentity,
+  opts: RunOptions,
+): Promise<{ sbx: SandboxInfo; managed: boolean }> {
+  const known = readState()[ws.key]
   if (known && !opts.new) {
     const sbx = await getSandbox(a, known.sandboxId)
     if (sbx && sbx.status !== 'destroyed' && sbx.status !== 'failed') return { sbx, managed: true }
@@ -201,15 +216,33 @@ async function resolveSandbox(
   })
   if (!created) throw new Error('Creating the sandbox returned 404; is this server new enough?')
   const sbx = created.sandbox
-  state[ws.key] = {
-    sandboxId: sbx.id,
-    root: ws.root,
-    branch: ws.branch,
-    apiUrl: a.baseUrl,
-    createdAt: new Date().toISOString(),
+  if (opts.upload !== false) {
+    try {
+      await upload(a, sbx, ws)
+    } catch (err) {
+      // The directory is not linked to it yet, so nothing would ever reuse
+      // or remove it: remove it now and let the next run start clean.
+      // Same call as `temps sandbox rm`.
+      const removed = await request(a, `/${encodeURIComponent(sbx.id)}/stop`, { method: 'POST' }).then(
+        () => true,
+        () => false,
+      )
+      const tail = removed
+        ? `Removed the new sandbox ${sbx.id}.`
+        : `Could not remove the new sandbox ${sbx.id}; remove it with \`temps sandbox rm ${sbx.id}\`.`
+      throw new Error(`${(err as Error).message}\n${tail}`)
+    }
   }
-  writeState(state)
-  if (opts.upload !== false) await upload(a, sbx, ws)
+  // Linked only once it is ready to use.
+  await updateState((state) => {
+    state[ws.key] = {
+      sandboxId: sbx.id,
+      root: ws.root,
+      branch: ws.branch,
+      apiUrl: a.baseUrl,
+      createdAt: new Date().toISOString(),
+    }
+  })
   return { sbx, managed: true }
 }
 
@@ -222,8 +255,8 @@ async function pull(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet = fal
   }
   const { tree, patch } = parsePullOutput(res.stdout)
   const applied = applyPatch(ws.root, patch)
-  if (!quiet || patch.trim() !== '') log(`temps run: ${applied.message}`)
-  if (applied.ok && patch.trim() !== '') {
+  if (!quiet || patch.length > 0) log(`temps run: ${applied.message}`)
+  if (applied.ok && patch.length > 0) {
     const adv = await exec(a, sbx.id, advanceScript(sbx.cwd, tree))
     if (adv.exit_code !== 0) log(`temps run: could not record the sync point: ${adv.stderr.trim()}`)
   }
@@ -296,6 +329,10 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     tab,
   })
 
+  // The pipe helper is written on every piped run, so a sandbox always has
+  // the version this CLI speaks.
+  if (!tty) await writeFile(a, sbx.id, PIPE_HELPER_PATH, Buffer.from(PIPE_HELPER))
+
   const result = await runAgentSession({
     baseUrl: a.baseUrl,
     apiKey: a.apiKey,
@@ -307,6 +344,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     readyMarker: tty ? undefined : READY_MARKER,
     mapIn: mapPaths ? inboundPaths(ws.root, logicalRoot(cwd, ws.root), sbx.cwd) : undefined,
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
+    mapErr: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     stopRemote: async () => {
       await exec(a, sbx.id, `p=$(cat ${shq(pidFile(tab))} 2>/dev/null) && kill -TERM "$p" 2>/dev/null; true`).catch(
         () => undefined,
@@ -316,9 +354,11 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
 
   if (syncTimer) clearInterval(syncTimer)
   while (syncing) await new Promise((r) => setTimeout(r, 100))
-  if (!result.programExited) {
+  if (result.detached) {
     log(`temps run: detached; the agent keeps running in ${sbx.id} (tab ${tab}).`)
   } else if (managed && ws.isGit && opts.pull !== false) {
+    // After a lost connection too: what the agent changed so far comes back,
+    // and a later pull picks up the rest.
     await pull(a, sbx, ws).catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
   }
   process.exitCode = result.code

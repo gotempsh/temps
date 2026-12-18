@@ -3,7 +3,18 @@
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -21,9 +32,12 @@ import {
   readState,
   remoteDir,
   shq,
+  updateState,
+  withFileLock,
   workspaceKey,
   writeState,
 } from './workspace'
+import { FRAME_EXIT, FRAME_STDOUT, FrameDecoder, PIPE_HELPER } from './pipe'
 
 const dirs: string[] = []
 function scratch(): string {
@@ -109,6 +123,56 @@ describe('workspace identity', () => {
     writeFileSync(file, '{not json')
     expect(readState(file)).toEqual({})
   })
+
+  test('concurrent updates keep every entry', async () => {
+    const file = join(scratch(), 'state.json')
+    // Each update reads, waits, then writes: without the lock the slower
+    // writers would drop the others' entries.
+    await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        updateState((state) => {
+          const until = Date.now() + 5
+          while (Date.now() < until) {
+            // hold the read-modify-write open
+          }
+          state[`k${i}`] = { sandboxId: `sbx_${i}`, root: `/r${i}`, branch: null, apiUrl: 'u', createdAt: 't' }
+        }, file),
+      ),
+    )
+    expect(Object.keys(readState(file)).sort()).toEqual(['k0', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7'])
+    expect(existsSync(`${file}.lock`)).toBe(false)
+  })
+})
+
+describe('file lock', () => {
+  test('a second holder waits for the first', async () => {
+    const lock = join(scratch(), 'x.lock')
+    const order: string[] = []
+    let waited = false
+    const first = withFileLock(lock, async () => {
+      order.push('first start')
+      await new Promise((r) => setTimeout(r, 300))
+      order.push('first end')
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    const second = withFileLock(lock, () => order.push('second'), { onWait: () => (waited = true) })
+    await Promise.all([first, second])
+    expect(order).toEqual(['first start', 'first end', 'second'])
+    expect(waited).toBe(true)
+  })
+
+  test('a lock left by a process that is gone is taken over', async () => {
+    const lock = join(scratch(), 'x.lock')
+    const dead = spawnSync('sh', ['-c', 'echo $$']).stdout.toString().trim()
+    writeFileSync(lock, dead)
+    expect(await withFileLock(lock, () => 'ran', { timeoutMs: 2000 })).toBe('ran')
+  })
+
+  test('a live holder times out with the path to delete', async () => {
+    const lock = join(scratch(), 'x.lock')
+    writeFileSync(lock, String(process.pid))
+    await expect(withFileLock(lock, () => 'ran', { timeoutMs: 300 })).rejects.toThrow(lock)
+  })
 })
 
 describe('remote command', () => {
@@ -135,16 +199,37 @@ describe('remote command', () => {
     rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
   })
 
-  test('only piped mode switches the PTY to raw', () => {
+  test('only piped mode switches the PTY to raw and uses the pipe helper', () => {
     const base = { dir: '/w', binary: 'claude', args: [], tab: 't' }
-    expect(buildRemoteCommand({ ...base, tty: false })).toStartWith('stty raw -echo')
+    expect(buildRemoteCommand({ ...base, tty: false })).toContain('stty raw -echo')
+    expect(buildRemoteCommand({ ...base, tty: false })).toContain('exec perl')
     expect(buildRemoteCommand({ ...base, tty: true })).not.toContain('stty')
+    expect(buildRemoteCommand({ ...base, tty: true })).not.toContain('perl')
   })
 
-  test('piped mode prints exactly the marker the client waits for, before the program', () => {
+  test('piped mode prints the marker, then only frames', () => {
     const d = scratch()
-    const r = sh('/', buildRemoteCommand({ dir: d, binary: 'echo', args: ['hi'], tty: false, tab: `t${Date.now()}` }))
-    expect(r.stdout).toBe(`${READY_MARKER}hi\n`)
+    const helper = join(d, 'pipe.pl')
+    writeFileSync(helper, PIPE_HELPER)
+    const r = spawnSync(
+      'sh',
+      ['-c', buildRemoteCommand({ dir: d, binary: 'echo', args: ['hi'], tty: false, tab: `t${Date.now()}`, helper })],
+      { cwd: '/' },
+    )
+    const marker = Buffer.from(READY_MARKER)
+    expect(r.stdout.subarray(0, marker.length).equals(marker)).toBe(true)
+    const frames = new FrameDecoder().push(r.stdout.subarray(marker.length))
+    expect(frames.map((f) => [f.type, f.payload.toString()])).toEqual([
+      [FRAME_STDOUT, 'hi\n'],
+      [FRAME_EXIT, '0'],
+    ])
+    expect(r.status).toBe(0)
+  })
+
+  test('a missing directory fails before the marker, so the message reaches the user', () => {
+    const r = sh('/', buildRemoteCommand({ dir: '/no/such/dir', binary: 'echo', args: [], tty: false, tab: 't0' }))
+    expect(r.code).toBe(127)
+    expect(r.stdout).not.toContain(READY_MARKER)
   })
 
   test('shq survives single quotes', () => {
@@ -193,7 +278,7 @@ describe('upload and pull round trip', () => {
     // Nothing changed yet: an empty pull.
     let out = sh(box, pullScript(box))
     expect(out.code).toBe(0)
-    expect(parsePullOutput(out.stdout).patch).toBe('')
+    expect(parsePullOutput(out.stdout).patch.length).toBe(0)
 
     // The agent edits, adds a binary file, deletes one, and even commits.
     writeFileSync(join(box, 'a.txt'), 'local edit before upload\nagent line\n')
@@ -212,7 +297,7 @@ describe('upload and pull round trip', () => {
 
     // After advancing, the same changes are not sent again.
     expect(sh(box, advanceScript(box, tree)).code).toBe(0)
-    expect(parsePullOutput(sh(box, pullScript(box)).stdout).patch).toBe('')
+    expect(parsePullOutput(sh(box, pullScript(box)).stdout).patch.length).toBe(0)
   })
 
   test('a conflicting local edit keeps the patch instead of losing it', () => {
@@ -229,9 +314,60 @@ describe('upload and pull round trip', () => {
     const applied = applyPatch(root, patch)
     expect(applied.ok).toBe(false)
     const saved = applied.message.match(/saved at (\S+);/)?.[1]
-    expect(saved && readFileSync(saved, 'utf8')).toBe(patch)
+    expect(saved && readFileSync(saved).equals(patch)).toBe(true)
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('someone edited this locally meanwhile\n')
     if (saved) rmSync(saved)
+  })
+
+  test('text that is not UTF-8 survives the text-only exec output', () => {
+    const root = gitRepo()
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    sh(box, baselineScript(box))
+    // Latin-1 "café\n": git treats it as text, so it is not base85-encoded in the patch.
+    const latin1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a])
+    writeFileSync(join(box, 'latin1.txt'), latin1)
+
+    // `sh` decodes stdout as UTF-8, like the exec API does.
+    const { patch } = parsePullOutput(sh(box, pullScript(box)).stdout)
+    expect(applyPatch(root, patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'latin1.txt')).equals(latin1)).toBe(true)
+  })
+
+  test('a snapshot that cannot read a file fails instead of sending a partial patch', () => {
+    if (process.getuid?.() === 0) return // root reads everything
+    const root = gitRepo()
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    sh(box, baselineScript(box))
+    writeFileSync(join(box, 'secret.txt'), 'unreadable\n')
+    chmodSync(join(box, 'secret.txt'), 0o000)
+    try {
+      const r = sh(box, pullScript(box))
+      expect(r.code).toBe(4)
+      expect(r.stderr).toContain('could not snapshot')
+      expect(r.stdout).toBe('')
+    } finally {
+      chmodSync(join(box, 'secret.txt'), 0o600)
+    }
+  })
+
+  test('a tracked symlink whose target is missing is still uploaded', () => {
+    const root = gitRepo()
+    symlinkSync('generated/out.js', join(root, 'link.js'))
+    execFileSync('git', ['add', 'link.js'], { cwd: root })
+    execFileSync('git', ['commit', '-qm', 'link'], { cwd: root })
+
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    expect(lstatSync(join(box, 'link.js')).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(join(box, 'link.js'))).toBe('generated/out.js')
   })
 
   test('pull refuses a sandbox that has no baseline', () => {

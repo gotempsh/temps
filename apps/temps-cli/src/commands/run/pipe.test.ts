@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { afterAll, describe, expect, test } from 'bun:test'
+import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import {
+  encodeFrame,
+  encodeStdin,
+  FRAME_EXIT,
+  FRAME_STDERR,
+  FRAME_STDIN_EOF,
+  FRAME_STDOUT,
+  FrameDecoder,
+  MAX_FRAME_PAYLOAD,
+  PIPE_HELPER,
+  splitBytes,
+  stuff,
+  Unstuffer,
+} from './pipe.js'
+
+describe('frames', () => {
+  test('stdin is split into frames no bigger than the cap', () => {
+    const data = randomBytes(MAX_FRAME_PAYLOAD * 2 + 10)
+    const frames = encodeStdin(data)
+    expect(frames).toHaveLength(3)
+    for (const f of frames) expect(f.length).toBeLessThanOrEqual(MAX_FRAME_PAYLOAD + 5)
+    // Client → sandbox frames are not stuffed: read them back as the helper does.
+    const payloads = frames.map((f) => {
+      expect(f[0]).toBe(0x44)
+      expect(f.readUInt32BE(1)).toBe(f.length - 5)
+      return f.subarray(5)
+    })
+    expect(Buffer.concat(payloads).equals(data)).toBe(true)
+  })
+
+  test('the decoder reassembles frames split at every byte', () => {
+    const wire = Buffer.concat([encodeFrame(FRAME_STDOUT, Buffer.from('out')), encodeFrame(FRAME_EXIT, Buffer.from('0'))])
+    const dec = new FrameDecoder()
+    const got = []
+    for (const byte of wire) got.push(...dec.push(Buffer.from([byte])))
+    expect(got.map((f) => [String.fromCharCode(f.type), f.payload.toString()])).toEqual([
+      ['O', 'out'],
+      ['X', '0'],
+    ])
+    expect(dec.pending).toBe(0)
+  })
+
+  test('an absurd length is rejected instead of buffered', () => {
+    const bad = Buffer.from([FRAME_STDOUT, 0x7f, 0xff, 0xff, 0xff])
+    expect(() => new FrameDecoder().push(bad)).toThrow(/malformed/)
+  })
+
+  test('stuffing removes every 0xFE and unstuffing restores the bytes, split anywhere', () => {
+    const data = Buffer.concat([Buffer.from([0xfe, 0xfd, 0xfd, 0x01, 0xfe]), randomBytes(4096)])
+    const stuffed = stuff(data)
+    expect(stuffed.includes(0xfe)).toBe(false)
+    const u = new Unstuffer()
+    const parts: Buffer[] = []
+    for (const byte of stuffed) parts.push(u.push(Buffer.from([byte])))
+    expect(Buffer.concat(parts).equals(data)).toBe(true)
+  })
+
+  test('a stray escape is reported, not guessed at', () => {
+    expect(() => new Unstuffer().push(Buffer.from([0xfd, 0x07]))).toThrow(/malformed/)
+  })
+
+  test('splitBytes keeps TTY writes under the cap', () => {
+    expect(splitBytes(Buffer.alloc(MAX_FRAME_PAYLOAD + 1)).map((b) => b.length)).toEqual([MAX_FRAME_PAYLOAD, 1])
+  })
+})
+
+const hasPerl = spawnSync('perl', ['-e', '1']).status === 0
+const dir = mkdtempSync(join(tmpdir(), 'temps-run-pipe-'))
+const helper = join(dir, 'pipe.pl')
+writeFileSync(helper, PIPE_HELPER)
+afterAll(() => rmSync(dir, { recursive: true, force: true }))
+
+interface Run {
+  stdout: Buffer
+  stderr: Buffer
+  exit: string | null
+  status: number | null
+  ms: number
+  /** What the helper wrote outside frames: in the sandbox that would corrupt the stream. */
+  raw: string
+  /** Everything the helper wrote to the terminal. */
+  wire: Buffer
+}
+
+/** Run the helper as the sandbox would, feeding it `input` frames. */
+function runHelper(argv: string[], input: Buffer[], timeoutMs = 10_000): Promise<Run> {
+  return new Promise((resolve, reject) => {
+    const started = Date.now()
+    const child = spawn('perl', [helper, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let raw = ''
+    child.stderr.on('data', (c: Buffer) => (raw += c.toString()))
+    const dec = new FrameDecoder()
+    const out: Buffer[] = []
+    const err: Buffer[] = []
+    let exit: string | null = null
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+      reject(new Error('helper did not finish'))
+    }, timeoutMs)
+    const wire: Buffer[] = []
+    child.stdout.on('data', (chunk: Buffer) => {
+      wire.push(chunk)
+      for (const f of dec.push(chunk)) {
+        if (f.type === FRAME_STDOUT) out.push(f.payload)
+        else if (f.type === FRAME_STDERR) err.push(f.payload)
+        else if (f.type === FRAME_EXIT) exit = f.payload.toString()
+      }
+    })
+    child.on('close', (status) => {
+      clearTimeout(timer)
+      resolve({ stdout: Buffer.concat(out), stderr: Buffer.concat(err), exit, status, ms: Date.now() - started, raw, wire: Buffer.concat(wire) })
+    })
+    // The PTY in the sandbox stays open; only an E frame ends the input.
+    for (const b of input) child.stdin.write(b)
+  })
+}
+
+describe.skipIf(!hasPerl)('pipe helper', () => {
+  test('an E frame closes the program stdin, so a filter finishes', async () => {
+    const r = await runHelper(['cat'], [...encodeStdin(Buffer.from('hello\n')), encodeFrame(FRAME_STDIN_EOF)])
+    expect(r.stdout.toString()).toBe('hello\n')
+    expect(r.exit).toBe('0')
+    expect(r.status).toBe(0)
+    expect(r.raw).toBe('')
+  })
+
+  test('stderr stays out of stdout, and the exit status comes back', async () => {
+    const r = await runHelper(['sh', '-c', 'echo out; echo err >&2; exit 3'], [encodeFrame(FRAME_STDIN_EOF)])
+    expect(r.stdout.toString()).toBe('out\n')
+    expect(r.stderr.toString()).toBe('err\n')
+    expect(r.exit).toBe('3')
+    expect(r.status).toBe(3)
+  })
+
+  test('binary stdin larger than the buffers round-trips unchanged', async () => {
+    const data = randomBytes(3 * 1024 * 1024)
+    const r = await runHelper(['cat'], [...encodeStdin(data), encodeFrame(FRAME_STDIN_EOF)], 30_000)
+    expect(r.stdout.equals(data)).toBe(true)
+    expect(r.exit).toBe('0')
+    // Older terminal agents end the session on a chunk starting with 0xFE.
+    expect(r.wire.includes(0xfe)).toBe(false)
+  })
+
+  test('a program that cannot start reports 127 on stderr', async () => {
+    const r = await runHelper(['temps-run-no-such-program'], [])
+    expect(r.exit).toBe('127')
+    expect(r.stderr.toString()).toContain('cannot run temps-run-no-such-program')
+    expect(r.raw).toBe('')
+  })
+
+  test('death by signal is reported as 128+N', async () => {
+    const r = await runHelper(['sh', '-c', 'kill -TERM $$'], [])
+    expect(r.exit).toBe('143')
+  })
+
+  test('a background child holding stdout open does not keep the session alive', async () => {
+    const r = await runHelper(['sh', '-c', 'sleep 30 & echo started'], [])
+    expect(r.stdout.toString()).toBe('started\n')
+    expect(r.exit).toBe('0')
+    expect(r.ms).toBeLessThan(5000)
+  })
+
+  test('TERM sent to the helper reaches the program', async () => {
+    const started = Date.now()
+    const child = spawn('perl', [helper, 'sleep', '30'], { stdio: ['pipe', 'pipe', 'inherit'] })
+    const frames: Buffer[] = []
+    child.stdout.on('data', (c: Buffer) => frames.push(c))
+    await new Promise((r) => setTimeout(r, 300))
+    child.kill('SIGTERM')
+    const status = await new Promise<number | null>((r) => child.on('close', r))
+    const exit = new FrameDecoder().push(Buffer.concat(frames)).find((f) => f.type === FRAME_EXIT)
+    expect(exit?.payload.toString()).toBe('143')
+    expect(status).toBe(143)
+    expect(Date.now() - started).toBeLessThan(5000)
+  })
+})

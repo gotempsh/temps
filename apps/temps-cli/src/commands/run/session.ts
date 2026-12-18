@@ -14,20 +14,34 @@
  *   raw mode, resize forwarding, Ctrl-P Ctrl-Q detaches and leaves the agent
  *   running.
  * - **Piped** (an ADE driving `claude -p --output-format stream-json`): the
- *   remote PTY is in raw mode, so bytes pass through unchanged; status
- *   messages go to stderr so stdout stays machine-readable.
+ *   agent runs under the pipe helper (`pipe.ts`), so its stdout, stderr and
+ *   stdin are real pipes carried as frames: stdout stays machine-readable,
+ *   stderr goes to stderr, and the end of our stdin closes the agent's.
  *
  * Closing `temps run` (SIGTERM/SIGHUP from an ADE closing a pane, Ctrl-C in
- * piped mode) stops the remote agent too, like a local process would.
+ * piped mode) stops the remote agent too, like a local process would. A
+ * connection lost before the agent exits is an error, never a quiet detach.
  */
 
 import type { IncomingMessage } from 'node:http'
 import WebSocket from 'ws'
 
 import type { StreamRewriter } from './path-map.js'
+import {
+  encodeFrame,
+  encodeStdin,
+  FRAME_EXIT,
+  FRAME_STDERR,
+  FRAME_STDIN_EOF,
+  FRAME_STDOUT,
+  FrameDecoder,
+  splitBytes,
+} from './pipe.js'
 import { describeUpgradeRejection, readRejectionBody, terminalSize, terminalWsUrl } from '../sandbox/shell.js'
 
 const HANDSHAKE_TIMEOUT_MS = 120_000
+/** Output before the ready marker kept for an error report; past this it is dropped. */
+const MAX_PRE_READY_BYTES = 64 * 1024
 
 export interface SessionOptions {
   baseUrl: string
@@ -41,25 +55,31 @@ export interface SessionOptions {
   /** Status lines; always stderr. */
   log: (msg: string) => void
   /**
-   * When set, stdin is held and output dropped until the remote prints this
-   * (it is printed once the remote PTY is in raw mode). Skipped when the tab
-   * already existed, since a running program will not print it again.
+   * Piped mode: the remote command prints this once its PTY is raw and the
+   * pipe helper is starting. Stdin is not read before it, and everything
+   * after it is frames.
    */
   readyMarker?: string
-  /** Rewrites applied to stdin before sending, and to output before printing (piped mode). */
+  /** Rewrites applied to stdin before sending, and to stdout/stderr before printing (piped mode). */
   mapIn?: StreamRewriter
   mapOut?: StreamRewriter
+  mapErr?: StreamRewriter
 }
 
 export interface SessionResult {
-  /** Exit code to return: the agent's, or 128+signal. */
+  /** Exit code to return: the agent's, or 128+signal, or 1 when the connection was lost. */
   code: number
-  /** False when we detached and the agent keeps running. */
+  /** True once the agent is known to have exited. */
   programExited: boolean
+  /** The user detached (Ctrl-P Ctrl-Q) and the agent keeps running. */
+  detached: boolean
+  /** The connection ended before the agent exited and nobody asked it to. */
+  lost: boolean
 }
 
 export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
+  const piped = opts.readyMarker !== undefined
   const { cols, rows } = tty ? terminalSize() : { cols: 200, rows: 50 }
   // api-coverage: GET /v1/sandboxes/{id}/terminal (a WebSocket upgrade, with session_env)
   const url = terminalWsUrl(opts.baseUrl, opts.sandboxId, {
@@ -79,23 +99,33 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let rawMode = false
     let code = 0
     let programExited = false
+    let detached = false
     let stopping = false
-    let ready = opts.readyMarker === undefined
-    let pendingOut = Buffer.alloc(0)
-    const pendingIn: Buffer[] = []
+    let stdinEnded = false
+    let ready = !piped
+    let preReady = Buffer.alloc(0)
     const marker = opts.readyMarker ? Buffer.from(opts.readyMarker, 'utf8') : null
-    const emit = (buf: Buffer) => {
-      const out = opts.mapOut ? opts.mapOut.push(buf) : buf
-      if (out.length > 0) process.stdout.write(out)
+    const frames = new FrameDecoder()
+
+    const write = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined, buf: Buffer) => {
+      const out = map ? map.push(buf) : buf
+      if (out.length > 0) stream.write(out)
     }
-    const flushOut = () => {
-      if (!opts.mapOut) return
-      const rest = opts.mapOut.flush()
-      if (rest.length > 0) process.stdout.write(rest)
+    const flush = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined) => {
+      const rest = map?.flush()
+      if (rest && rest.length > 0) stream.write(rest)
     }
-    const becomeReady = () => {
-      ready = true
-      for (const chunk of pendingIn.splice(0)) socket.send(chunk, { binary: true })
+
+    /** Send pieces in order, pausing stdin until the socket has taken them (backpressure). */
+    const sendAll = (pieces: Buffer[]) => {
+      if (pieces.length === 0 || socket.readyState !== WebSocket.OPEN) return
+      process.stdin.pause()
+      pieces.forEach((piece, i) => {
+        const last = i === pieces.length - 1
+        socket.send(piece, { binary: true }, () => {
+          if (last && !settled && !stdinEnded) process.stdin.resume()
+        })
+      })
     }
 
     const onStdin = (raw: Buffer) => {
@@ -106,16 +136,47 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         // Ctrl-P Ctrl-Q detaches, as in `docker attach`.
         const i = chunk.indexOf(0x10)
         if (i !== -1 && chunk[i + 1] === 0x11) {
+          detached = true
           socket.close()
           return
         }
-      }
-      if (!ready) {
-        pendingIn.push(chunk)
+        sendAll(splitBytes(chunk))
         return
       }
-      socket.send(chunk, { binary: true })
+      sendAll(encodeStdin(chunk))
     }
+    const onStdinEnd = () => {
+      stdinEnded = true
+      if (!piped || socket.readyState !== WebSocket.OPEN) return
+      const rest = opts.mapIn?.flush() ?? Buffer.alloc(0)
+      sendAll([...encodeStdin(rest), encodeFrame(FRAME_STDIN_EOF)])
+    }
+    const startStdin = () => {
+      process.stdin.on('data', onStdin)
+      process.stdin.on('end', onStdinEnd)
+      process.stdin.resume()
+    }
+
+    const onFrames = (data: Buffer) => {
+      let decoded
+      try {
+        decoded = frames.push(data)
+      } catch (e) {
+        opts.log(`temps run: ${(e as Error).message}`)
+        code = 1
+        socket.close()
+        return
+      }
+      for (const f of decoded) {
+        if (f.type === FRAME_STDOUT) write(process.stdout, opts.mapOut, f.payload)
+        else if (f.type === FRAME_STDERR) write(process.stderr, opts.mapErr, f.payload)
+        else if (f.type === FRAME_EXIT) {
+          programExited = true
+          if (!stopping) code = Number(f.payload.toString()) || 0
+        }
+      }
+    }
+
     const onResize = () => {
       if (socket.readyState !== WebSocket.OPEN) return
       const size = terminalSize()
@@ -136,6 +197,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       if (rawMode && process.stdin.isTTY) process.stdin.setRawMode(false)
       rawMode = false
       process.stdin.removeListener('data', onStdin)
+      process.stdin.removeListener('end', onStdinEnd)
       process.stdin.pause()
       process.stdout.removeListener('resize', onResize)
       for (const s of signals) process.removeListener(s, onSignal)
@@ -143,10 +205,21 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     const finish = (err?: Error) => {
       if (settled) return
       settled = true
-      flushOut()
+      flush(process.stdout, opts.mapOut)
+      flush(process.stderr, opts.mapErr)
       cleanup()
-      if (err) reject(err)
-      else resolve({ code, programExited })
+      if (err) {
+        reject(err)
+        return
+      }
+      const lost = !programExited && !detached && !stopping
+      if (lost) {
+        opts.log(
+          `temps run: lost the connection to sandbox ${opts.sandboxId} before the agent exited; ` +
+            `it may still be running (tab ${opts.tab}).`,
+        )
+      }
+      resolve({ code: lost ? code || 1 : code, programExited, detached, lost })
     }
 
     for (const s of signals) process.on(s, onSignal)
@@ -159,28 +232,32 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         rawMode = true
         process.stdout.on('resize', onResize)
       }
-      process.stdin.on('data', onStdin)
-      process.stdin.resume()
+      // Piped mode waits for the marker: input sent earlier would reach a
+      // PTY that is not raw yet, and nothing would bound it meanwhile.
+      if (ready) startStdin()
     })
 
     socket.on('message', (data: Buffer, isBinary: boolean) => {
       if (isBinary) {
-        if (ready || !marker) {
-          emit(data)
+        if (!piped) {
+          process.stdout.write(data)
           return
         }
-        pendingOut = Buffer.concat([pendingOut, data])
-        const at = pendingOut.indexOf(marker)
+        if (ready) {
+          onFrames(data)
+          return
+        }
+        preReady = Buffer.concat([preReady, data])
+        const at = marker ? preReady.indexOf(marker) : -1
         if (at !== -1) {
-          const rest = pendingOut.subarray(at + marker.length)
-          pendingOut = Buffer.alloc(0)
-          if (rest.length > 0) emit(rest)
-          becomeReady()
-        } else if (pendingOut.length > 1024 * 1024) {
-          // Never seen: do not buffer without bound; pass output through.
-          emit(pendingOut)
-          pendingOut = Buffer.alloc(0)
-          becomeReady()
+          const rest = preReady.subarray(at + (marker as Buffer).length)
+          preReady = Buffer.alloc(0)
+          ready = true
+          startStdin()
+          if (rest.length > 0) onFrames(rest)
+        } else if (preReady.length > MAX_PRE_READY_BYTES) {
+          // Keep the tail for the error report; the head was shell noise.
+          preReady = preReady.subarray(preReady.length - MAX_PRE_READY_BYTES)
         }
         return
       }
@@ -197,14 +274,22 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         return
       }
       if (event.type === 'ready') {
-        // Reattached to a running program: it will not print the marker.
-        if (event.existed === true && !ready) becomeReady()
+        if (event.existed === true && piped) {
+          // Its output so far went to whoever started it; joining mid-stream
+          // would split frames.
+          opts.log(`temps run: tab ${opts.tab} is already running; a piped session cannot attach to it.`)
+          detached = true
+          code = 1
+          socket.close()
+        }
       } else if (event.type === 'exit') {
-        if (!ready && pendingOut.length > 0) emit(pendingOut)
-        programExited = true
-        if (!stopping) {
+        // Exited before the helper started (a missing directory or perl):
+        // what it printed explains why.
+        if (!ready && preReady.length > 0) process.stderr.write(preReady)
+        if (!programExited && !stopping) {
           code = typeof event.code === 'number' ? event.code : event.signal ? 128 + event.signal : 1
         }
+        programExited = true
         socket.close()
       } else if (event.type === 'error') {
         if (rawMode && process.stdin.isTTY) {

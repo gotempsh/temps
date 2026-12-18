@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * Piped mode's wire format: real pipes for the agent, carried over the
+ * sandbox terminal.
+ *
+ * The terminal endpoint gives a program one PTY, which merges stdout and
+ * stderr and cannot signal end-of-input. A launcher reading
+ * `--output-format stream-json` needs stdout alone, and a program reading a
+ * finite stdin needs EOF. So in piped mode a small helper ({@link PIPE_HELPER})
+ * runs inside the sandbox, starts the agent on three pipes, and frames
+ * everything it relays over the (raw-mode) PTY:
+ *
+ *     type (1 byte) | length (u32, big-endian) | payload
+ *
+ * Client → sandbox: `D` stdin bytes, `E` close the agent's stdin.
+ * Sandbox → client: `O` stdout bytes, `R` stderr bytes, `X` exit status
+ * (decimal text; 128+N for a signal).
+ *
+ * The sandbox → client stream is byte-stuffed so it never contains `0xFE`
+ * (`0xFD` → `FD 01`, `0xFE` → `FD 02`): terminal agents in images built
+ * before the fix treat an output chunk starting with `0xFE` as the
+ * program's exit, and the PTY splits chunks wherever it likes.
+ *
+ * It is Perl because `perl-base` is part of every Debian and Ubuntu install
+ * (the sandbox images' bases), so it works in existing sandboxes without an
+ * image change.
+ */
+
+/** Where the helper is written in the sandbox (under the sandbox user's home, so it owns it). */
+export const PIPE_HELPER_PATH = '/home/temps/.cache/temps-run/pipe-v1.pl'
+
+/**
+ * Largest payload in one client frame. The terminal endpoint caps a
+ * WebSocket message at 64 KiB, so frames (and TTY-mode writes) stay well
+ * below it.
+ */
+export const MAX_FRAME_PAYLOAD = 32 * 1024
+
+export const FRAME_STDIN = 0x44 // 'D'
+export const FRAME_STDIN_EOF = 0x45 // 'E'
+export const FRAME_STDOUT = 0x4f // 'O'
+export const FRAME_STDERR = 0x52 // 'R'
+export const FRAME_EXIT = 0x58 // 'X'
+
+/** Largest frame the client accepts from the sandbox (the helper sends at most 64 KiB). */
+const MAX_INBOUND_PAYLOAD = 1024 * 1024
+
+export function encodeFrame(type: number, payload: Buffer = Buffer.alloc(0)): Buffer {
+  const head = Buffer.alloc(5)
+  head[0] = type
+  head.writeUInt32BE(payload.length, 1)
+  return Buffer.concat([head, payload])
+}
+
+/** Stdin bytes as `D` frames, none bigger than {@link MAX_FRAME_PAYLOAD}. */
+export function encodeStdin(data: Buffer, max = MAX_FRAME_PAYLOAD): Buffer[] {
+  const out: Buffer[] = []
+  for (let i = 0; i < data.length; i += max) out.push(encodeFrame(FRAME_STDIN, data.subarray(i, i + max)))
+  return out
+}
+
+/** Split bytes into pieces of at most `max` (TTY mode, no framing). */
+export function splitBytes(data: Buffer, max = MAX_FRAME_PAYLOAD): Buffer[] {
+  const out: Buffer[] = []
+  for (let i = 0; i < data.length; i += max) out.push(data.subarray(i, i + max))
+  return out
+}
+
+export interface Frame {
+  type: number
+  payload: Buffer
+}
+
+const ESC = 0xfd
+
+/** Byte-stuff `data` so it contains no `0xFE` (what the helper does to its output). */
+export function stuff(data: Buffer): Buffer {
+  const out: number[] = []
+  for (const b of data) {
+    if (b === ESC) out.push(ESC, 0x01)
+    else if (b === 0xfe) out.push(ESC, 0x02)
+    else out.push(b)
+  }
+  return Buffer.from(out)
+}
+
+/** Undo {@link stuff} across arbitrarily split chunks. */
+export class Unstuffer {
+  private pendingEsc = false
+
+  push(chunk: Buffer): Buffer {
+    if (!this.pendingEsc && !chunk.includes(ESC)) return chunk
+    const out = Buffer.alloc(chunk.length)
+    let n = 0
+    for (const b of chunk) {
+      if (this.pendingEsc) {
+        this.pendingEsc = false
+        if (b === 0x01) out[n++] = ESC
+        else if (b === 0x02) out[n++] = 0xfe
+        else throw new Error(`the sandbox sent a malformed piped-mode escape (0xfd 0x${b.toString(16)})`)
+      } else if (b === ESC) {
+        this.pendingEsc = true
+      } else {
+        out[n++] = b
+      }
+    }
+    return out.subarray(0, n)
+  }
+}
+
+/** Reassembles frames from the helper's (stuffed) output, split anywhere. */
+export class FrameDecoder {
+  private buf: Buffer = Buffer.alloc(0)
+  private readonly unstuff = new Unstuffer()
+
+  push(stuffed: Buffer): Frame[] {
+    const chunk = this.unstuff.push(stuffed)
+    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
+    const frames: Frame[] = []
+    while (this.buf.length >= 5) {
+      const len = this.buf.readUInt32BE(1)
+      if (len > MAX_INBOUND_PAYLOAD) {
+        throw new Error(`the sandbox sent a malformed piped-mode frame (${len} bytes); is the pipe helper out of date?`)
+      }
+      if (this.buf.length < 5 + len) break
+      frames.push({ type: this.buf[0] as number, payload: this.buf.subarray(5, 5 + len) })
+      this.buf = this.buf.subarray(5 + len)
+    }
+    return frames
+  }
+
+  /** Bytes received but not yet a whole frame. */
+  get pending(): number {
+    return this.buf.length
+  }
+}
+
+/**
+ * The in-sandbox helper: `perl pipe-v1.pl PROGRAM [ARGS…]`.
+ *
+ * - The agent's stdin is fed from `D` frames through a bounded buffer (1 MiB;
+ *   past that it stops reading the terminal, which pushes back on the
+ *   client) and closed on `E`.
+ * - stdout and stderr are relayed as `O` and `R` frames as they arrive.
+ * - TERM, HUP and INT are forwarded to the agent; its status is sent as `X`
+ *   and becomes the helper's own exit status.
+ * - Once the agent has exited, output still arriving from processes it left
+ *   behind is relayed for at most a second, so a stray background child
+ *   holding the pipe open cannot keep the session alive.
+ */
+export const PIPE_HELPER = String.raw`use strict;
+use warnings;
+use POSIX ();
+use Time::HiRes ();
+
+# The helper's own stderr is the terminal: anything it says goes in a frame.
+$SIG{__WARN__} = sub { frame('R', "temps run: $_[0]") };
+$SIG{__DIE__} = sub { frame('R', $_[0]); frame('X', '127'); POSIX::_exit(127) };
+$SIG{PIPE} = 'IGNORE';
+binmode STDIN;
+binmode STDOUT;
+my $MAX_PENDING = 1 << 20;
+
+pipe(my $cin_r, my $cin_w) or die "temps run: pipe: $!\n";
+pipe(my $out_r, my $out_w) or die "temps run: pipe: $!\n";
+pipe(my $err_r, my $err_w) or die "temps run: pipe: $!\n";
+my $pid = fork();
+die "temps run: fork: $!\n" unless defined $pid;
+if ($pid == 0) {
+  close $cin_w; close $out_r; close $err_r;
+  POSIX::dup2(fileno($cin_r), 0);
+  POSIX::dup2(fileno($out_w), 1);
+  POSIX::dup2(fileno($err_w), 2);
+  $SIG{PIPE} = 'DEFAULT';
+  $SIG{__WARN__} = $SIG{__DIE__} = 'DEFAULT';
+  { no warnings 'exec'; exec { $ARGV[0] } @ARGV }
+  print STDERR "temps run: cannot run $ARGV[0]: $!\n";
+  POSIX::_exit(127);
+}
+close $cin_r; close $out_w; close $err_w;
+for my $sig (qw(TERM HUP INT)) { $SIG{$sig} = sub { kill $sig, $pid } }
+$cin_w->blocking(0);
+
+sub frame {
+  my ($type, $data) = @_;
+  my $f = $type . pack('N', length $data) . $data;
+  # Never send 0xFE: see the comment at the top of pipe.ts.
+  $f =~ s/\xFD/\xFD\x01/g;
+  $f =~ s/\xFE/\xFD\x02/g;
+  my $off = 0;
+  while ($off < length $f) {
+    my $n = syswrite(STDOUT, $f, length($f) - $off, $off);
+    if (!defined $n) { next if $!{EINTR} || $!{EAGAIN}; return }
+    $off += $n;
+  }
+}
+
+my ($ibuf, $pend) = ('', '');
+my ($tty_open, $in_open, $out_open, $err_open, $eof_req) = (1, 1, 1, 1, 0);
+my ($status, $reaped_at);
+while ($out_open || $err_open) {
+  my ($rin, $win) = ('', '');
+  vec($rin, fileno(STDIN), 1) = 1 if $tty_open && length($pend) < $MAX_PENDING;
+  vec($rin, fileno($out_r), 1) = 1 if $out_open;
+  vec($rin, fileno($err_r), 1) = 1 if $err_open;
+  vec($win, fileno($cin_w), 1) = 1 if $in_open && length $pend;
+  my $n = select(my $rout = $rin, my $wout = $win, undef, 0.2);
+  if (!defined $status && waitpid($pid, POSIX::WNOHANG()) == $pid) {
+    $status = $?;
+    $reaped_at = Time::HiRes::time();
+  }
+  last if defined $reaped_at && Time::HiRes::time() - $reaped_at > 1;
+  next if $n <= 0;
+  for my $s ([$out_r, 'O', \$out_open], [$err_r, 'R', \$err_open]) {
+    my ($fh, $type, $open) = @$s;
+    next unless $$open && vec($rout, fileno($fh), 1);
+    my $r = sysread($fh, my $buf, 65536);
+    if (!defined $r) { next if $!{EINTR} || $!{EAGAIN}; $r = 0 }
+    if ($r == 0) { $$open = 0; close $fh } else { frame($type, $buf) }
+  }
+  if ($tty_open && vec($rout, fileno(STDIN), 1)) {
+    my $r = sysread(STDIN, my $buf, 65536);
+    if (defined $r && $r == 0) { $tty_open = 0; $eof_req = 1 }
+    elsif (defined $r) {
+      $ibuf .= $buf;
+      while (length($ibuf) >= 5) {
+        my ($type, $len) = unpack('a N', $ibuf);
+        last if length($ibuf) < 5 + $len;
+        my $data = substr($ibuf, 5, $len);
+        substr($ibuf, 0, 5 + $len, '');
+        if ($type eq 'D') { $pend .= $data if $in_open }
+        elsif ($type eq 'E') { $eof_req = 1 }
+      }
+    }
+    elsif (!$!{EINTR} && !$!{EAGAIN}) { $tty_open = 0 }
+  }
+  if ($in_open && length $pend && vec($wout, fileno($cin_w), 1)) {
+    my $w = syswrite($cin_w, $pend);
+    if (defined $w) { substr($pend, 0, $w, '') }
+    elsif (!$!{EINTR} && !$!{EAGAIN}) { $pend = ''; close $cin_w; $in_open = 0 }
+  }
+  if ($in_open && $eof_req && !length $pend) { close $cin_w; $in_open = 0 }
+}
+if (!defined $status) { waitpid($pid, 0); $status = $? }
+my $code = ($status & 127) ? 128 + ($status & 127) : ($status >> 8);
+frame('X', "$code");
+exit $code;
+`

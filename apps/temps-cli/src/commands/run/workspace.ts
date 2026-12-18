@@ -23,9 +23,25 @@
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import { join, relative, sep, posix } from 'node:path'
+import { dirname, join, relative, sep, posix } from 'node:path'
+
+import { PIPE_HELPER_PATH } from './pipe.js'
 
 /** Where the CLI remembers which sandbox serves which directory. */
 export function stateFile(): string {
@@ -82,9 +98,104 @@ export function readState(file = stateFile()): Record<string, WorkspaceRecord> {
   }
 }
 
+/** Replace the state file atomically (write a sibling, then rename over it). */
 export function writeState(state: Record<string, WorkspaceRecord>, file = stateFile()): void {
-  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 })
-  writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+  renameSync(tmp, file)
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+export interface LockOptions {
+  /** Give up after this long. */
+  timeoutMs?: number
+  /** A lock older than this is taken over even if its owner looks alive. */
+  staleMs?: number
+  /** Called once if the lock is busy, to say what we are waiting for. */
+  onWait?: () => void
+}
+
+/**
+ * Run `fn` holding an exclusive lock file (`O_EXCL`, so it works across
+ * processes). A lock whose owner has exited, or that is older than
+ * `staleMs`, is taken over, so a crashed run never wedges later ones.
+ */
+export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, opts: LockOptions = {}): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 30_000
+  const staleMs = opts.staleMs ?? 60 * 60 * 1000
+  const deadline = Date.now() + timeoutMs
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 })
+  let warned = false
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600)
+      writeSync(fd, String(process.pid))
+      closeSync(fd)
+      break
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    }
+    let stale = false
+    try {
+      const owner = Number(readFileSync(lock, 'utf8').trim())
+      const age = Date.now() - statSync(lock).mtimeMs
+      // An empty file is a lock being written right now, not a dead one.
+      stale = age > staleMs || (Number.isInteger(owner) && owner > 0 && !pidAlive(owner))
+    } catch {
+      continue // released between our open and our read: try again
+    }
+    if (stale) {
+      rmSync(lock, { force: true })
+      continue
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${lock}; if no other temps run is active, delete that file and retry.`)
+    }
+    if (!warned) {
+      warned = true
+      opts.onWait?.()
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  try {
+    return await fn()
+  } finally {
+    try {
+      unlinkSync(lock)
+    } catch {
+      // already taken over as stale; nothing of ours to remove
+    }
+  }
+}
+
+/**
+ * Read-modify-write the state file under its lock, so two `temps run`s
+ * starting at once (in different directories) never drop each other's
+ * entries.
+ */
+export async function updateState(
+  change: (state: Record<string, WorkspaceRecord>) => void,
+  file = stateFile(),
+): Promise<void> {
+  await withFileLock(`${file}.lock`, () => {
+    const state = readState(file)
+    change(state)
+    writeState(state, file)
+  })
+}
+
+/** Held while a workspace's sandbox is looked up, created and seeded. */
+export function workspaceLockFile(key: string, file = stateFile()): string {
+  return join(dirname(file), 'run-locks', `${key}.lock`)
 }
 
 /**
@@ -113,10 +224,10 @@ export function newTabId(): string {
 }
 
 /**
- * Printed by the remote command (piped mode only) once its PTY is raw. The
- * CLI holds stdin and drops output until it sees this, so nothing typed
- * ahead is echoed back and nothing before it reaches stdout. An OSC
- * sequence, so even a terminal that saw it would ignore it.
+ * Printed by the remote command (piped mode only) once its PTY is raw and
+ * the pipe helper is about to start. The CLI holds stdin until it sees this,
+ * so nothing typed ahead is echoed back, and treats everything after it as
+ * frames. An OSC sequence, so even a terminal that saw it would ignore it.
  */
 export const READY_MARKER = '\u001b]777;temps-run-ready\u0007'
 
@@ -125,9 +236,11 @@ export const READY_MARKER = '\u001b]777;temps-run-ready\u0007'
  *
  * - Records its pid first, so the CLI can stop the agent when the caller
  *   kills `temps run` (an ADE closing a pane) instead of leaving it running.
- * - Without a local TTY the PTY is put in raw mode: no echo of what we send,
- *   no `\n` → `\r\n` rewriting, so machine-readable output (Claude's
- *   `--output-format stream-json`) arrives byte for byte.
+ *   In piped mode that pid becomes the pipe helper's, which passes the
+ *   signal on.
+ * - Without a local TTY the agent runs under the pipe helper (see
+ *   `pipe.ts`): real pipes for stdin, stdout and stderr, framed over a
+ *   raw-mode PTY, so stdout stays machine-readable and stdin can end.
  * - Runs through a login `bash` when there is one, because that is where
  *   the images put the agent CLIs on `PATH`.
  */
@@ -137,15 +250,21 @@ export function buildRemoteCommand(opts: {
   args: string[]
   tty: boolean
   tab: string
+  /** Where the pipe helper was written (tests run it from elsewhere). */
+  helper?: string
 }): string {
   const argv = [opts.binary, ...opts.args].map(shq).join(' ')
   const pid = pidFile(opts.tab)
+  const runner = opts.tty ? 'exec' : `exec perl ${shq(opts.helper ?? PIPE_HELPER_PATH)}`
   return [
-    opts.tty ? '' : `stty raw -echo 2>/dev/null; printf '\\033]777;temps-run-ready\\007'; `,
     `mkdir -p /tmp/temps-run && echo $$ > ${shq(pid)}; `,
     `cd ${shq(opts.dir)} || exit 127; `,
-    `if command -v bash >/dev/null 2>&1; then exec bash -lc 'exec "$@"' temps-run ${argv}; `,
-    `else exec ${argv}; fi`,
+    opts.tty
+      ? ''
+      : 'command -v perl >/dev/null 2>&1 || { echo "temps run: piped mode needs perl in the sandbox image" >&2; exit 127; }; ' +
+        `stty raw -echo 2>/dev/null; printf '\\033]777;temps-run-ready\\007'; `,
+    `if command -v bash >/dev/null 2>&1; then ${runner} bash -lc 'exec "$@"' temps-run ${argv}; `,
+    `else ${runner} ${argv}; fi`,
   ].join('')
 }
 
@@ -156,6 +275,16 @@ function listFiles(root: string, isGit: boolean): Buffer | null {
     cwd: root,
     maxBuffer: 256 * 1024 * 1024,
   })
+}
+
+/** Whether a directory entry exists, without following a symlink. */
+export function entryExists(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
+  }
 }
 
 export interface UploadBundle {
@@ -172,11 +301,13 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
     let tree: Buffer
     const files = listFiles(id.root, id.isGit)
     if (files) {
-      // Drop paths that no longer exist (deleted but not staged): tar would fail on them.
+      // Drop paths that no longer exist (deleted but not staged): tar would
+      // fail on them. `lstat`, not `exists`: a symlink whose target is
+      // missing is still a tracked file and must be uploaded.
       const existing = files
         .toString('utf8')
         .split('\0')
-        .filter((p) => p !== '' && existsSync(join(id.root, p)))
+        .filter((p) => p !== '' && entryExists(join(id.root, p)))
       const list = join(scratch, 'files')
       writeFileSync(list, existing.join('\0'))
       tree = execFileSync('tar', ['-czf', '-', '--null', '-T', list], {
@@ -226,49 +357,67 @@ export function chunk(buf: Buffer, size = UPLOAD_CHUNK_BYTES): Buffer[] {
   return parts
 }
 
+/**
+ * Shell that snapshots the sandbox's working tree into a temporary index
+ * and sets `$now` to its tree id. Any failure (an unreadable file, a full
+ * disk) stops the script with exit 4 and git's own message on stderr: a
+ * snapshot that silently left files out would produce a patch that reverts
+ * them locally.
+ */
+const SNAPSHOT_TREE = [
+  'idx=$(mktemp) || exit 4',
+  'cp .git/index "$idx" 2>/dev/null || true',
+  'GIT_INDEX_FILE="$idx" git add -A >/dev/null || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git add failed)" >&2; exit 4; }',
+  'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
+  'rm -f "$idx"',
+]
+
 /** Script that records the tree a later `pull` diffs against. */
 export function baselineScript(dir: string): string {
   return [
     `cd ${shq(dir)} || exit 1`,
     'git rev-parse --git-dir >/dev/null 2>&1 || exit 0',
-    'idx=$(mktemp)',
-    'cp .git/index "$idx" 2>/dev/null || true',
-    'GIT_INDEX_FILE="$idx" git add -A >/dev/null 2>&1',
-    'GIT_INDEX_FILE="$idx" git write-tree > .git/temps-run-baseline',
-    'rc=$?',
-    'rm -f "$idx"',
-    'exit $rc',
+    ...SNAPSHOT_TREE,
+    'echo "$now" > .git/temps-run-baseline',
   ].join('\n')
 }
 
 /**
  * Script that prints the tree id of the sandbox's working tree on the first
- * line, then a binary patch of everything changed since the baseline. It
- * never touches the agent's own index, and leaves the baseline alone: the
+ * line, then a binary patch of everything changed since the baseline,
+ * base64-encoded: the exec API returns text, and a patch can hold bytes that
+ * are not UTF-8 (a Latin-1 source file), which would otherwise be replaced.
+ * It never touches the agent's own index, and leaves the baseline alone: the
  * caller moves it forward with `advanceScript` only once the patch applied.
  */
 export function pullScript(dir: string): string {
   return [
     `cd ${shq(dir)} || exit 1`,
     'base=$(cat .git/temps-run-baseline 2>/dev/null) || { echo "no baseline: this sandbox was not set up by temps run" >&2; exit 3; }',
-    'idx=$(mktemp)',
-    'cp .git/index "$idx" 2>/dev/null || true',
-    'GIT_INDEX_FILE="$idx" git add -A >/dev/null 2>&1',
-    'now=$(GIT_INDEX_FILE="$idx" git write-tree)',
-    'rm -f "$idx"',
+    ...SNAPSHOT_TREE,
+    'patch=$(mktemp) || exit 5',
+    'git diff --binary --full-index "$base" "$now" > "$patch" || { rm -f "$patch"; echo "git diff failed" >&2; exit 5; }',
+    'base64 < "$patch" > "$patch.b64" || { rm -f "$patch" "$patch.b64"; echo "base64 failed" >&2; exit 5; }',
     'echo "$now"',
-    'git diff --binary --full-index "$base" "$now"',
+    'tr -d \'\\n\' < "$patch.b64"',
+    'rc=$?',
+    'rm -f "$patch" "$patch.b64"',
+    'exit $rc',
   ].join('\n')
 }
 
-/** Split `pullScript` output into the tree id and the patch. */
-export function parsePullOutput(stdout: string): { tree: string; patch: string } {
+/** Split `pullScript` output into the tree id and the decoded patch. */
+export function parsePullOutput(stdout: string): { tree: string; patch: Buffer } {
   const nl = stdout.indexOf('\n')
   const tree = (nl === -1 ? stdout : stdout.slice(0, nl)).trim()
   if (!/^[0-9a-f]{40,64}$/.test(tree)) {
     throw new Error(`unexpected output from the sandbox while syncing: ${JSON.stringify(stdout.slice(0, 120))}`)
   }
-  return { tree, patch: nl === -1 ? '' : stdout.slice(nl + 1) }
+  const encoded = nl === -1 ? '' : stdout.slice(nl + 1).replace(/\s+/g, '')
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+    throw new Error('unexpected output from the sandbox while syncing: the patch is not base64')
+  }
+  return { tree, patch: Buffer.from(encoded, 'base64') }
 }
 
 /** Script that moves the baseline to `tree` after a successful pull. */
@@ -277,15 +426,14 @@ export function advanceScript(dir: string, tree: string): string {
 }
 
 /** Apply a patch from `pull` to the local checkout. */
-export function applyPatch(root: string, patch: string): { ok: boolean; message: string } {
-  if (patch.trim() === '') return { ok: true, message: 'No changes in the sandbox since the last sync.' }
+export function applyPatch(root: string, patch: Buffer): { ok: boolean; message: string } {
+  if (patch.length === 0) return { ok: true, message: 'No changes in the sandbox since the last sync.' }
   const res = spawnSync('git', ['apply', '--binary', '--whitespace=nowarn', '-'], {
     cwd: root,
     input: patch,
-    encoding: 'utf8',
   })
   if (res.status === 0) {
-    const files = (patch.match(/^diff --git /gm) ?? []).length
+    const files = (patch.toString('latin1').match(/^diff --git /gm) ?? []).length
     return { ok: true, message: `Applied ${files} changed file(s) from the sandbox.` }
   }
   const saved = join(tmpdir(), `temps-run-${Date.now()}.patch`)
@@ -293,7 +441,7 @@ export function applyPatch(root: string, patch: string): { ok: boolean; message:
   return {
     ok: false,
     message:
-      `Could not apply the sandbox's changes cleanly (${res.stderr.trim()}). ` +
+      `Could not apply the sandbox's changes cleanly (${(res.stderr ?? Buffer.alloc(0)).toString().trim()}). ` +
       `The patch is saved at ${saved}; apply it by hand with \`git apply --3way ${saved}\`.`,
   }
 }
