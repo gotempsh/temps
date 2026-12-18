@@ -978,8 +978,10 @@ async fn a_lost_source_object_of_an_unfinished_merge_keeps_its_lines() {
         return;
     };
     let merged = fx.interrupted_swap().await;
+    // Not the oldest: reconciliation then knows the store is the one that
+    // held these chunks, so the object counts as lost.
     fx.storage
-        .delete_chunk(&fx.sources[0].storage_key)
+        .delete_chunk(&fx.sources[1].storage_key)
         .await
         .unwrap();
     let compactor = fx.compactor();
@@ -1047,17 +1049,21 @@ impl LogStorage for NothingThere {
     }
 }
 
-/// Reconciliation never reads "not found" from a store it could not list,
-/// or that lists nothing, as every object being gone: a missing bucket or a
-/// wrong storage setting would otherwise tombstone every live chunk, and GC
-/// would delete the real objects once the setting is fixed.
+/// Reconciliation never reads "not found" from a store that may not be
+/// the one holding the chunks as every object being gone: one it could not
+/// list (a missing bucket), one that lists nothing, or one that holds only
+/// a chunk written since a storage setting pointed it elsewhere. Otherwise
+/// every older chunk would be tombstoned, and GC would delete the real
+/// objects once the setting is fixed. A chunk that is gone from the store
+/// that holds the older ones is still tombstoned.
 #[tokio::test]
 #[serial_test::serial]
 async fn reconcile_tombstones_nothing_when_the_store_cannot_be_listed() {
     let Some(fx) = SwapFixture::new("reconcile-no-bucket-00038").await else {
         return;
     };
-    for listing in [None, Some(Vec::new())] {
+    let newest_only = vec![fx.sources[3].storage_key.clone()];
+    for listing in [None, Some(Vec::new()), Some(newest_only)] {
         let storage: Arc<dyn LogStorage> = Arc::new(NothingThere {
             inner: fx.storage.clone(),
             listing: listing.clone(),
@@ -1069,6 +1075,20 @@ async fn reconcile_tombstones_nothing_when_the_store_cannot_be_listed() {
         assert!(report.failed > 0, "listing {listing:?}: {report:?}");
         assert_eq!(fx.live().await, fx.sources, "listing {listing:?}");
     }
+
+    fx.storage
+        .delete_chunk(&fx.sources[2].storage_key)
+        .await
+        .unwrap();
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.tombstoned, report.failed),
+        (1, 0),
+        "a chunk gone from the right store: {report:?}"
+    );
+    let mut expected = fx.sources.clone();
+    expected.remove(2);
+    assert_eq!(fx.live().await, expected);
 }
 
 /// Storage whose reads of one key fail as an outage would, while the object

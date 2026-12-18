@@ -1041,22 +1041,23 @@ impl CompactorService {
     /// or a restored/older Postgres — are re-adopted from their own footer
     /// (the file is self-describing). Live manifests whose object no longer
     /// exists are tombstoned so searches skip them instead of failing, but
-    /// only when the store's listing worked and returned objects.
+    /// only when the store's listing worked and holds an older live chunk.
     pub async fn reconcile_once(&self) -> ReconcileReport {
         let mut report = ReconcileReport::default();
 
         // Pass 1: bucket → manifests.
         let listed = match self.storage.list_chunks("logs/").await {
             Ok(keys) => {
-                let listed = keys.len();
                 // v1 objects have no footer to adopt from and are skipped by
                 // their `.ndjson.zst` suffix; anything else ending in `.zst`
                 // is a v2 candidate (the trailer magic is checked on adopt).
                 let suffix = format!(".{}", crate::chunk::V2_EXTENSION);
                 let v2: Vec<String> = keys
-                    .into_iter()
+                    .iter()
                     .filter(|k| k.ends_with(&suffix) && !k.ends_with(crate::chunk::V1_SUFFIX))
+                    .cloned()
                     .collect();
+                let listed: std::collections::HashSet<String> = keys.into_iter().collect();
                 for batch in v2.chunks(500) {
                     let known = match self.manifests.known_storage_keys(batch).await {
                         Ok(k) => k,
@@ -1085,12 +1086,17 @@ impl CompactorService {
             }
         };
 
-        // Pass 2: manifests → bucket. Only against a store whose listing
-        // worked and holds objects: a missing or misnamed bucket, or a
-        // storage path pointing at an empty directory, answers "not found"
-        // for every object, and tombstoning on that word would hide every
-        // chunk and let GC delete the real objects once the setting is fixed.
-        let store_answered = matches!(listed, Some(n) if n > 0);
+        // Pass 2: manifests → bucket. A store answers "not found" for every
+        // object it never held: a missing or misnamed bucket, or a storage
+        // setting pointing somewhere else, which may already hold chunks
+        // written since. Tombstoning on that word would hide every older
+        // chunk and let GC delete the real objects once the setting is
+        // fixed. So nothing is checked unless the listing worked, and a
+        // chunk counts as missing only when the listing holds an older live
+        // chunk, proof that this store is the one that held them. Pages
+        // come oldest first, so that proof carries over to later pages.
+        let mut vouched = false;
+        let mut unvouched = 0u64;
         let mut after = 0i64;
         loop {
             let page = match self.manifests.live_after_seq(after, 500).await {
@@ -1104,19 +1110,27 @@ impl CompactorService {
             if page.is_empty() {
                 break;
             }
-            if !store_answered {
+            let Some(listed) = &listed else {
                 error!(
-                    listed_objects = ?listed,
-                    "reconcile: the log store's listing failed or holds no objects while chunks \
-                     are live; tombstoning none of them. Check the log storage settings"
+                    "reconcile: the log store could not be listed while chunks are live; \
+                     tombstoning none of them. Check the log storage settings"
                 );
                 report.failed += 1;
                 break;
-            }
+            };
             let mut missing = Vec::new();
             let mut missing_seqs = Vec::new();
             for m in &page {
                 after = after.max(m.seq);
+                if listed.contains(&m.storage_key) {
+                    vouched = true;
+                    continue;
+                }
+                if !vouched {
+                    unvouched += 1;
+                    continue;
+                }
+                // Written since the listing, or really gone: ask.
                 match self.storage.chunk_exists(&m.storage_key).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1174,6 +1188,15 @@ impl CompactorService {
                     }
                 }
             }
+        }
+        if unvouched > 0 {
+            error!(
+                chunks = unvouched,
+                "reconcile: live chunks are missing from the log store's listing, which holds \
+                 no older live chunk; tombstoning none of them, since the store may not be the \
+                 one that held them. Check the log storage settings"
+            );
+            report.failed += 1;
         }
         if report.adopted > 0 || report.tombstoned > 0 || report.failed > 0 {
             info!(

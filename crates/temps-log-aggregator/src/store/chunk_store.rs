@@ -2623,7 +2623,10 @@ mod tests {
         let live = manifests.live_after_seq(0, 100).await.unwrap();
         assert_eq!(live.len(), 3);
         let lost_row = live[0].clone();
-        let lost_object = live[1].clone();
+        // Not the oldest left: an object counts as lost only when the store
+        // still holds an older live chunk, proof it is the store that held
+        // them (a wrong one would hold only chunks written since).
+        let lost_object = live[2].clone();
         // `hard_delete` only removes tombstones (GC semantics), so simulate
         // a genuinely lost row — e.g. Postgres restored from an older backup.
         use sea_orm::ConnectionTrait as _;
