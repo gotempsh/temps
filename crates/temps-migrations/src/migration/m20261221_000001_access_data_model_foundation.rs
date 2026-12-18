@@ -64,6 +64,14 @@ const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundle
 /// or not at all, and a failed attempt rolls back to the savepoint,
 /// releasing what it took, and is retried.
 fn up_locks() -> String {
+    lock_up_relations(300)
+}
+
+/// [`up_locks`] with a given number of attempts, 100 ms apart. When none
+/// succeeds the error names every relation it tried to take, since any one
+/// of them, held by the previous binary, fails the whole attempt.
+fn lock_up_relations(attempts_allowed: u32) -> String {
+    let seconds = f64::from(attempts_allowed) / 10.0;
     format!(
         r#"
 DO $$
@@ -79,8 +87,8 @@ BEGIN
    RETURN;
   EXCEPTION WHEN lock_not_available THEN
    attempts := attempts + 1;
-   IF attempts >= 300 THEN
-    RAISE EXCEPTION 'cannot upgrade to the access data model foundation: sandboxes, access services, bundles or vaults were still in use after 30 seconds; run the upgrade again when the previous Temps process is idle or stopped';
+   IF attempts >= {attempts_allowed} THEN
+    RAISE EXCEPTION 'cannot upgrade to the access data model foundation: one of the tables % was still in use after {seconds} seconds; run the upgrade again when the previous Temps process is idle or stopped', relations;
    END IF;
    PERFORM pg_sleep(0.1);
   END;
@@ -887,6 +895,45 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .filter(|name| !first.iter().any(|held| held == name))
             .collect();
         assert!(missing.is_empty(), "not locked on a first run: {missing:?}");
+        test.cleanup().await;
+    }
+
+    /// A table held past the retries fails the upgrade with an error that
+    /// names it, including the tables locked for the series' later
+    /// migrations.
+    #[tokio::test]
+    async fn the_upgrade_names_the_tables_it_could_not_lock() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model upgrade lock error: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared("LOCK TABLE api_keys IN ROW EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let upgrade = db.begin().await.unwrap();
+        let error = upgrade
+            .execute_unprepared(&lock_up_relations(1))
+            .await
+            .expect_err("api_keys is held, so the lock cannot be taken")
+            .to_string();
+        upgrade.rollback().await.unwrap();
+        holder.rollback().await.unwrap();
+
+        assert!(error.contains("still in use after 0.1 seconds"), "{error}");
+        for table in ["api_keys", "access_sessions", "access_vault_links", "sandboxes"] {
+            assert!(error.contains(table), "{table} missing from: {error}");
+        }
         test.cleanup().await;
     }
 
