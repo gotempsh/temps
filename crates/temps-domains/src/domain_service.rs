@@ -1551,6 +1551,24 @@ impl DomainService {
         find_domain_row_by_name(self.db.as_ref(), domain_name).await
     }
 
+    /// The row `domain_name` names, resolved like [`Self::get_domain`], or a
+    /// new one [`Self::create_domain`] writes when no spelling of the name is
+    /// stored. A legacy row stored with other capitals (`App.Example.com`) is
+    /// reused, so a caller that would otherwise create the canonical name next
+    /// to it is not refused as a duplicate on every retry.
+    pub async fn find_or_create_domain(
+        &self,
+        domain_name: &str,
+        challenge_type: &str,
+    ) -> Result<FoundOrCreatedDomain, DomainServiceError> {
+        if let Some(existing) = find_domain_row_by_name(self.db.as_ref(), domain_name).await? {
+            return Ok(FoundOrCreatedDomain::Found(existing));
+        }
+        self.create_domain(domain_name, challenge_type)
+            .await
+            .map(FoundOrCreatedDomain::Created)
+    }
+
     /// Get domain by ID
     pub async fn get_domain_by_id(
         &self,
@@ -2769,6 +2787,15 @@ pub struct ChallengeData {
 pub struct OnDemandAttemptWithDomain {
     pub attempt: on_demand_cert_attempts::Model,
     pub domain: Option<domains::Model>,
+}
+
+/// What [`DomainService::find_or_create_domain`] did for a name.
+#[derive(Debug, Clone)]
+pub enum FoundOrCreatedDomain {
+    /// A row already stored under some spelling of the name.
+    Found(domains::Model),
+    /// A row created for the name just now.
+    Created(domains::Model),
 }
 
 /// Current on-demand cert status for a single hostname: the authoritative
@@ -5670,6 +5697,57 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// A legacy row stored with other capitals is reused, not refused as a
+    /// duplicate; a name nobody stored gets a new canonical row.
+    #[tokio::test]
+    async fn test_find_or_create_domain_reuses_a_legacy_spelling() {
+        let Some((test_db, service)) =
+            normalization_test_service("find or create by spelling").await
+        else {
+            return;
+        };
+        let legacy = domains::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("dns-01".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        match service
+            .find_or_create_domain("legacy.example.test", "dns-01")
+            .await
+            .unwrap()
+        {
+            FoundOrCreatedDomain::Found(row) => assert_eq!(row.id, legacy.id),
+            other => panic!("expected the legacy row, got {other:?}"),
+        }
+
+        let created = match service
+            .find_or_create_domain("New.Example.TEST", "http-01")
+            .await
+            .unwrap()
+        {
+            FoundOrCreatedDomain::Created(row) => row,
+            other => panic!("expected a new row, got {other:?}"),
+        };
+        assert_eq!(created.domain, "new.example.test");
+        assert_eq!(created.verification_method, "http-01");
+
+        // Asked again under another spelling, the new row is found.
+        match service
+            .find_or_create_domain("NEW.example.test", "http-01")
+            .await
+            .unwrap()
+        {
+            FoundOrCreatedDomain::Found(row) => assert_eq!(row.id, created.id),
+            other => panic!("expected the created row, got {other:?}"),
+        }
     }
 
     /// `cert-status` for a name typed with capitals finds the row

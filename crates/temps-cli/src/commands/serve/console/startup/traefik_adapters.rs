@@ -10,7 +10,7 @@ use temps_deployments::services::traefik_discovery_service::{
 };
 use temps_domains::tls::models::{Certificate, CertificateStatus};
 use temps_domains::tls::repository::CertificateRepository;
-use temps_domains::DomainService;
+use temps_domains::{DomainService, FoundOrCreatedDomain};
 
 /// Fires a `TraefikContainerDrift` alarm for certificate drift (ADR-041 §2a).
 pub(super) struct AlarmServiceDriftSink(pub(super) Arc<AlarmService>);
@@ -94,44 +94,32 @@ impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
         let host = temps_domains::normalize_domain_name(host);
         let email = self.get_acme_email().await;
 
-        // Check whether a domains row already exists for this host.
-        let existing = self.cert_repo.find_certificate(&host).await.map_err(|e| {
-            TlsProvisionerError::Failed {
+        // Reuse the row stored under any spelling of this host (a legacy
+        // mixed-case row included) or create one with the declared challenge
+        // type. If the ACME challenge request below fails, a created row is
+        // deliberately left in place rather than rolled back:
+        // `TraefikDiscoveryAdminService::authorize_acme_cert` already wrote a
+        // `traefik_route_certificates` claim for this host before calling
+        // here, so a retry is never blocked by the host-ownership check, and
+        // it finds this same pending row.
+        let row = self
+            .domain_service
+            .find_or_create_domain(&host, challenge_type)
+            .await
+            .map_err(|e| TlsProvisionerError::Failed {
                 host: host.to_string(),
                 reason: e.to_string(),
-            }
-        })?;
-
-        match existing {
-            None => {
-                // No row yet — create one with the declared challenge
-                // type. If the ACME challenge request below fails, this
-                // row is deliberately left in place rather than rolled
-                // back: `TraefikDiscoveryAdminService::authorize_acme_cert`
-                // already wrote a `traefik_route_certificates` claim for
-                // this host before calling here, so a retry is never
-                // blocked by the host-ownership check, and it reuses
-                // this same pending row via the branch below.
-                self.domain_service
-                    .create_domain(&host, challenge_type)
-                    .await
-                    .map_err(|e| TlsProvisionerError::Failed {
-                        host: host.to_string(),
-                        reason: e.to_string(),
-                    })?;
-            }
-            Some(cert) if cert.verification_method == challenge_type => {
-                // Row exists with a matching method — reuse it as-is.
-            }
-            Some(cert) => {
+            })?;
+        if let FoundOrCreatedDomain::Found(existing) = row {
+            if existing.verification_method != challenge_type {
                 // Row exists but the stored method differs — 409.
                 return Err(TlsProvisionerError::VerificationMethodConflict {
                     host: host.to_string(),
-                    stored: cert.verification_method,
+                    stored: existing.verification_method,
                     declared: challenge_type.to_string(),
                 });
             }
-        };
+        }
 
         self.domain_service
             .request_challenge(&host, &email)
