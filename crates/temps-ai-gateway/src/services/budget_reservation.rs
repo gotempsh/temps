@@ -442,6 +442,10 @@ struct ProjectSpend {
     /// counted as spent until that month ends.
     unrecorded: i64,
     unrecorded_month: i32,
+    /// Usage rows of this project waiting to be written. While any wait, the
+    /// rows read are known to be short of what was spent, so no new request
+    /// is admitted on the operator's money.
+    awaiting_rows: usize,
 }
 
 impl ProjectSpend {
@@ -471,6 +475,9 @@ pub(crate) enum Refused {
     /// since the rows were read. Those may already be in the rows, so this is
     /// settled by the next read, never by waiting for the month to end.
     Held { used: i64, held: i64 },
+    /// Usage of finished requests could not be written yet, so the rows do
+    /// not show what was spent. Paid requests wait until they do.
+    Unrecorded { awaiting_rows: usize },
 }
 
 /// Spend of every project with a budget that used the gateway. One small entry
@@ -485,6 +492,20 @@ impl SpendLedger {
         // A poisoned lock only means another thread panicked mid-update of
         // three integers; they are still usable.
         self.projects.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Usage rows of a project's paid requests waiting to be written.
+    pub(crate) fn awaiting_rows_of(&self, project_id: i32) -> usize {
+        self.lock()
+            .get(&project_id)
+            .map_or(0, |spend| spend.awaiting_rows)
+    }
+
+    /// A project's spend that no usage row records yet, in microcents.
+    pub(crate) fn unrecorded_of(&self, project_id: i32) -> i64 {
+        self.lock()
+            .get(&project_id)
+            .map_or(0, ProjectSpend::unrecorded_now)
     }
 
     /// Called before recorded spend is read: the settled cost the read will
@@ -515,6 +536,11 @@ impl SpendLedger {
         let estimate = estimate.max(0);
         let mut projects = self.lock();
         let spend = projects.entry(project_id).or_default();
+        if spend.awaiting_rows > 0 {
+            return Err(Refused::Unrecorded {
+                awaiting_rows: spend.awaiting_rows,
+            });
+        }
         let used = spend.recorded.saturating_add(spend.unrecorded_now());
         if used >= budget {
             return Err(Refused::Spent { used });
@@ -534,13 +560,6 @@ impl SpendLedger {
 
 #[cfg(test)]
 impl SpendLedger {
-    /// A project's spend that no usage row records, in microcents.
-    pub(crate) fn unrecorded_of(&self, project_id: i32) -> i64 {
-        self.lock()
-            .get(&project_id)
-            .map_or(0, ProjectSpend::unrecorded_now)
-    }
-
     /// A project's `(recorded, reserved, settled)` spend, in microcents.
     pub(crate) fn spend_of(&self, project_id: i32) -> (i64, i64, i64) {
         self.lock().get(&project_id).map_or((0, 0, 0), |spend| {
@@ -568,17 +587,67 @@ impl BudgetReservation {
     }
 
     /// The request cost `cost_microcents` but its usage row could not be
-    /// written. Unlike a settled cost, no later read of the rows will include
-    /// it, so it stays counted as spent for the rest of the month: losing it
-    /// would let the project spend past its budget.
-    pub(crate) fn keep_unrecorded(self, cost_microcents: i64) {
+    /// written yet. No read of the rows includes it, so it counts as spent,
+    /// and the project's paid requests wait, until the returned handle says
+    /// the row was written. Dropped unwritten, the cost stays counted for the
+    /// rest of the month, so the project cannot spend it twice.
+    pub(crate) fn keep_unrecorded(self, cost_microcents: i64) -> UnrecordedSpend {
+        let cost = cost_microcents.max(0);
         let month = month_index(chrono::Utc::now());
+        {
+            let mut projects = self.ledger.lock();
+            let spend = projects.entry(self.project_id).or_default();
+            spend.unrecorded = spend.unrecorded_now().saturating_add(cost);
+            spend.unrecorded_month = month;
+            spend.awaiting_rows = spend.awaiting_rows.saturating_add(1);
+        }
+        UnrecordedSpend {
+            ledger: self.ledger.clone(),
+            project_id: self.project_id,
+            amount: cost,
+            month,
+            written: false,
+        }
+    }
+}
+
+/// The cost of a request whose usage row waits to be written. See
+/// [`BudgetReservation::keep_unrecorded`].
+#[derive(Debug)]
+pub(crate) struct UnrecordedSpend {
+    ledger: Arc<SpendLedger>,
+    project_id: i32,
+    amount: i64,
+    month: i32,
+    written: bool,
+}
+
+impl UnrecordedSpend {
+    /// The row was written at `cost_microcents`: the next read of the rows
+    /// includes it, so it stops counting apart and paid requests resume.
+    pub(crate) fn written(mut self, cost_microcents: i64) {
         let mut projects = self.ledger.lock();
         let spend = projects.entry(self.project_id).or_default();
-        spend.unrecorded = spend
-            .unrecorded_now()
-            .saturating_add(cost_microcents.max(0));
-        spend.unrecorded_month = month;
+        if spend.unrecorded_month == self.month {
+            spend.unrecorded = spend.unrecorded.saturating_sub(self.amount).max(0);
+        }
+        spend.settled = spend.settled.saturating_add(cost_microcents.max(0));
+        spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
+        self.written = true;
+    }
+}
+
+impl Drop for UnrecordedSpend {
+    fn drop(&mut self) {
+        if self.written {
+            return;
+        }
+        // Given up on: the cost stays counted as spent for the month, but no
+        // longer pauses the project's requests.
+        let mut projects = self.ledger.lock();
+        if let Some(spend) = projects.get_mut(&self.project_id) {
+            spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
+        }
     }
 }
 
@@ -600,18 +669,44 @@ mod tests {
     fn spend_that_no_row_records_survives_every_read_of_the_rows() {
         let ledger = Arc::new(SpendLedger::default());
         ledger.finish_read(1, 0, 0);
-        ledger.reserve(1, 100, 10).unwrap().keep_unrecorded(100);
+        let unrecorded = ledger.reserve(1, 1_000, 10).unwrap().keep_unrecorded(100);
         assert_eq!(ledger.spend_of(1), (0, 0, 0), "the hold is released");
         assert_eq!(ledger.unrecorded_of(1), 100);
-        // A read of the rows cannot include it, so it stays spent.
+        // While the row waits, the project's paid requests wait too.
+        assert_eq!(
+            ledger.reserve(1, 1_000, 10).unwrap_err(),
+            Refused::Unrecorded { awaiting_rows: 1 }
+        );
+        // Another project is untouched.
+        assert!(ledger.reserve(2, 100, 10).is_ok());
+        // Given up on, it no longer pauses the project, but a read of the
+        // rows cannot include it, so it stays spent.
+        drop(unrecorded);
         let included = ledger.begin_read(1);
         ledger.finish_read(1, 0, included);
         assert_eq!(
             ledger.reserve(1, 100, 10).unwrap_err(),
             Refused::Spent { used: 100 }
         );
-        // Another project is untouched.
-        assert!(ledger.reserve(2, 100, 10).is_ok());
+    }
+
+    #[test]
+    fn a_written_row_moves_its_cost_into_the_next_read_and_resumes_requests() {
+        let ledger = Arc::new(SpendLedger::default());
+        ledger.finish_read(1, 0, 0);
+        let unrecorded = ledger.reserve(1, 1_000, 10).unwrap().keep_unrecorded(100);
+        unrecorded.written(100);
+        assert_eq!(ledger.unrecorded_of(1), 0);
+        assert_eq!(
+            ledger.spend_of(1),
+            (0, 0, 100),
+            "settled until the next read"
+        );
+        assert!(ledger.reserve(1, 1_000, 10).is_ok());
+        // The next read has the row, and the settled cost is not counted twice.
+        let included = ledger.begin_read(1);
+        ledger.finish_read(1, 100, included);
+        assert_eq!(ledger.spend_of(1), (100, 0, 0));
     }
 
     #[test]

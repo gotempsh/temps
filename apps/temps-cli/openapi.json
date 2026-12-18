@@ -5725,6 +5725,17 @@
           }
         ]
       },
+      "AnthropicAccessError": {
+        "description": "A 401 or 403 from the Messages routes, which comes in either of two\nshapes. Temps refusing the credential or its permission answers with RFC\n7807 Problem Details (`application/problem+json`). The model policy\nrefusing a model the request names, or Anthropic refusing a caller's own\nkey, answers in Anthropic's error shape (`application/json`).",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AnthropicErrorResponse"
+          },
+          {
+            "$ref": "#/components/schemas/ProblemDetails"
+          }
+        ]
+      },
       "AnthropicCountTokensRequest": {
         "allOf": [
           {
@@ -120980,28 +120991,33 @@
           },
           "401": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
+                  "$ref": "#/components/schemas/AnthropicAccessError"
                 }
               }
             },
-            "description": "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details"
+            "description": "No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape"
           },
           "403": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                  "$ref": "#/components/schemas/AnthropicAccessError"
                 }
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
+                  "$ref": "#/components/schemas/AnthropicAccessError"
                 }
               }
             },
-            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape"
+            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape"
           },
           "404": {
             "content": {
@@ -121045,6 +121061,16 @@
               }
             },
             "description": "Anthropic refused the shared key's credentials, or could not be reached"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Usage of the project's earlier paid requests waits to be written; retry after Retry-After"
           },
           "529": {
             "content": {
@@ -121142,28 +121168,33 @@
           },
           "401": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicAccessError"
+                }
+              },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
+                  "$ref": "#/components/schemas/AnthropicAccessError"
                 }
               }
             },
-            "description": "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details"
+            "description": "No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape"
           },
           "403": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                  "$ref": "#/components/schemas/AnthropicAccessError"
                 }
               },
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ProblemDetails"
+                  "$ref": "#/components/schemas/AnthropicAccessError"
                 }
               }
             },
-            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape"
+            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape"
           },
           "404": {
             "content": {

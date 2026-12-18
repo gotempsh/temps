@@ -57,6 +57,9 @@ const SPEND_CACHE_TTL: Duration = Duration::from_secs(5);
 /// When a caller refused only because the rest of the budget is held by running
 /// requests should try again.
 const HELD_RETRY_AFTER_SECS: u64 = 5;
+/// How long a client is told to wait while usage of the project's earlier
+/// requests waits to be written: about one replay of the waiting rows.
+const UNRECORDED_RETRY_AFTER_SECS: u64 = 30;
 const INSTANCE_SCOPE: &str = "instance";
 
 // ============================================================================
@@ -366,11 +369,14 @@ impl AiLimitsService {
                     drop(self.hold(project_id, limit, 0)?);
                     budget = Some(limit);
                 }
-                Err(spend_error) => warn!(
-                    project_id,
-                    error = %spend_error,
-                    "Could not read AI spend for budget check; allowing the request"
-                ),
+                Err(spend_error) => {
+                    self.refuse_while_unrecorded(project_id)?;
+                    warn!(
+                        project_id,
+                        error = %spend_error,
+                        "Could not read AI spend for budget check; allowing the request"
+                    );
+                }
             }
         }
 
@@ -395,6 +401,20 @@ impl AiLimitsService {
         }
     }
 
+    /// A project whose spend cannot be read is let through, except while
+    /// usage of its paid requests waits to be written: the spend it would be
+    /// let through on is then known to be short.
+    fn refuse_while_unrecorded(&self, project_id: i32) -> Result<(), AiGatewayError> {
+        match self.ledger.awaiting_rows_of(project_id) {
+            0 => Ok(()),
+            awaiting_rows => Err(AiGatewayError::UsageUnrecorded {
+                project_id,
+                awaiting_rows,
+                retry_after_secs: UNRECORDED_RETRY_AFTER_SECS,
+            }),
+        }
+    }
+
     fn hold(
         &self,
         project_id: i32,
@@ -416,6 +436,11 @@ impl AiLimitsService {
                     used_microcents: used,
                     held_microcents: held,
                     retry_after_secs: HELD_RETRY_AFTER_SECS,
+                },
+                Refused::Unrecorded { awaiting_rows } => AiGatewayError::UsageUnrecorded {
+                    project_id,
+                    awaiting_rows,
+                    retry_after_secs: UNRECORDED_RETRY_AFTER_SECS,
                 },
             })
     }
@@ -446,6 +471,7 @@ impl AiLimitsService {
             return Ok(None);
         };
         if let Err(spend_error) = self.month_spend(project_id).await {
+            self.refuse_while_unrecorded(project_id)?;
             warn!(
                 project_id,
                 error = %spend_error,
@@ -592,6 +618,13 @@ impl AiLimitsService {
             .map_err(|error| AiGatewayError::Internal {
                 message: format!("Failed to read AI spend for project {project_id}: {error}"),
             })
+    }
+
+    /// What the limits view reports as spent this month: the usage rows,
+    /// plus the cost of paid requests whose rows wait to be written.
+    pub async fn reported_month_spend(&self, project_id: i32) -> Result<i64, AiGatewayError> {
+        let recorded = self.month_spend(project_id).await?;
+        Ok(recorded.saturating_add(self.ledger.unrecorded_of(project_id)))
     }
 
     /// Stored (un-inherited) limits for a scope, if the scope has a row.
@@ -1076,6 +1109,60 @@ mod tests {
             "spend".to_string(),
             sea_orm::Value::BigInt(Some(spend)),
         )])
+    }
+
+    #[tokio::test]
+    async fn paid_requests_wait_while_a_paid_reply_has_no_usage_row_even_if_spend_cannot_be_read() {
+        let service = service_with(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config_row("project:4", Some(0), Some(1_000_000))]])
+                .append_query_results([vec![spend_row(0)]])
+                // Then the database refuses every read.
+                .into_connection(),
+        );
+        let reservation = service
+            .enforce(4, false, async { 10 })
+            .await
+            .unwrap()
+            .expect("a budget applies");
+        // The reply's row could not be written: its cost waits to be.
+        let unrecorded = reservation.keep_unrecorded(500);
+
+        let refused = |error: AiGatewayError| match error {
+            AiGatewayError::UsageUnrecorded {
+                project_id,
+                awaiting_rows,
+                retry_after_secs,
+            } => {
+                assert_eq!((project_id, awaiting_rows), (4, 1));
+                assert_eq!(retry_after_secs, UNRECORDED_RETRY_AFTER_SECS);
+            }
+            other => panic!("expected UsageUnrecorded, got {other:?}"),
+        };
+        refused(service.enforce(4, false, no_cost()).await.unwrap_err());
+        // The limits view counts what the rows are missing.
+        assert_eq!(service.reported_month_spend(4).await.unwrap(), 500);
+
+        // The spend can no longer be read, which on its own lets a request
+        // through; with a row known to be missing it must not.
+        service.spend_cache.invalidate(&4).await;
+        refused(service.enforce(4, false, no_cost()).await.unwrap_err());
+        refused(
+            service
+                .hold_request(4, "anthropic", "claude-opus-5-5", 1, 1)
+                .await
+                .unwrap_err(),
+        );
+        // Callers paying with their own key are not held back.
+        assert!(service.enforce(4, true, no_cost()).await.unwrap().is_none());
+
+        // Once the row is written, requests are let through again.
+        unrecorded.written(500);
+        assert!(service
+            .enforce(4, false, no_cost())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Room for one request, thirty at once: one is admitted, the rest wait for

@@ -2646,6 +2646,15 @@ export type AnswerCount = {
 export type AnswerValue = string | number | Array<string>;
 
 /**
+ * A 401 or 403 from the Messages routes, which comes in either of two
+ * shapes. Temps refusing the credential or its permission answers with RFC
+ * 7807 Problem Details (`application/problem+json`). The model policy
+ * refusing a model the request names, or Anthropic refusing a caller's own
+ * key, answers in Anthropic's error shape (`application/json`).
+ */
+export type AnthropicAccessError = AnthropicErrorResponse | ProblemDetails;
+
+/**
  * Request body of `POST /ai/v1/messages/count_tokens`.
  */
 export type AnthropicCountTokensRequest = {
@@ -58631,13 +58640,13 @@ export type CountTokensErrors = {
      */
     400: AnthropicErrorResponse;
     /**
-     * No valid Temps credential, answered before the request is read: RFC 7807 Problem Details
+     * No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape
      */
-    401: ProblemDetails;
+    401: AnthropicAccessError;
     /**
-     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape
+     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape
      */
-    403: ProblemDetails;
+    403: AnthropicAccessError;
     /**
      * Model or provider not configured
      */

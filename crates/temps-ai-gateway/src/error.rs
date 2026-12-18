@@ -125,6 +125,17 @@ pub enum AiGatewayError {
         retry_after_secs: u64,
     },
 
+    #[error(
+        "Project {project_id} has {awaiting_rows} usage record(s) of paid requests that could \
+         not be written to the database yet; its paid requests resume once they are, retry in \
+         {retry_after_secs}s"
+    )]
+    UsageUnrecorded {
+        project_id: i32,
+        awaiting_rows: usize,
+        retry_after_secs: u64,
+    },
+
     #[error("Project {project_id} not found; cannot configure AI gateway limits for it")]
     ProjectNotFound { project_id: i32 },
 

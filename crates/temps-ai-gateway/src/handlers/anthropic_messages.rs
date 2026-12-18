@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
 };
 use temps_authz::{permission_guard, AuthContext, RequireAuth};
-use temps_core::problemdetails::{Problem, ProblemDetails};
+use temps_core::problemdetails::Problem;
 use tracing::{error, info};
 use utoipa::OpenApi;
 
@@ -34,7 +34,7 @@ use crate::error::AiGatewayError;
 use crate::handlers::gateway::{
     credential_type_str, enforce_rate_limit, error_parts, extract_ai_context, extract_byok,
     log_failed_request, record_usage, reject_deployment_token_base_url,
-    reserve_sized_project_budget, wrap_stream_with_usage_tracking, FailedRequest, UsageEntry,
+    reserve_sized_project_budget, wrap_stream_with_usage_estimate, FailedRequest, UsageEntry,
 };
 use crate::handlers::types::AiGatewayAppState;
 use crate::providers::anthropic_native::ReplyHeaders;
@@ -59,6 +59,7 @@ use crate::types::PromptTokensDetails;
         AnthropicTokenCount,
         AnthropicErrorResponse,
         AnthropicError,
+        AnthropicAccessError,
     )),
     tags(
         (name = "AI Gateway", description = "OpenAI-compatible chat, embeddings, and model endpoints")
@@ -130,6 +131,20 @@ fn prepare(
     Ok((request, byok))
 }
 
+/// Refuse a request that runs a model the project's allowed models leave out:
+/// its own, or any it names (an advisor, fallbacks), whoever's key pays.
+async fn check_model_policy(
+    app_state: &AiGatewayAppState,
+    auth: &AuthContext,
+    request: &MessagesRequest,
+) -> Result<(), AiGatewayError> {
+    let named = request.named_models()?;
+    app_state
+        .provider_model_service
+        .ensure_models_allowed(auth.project_id(), &named.models, named.unnamed)
+        .await
+}
+
 /// Forward a complete provider reply: its status and bytes, as JSON that is
 /// never sniffed or cached, with the reply headers the SDKs read.
 ///
@@ -193,13 +208,14 @@ fn reply_response(
     responses(
         (status = 200, description = "A message when stream is false; Anthropic's server-sent events when stream is true", content((AnthropicMessage = "application/json"), (AnthropicStreamEvent = "text/event-stream"))),
         (status = 400, description = "Invalid request, or the model is not served by Anthropic", body = AnthropicErrorResponse),
-        (status = 401, description = "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details", content((ProblemDetails = "application/problem+json"))),
-        (status = 403, description = "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape", content((ProblemDetails = "application/problem+json"), (AnthropicErrorResponse = "application/json"))),
+        (status = 401, description = "No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape", content((AnthropicAccessError = "application/problem+json"), (AnthropicAccessError = "application/json"))),
+        (status = 403, description = "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape", content((AnthropicAccessError = "application/problem+json"), (AnthropicAccessError = "application/json"))),
         (status = 404, description = "Model or provider not configured", body = AnthropicErrorResponse),
         (status = 413, description = "Request body larger than 32 MiB"),
         (status = 429, description = "Project rate limit or budget reached, or Anthropic rate limited the request", body = AnthropicErrorResponse),
         (status = 500, description = "Internal error", body = AnthropicErrorResponse),
         (status = 502, description = "Anthropic refused the shared key's credentials, or could not be reached", body = AnthropicErrorResponse),
+        (status = 503, description = "Usage of the project's earlier paid requests waits to be written; retry after Retry-After", body = AnthropicErrorResponse),
         (status = 529, description = "Anthropic is overloaded", body = AnthropicErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -216,13 +232,6 @@ async fn create_message(
         Ok(prepared) => prepared,
         Err(error) => return Ok(anthropic_error(error)),
     };
-    if let Err(error) = app_state
-        .provider_model_service
-        .ensure_model_allowed(auth.project_id(), &request.model)
-        .await
-    {
-        return Ok(anthropic_error(error));
-    }
     // Sized from the body only when a budget applies, by reading its bytes:
     // a large body is never built into a tree. It was parsed as JSON above,
     // so the fallback is not expected; it holds the most a request may.
@@ -235,6 +244,11 @@ async fn create_message(
             Ok(reservation) => reservation,
             Err(limit_error) => return Ok(anthropic_error(limit_error)),
         };
+    // After the limits, so a refused caller costs no policy lookup; a refusal
+    // here drops the hold.
+    if let Err(error) = check_model_policy(&app_state, &auth, &request).await {
+        return Ok(anthropic_error(error));
+    }
     let call = MessageCall {
         app_state,
         request,
@@ -374,7 +388,11 @@ impl MessageCall {
                     credential_type = credential_type_str(credential_type),
                     "AI gateway Anthropic Messages streaming request started"
                 );
-                let wrapped = wrap_stream_with_usage_tracking(
+                // Anthropic bills the prompt of a request it accepted, even
+                // when the caller leaves before `message_start` reports it.
+                let prompt_estimate =
+                    ExpectedTokens::of_json(&request.body, false).map(|expected| expected.input);
+                let wrapped = wrap_stream_with_usage_estimate(
                     stream,
                     app_state.usage_service.clone(),
                     user_id,
@@ -385,6 +403,7 @@ impl MessageCall {
                     ai_context,
                     UsageKind::AnthropicMessages,
                     reservation,
+                    prompt_estimate,
                 );
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
@@ -426,8 +445,8 @@ impl MessageCall {
     responses(
         (status = 200, description = "Input tokens the request would use", body = AnthropicTokenCount),
         (status = 400, description = "Invalid request, or the model is not served by Anthropic", body = AnthropicErrorResponse),
-        (status = 401, description = "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details", content((ProblemDetails = "application/problem+json"))),
-        (status = 403, description = "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape", content((ProblemDetails = "application/problem+json"), (AnthropicErrorResponse = "application/json"))),
+        (status = 401, description = "No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape", content((AnthropicAccessError = "application/problem+json"), (AnthropicAccessError = "application/json"))),
+        (status = 403, description = "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape", content((AnthropicAccessError = "application/problem+json"), (AnthropicAccessError = "application/json"))),
         (status = 404, description = "Model or provider not configured", body = AnthropicErrorResponse),
         (status = 413, description = "Request body larger than 32 MiB"),
         (status = 429, description = "Project rate limit reached (a spent budget does not refuse a count)", body = AnthropicErrorResponse),
@@ -448,17 +467,13 @@ async fn count_tokens(
         Ok(prepared) => prepared,
         Err(error) => return Ok(anthropic_error(error)),
     };
-    if let Err(error) = app_state
-        .provider_model_service
-        .ensure_model_allowed(auth.project_id(), &request.model)
-        .await
-    {
-        return Ok(anthropic_error(error));
-    }
     // Counting is free: it counts toward the rate limit, but a spent budget
     // does not refuse it, and it holds no budget and records no usage.
     if let Err(limit_error) = enforce_rate_limit(&app_state, &auth).await {
         return Ok(anthropic_error(limit_error));
+    }
+    if let Err(error) = check_model_policy(&app_state, &auth, &request).await {
+        return Ok(anthropic_error(error));
     }
     match app_state
         .anthropic_messages_service
@@ -609,23 +624,37 @@ mod tests {
     }
 
     #[test]
-    fn auth_and_permission_failures_are_documented_as_problem_details() {
+    fn auth_and_permission_failures_are_documented_in_both_of_their_shapes() {
+        // Temps refusing the credential or permission answers with Problem
+        // Details; the model policy, or Anthropic refusing a caller's own
+        // key, in Anthropic's shape. Clients must be told it is either.
         let document = serde_json::to_value(AiGatewayAnthropicApiDoc::openapi()).unwrap();
         for path in ["/ai/v1/messages", "/ai/v1/messages/count_tokens"] {
             let responses = &document["paths"][path]["post"]["responses"];
             for status in ["401", "403"] {
-                let schema =
-                    &responses[status]["content"]["application/problem+json"]["schema"]["$ref"];
-                assert_eq!(
-                    schema, "#/components/schemas/ProblemDetails",
-                    "{path} {status}"
-                );
+                for media_type in ["application/problem+json", "application/json"] {
+                    assert_eq!(
+                        responses[status]["content"][media_type]["schema"]["$ref"],
+                        "#/components/schemas/AnthropicAccessError",
+                        "{path} {status} {media_type}"
+                    );
+                }
             }
-            // A model the project's policy refuses is the gateway's own
-            // Anthropic-shaped error.
-            assert!(responses["403"]["content"]["application/json"].is_object());
             assert!(responses["502"].is_object(), "{path}");
         }
+        let shapes: Vec<&str> = document["components"]["schemas"]["AnthropicAccessError"]["oneOf"]
+            .as_array()
+            .expect("a oneOf of the two shapes")
+            .iter()
+            .filter_map(|shape| shape["$ref"].as_str())
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                "#/components/schemas/AnthropicErrorResponse",
+                "#/components/schemas/ProblemDetails"
+            ]
+        );
         assert!(document["components"]["schemas"]["ProblemDetails"].is_object());
     }
 
@@ -1276,6 +1305,73 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn every_model_a_callers_own_key_would_run_must_be_allowed_too() {
+            let Some(live) = live().await else { return };
+            // A session caller has no project, so the instance's policy applies.
+            let now = chrono::Utc::now();
+            ai_gateway_config::ActiveModel {
+                scope: Set("instance".to_string()),
+                allowed_models: Set(Some(serde_json::json!([MODEL]))),
+                created_at: Set(now),
+                updated_at: Set(now),
+                provider_type: Set("gateway".to_string()),
+                interactive_bridge_enabled: Set(false),
+                ..Default::default()
+            }
+            .insert(live.state.db.as_ref())
+            .await
+            .unwrap();
+            let base_url = live.anthropic.uri();
+            let own_key = [
+                ("x-provider-api-key", "callers-own-key"),
+                ("x-provider-base-url", base_url.as_str()),
+            ];
+            let advisor = CLAUDE.replace(
+                r#""max_tokens":16"#,
+                r#""max_tokens":16,"tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-fable-5-2"}]"#,
+            );
+            let fallback = CLAUDE.replace(
+                r#""max_tokens":16"#,
+                r#""max_tokens":16,"fallbacks":[{"model":"claude-fable-5-2"}]"#,
+            );
+
+            for body in [&advisor, &fallback] {
+                for route in ["/ai/v1/messages", "/ai/v1/messages/count_tokens"] {
+                    let (status, _, reply) = call(
+                        live.state.clone(),
+                        Some(admin()),
+                        route,
+                        &own_key,
+                        body.clone(),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{route}: {reply:?}");
+                    assert_anthropic_error(
+                        &error_body(&reply),
+                        "permission_error",
+                        "claude-fable-5-2",
+                    );
+                }
+            }
+            // A mode lets Anthropic pick a model no policy can check.
+            let mode = CLAUDE.replace(
+                r#""max_tokens":16"#,
+                r#""max_tokens":16,"fallbacks":"default""#,
+            );
+            let (status, _, reply) = call(
+                live.state.clone(),
+                Some(admin()),
+                "/ai/v1/messages",
+                &own_key,
+                mode,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reply:?}");
+            assert_anthropic_error(&error_body(&reply), "invalid_request_error", "fallbacks");
+            assert_eq!(live.requests_sent().await, 0, "nothing reached Anthropic");
+        }
+
+        #[tokio::test]
         async fn anthropic_refusing_the_shared_key_never_shows_the_caller_its_reply() {
             let Some(live) = live().await else { return };
             // A body that echoes the key it refused.
@@ -1362,6 +1458,46 @@ mod tests {
             assert_eq!(body, refused.as_bytes());
             let row = live.usage(1).await.remove(0);
             assert_eq!((row.status, row.is_streaming), (400, true));
+        }
+
+        #[tokio::test]
+        async fn a_stream_the_caller_drops_unread_is_charged_its_prompt_and_not_recorded_as_served()
+        {
+            let Some(live) = live().await else { return };
+            let streamed = concat!(
+                "event: message_start\n",
+                r#"data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":12,"output_tokens":1}}}"#,
+                "\n\n",
+            );
+            live.answer(ResponseTemplate::new(200).set_body_raw(streamed, "text/event-stream"))
+                .await;
+            let request = CLAUDE.replace(r#""max_tokens":16"#, r#""max_tokens":16,"stream":true"#);
+            // No budget applies, so nothing reads the stream once its caller
+            // is gone.
+            let response = configure_anthropic_routes()
+                .with_state(live.state.clone())
+                .layer(Extension(admin()))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/ai/v1/messages")
+                        .body(Body::from(request))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            // The caller goes away before reading a byte of the reply.
+            drop(response);
+
+            let row = live.usage(1).await.remove(0);
+            assert_eq!(row.status, 499, "the reply was never served");
+            assert!(
+                row.input_tokens > 0 && row.estimated_cost_microcents > 0,
+                "Anthropic accepted the prompt, so it is charged: {row:?}"
+            );
+            assert_eq!(row.output_tokens, 0);
         }
 
         #[tokio::test]

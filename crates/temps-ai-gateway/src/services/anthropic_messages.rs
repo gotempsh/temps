@@ -169,6 +169,176 @@ impl MessagesRequest {
     }
 }
 
+/// Most distinct models one request may name. More is refused rather than
+/// read into memory.
+pub const MAX_NAMED_MODELS: usize = 16;
+
+/// Every model a request asks Anthropic to run, for the project's model
+/// policy, whichever key pays for it.
+#[derive(Debug, Default, PartialEq)]
+pub struct NamedModels {
+    /// The top-level model and every nested `model` ID (the advisor tool's,
+    /// `fallbacks`' entries), each once.
+    pub models: Vec<String>,
+    /// Why the request may also run a model it does not name (`fallbacks`
+    /// set to a mode, a `model` that is not an ID), if it may.
+    pub unnamed: Option<&'static str>,
+}
+
+impl MessagesRequest {
+    /// The models this request names, read without building the body.
+    pub fn named_models(&self) -> Result<NamedModels, AiGatewayError> {
+        let invalid = |error: serde_json::Error| AiGatewayError::Validation {
+            message: format!("Invalid Messages request body: {error}"),
+        };
+        let mut named = NamedModels {
+            models: vec![self.model.clone()],
+            unnamed: None,
+        };
+        let mut overflow = false;
+        let mut deserializer = serde_json::Deserializer::from_slice(&self.body);
+        ModelNames {
+            named: &mut named,
+            overflow: &mut overflow,
+            nested: false,
+        }
+        .deserialize(&mut deserializer)
+        .and_then(|()| deserializer.end())
+        .map_err(invalid)?;
+        if overflow {
+            return Err(AiGatewayError::Validation {
+                message: format!("The request names more than {MAX_NAMED_MODELS} different models"),
+            });
+        }
+        let view: FallbacksView = serde_json::from_slice(&self.body).map_err(invalid)?;
+        if let Some(Fallbacks::Mode(_)) = view.fallbacks {
+            named.unnamed =
+                Some("'fallbacks' set to a mode lets Anthropic choose the fallback model");
+        }
+        Ok(named)
+    }
+}
+
+#[derive(Deserialize)]
+struct FallbacksView {
+    #[serde(default)]
+    fallbacks: Option<Fallbacks>,
+}
+
+/// `fallbacks` is a mode (`"default"`) or a list of named models.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Fallbacks {
+    Mode(#[allow(dead_code, reason = "any mode names no model")] String),
+    Named(#[allow(dead_code, reason = "its models are read by the walk")] IgnoredAny),
+}
+
+/// A nested `model` value: an ID, or something that names no model.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ModelValue {
+    Id(String),
+    Other(#[allow(dead_code, reason = "only that it is not an ID matters")] IgnoredAny),
+}
+
+/// Collects every nested `model` ID outside the caller's own data.
+struct ModelNames<'a> {
+    named: &'a mut NamedModels,
+    overflow: &'a mut bool,
+    nested: bool,
+}
+
+impl ModelNames<'_> {
+    fn nested(&mut self) -> ModelNames<'_> {
+        ModelNames {
+            named: &mut *self.named,
+            overflow: &mut *self.overflow,
+            nested: true,
+        }
+    }
+
+    fn add(&mut self, model: String) {
+        if self.named.models.contains(&model) {
+            return;
+        }
+        if self.named.models.len() >= MAX_NAMED_MODELS {
+            *self.overflow = true;
+            return;
+        }
+        self.named.models.push(model);
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ModelNames<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ModelNames<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(self.nested())?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        while let Some(field) = map.next_key_seed(FieldName)? {
+            match field {
+                Field::CallerData => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                // The top-level model is the request's own, already named.
+                Field::Model if !self.nested => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Field::Model => match map.next_value::<Option<ModelValue>>()? {
+                    Some(ModelValue::Id(model)) => self.add(model),
+                    Some(ModelValue::Other(_)) => {
+                        self.named.unnamed = Some("a 'model' that is not a model ID");
+                    }
+                    None => {}
+                },
+                Field::AccountState(_) | Field::Type | Field::Other => {
+                    map.next_value_seed(self.nested())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Result of `POST /ai/v1/messages`.
 pub enum MessagesOutcome {
     /// A complete reply (success or provider error), forwarded as is.
@@ -672,6 +842,52 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase};
     use wiremock::matchers::{body_string, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn named(body: &str) -> Result<NamedModels, AiGatewayError> {
+        MessagesRequest::parse(Bytes::from(body.to_string()), AnthropicHeaders::default())
+            .and_then(|request| request.named_models())
+    }
+
+    #[test]
+    fn every_model_a_request_runs_is_named_whoever_pays() {
+        let request = r#"{"model":"claude-opus-5-5","max_tokens":8,
+            "fallbacks":[{"model":"claude-sonnet-5-5"},{"model":"claude-opus-5-5"}],
+            "tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-fable-5-2"}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"use \"model\":\"x\""}]}],
+            "metadata":{"model":"caller-data"}}"#;
+        assert_eq!(
+            named(request).unwrap(),
+            NamedModels {
+                models: vec![
+                    "claude-opus-5-5".to_string(),
+                    "claude-sonnet-5-5".to_string(),
+                    "claude-fable-5-2".to_string(),
+                ],
+                unnamed: None,
+            }
+        );
+        // Models the request lets Anthropic pick are flagged, not named.
+        let mode = named(r#"{"model":"claude-opus-5-5","fallbacks":"default","messages":[]}"#);
+        assert!(mode.unwrap().unnamed.is_some());
+        let odd =
+            named(r#"{"model":"claude-opus-5-5","tools":[{"model":{"id":"x"}}],"messages":[]}"#);
+        assert!(odd.unwrap().unnamed.is_some());
+    }
+
+    #[test]
+    fn a_request_naming_too_many_models_is_refused() {
+        let tools: Vec<String> = (0..MAX_NAMED_MODELS)
+            .map(|i| format!(r#"{{"name":"t{i}","model":"m-{i}"}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"model":"claude-opus-5-5","tools":[{}],"messages":[]}}"#,
+            tools.join(",")
+        );
+        assert!(matches!(
+            named(&body),
+            Err(AiGatewayError::Validation { .. })
+        ));
+    }
 
     fn service() -> AnthropicMessagesService {
         // No query is expected: these tests resolve BYOK credentials or

@@ -15,6 +15,7 @@ pub mod provider_key_service;
 pub mod provider_model_service;
 pub mod provider_preference_service;
 pub mod structured_output;
+pub(crate) mod usage_replay;
 pub mod usage_service;
 
 pub use ai_service::GatewayAiService;

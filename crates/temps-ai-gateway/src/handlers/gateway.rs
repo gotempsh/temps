@@ -36,56 +36,38 @@ const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(300);
 const USAGE_WRITE_ATTEMPTS: u32 = 4;
 const USAGE_WRITE_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// One reply's usage, as its row records it.
-pub(crate) struct UsageEntry {
-    pub user_id: Option<i32>,
-    pub provider: String,
-    pub model: String,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub latency_ms: i32,
-    pub status: i16,
-    pub is_streaming: bool,
-    pub is_byok: bool,
-    pub cache: PromptTokensDetails,
-    pub ai_context: AiRequestContext,
-}
+pub(crate) use crate::services::usage_replay::UsageEntry;
+use crate::services::usage_replay::UsageRecord;
 
 /// Write a reply's usage row and settle its budget hold at what it cost.
 ///
 /// The reply is already paid for, so its spend must count even when the row
 /// cannot be written: the write is retried with backoff, and if every attempt
-/// fails the cost is priced without the row and kept in the ledger as spent,
-/// never released, so the project cannot spend past its budget.
+/// fails the row is kept and written once the database is back (see
+/// [`crate::services::usage_replay`]). Until then its cost counts against the
+/// project's budget and the project's paid requests are refused, so the
+/// project cannot spend past its budget while its rows are missing.
 pub(crate) async fn record_usage(
     usage_service: &UsageService,
     reservation: Option<BudgetReservation>,
     entry: UsageEntry,
 ) {
+    let record = UsageRecord::now(entry);
     let retry = temps_core::retry::RetryConfig::new(USAGE_WRITE_ATTEMPTS)
         .with_base_delay(USAGE_WRITE_FIRST_RETRY)
         .with_max_delay(USAGE_WRITE_FIRST_RETRY * 8);
+    let attempts = std::sync::atomic::AtomicU32::new(0);
     let written = retry
         .retry(|| {
-            usage_service.log_usage_with_context(
-                entry.user_id,
-                &entry.provider,
-                &entry.model,
-                entry.input_tokens,
-                entry.output_tokens,
-                entry.latency_ms,
-                0,
-                entry.status,
-                entry.is_streaming,
-                entry.is_byok,
-                entry.cache,
-                &entry.ai_context,
-            )
+            // An attempt that failed may still have committed the row.
+            let retried = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
+            usage_service.write_record(&record, retried)
         })
         .await;
     match written {
         Ok(cost) => settle(reservation, cost),
         Err(write_error) => {
+            let entry = &record.entry;
             let cost = usage_service
                 .request_cost_microcents(
                     &entry.provider,
@@ -107,11 +89,11 @@ pub(crate) async fn record_usage(
                 cost_microcents = cost,
                 attempts = USAGE_WRITE_ATTEMPTS,
                 error = %write_error,
-                "Could not record AI usage; its cost stays counted against the project's budget"
+                "Could not record AI usage; keeping it to write once the database is back, \
+                 and pausing the project's paid requests until then"
             );
-            if let Some(reservation) = reservation {
-                reservation.keep_unrecorded(cost);
-            }
+            let spend = reservation.map(|reservation| reservation.keep_unrecorded(cost));
+            usage_service.keep_unwritten(record, spend);
         }
     }
 }
@@ -226,6 +208,9 @@ fn extract_line(line: &str, kind: UsageKind) -> Option<(i64, i64)> {
 /// logged. A caller with a budget that disconnects early does not end the
 /// upstream stream: token counts come last, so ending it would leave a request
 /// the operator is billed for unaccounted.
+///
+/// A stream that ends before the upstream finished it (the caller went away
+/// and nothing drained it) is recorded with status 499, never as a success.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap_stream_with_usage_tracking(
     inner: std::pin::Pin<
@@ -241,6 +226,41 @@ pub(crate) fn wrap_stream_with_usage_tracking(
     usage_kind: UsageKind,
     reservation: Option<BudgetReservation>,
 ) -> std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>> {
+    wrap_stream_with_usage_estimate(
+        inner,
+        usage_service,
+        user_id,
+        provider,
+        model,
+        start,
+        is_byok,
+        ai_context,
+        usage_kind,
+        reservation,
+        None,
+    )
+}
+
+/// [`wrap_stream_with_usage_tracking`] for a provider that bills the prompt
+/// once it accepted the request: a stream cut short before it reported any
+/// usage is recorded with `prompt_estimate` input tokens, the size of the
+/// request's own prompt, rather than as free.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wrap_stream_with_usage_estimate(
+    inner: std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>,
+    >,
+    usage_service: Arc<UsageService>,
+    user_id: Option<i32>,
+    provider: String,
+    model: String,
+    start: Instant,
+    is_byok: bool,
+    ai_context: AiRequestContext,
+    usage_kind: UsageKind,
+    reservation: Option<BudgetReservation>,
+    prompt_estimate: Option<i64>,
+) -> std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Bytes, AiGatewayError>> + Send>> {
     use tokio_stream::StreamExt;
 
     let prompt_tokens = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -253,6 +273,8 @@ pub(crate) fn wrap_stream_with_usage_tracking(
     let cw = cache_write_tokens.clone();
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_final = failed.clone();
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_final = finished.clone();
     let mapped = async_stream::stream! {
         let mut inner = inner;
         let mut parser = SseUsage::new(usage_kind);
@@ -282,6 +304,7 @@ pub(crate) fn wrap_stream_with_usage_tracking(
         if parser.errored() {
             failed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
     };
 
     // When the stream ends, log usage
@@ -298,8 +321,9 @@ pub(crate) fn wrap_stream_with_usage_tracking(
             model: model.clone(),
         }),
         on_drop: Some(Box::new(move || {
-            let input = pt_final.load(std::sync::atomic::Ordering::Relaxed);
+            let mut input = pt_final.load(std::sync::atomic::Ordering::Relaxed);
             let output = ct_final.load(std::sync::atomic::Ordering::Relaxed);
+            let finished = finished_final.load(std::sync::atomic::Ordering::Relaxed);
             let cache = PromptTokensDetails {
                 cached_tokens: cr_final.load(std::sync::atomic::Ordering::Relaxed),
                 cache_write_tokens: cw_final.load(std::sync::atomic::Ordering::Relaxed),
@@ -308,12 +332,23 @@ pub(crate) fn wrap_stream_with_usage_tracking(
 
             let status = if failed_final.load(std::sync::atomic::Ordering::Relaxed) {
                 502
+            } else if !finished {
+                // The caller closed the stream before the upstream ended it.
+                499
             } else {
                 200
             };
+            if !finished && input == 0 && output == 0 {
+                if let Some(estimate) = prompt_estimate {
+                    // The upstream accepted the request, so its prompt is
+                    // billed even though no usage arrived to say so.
+                    input = estimate;
+                }
+            }
             if input == 0 && output == 0 {
-                // Logged all the same, as usage unknown: zero tokens, never an
-                // estimate, because estimated tokens would be invented billing data.
+                // Logged all the same, as usage unknown: zero tokens. Only a
+                // stream cut short is charged an estimate, of its prompt alone
+                // (above): that much was billed, whatever came after.
                 debug!(
                     model = model,
                     status, "Streaming request completed without usage data"
@@ -480,6 +515,9 @@ pub(crate) fn error_parts(error: AiGatewayError) -> (StatusCode, HeaderMap, Open
         }
         | AiGatewayError::BudgetHeld {
             retry_after_secs, ..
+        }
+        | AiGatewayError::UsageUnrecorded {
+            retry_after_secs, ..
         } => Some(*retry_after_secs),
         _ => None,
     };
@@ -495,6 +533,10 @@ pub(crate) fn error_parts(error: AiGatewayError) -> (StatusCode, HeaderMap, Open
                 "insufficient_quota",
                 Some("budget_exceeded"),
             ),
+        ),
+        AiGatewayError::UsageUnrecorded { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            OpenAiErrorResponse::new(error.to_string(), "server_error", Some("usage_unrecorded")),
         ),
         AiGatewayError::ProjectNotFound { .. } => (
             StatusCode::NOT_FOUND,
@@ -1321,74 +1363,115 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_paid_reply_whose_usage_cannot_be_written_stays_spent() {
+    fn usage_row(cost: i64) -> temps_entities::ai_usage_logs::Model {
+        temps_entities::ai_usage_logs::Model {
+            id: 1,
+            timestamp: chrono::Utc::now(),
+            user_id: None,
+            provider: "anthropic".to_string(),
+            model: "claude-opus-5-5".to_string(),
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            latency_ms: 10,
+            estimated_cost_microcents: cost,
+            status: 200,
+            is_streaming: false,
+            is_byok: false,
+            conversation_id: None,
+            tags: Vec::new(),
+            request_id: None,
+            trace_id: None,
+            project_id: Some(7),
+            token_id: Some(11),
+            price_known: Some(true),
+        }
+    }
+
+    fn inserts(log: &[sea_orm::Transaction]) -> usize {
+        log.iter()
+            .filter(|entry| format!("{entry:?}").contains("INSERT INTO"))
+            .count()
+    }
+
+    /// Wait, on paused time, until the replay task let go of the database.
+    async fn replay_finished(db: &Arc<sea_orm::DatabaseConnection>) {
+        for _ in 0..600 {
+            if Arc::strong_count(db) == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        panic!("the replay never finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paid_reply_whose_usage_cannot_be_written_is_written_once_the_database_is_back() {
         let failing = || sea_orm::DbErr::Custom("connection reset".to_string());
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_errors((0..32).map(|_| failing()))
-                .append_exec_errors((0..32).map(|_| failing()))
+                // Every attempt fails: a price lookup and an insert, then three
+                // looks for a row an attempt may have written, then the price
+                // of the cost kept unrecorded. Then a first replay fails.
+                .append_query_errors((0..7).map(|_| failing()))
+                // The database is back: no row was written, so it is priced
+                // and written.
+                .append_query_results([Vec::<temps_entities::ai_usage_logs::Model>::new()])
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_results([vec![usage_row(0)]])
                 .into_connection(),
         );
-        let usage_service = UsageService::new(db.clone());
+        let waiting = Arc::new(crate::services::usage_replay::WaitingUsage::default());
+        let usage_service = UsageService::with_waiting(db.clone(), waiting.clone());
         let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
         ledger.finish_read(7, 0, 0);
         let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
 
         record_usage(&usage_service, Some(reservation), usage_entry()).await;
-
-        // Every write was tried, and the hold was not just released: the
-        // reply's cost stays counted for the rest of the month.
         drop(usage_service);
-        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
-        let inserts = log
-            .iter()
-            .filter(|entry| format!("{entry:?}").contains("INSERT INTO"))
-            .count();
-        assert_eq!(inserts, USAGE_WRITE_ATTEMPTS as usize);
-        assert_eq!(ledger.spend_of(7).1, 0);
+
+        // Until the row is written its cost counts, and the project's paid
+        // requests wait: the rows they would be admitted on are short.
+        assert_eq!(waiting.len(), 1);
         let kept = ledger.unrecorded_of(7);
         assert!(kept > 0, "the cost was lost");
+        assert_eq!(ledger.spend_of(7).1, 0, "the hold is released");
         assert_eq!(
-            ledger.reserve(7, kept, 10).unwrap_err(),
-            crate::services::budget_reservation::Refused::Spent { used: kept }
+            ledger.reserve(7, 1_000_000_000, 10).unwrap_err(),
+            crate::services::budget_reservation::Refused::Unrecorded { awaiting_rows: 1 }
         );
+
+        replay_finished(&db).await;
+
+        assert_eq!(waiting.len(), 0);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(
+            inserts(&log),
+            2,
+            "the first attempt and the replay insert; the retries only looked for the row"
+        );
+        // The row now carries the cost, so it is settled until the next read
+        // of the rows, no longer kept apart, and requests resume.
+        assert_eq!(ledger.unrecorded_of(7), 0);
+        assert_eq!(ledger.spend_of(7), (0, 0, kept));
+        assert!(ledger.reserve(7, 1_000_000_000, 10).is_ok());
     }
 
     #[tokio::test]
     async fn a_usage_write_that_succeeds_on_a_retry_settles_normally() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                // Price lookup, then a failed insert; price lookup, then the row.
+                // Price lookup, then a failed insert. The retry finds no row,
+                // so it prices the request and writes it.
                 .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
                 .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_query_results([Vec::<temps_entities::ai_usage_logs::Model>::new()])
                 .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
-                .append_query_results([vec![temps_entities::ai_usage_logs::Model {
-                    id: 1,
-                    timestamp: chrono::Utc::now(),
-                    user_id: None,
-                    provider: "anthropic".to_string(),
-                    model: "claude-opus-5-5".to_string(),
-                    input_tokens: 1_000,
-                    output_tokens: 500,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    latency_ms: 10,
-                    estimated_cost_microcents: 0,
-                    status: 200,
-                    is_streaming: false,
-                    is_byok: false,
-                    conversation_id: None,
-                    tags: Vec::new(),
-                    request_id: None,
-                    trace_id: None,
-                    project_id: Some(7),
-                    token_id: Some(11),
-                    price_known: Some(true),
-                }]])
+                .append_query_results([vec![usage_row(0)]])
                 .into_connection(),
         );
-        let usage_service = UsageService::new(db);
+        let usage_service = UsageService::new(db.clone());
         let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
         ledger.finish_read(7, 0, 0);
         let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
@@ -1399,6 +1482,38 @@ mod tests {
         assert_eq!(reserved, 0);
         assert!(settled > 0);
         assert_eq!(ledger.unrecorded_of(7), 0);
+        drop(usage_service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(inserts(&log), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retried_usage_write_whose_first_insert_committed_is_not_written_twice() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // The insert commits but its reply is lost. The retry finds
+                // the row and takes its cost.
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_query_results([vec![usage_row(4_321)]])
+                .into_connection(),
+        );
+        let usage_service = UsageService::new(db.clone());
+        let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
+        ledger.finish_read(7, 0, 0);
+        let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
+
+        record_usage(&usage_service, Some(reservation), usage_entry()).await;
+
+        assert_eq!(ledger.spend_of(7), (0, 0, 4_321));
+        drop(usage_service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert_eq!(inserts(&log), 1, "the row was written once");
+        let looked_up = format!("{:?}", log[2]);
+        assert!(
+            looked_up.contains(r#"timestamp\" = "#) && looked_up.contains(r#"project_id\" = "#),
+            "the retry looks the row up by its time and owner: {looked_up}"
+        );
     }
 
     // Helper to build a chat completion request
@@ -2169,6 +2284,24 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()["retry-after"], "5");
+    }
+
+    #[test]
+    fn usage_waiting_to_be_written_is_a_503_to_retry_later_in_every_shape() {
+        let waiting = || AiGatewayError::UsageUnrecorded {
+            project_id: 7,
+            awaiting_rows: 2,
+            retry_after_secs: 30,
+        };
+        let response = error_to_response(waiting()).into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "30");
+        let problem = Problem::from(waiting());
+        assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.retry_after_secs(), Some(30));
+        assert!(waiting()
+            .to_string()
+            .contains("Project 7 has 2 usage record(s)"));
     }
 
     #[test]

@@ -12,6 +12,8 @@ use temps_entities::{ai_provider_keys, ai_provider_models, ai_usage_logs};
 use utoipa::ToSchema;
 
 use crate::error::AiGatewayError;
+use crate::services::budget_reservation::UnrecordedSpend;
+use crate::services::usage_replay::{Next, UsageRecord, WaitingUsage};
 use crate::types::{ModelDetails, PromptTokensDetails};
 
 /// How many catalogue rows for one model id are inspected for a price. The
@@ -529,13 +531,117 @@ struct ConversationSummaryRow {
 // Service
 // ============================================================================
 
+#[derive(Clone)]
 pub struct UsageService {
     db: Arc<DatabaseConnection>,
+    /// Rows the database refused, waiting to be written.
+    waiting: Arc<WaitingUsage>,
 }
 
 impl UsageService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+        Self {
+            db,
+            waiting: Arc::new(WaitingUsage::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_waiting(db: Arc<DatabaseConnection>, waiting: Arc<WaitingUsage>) -> Self {
+        Self { db, waiting }
+    }
+
+    /// Write `record`'s row and return the cost it records. `retried` is set
+    /// when an earlier write of it may have committed without saying so: the
+    /// row is then looked up first, and not written again if it is there.
+    pub(crate) async fn write_record(
+        &self,
+        record: &UsageRecord,
+        retried: bool,
+    ) -> Result<i64, AiGatewayError> {
+        let entry = &record.entry;
+        if retried {
+            if let Some(cost) = self.recorded_cost_of(record).await? {
+                return Ok(cost);
+            }
+        }
+        self.insert_usage_row(
+            self.db.as_ref(),
+            record.at,
+            entry.user_id,
+            &entry.provider,
+            &entry.model,
+            entry.input_tokens,
+            entry.output_tokens,
+            entry.latency_ms,
+            0,
+            entry.status,
+            entry.is_streaming,
+            entry.is_byok,
+            entry.cache,
+            UsageCount::OneRequest,
+            &entry.ai_context,
+        )
+        .await
+    }
+
+    /// The cost of `record`'s row if it was already written.
+    async fn recorded_cost_of(&self, record: &UsageRecord) -> Result<Option<i64>, AiGatewayError> {
+        let entry = &record.entry;
+        let context = &entry.ai_context;
+        let same = |column: ai_usage_logs::Column, value: Option<i32>| match value {
+            Some(value) => column.eq(value),
+            None => column.is_null(),
+        };
+        let row = ai_usage_logs::Entity::find()
+            .filter(ai_usage_logs::Column::Timestamp.eq(record.at))
+            .filter(ai_usage_logs::Column::Provider.eq(entry.provider.as_str()))
+            .filter(ai_usage_logs::Column::Model.eq(entry.model.as_str()))
+            .filter(ai_usage_logs::Column::InputTokens.eq(entry.input_tokens))
+            .filter(ai_usage_logs::Column::OutputTokens.eq(entry.output_tokens))
+            .filter(ai_usage_logs::Column::LatencyMs.eq(entry.latency_ms))
+            .filter(ai_usage_logs::Column::Status.eq(entry.status))
+            .filter(same(ai_usage_logs::Column::ProjectId, context.project_id))
+            .filter(same(ai_usage_logs::Column::TokenId, context.token_id))
+            .filter(same(ai_usage_logs::Column::UserId, entry.user_id))
+            .one(self.db.as_ref())
+            .await?;
+        Ok(row.map(|row| row.estimated_cost_microcents))
+    }
+
+    /// Keep `record`, whose row could not be written, until the database
+    /// takes it; `spend` is its cost, counted against the project's budget
+    /// until then. See [`crate::services::usage_replay`].
+    pub(crate) fn keep_unwritten(&self, record: UsageRecord, spend: Option<UnrecordedSpend>) {
+        if self.waiting.push(record, spend) {
+            let service = self.clone();
+            tokio::spawn(async move { service.replay_waiting().await });
+        }
+    }
+
+    /// Write the waiting rows, oldest first, backing off while the database
+    /// refuses them. Ends when none waits.
+    async fn replay_waiting(self) {
+        let mut delay = self.waiting.first_delay();
+        loop {
+            tokio::time::sleep(delay).await;
+            loop {
+                let Next::Write(seq, record) = self.waiting.next() else {
+                    return;
+                };
+                match self.write_record(&record, true).await {
+                    Ok(cost) => {
+                        self.waiting.written(seq, cost);
+                        delay = self.waiting.first_delay();
+                    }
+                    Err(write_error) => {
+                        delay = self.waiting.next_delay(delay);
+                        self.waiting.failed(&write_error, delay);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -732,6 +838,48 @@ impl UsageService {
         count: UsageCount,
         context: &AiRequestContext,
     ) -> Result<i64, AiGatewayError> {
+        self.insert_usage_row(
+            connection,
+            chrono::Utc::now(),
+            user_id,
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            estimated_cost_microcents,
+            status,
+            is_streaming,
+            is_byok,
+            cache,
+            count,
+            context,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "every column of a usage row, and the time it is recorded at"
+    )]
+    async fn insert_usage_row<C: sea_orm::ConnectionTrait>(
+        &self,
+        connection: &C,
+        at: DateTime<Utc>,
+        user_id: Option<i32>,
+        provider: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        latency_ms: i32,
+        estimated_cost_microcents: i64,
+        status: i16,
+        is_streaming: bool,
+        is_byok: bool,
+        cache: PromptTokensDetails,
+        count: UsageCount,
+        context: &AiRequestContext,
+    ) -> Result<i64, AiGatewayError> {
         // Callers that already priced the request keep their figure. Everything
         // else is priced here, once, so every path records the same estimate
         // and spend caps and per-project reports have a cost to work with:
@@ -758,7 +906,7 @@ impl UsageService {
             .await
         };
         let record = ai_usage_logs::ActiveModel {
-            timestamp: Set(chrono::Utc::now()),
+            timestamp: Set(at),
             user_id: Set(user_id),
             provider: Set(provider.to_string()),
             model: Set(model.to_string()),

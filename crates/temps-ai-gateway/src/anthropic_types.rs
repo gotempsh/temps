@@ -115,6 +115,18 @@ pub struct AnthropicErrorResponse {
     pub error: AnthropicError,
 }
 
+/// A 401 or 403 from the Messages routes, which comes in either of two
+/// shapes. Temps refusing the credential or its permission answers with RFC
+/// 7807 Problem Details (`application/problem+json`). The model policy
+/// refusing a model the request names, or Anthropic refusing a caller's own
+/// key, answers in Anthropic's error shape (`application/json`).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum AnthropicAccessError {
+    Anthropic(AnthropicErrorResponse),
+    Problem(temps_core::problemdetails::ProblemDetails),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AnthropicError {
     /// `invalid_request_error`, `authentication_error`, `permission_error`,
