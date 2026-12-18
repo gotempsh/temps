@@ -125,8 +125,9 @@ test('cron limits validate before transport; a native API error preserves inputs
   query.clear()
 })
 
-/** Serves one existing monitor and records every create or update body. */
-function serveMonitorWrites(bodies: Record<string, unknown>[]) {
+/** Serves one existing monitor and records every create or update body,
+ * and every requested URL when `urls` is given. */
+function serveMonitorWrites(bodies: Record<string, unknown>[], urls?: URL[]) {
   const monitor = {
     id: 4,
     slug: 'nightly-export',
@@ -150,6 +151,7 @@ function serveMonitorWrites(bodies: Record<string, unknown>[]) {
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const request =
           input instanceof Request ? input : new Request(input, init)
+        urls?.push(new URL(request.url))
         const path = new URL(request.url).pathname.replace(/^\/api/, '')
         if (request.method === 'POST' || request.method === 'PATCH') {
           const body = (await request.json()) as Record<string, unknown>
@@ -158,6 +160,8 @@ function serveMonitorWrites(bodies: Record<string, unknown>[]) {
         }
         if (path === '/projects/17/cron-monitors/4')
           return Response.json(monitor)
+        if (path === '/projects/17/cron-monitors/4/runs')
+          return Response.json({ items: [], total: 0, page: 1, page_size: 20 })
         return Response.json([])
       },
       { preconnect: fetch.preconnect }
@@ -233,6 +237,22 @@ test('editing a critical monitor keeps its severity instead of resetting it to w
     failure_issue_threshold: 3,
     severity: 'critical',
   })
+})
+
+test('a monitor page checks notification delivery at the monitor severity', async () => {
+  const urls: URL[] = []
+  serveMonitorWrites([], urls)
+  const view = renderCronForm('/check-ins/4')
+  await view.findByLabelText('Check-in setup')
+  await waitFor(() =>
+    expect(
+      urls.some((url) => url.pathname.endsWith('/notification-routes/coverage'))
+    ).toBe(true)
+  )
+  const severities = urls
+    .filter((url) => url.pathname.endsWith('/notification-routes/coverage'))
+    .map((url) => url.searchParams.get('severity'))
+  expect(severities).toEqual(['critical'])
 })
 
 /** Serves the cron pages' reads; records every path requested. */

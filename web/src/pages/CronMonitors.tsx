@@ -119,9 +119,10 @@ function Setup({
   project: ProjectResponse
   monitor?: CronMonitorView
 }) {
+  // Routes filter by severity, so check the one this monitor's alarm uses.
   const coverage = useQuery({
     ...getNotificationDeliveryCoverageOptions({
-      query: { severity: 'warning' },
+      query: { severity: monitor?.config?.severity ?? 'warning' },
     }),
     retry: false,
   })
