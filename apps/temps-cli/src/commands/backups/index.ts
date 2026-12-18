@@ -27,7 +27,7 @@ import {
 import type { BackupScheduleResponse, BackupResponse, S3SourceResponse, SourceBackupEntry } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
-import { promptConfirm, promptText, promptSelect } from '../../ui/prompts.js'
+import { promptConfirm, promptText } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
@@ -143,20 +143,36 @@ interface RunServiceBackupOptions {
 }
 
 type ScheduleAutomationInput = {
-  type: string
+  type?: string
   retention: string
   s3SourceId: string
 }
 
 type ScheduleAutomationResult =
-  | { ok: true; backupType: string; retentionDays: number; s3SourceId: number }
+  | { ok: true; backupType: 'full'; retentionDays: number; s3SourceId: number }
   | { ok: false; error: string }
 
-export function validateCreateScheduleAutomation(options: ScheduleAutomationInput): ScheduleAutomationResult {
-  const backupType = options.type
-  if (backupType !== 'full' && backupType !== 'incremental') {
-    return { ok: false, error: `Invalid backup type: ${backupType}. Supported: full, incremental` }
+/**
+ * The backup type a new schedule is created with. Every scheduled run takes a
+ * full backup and the server refuses any other type, so `--type` may be left
+ * out and only `full` is accepted.
+ */
+export function scheduleBackupType(type: string | undefined): { ok: true; backupType: 'full' } | { ok: false; error: string } {
+  if (type === undefined || type === 'full') {
+    return { ok: true, backupType: 'full' }
   }
+  return {
+    ok: false,
+    error: `Invalid backup type: ${type}. Schedules take full backups only: omit --type or pass --type full`,
+  }
+}
+
+export function validateCreateScheduleAutomation(options: ScheduleAutomationInput): ScheduleAutomationResult {
+  const type = scheduleBackupType(options.type)
+  if (!type.ok) {
+    return type
+  }
+  const backupType = type.backupType
 
   const retentionDays = parseInt(options.retention, 10)
   if (isNaN(retentionDays) || retentionDays <= 0) {
@@ -195,7 +211,7 @@ export function registerBackupsCommands(program: Command): void {
       .command('create')
       .description('Create a backup schedule')
       .option('-n, --name <name>', 'Schedule name')
-      .option('-t, --type <type>', 'Backup type (full, incremental)')
+      .option('-t, --type <type>', 'Backup type: only "full", the default')
       .option('-s, --schedule <cron>', 'Schedule expression: six-field cron with seconds first, e.g. "0 0 2 * * *"')
       .option('-r, --retention <days>', 'Retention period in days')
       .option('-d, --description <desc>', 'Description')
@@ -376,7 +392,7 @@ async function listSchedules(options: { json?: boolean }): Promise<void> {
 
   if (schedules.length === 0) {
     info('No backup schedules configured')
-    info('Run: temps backups schedules create --name daily-backup --type full --schedule "0 0 2 * * *" --retention 30 --s3-source-id 1 -y')
+    info('Run: temps backups schedules create --name daily-backup --schedule "0 0 2 * * *" --retention 30 --s3-source-id 1 -y')
     newline()
     return
   }
@@ -407,18 +423,18 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
   await setupClient()
 
   let name: string
-  let backupType: string
+  let backupType: 'full'
   let scheduleExpression: string
   let retentionDays: number
   let description: string | null = null
   let s3SourceId: number
 
   // Check if automation mode (all required params provided)
-  const isAutomation = options.yes && options.name && options.type && options.schedule && options.retention && options.s3SourceId
+  const isAutomation = options.yes && options.name && options.schedule && options.retention && options.s3SourceId
 
   if (isAutomation) {
     const validated = validateCreateScheduleAutomation({
-      type: options.type!,
+      type: options.type,
       retention: options.retention!,
       s3SourceId: options.s3SourceId!,
     })
@@ -440,13 +456,12 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
       required: true,
     })
 
-    backupType = options.type || await promptSelect({
-      message: 'Backup type',
-      choices: [
-        { name: 'Full', value: 'full' },
-        { name: 'Incremental', value: 'incremental' },
-      ],
-    })
+    const type = scheduleBackupType(options.type)
+    if (!type.ok) {
+      failure(type.error)
+      return
+    }
+    backupType = type.backupType
 
     scheduleExpression = options.schedule || await promptText({
       message: 'Schedule expression (cron with seconds first, e.g., 0 0 2 * * * for daily at 2 AM)',
@@ -1189,18 +1204,25 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return data
   })
 
+  const skipped = previewFailureWarnings(preview)
   if (options.dryRun) {
     if (options.json) {
       json(preview)
       return
     }
+    for (const line of skipped) warning(line)
     info(`Dry run: ${preview.expired} backup${preview.expired === 1 ? '' : 's'} would be deleted`)
     for (const backupId of preview.candidate_backup_ids) info(backupId)
     if (preview.candidate_backup_ids_truncated) warning('More candidates remain beyond this 100-backup batch')
     return
   }
 
+  if (!options.json) for (const line of skipped) warning(line)
   if (preview.candidate_backup_ids.length === 0) {
+    if (options.json) {
+      json(initialCleanupReport(preview))
+      return
+    }
     info('No expired backups found')
     return
   }
@@ -1218,16 +1240,7 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     }
   }
 
-  const report: RetentionCleanupReport = {
-    ...preview,
-    dry_run: false,
-    expired: 0,
-    deleted: 0,
-    failed: 0,
-    failures: [],
-    candidate_backup_ids: [],
-    candidate_backup_ids_truncated: false,
-  }
+  const report = initialCleanupReport(preview)
   let batch = preview
   while (batch.candidate_backup_ids.length > 0) {
     const current = batch
@@ -1262,10 +1275,10 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
     return
   }
   success(`Cleanup finished: ${report.deleted} deleted, ${report.failed} failed`)
-  if (report.failed > 0) {
-    for (const failure of report.failures) {
-      warning(`${failure.backup_id}: ${failure.reason}`)
-    }
+  // The skipped schedules at the start of `failures` were printed before
+  // anything was deleted.
+  for (const failure of report.failures.slice(preview.failures.length)) {
+    warning(`${failure.backup_id}: ${failure.reason}`)
   }
 }
 
@@ -1321,6 +1334,35 @@ export function parseCleanupScheduleId(value?: string): number | undefined {
     throw new Error('--schedule-id must be a positive integer')
   }
   return scheduleId
+}
+
+/**
+ * What a cleanup preview could not evaluate. The server skips a schedule
+ * whose retention period it cannot evaluate, keeps all of its backups and
+ * reports it here with the fix, while the other schedules are still
+ * previewed; without these lines the skip would go unnoticed.
+ */
+export function previewFailureWarnings(preview: RetentionCleanupReport): string[] {
+  return preview.failures.map((failure) => `${failure.backup_id}: ${failure.reason}`)
+}
+
+/**
+ * The report a real cleanup starts from: nothing deleted yet, and the
+ * schedules the first preview skipped (kept, never deleted) already listed as
+ * failures. Later previews in the batch loop report the same schedules again
+ * and are not merged.
+ */
+export function initialCleanupReport(preview: RetentionCleanupReport): RetentionCleanupReport {
+  return {
+    ...preview,
+    dry_run: false,
+    expired: 0,
+    deleted: 0,
+    failed: preview.failed,
+    failures: [...preview.failures],
+    candidate_backup_ids: [],
+    candidate_backup_ids_truncated: false,
+  }
 }
 
 /**

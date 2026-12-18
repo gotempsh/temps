@@ -120,6 +120,17 @@ function PublicIngressSummary({
           <AlertDescription>{status.reason}</AlertDescription>
         </Alert>
       )}
+      {status.preview_domain_conflict && (
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>
+            Public ingress URL is inside the preview domain
+          </AlertTitle>
+          <AlertDescription className="[overflow-wrap:anywhere]">
+            {status.preview_domain_conflict}
+          </AlertDescription>
+        </Alert>
+      )}
     </div>
   )
 }

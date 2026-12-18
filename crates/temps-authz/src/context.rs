@@ -25,15 +25,15 @@ pub struct DeploymentTokenInfo {
 /// This is the inverse of the mapping in [`AuthContext::has_permission`]: a
 /// token holding `permission` can do what these standard permissions allow, so
 /// whoever hands it out must hold all of them. `FullAccess` expands to every
-/// other token permission. `EventsWrite` is not checked anywhere today, so
-/// nothing stands behind it.
+/// other token permission. The dedicated OTLP ingest path checks
+/// `EventsWrite` without granting access to general OTel management.
 pub fn standard_permissions_behind(permission: &DeploymentTokenPermission) -> Vec<Permission> {
     use DeploymentTokenPermission as Token;
     match permission {
         Token::VisitorsEnrich => vec![Permission::AnalyticsWrite],
         Token::EmailsSend => vec![Permission::EmailsSend],
         Token::AnalyticsRead => vec![Permission::AnalyticsRead],
-        Token::EventsWrite => vec![],
+        Token::EventsWrite => vec![Permission::OtelWrite],
         Token::ErrorsRead => vec![Permission::ErrorTrackingRead],
         Token::AiGatewayExecute => vec![Permission::AiGatewayExecute],
         Token::FlagsRead => vec![Permission::FlagsRead],
@@ -762,6 +762,10 @@ mod tests {
             key.missing_permission_to_grant(&DeploymentTokenPermission::BlobWrite),
             Some(Permission::BlobWrite)
         );
+        assert_eq!(
+            key.missing_permission_to_grant(&DeploymentTokenPermission::EventsWrite),
+            Some(Permission::OtelWrite)
+        );
         assert!(key
             .missing_permission_to_grant(&DeploymentTokenPermission::FullAccess)
             .is_some());
@@ -772,7 +776,7 @@ mod tests {
         // Every token permission that gates something must map to the standard
         // permission `has_permission` accepts for it, so the ceiling cannot
         // drift from the mapping tokens are checked against. `errors:read` and
-        // `events:write` are not checked anywhere, so they are left out.
+        // `events:write` use dedicated handlers outside this mapping.
         for permission in DeploymentTokenPermission::all() {
             if matches!(
                 permission,

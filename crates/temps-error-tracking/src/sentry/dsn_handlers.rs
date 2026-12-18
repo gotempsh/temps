@@ -14,7 +14,7 @@ use temps_authz::{
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
-use temps_core::RequestMetadata;
+use temps_core::{RequestMetadata, UtcDateTime};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
@@ -416,7 +416,8 @@ pub struct ProjectDSNResponse {
     pub name: String,
     pub public_key: String,
     pub dsn: String,
-    pub created_at: String,
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: UtcDateTime,
     pub is_active: bool,
     pub event_count: i64,
 }
@@ -431,7 +432,7 @@ impl From<ProjectDSN> for ProjectDSNResponse {
             name: dsn.name,
             public_key: dsn.public_key,
             dsn: dsn.dsn,
-            created_at: dsn.created_at.to_string(),
+            created_at: dsn.created_at,
             is_active: dsn.is_active,
             event_count: dsn.event_count,
         }
@@ -1400,5 +1401,33 @@ mod tests {
             StatusCode::FORBIDDEN,
         )
         .await;
+    }
+
+    /// #2460: a DSN's `created_at` is ISO 8601 with a `Z`, as everywhere
+    /// else in the API, not chrono's `2026-12-13 18:24:44.769296 UTC`.
+    #[test]
+    fn a_dsn_created_at_is_iso_8601_with_z() {
+        use chrono::TimeZone;
+        let created_at = Utc
+            .with_ymd_and_hms(2026, 12, 13, 18, 24, 44)
+            .single()
+            .expect("valid time")
+            + chrono::Duration::microseconds(769_296);
+        let response = ProjectDSNResponse::from(ProjectDSN {
+            id: 1,
+            project_id: 2,
+            environment_id: None,
+            deployment_id: None,
+            name: "default".to_string(),
+            public_key: "public".to_string(),
+            secret_key: "secret".to_string(),
+            dsn: "https://public@errors.example.test/2".to_string(),
+            created_at,
+            is_active: true,
+            event_count: 0,
+            rate_limit_per_minute: None,
+        });
+        let json = serde_json::to_value(&response).expect("serialize");
+        assert_eq!(json["created_at"], "2026-12-13T18:24:44.769296Z");
     }
 }

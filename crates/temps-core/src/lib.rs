@@ -38,6 +38,7 @@ pub mod feature_maturity;
 pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
+pub mod handoff;
 pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
@@ -52,8 +53,10 @@ pub mod managed_backup_schedule;
 /// Cloud-minted, job-scoped credentials for worker nodes (ADR-102).
 pub mod managed_backup_scoped_credentials;
 pub mod managed_service_pki;
+pub mod names;
 pub mod node_address;
 pub mod node_pki;
+pub mod node_placement;
 pub mod notifications;
 pub mod nullable;
 pub mod on_demand;
@@ -101,6 +104,7 @@ pub mod same_origin;
 pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
+pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
 pub mod self_update;
@@ -131,13 +135,14 @@ pub use docker_handle::{
     WORKER_NODE_REQUIRED_TYPE, WORKER_NODE_SETUP_PATH,
 };
 pub use docker_socket_grant::{DockerSocketGrant, DOCKER_SOCKET_PROJECTS_ENV};
+pub use handoff::{HandoffGates, ReleaseHold, ReleaseSignal};
 pub use pagination::PageQuery;
 pub use problemdetails::ProblemDetails;
 pub use self_update::{
     ReleaseCheckResult, ReleaseComparison, SelfUpdateAttempt, SelfUpdateBlocker,
-    SelfUpdateCapability, SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy,
-    SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater, StartedSelfUpdate, SupervisorKind,
-    SELF_UPDATE_JOURNAL_FILE,
+    SelfUpdateCapability, SelfUpdateError, SelfUpdateHandoffBlocker, SelfUpdatePath,
+    SelfUpdatePhase, SelfUpdatePolicy, SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater,
+    StartedSelfUpdate, SupervisorKind, SELF_UPDATE_JOURNAL_FILE,
 };
 pub use serve_profile::{
     policy_or_default, LocalWorkloadPolicy, PROFILE_CONTROL_PLANE, PROFILE_FULL,

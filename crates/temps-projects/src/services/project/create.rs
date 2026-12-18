@@ -215,11 +215,22 @@ impl ProjectService {
     /// Queue the first deployment of a source-built project whose creation
     /// deferred it. Image projects deploy through their image job instead.
     pub async fn queue_initial_deployment(&self, project_id: i32) -> Result<(), ProjectError> {
+        self.queue_initial_deployment_as(project_id, DeployCaller::ProjectWriter)
+            .await
+    }
+
+    /// Preserve the caller that approved the deferred template deployment.
+    pub(crate) async fn queue_initial_deployment_as(
+        &self,
+        project_id: i32,
+        caller: DeployCaller,
+    ) -> Result<(), ProjectError> {
         let project = projects::Entity::find_by_id(project_id)
             .filter(projects::Column::IsDeleted.eq(false))
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("project {project_id} not found")))?;
+        self.guard_granted_project_deploy(&project.slug, caller)?;
         if !project.source_type.requires_git_info()
             || project.repo_owner.is_empty()
             || project.repo_name.is_empty()
@@ -238,7 +249,7 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound(format!("project {} has no environment", project.slug))
             })?;
-        self.queue_initial_deployment_job(&project, &environment)
+        self.queue_initial_deployment_job(&project, &environment, caller)
             .await
     }
 
@@ -290,14 +301,16 @@ impl ProjectService {
         if let Some(env_vars) = request.environment_variables.as_ref() {
             let mut seen_keys = HashSet::with_capacity(env_vars.len());
             for env_var in env_vars {
-                if env_var.key.trim().is_empty() {
-                    return Err(ProjectError::InvalidInput(
-                        "Environment variable names cannot be empty".to_string(),
-                    ));
-                }
+                // A key a container cannot take would fail every deployment.
+                let key = temps_core::names::env_var_key("key", &env_var.key).map_err(|error| {
+                    ProjectError::InvalidInput(format!(
+                        "Environment variable for project '{}': {error}",
+                        request.name
+                    ))
+                })?;
                 // A second value for the same name would only fail once the
                 // project (and any service created for it) exists.
-                if !seen_keys.insert(env_var.key.as_str()) {
+                if !seen_keys.insert(key) {
                     return Err(ProjectError::InvalidInput(format!(
                         "Environment variable '{}' is given more than once for project '{}'",
                         env_var.key, request.name
@@ -707,7 +720,11 @@ impl ProjectService {
             );
 
             match self
-                .queue_initial_deployment_job(&project_found_db, &default_environment)
+                .queue_initial_deployment_job(
+                    &project_found_db,
+                    &default_environment,
+                    DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
+                )
                 .await
             {
                 Ok(()) => {
@@ -1438,6 +1455,7 @@ impl ProjectService {
         &self,
         project: &temps_entities::projects::Model,
         _environment: &temps_entities::environments::Model,
+        deploy_caller: DeployCaller,
     ) -> Result<(), ProjectError> {
         // Fetch the latest commit from the git provider if connection exists
         let commit_sha = if let Some(connection_id) = project.git_provider_connection_id {
@@ -1491,6 +1509,7 @@ impl ProjectService {
             // Initial deployment is a user-initiated event (project creation),
             // not a git webhook — bypass automatic_deploy.
             manual_trigger: true,
+            deploy_caller,
             rollback_from_deployment_id: None,
             // Infer the target from the branch at creation time (the default
             // environment tracks main_branch).

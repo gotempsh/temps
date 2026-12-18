@@ -2353,3 +2353,287 @@ async fn update_rechecks_coverage_under_the_schedule_lock() {
         "{statements:?}"
     );
 }
+
+// ── Names and retention bounds shared by create and update ─────────────
+
+fn admin_create_request(name: &str, retention_period: i32) -> CreateBackupScheduleRequest {
+    CreateBackupScheduleRequest {
+        name: name.to_string(),
+        retention_period,
+        ..nv1_create_request(None, None, vec![])
+    }
+}
+
+/// Every statement the mock database saw, with its bound values, so a test
+/// can tell which value an UPDATE wrote.
+fn logged_statements_with_values(db: Arc<sea_orm::DatabaseConnection>) -> Vec<String> {
+    let log = Arc::try_unwrap(db)
+        .expect("the service should release the mock database")
+        .into_transaction_log();
+    log.iter()
+        .flat_map(|txn| txn.statements().iter().map(|stmt| format!("{stmt:?}")))
+        .collect()
+}
+
+/// A name that is empty once trimmed is refused on create, as on update,
+/// before anything is read or written.
+#[tokio::test]
+async fn create_schedule_rejects_a_blank_name() {
+    for name in ["", "   ", "\t\n"] {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let svc = make_scope_test_service(db);
+        let result = svc
+            .create_backup_schedule(
+                admin_create_request(name, 7),
+                BackupScheduleAuthority::InstanceAdmin,
+            )
+            .await;
+        match result {
+            Err(BackupError::Validation(message)) => {
+                assert_eq!(message, "name cannot be empty", "name {name:?}")
+            }
+            other => panic!("name {name:?} must be refused, got {other:?}"),
+        }
+    }
+}
+
+/// Every scheduled run takes a full backup, so a schedule created with any
+/// other `backup_type` would be labelled with a type it never runs. It is
+/// refused before anything is read or written.
+#[tokio::test]
+async fn create_schedule_accepts_only_the_full_backup_type() {
+    for backup_type in ["incremental", "scheduled", "manual", "", "Full", "full\n"] {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let svc = make_scope_test_service(db.clone());
+        let request = CreateBackupScheduleRequest {
+            backup_type: backup_type.to_string(),
+            ..admin_create_request("nightly", 7)
+        };
+        let result = svc
+            .create_backup_schedule(request, BackupScheduleAuthority::InstanceAdmin)
+            .await;
+        match result {
+            Err(BackupError::Validation(message)) => assert_eq!(
+                message,
+                format!(
+                    "backup_type {backup_type:?} cannot be scheduled: every scheduled run takes \
+                     a full backup, so backup_type must be \"full\""
+                ),
+            ),
+            other => panic!("backup_type {backup_type:?} must be refused, got {other:?}"),
+        }
+        drop(svc);
+        assert!(
+            logged_statements_with_values(db).is_empty(),
+            "a refused create must not touch the database ({backup_type:?})"
+        );
+    }
+}
+
+/// A schedule stored with another `backup_type` before only `full` was
+/// accepted still loads and saves: an update never checks or rewrites it.
+#[tokio::test]
+async fn update_schedule_keeps_a_legacy_backup_type() {
+    let schedule = temps_entities::backup_schedules::Model {
+        backup_type: "manual".to_string(),
+        ..make_test_schedule(1, 1)
+    };
+    let updated_row = temps_entities::backup_schedules::Model {
+        name: "renamed".to_string(),
+        ..schedule.clone()
+    };
+    let db = Arc::new(
+        update_mock(&schedule)
+            .append_query_results(vec![vec![updated_row]])
+            .into_connection(),
+    );
+    let svc = make_scope_test_service(db.clone());
+    let saved = svc
+        .update_backup_schedule(
+            1,
+            update_request(Some("renamed"), None),
+            BackupScheduleAuthority::InstanceAdmin,
+        )
+        .await
+        .expect("a schedule with a legacy backup_type can still be edited");
+    assert_eq!(saved.backup_type, "manual");
+    drop(svc);
+    let update = logged_statements_with_values(db)
+        .into_iter()
+        .find(|statement| statement.contains("sql: \"UPDATE "))
+        .expect("the update writes the schedule");
+    assert!(!update.contains("\"full\""), "{update}");
+}
+
+/// A retention period above the cap is refused on create, before anything is
+/// read or written; the cap itself is accepted by validation.
+#[tokio::test]
+async fn create_schedule_rejects_retention_above_the_cap() {
+    for days in [MAX_SCHEDULE_RETENTION_DAYS + 1, 100_000_000, i32::MAX] {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let svc = make_scope_test_service(db);
+        let result = svc
+            .create_backup_schedule(
+                admin_create_request("nightly", days),
+                BackupScheduleAuthority::InstanceAdmin,
+            )
+            .await;
+        match result {
+            Err(BackupError::Validation(message)) => assert!(
+                message.contains(&format!("<= {MAX_SCHEDULE_RETENTION_DAYS} days"))
+                    && message.contains(&days.to_string()),
+                "{days}: {message}"
+            ),
+            other => panic!("retention {days} must be refused, got {other:?}"),
+        }
+    }
+}
+
+fn update_request(
+    name: Option<&str>,
+    retention_period: Option<i32>,
+) -> UpdateBackupScheduleRequest {
+    UpdateBackupScheduleRequest {
+        name: name.map(str::to_string),
+        retention_period,
+        ..nv1_rename_request()
+    }
+}
+
+/// The schedule is read twice before the update is validated: once to
+/// authorize it and once locked inside the transaction.
+fn update_mock(schedule: &temps_entities::backup_schedules::Model) -> MockDatabase {
+    MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results(vec![vec![schedule.clone()]])
+        .append_query_results(vec![vec![schedule.clone()]])
+}
+
+#[tokio::test]
+async fn update_schedule_rejects_a_blank_name_and_an_out_of_range_retention() {
+    let schedule = make_test_schedule(1, 1);
+    for (request, expected) in [
+        (
+            update_request(Some("   "), None),
+            "name cannot be empty".to_string(),
+        ),
+        (
+            update_request(Some(""), None),
+            "name cannot be empty".to_string(),
+        ),
+        (
+            update_request(None, Some(MAX_SCHEDULE_RETENTION_DAYS + 1)),
+            format!(
+                "retention_period must be <= {MAX_SCHEDULE_RETENTION_DAYS} days (got {})",
+                MAX_SCHEDULE_RETENTION_DAYS + 1
+            ),
+        ),
+    ] {
+        let db = Arc::new(update_mock(&schedule).into_connection());
+        let svc = make_scope_test_service(db.clone());
+        let result = svc
+            .update_backup_schedule(1, request, BackupScheduleAuthority::InstanceAdmin)
+            .await;
+        match result {
+            Err(BackupError::Validation(message)) => assert_eq!(message, expected),
+            other => panic!("expected {expected:?}, got {other:?}"),
+        }
+        drop(svc);
+        assert!(
+            logged_statements_with_values(db)
+                .iter()
+                .all(|statement| !statement.contains("sql: \"UPDATE ")),
+            "a refused update must not write"
+        );
+    }
+}
+
+/// An update stores the trimmed name, exactly as create does.
+#[tokio::test]
+async fn update_schedule_stores_the_trimmed_name() {
+    let schedule = make_test_schedule(1, 1);
+    let updated_row = temps_entities::backup_schedules::Model {
+        name: "renamed".to_string(),
+        ..schedule.clone()
+    };
+    let db = Arc::new(
+        update_mock(&schedule)
+            .append_query_results(vec![vec![updated_row]])
+            .into_connection(),
+    );
+    let svc = make_scope_test_service(db.clone());
+    svc.update_backup_schedule(
+        1,
+        update_request(Some("  renamed \t"), None),
+        BackupScheduleAuthority::InstanceAdmin,
+    )
+    .await
+    .expect("a padded name is accepted");
+    drop(svc);
+    let update = logged_statements_with_values(db)
+        .into_iter()
+        .find(|statement| statement.contains("sql: \"UPDATE "))
+        .expect("the update writes the schedule");
+    assert!(update.contains("\"renamed\""), "{update}");
+    assert!(!update.contains("  renamed"), "{update}");
+}
+
+/// Create stores the trimmed name (real database: the insert path runs
+/// several queries in a transaction).
+#[tokio::test]
+async fn integration_create_schedule_stores_the_trimmed_name() {
+    use sea_orm::ActiveValue::Set;
+    use temps_test_utils::TestDatabase;
+
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) => {
+            println!("TestDatabase unavailable, skipping: {error}");
+            return;
+        }
+    };
+    let db = test_db.db.clone();
+    let s3_source = temps_entities::s3_sources::ActiveModel {
+        name: Set("trimmed-name-source".to_string()),
+        bucket_name: Set("trimmed-name-bucket".to_string()),
+        bucket_path: Set("/".to_string()),
+        access_key_id: Set(String::new()),
+        secret_key: Set(String::new()),
+        region: Set("us-east-1".to_string()),
+        force_path_style: Set(Some(true)),
+        is_default: Set(true),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("insert S3 source");
+
+    let svc = make_scope_test_service(db.clone());
+    let mut request = admin_create_request("  Nightly control plane  ", 7);
+    request.s3_source_id = Some(s3_source.id);
+    request.target_all_services = Some(false);
+    request.include_control_plane = Some(true);
+    let schedule = svc
+        .create_backup_schedule(request, BackupScheduleAuthority::InstanceAdmin)
+        .await
+        .expect("a padded name is accepted");
+    assert_eq!(schedule.name, "Nightly control plane");
+
+    let stored = temps_entities::backup_schedules::Entity::find_by_id(schedule.id)
+        .one(db.as_ref())
+        .await
+        .expect("read the schedule back")
+        .expect("the schedule exists");
+    assert_eq!(stored.name, "Nightly control plane");
+
+    // The stored name can be saved again unchanged, which an untrimmed
+    // blank name never could.
+    let renamed = svc
+        .update_backup_schedule(
+            schedule.id,
+            update_request(Some(&stored.name), None),
+            BackupScheduleAuthority::InstanceAdmin,
+        )
+        .await
+        .expect("saving the stored name again succeeds");
+    assert_eq!(renamed.name, "Nightly control plane");
+}

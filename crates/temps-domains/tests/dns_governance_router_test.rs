@@ -865,6 +865,202 @@ async fn address_record_for_a_missing_domain_is_not_found() {
     assert!(problem["detail"].as_str().unwrap().contains("55"));
 }
 
+/// Starts an HTTP-01 challenge, or cannot place the order at all.
+struct Http01Provider {
+    reachable: bool,
+}
+
+const VALIDATION_URL: &str = "https://acme.test/challenge/1";
+
+#[async_trait]
+impl CertificateProvider for Http01Provider {
+    async fn provision(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        _email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        assert_eq!(challenge, ChallengeType::Http01);
+        if !self.reachable {
+            return Err(ProviderError::Acme("the CA did not answer".to_string()));
+        }
+        Ok(ProvisioningResult::Challenge(ChallengeData {
+            challenge_type: ChallengeType::Http01,
+            domain: domain.to_string(),
+            token: "challenge-token".to_string(),
+            key_authorization: "challenge-token.thumbprint".to_string(),
+            validation_url: Some(VALIDATION_URL.to_string()),
+            dns_txt_records: vec![],
+            order_url: Some("https://acme.test/order/1".to_string()),
+        }))
+    }
+
+    async fn complete_challenge(
+        &self,
+        _domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        panic!("provisioning over HTTP-01 starts the challenge and does not complete it")
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        vec![ChallengeType::Http01]
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        _domain: &str,
+        _email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        Ok(ValidationResult {
+            is_valid: true,
+            errors: vec![],
+            warnings: vec![],
+        })
+    }
+
+    async fn cancel_order(&self, _domain: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RecordingTelemetry(Mutex<Vec<String>>);
+
+impl temps_core::telemetry::TelemetryReporter for RecordingTelemetry {
+    fn report(&self, event: temps_core::telemetry::TelemetryEvent) {
+        self.0.lock().unwrap().push(event.event_type);
+    }
+
+    fn is_enabled(&self) -> bool {
+        true
+    }
+}
+
+/// `POST /domains/{domain}/provision` for an HTTP-01 domain, then the domain
+/// and its ACME order as the API shows them. `None` without Docker.
+async fn provision_http01(
+    reachable: bool,
+) -> Option<(
+    StatusCode,
+    serde_json::Value,
+    serde_json::Value,
+    serde_json::Value,
+    Vec<String>,
+)> {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping HTTP-01 provisioning test: {error}");
+            return None;
+        }
+        Err(error) => panic!("failed to create test database: {error}"),
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(Http01Provider { reachable });
+    let telemetry = Arc::new(RecordingTelemetry::default());
+    // Wired as the plugin wires it: both report to the same telemetry.
+    let domain_service = Arc::new(
+        DomainService::new(db.clone(), provider.clone(), repository.clone(), encryption)
+            .with_telemetry(telemetry.clone()),
+    );
+    domain_service
+        .create_domain("app.example.com", "http-01")
+        .await
+        .expect("create domain");
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: Arc::new(RecordingAudit::default()),
+        telemetry: telemetry.clone(),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+    let call = |method: Method, uri: &str| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(auth(vec![
+            Permission::DomainsRead,
+            Permission::DomainsWrite,
+        ]));
+        request.extensions_mut().insert(metadata());
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let (status, body) = call(Method::POST, "/domains/app.example.com/provision").await;
+    let (_, domain) = call(Method::GET, "/domains/by-host/app.example.com").await;
+    let (_, order) = call(Method::GET, &format!("/domains/{}/order", domain["id"])).await;
+    let events = std::mem::take(&mut *telemetry.0.lock().unwrap());
+    Some((status, body, domain, order, events))
+}
+
+/// #2507: a challenge that was started is pending, not a failure with a
+/// success status.
+#[tokio::test]
+async fn a_started_http01_challenge_answers_202_pending() {
+    let Some((status, body, domain, order, events)) = provision_http01(true).await else {
+        return;
+    };
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "type": "pending",
+            "domain": "app.example.com",
+            "txt_records": [],
+            "status": "challenge_requested",
+        })
+    );
+    assert!(
+        events.is_empty(),
+        "nothing failed or was issued: {events:?}"
+    );
+    assert_eq!(domain["status"], "challenge_requested", "{domain}");
+    assert_eq!(domain["last_error"], serde_json::Value::Null, "{domain}");
+    assert_eq!(domain["last_error_type"], serde_json::Value::Null);
+    // The order is stored, so finalizing it (what the CLI and the console
+    // offer next) finds it.
+    assert_eq!(
+        order["order"]["order_url"], "https://acme.test/order/1",
+        "{order}"
+    );
+    assert_eq!(order["order"]["status"], "pending", "{order}");
+}
+
+#[tokio::test]
+async fn an_http01_order_that_cannot_be_placed_is_still_a_failure() {
+    let Some((status, body, _, _, events)) = provision_http01(false).await else {
+        return;
+    };
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["type"], "error", "{body}");
+    assert_eq!(body["code"], "PROVISION_FAILED", "{body}");
+    assert_eq!(
+        events,
+        [temps_core::telemetry::TelemetryEventKind::SslCertificateFailed.as_str()]
+    );
+}
+
 /// Provider that fails order creation immediately, so the HTTP create-domain
 /// path returns its stored row without leaving the test network.
 struct FailingProvisionProvider;

@@ -61,6 +61,37 @@ fn ensure_schedule_authority(
     })
 }
 
+/// The name a schedule is stored under: the submitted one without surrounding
+/// whitespace. Create and update share it, so a schedule can always be saved
+/// again under the name it was created with.
+fn validated_schedule_name(name: &str) -> Result<String, BackupError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(BackupError::Validation("name cannot be empty".to_string()));
+    }
+    Ok(name.to_string())
+}
+
+/// The only `backup_type` a new schedule may carry. Every scheduled run takes
+/// a full backup of each target (no engine takes incremental ones), and the
+/// type is copied onto each backup the schedule creates as its label.
+pub const SCHEDULE_BACKUP_TYPE: &str = "full";
+
+/// Refuse a `backup_type` a schedule cannot run. Only create checks it: an
+/// update never changes the type, so a schedule stored with another label
+/// before this check still loads, saves and runs.
+fn validated_schedule_backup_type(backup_type: &str) -> Result<(), BackupError> {
+    if backup_type == SCHEDULE_BACKUP_TYPE {
+        return Ok(());
+    }
+    // Debug-escaped and shortened, so the value is never echoed raw.
+    let shown: String = backup_type.chars().take(64).collect();
+    Err(BackupError::Validation(format!(
+        "backup_type {shown:?} cannot be scheduled: every scheduled run takes a full backup, \
+         so backup_type must be \"{SCHEDULE_BACKUP_TYPE}\""
+    )))
+}
+
 /// Keep the proposed mutation and its authorization inputs together. A PATCH
 /// can implicitly detach every explicit service by selecting all services.
 pub(crate) struct ScheduleUpdate {
@@ -223,6 +254,8 @@ impl BackupService {
             "create",
         )?;
 
+        let name = validated_schedule_name(&request.name)?;
+        validated_schedule_backup_type(&request.backup_type)?;
         validate_retention_period(request.retention_period)?;
         if target_all && !request.service_ids.is_empty() {
             return Err(BackupError::Validation(
@@ -294,7 +327,7 @@ impl BackupService {
         let tags_json = serde_json::to_string(&request.tags)?;
         let new_schedule = temps_entities::backup_schedules::ActiveModel {
             id: sea_orm::NotSet,
-            name: Set(request.name.clone()),
+            name: Set(name),
             backup_type: Set(request.backup_type.clone()),
             retention_period: Set(request.retention_period),
             s3_source_id: Set(s3_source_id),
@@ -829,10 +862,10 @@ impl BackupService {
     /// Only fields that are present (`Some`) in `request` are written to the
     /// database. Absent fields leave the column unchanged. Validation:
     ///
-    /// - `name`: must be non-empty if present.
+    /// - `name`: trimmed, and must not be empty if present.
     /// - `schedule_expression`: validated by `validate_backup_schedule`; if
     ///   it differs from the stored value, `next_run` is recomputed.
-    /// - `retention_period`: must be >= 1.
+    /// - `retention_period`: from 1 to [`MAX_SCHEDULE_RETENTION_DAYS`].
     /// - `max_runtime_secs`: `Some(Some(n))` requires `n >= 60`.
     ///
     /// An instance-wide schedule -- before or after the update -- may only be
@@ -866,11 +899,11 @@ impl BackupService {
         let requested_service_ids = request.service_ids;
 
         // 2. Validate fields before touching the ActiveModel.
-        if let Some(ref name) = request.name {
-            if name.is_empty() {
-                return Err(BackupError::Validation("name cannot be empty".to_string()));
-            }
-        }
+        let name = request
+            .name
+            .as_deref()
+            .map(validated_schedule_name)
+            .transpose()?;
 
         if let Some(ref expr) = request.schedule_expression {
             self.validate_backup_schedule(expr)?;
@@ -894,7 +927,7 @@ impl BackupService {
 
         let mut changed_fields: Vec<&str> = Vec::new();
 
-        if let Some(name) = request.name {
+        if let Some(name) = name {
             active.name = Set(name);
             changed_fields.push("name");
         }

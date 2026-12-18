@@ -120,6 +120,11 @@ pub enum EnvironmentError {
     #[error("Environment '{name}' already exists in project {project_id}")]
     NameAlreadyExists { project_id: i32, name: String },
 
+    /// The requested name cannot be stored, or cannot form the
+    /// `<project>-<environment>` host label the environment is reached at.
+    #[error("Invalid environment name in project {project_id}: {reason}")]
+    InvalidName { project_id: i32, reason: String },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -168,6 +173,11 @@ impl From<EnvironmentError> for Problem {
                     .detail("A database error occurred while processing the request")
                     .build()
             }
+            EnvironmentError::InvalidName { .. } => temps_core::error_builder::bad_request()
+                .title("Invalid Environment Name")
+                .detail(error.to_string())
+                .value("field", "name")
+                .build(),
             EnvironmentError::BranchAlreadyInUse { .. } => temps_core::error_builder::bad_request()
                 .title("Branch Already In Use")
                 .detail(error.to_string())
@@ -230,6 +240,43 @@ fn format_public_url(host: &str, external_url: Option<&str>, proxy_port: u16) ->
 const MAX_HOSTNAME_LEN: usize = 253;
 /// Longest legal DNS label.
 const MAX_LABEL_LEN: usize = 63;
+
+/// Longest environment name. The host label it becomes is bounded separately,
+/// by [`environment_host_label_fits`].
+const MAX_ENVIRONMENT_NAME_LEN: usize = 100;
+
+/// Refuse a new environment whose `<project>-<environment>` subdomain would
+/// be empty on the environment side or longer than one DNS label, either of
+/// which leaves the environment with an address nothing can resolve.
+fn environment_host_label_fits(
+    project_id: i32,
+    project_slug: &str,
+    name: &str,
+    env_slug: &str,
+    subdomain: &str,
+) -> Result<(), EnvironmentError> {
+    if env_slug.is_empty() {
+        return Err(EnvironmentError::InvalidName {
+            project_id,
+            reason: format!(
+                "name {name:?} has no letters or digits to build the environment's subdomain from"
+            ),
+        });
+    }
+    if subdomain.len() > MAX_LABEL_LEN {
+        let room = MAX_LABEL_LEN.saturating_sub(project_slug.len() + 1);
+        return Err(EnvironmentError::InvalidName {
+            project_id,
+            reason: format!(
+                "name {name:?} makes the subdomain '{subdomain}' {} characters long; a DNS label \
+                 is at most {MAX_LABEL_LEN}, which leaves {room} characters for the environment \
+                 after '{project_slug}-'",
+                subdomain.len()
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// Normalize and validate a hostname destined for the proxy route table.
 ///
@@ -805,10 +852,19 @@ impl EnvironmentService {
         branch: String,
         replicas: Option<i32>,
     ) -> Result<environments::Model, EnvironmentError> {
+        let submitted = name;
+        // The rules for a new environment name. They are applied only once no
+        // deleted environment stored under exactly the submitted name is found
+        // below, so one saved before names were checked can still be restored.
+        let checked = temps_core::names::display_name("name", &submitted, MAX_ENVIRONMENT_NAME_LEN)
+            .map_err(|error| EnvironmentError::InvalidName {
+                project_id,
+                reason: error.to_string(),
+            });
         if let Some(replicas) = replicas {
             temps_config::deployment_config::validate_replicas(replicas).map_err(|e| {
                 EnvironmentError::InvalidInput(format!(
-                    "Invalid replicas for new environment '{name}' in project {project_id}: {e}"
+                    "Invalid replicas for a new environment in project {project_id}: {e}"
                 ))
             })?;
         }
@@ -816,6 +872,19 @@ impl EnvironmentService {
         // Verify project exists
         let txn = self.db.begin().await?;
         let project = self.lock_project(&txn, project_id).await?;
+
+        // The active-name conflict check below compares both the name as it
+        // would be stored and the name as submitted, so an environment stored
+        // before names were trimmed (`" staging "`) still conflicts. An
+        // unusable name is refused after the restore lookup.
+        let name = match &checked {
+            Ok(name) => name.clone(),
+            Err(_) => submitted.clone(),
+        };
+        let mut conflicting_names = vec![name.to_lowercase()];
+        if submitted.to_lowercase() != conflicting_names[0] {
+            conflicting_names.push(submitted.to_lowercase());
+        }
 
         // Check if an active environment with same name already exists. The
         // read-then-insert cannot race: `lock_project` above holds the project
@@ -829,7 +898,7 @@ impl EnvironmentService {
                 sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
                     sea_orm::sea_query::Expr::col(environments::Column::Name),
                 ))
-                .eq(name.to_lowercase()),
+                .is_in(conflicting_names),
             )
             .filter(environments::Column::DeletedAt.is_null())
             .one(&txn)
@@ -843,17 +912,35 @@ impl EnvironmentService {
         // Multiple environments can track the same branch (Vercel-like model:
         // e.g. "main" can deploy to both production and staging environments).
 
-        // Check if a soft-deleted environment with this name exists — restore it
-        if let Some(deleted_env) = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::Name.eq(&name))
-            .filter(environments::Column::DeletedAt.is_not_null())
-            .one(&txn)
+        // A soft-deleted environment with this name is restored rather than
+        // recreated. The exact submitted name is tried first, so one stored
+        // before names were trimmed and checked is still found.
+        let deleted_named = |name: String| {
+            environments::Entity::find()
+                .filter(environments::Column::ProjectId.eq(project_id))
+                .filter(environments::Column::Name.eq(name))
+                .filter(environments::Column::DeletedAt.is_not_null())
+                .one(&txn)
+        };
+        let exact = deleted_named(submitted.clone())
             .await
-            .map_err(|e| EnvironmentError::Other(e.to_string()))?
-        {
+            .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+        let (name, deleted) = match (checked, exact) {
+            (_, Some(deleted_env)) => (submitted, Some(deleted_env)),
+            (Ok(name), None) if name != submitted => {
+                let deleted = deleted_named(name.clone())
+                    .await
+                    .map_err(|e| EnvironmentError::Other(e.to_string()))?;
+                (name, deleted)
+            }
+            (Ok(name), None) => (name, None),
+            (Err(error), None) => return Err(error),
+        };
+
+        // Restore the soft-deleted environment found above, if any.
+        if let Some(deleted_env) = deleted {
             info!(
-                "Restoring soft-deleted environment {} ('{}') in project {}",
+                "Restoring soft-deleted environment {} ({:?}) in project {}",
                 deleted_env.id, name, project_id
             );
             let deleted_env_id = deleted_env.id;
@@ -890,6 +977,7 @@ impl EnvironmentService {
 
         // Create main_url using project_slug-env_slug format
         let main_url = format!("{}-{}", project.slug, env_slug).to_ascii_lowercase();
+        environment_host_label_fits(project_id, &project.slug, &name, &env_slug, &main_url)?;
 
         // Create the new environment
         let new_environment = environments::ActiveModel {
@@ -1187,6 +1275,11 @@ impl EnvironmentService {
         }
         if let Some(session_recording_enabled) = settings.session_recording_enabled {
             deployment_config.session_recording_enabled = session_recording_enabled;
+        }
+        // `Some(None)` is an explicit `null`: authorized by the handler like a
+        // value, and a no-op here.
+        if let Some(Some(container_exec_enabled)) = settings.container_exec_enabled {
+            deployment_config.container_exec_enabled = container_exec_enabled;
         }
         if let Some(mut security) = settings.security {
             // Preserve existing password_protection — it's managed separately via the `password` field
@@ -2665,6 +2758,7 @@ mod tests {
                     automatic_deploy: None,
                     performance_metrics_enabled: None,
                     session_recording_enabled: None,
+                    container_exec_enabled: None,
                     security: None,
                     target_nodes: None,
                     target_labels: None,
@@ -2841,6 +2935,7 @@ mod tests {
                     automatic_deploy: None,
                     performance_metrics_enabled: None,
                     session_recording_enabled: None,
+                    container_exec_enabled: None,
                     security: None,
                     target_nodes: None,
                     target_labels: None,
@@ -2904,6 +2999,7 @@ mod tests {
             automatic_deploy: None,
             performance_metrics_enabled: None,
             session_recording_enabled: None,
+            container_exec_enabled: None,
             security: None,
             target_nodes: None,
             target_labels: None,
@@ -4010,6 +4106,7 @@ mod tests {
             automatic_deploy: None,
             performance_metrics_enabled: None,
             session_recording_enabled: None,
+            container_exec_enabled: None,
             security: None,
             target_nodes: Some(target_nodes),
             target_labels: None,
@@ -4189,6 +4286,224 @@ mod tests {
         assert!(
             rows[0].deleted_at.is_some(),
             "the soft-deleted environment must stay deleted"
+        );
+    }
+
+    /// A blank or unusable environment name (#2466) is refused before
+    /// anything is written, and so is one whose `<project>-<environment>`
+    /// subdomain would not fit in one DNS label.
+    #[tokio::test]
+    async fn environment_names_that_cannot_form_a_subdomain_are_refused() {
+        use sea_orm::PaginatorTrait;
+        use temps_entities::preset::Preset;
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment name test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment name test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        // "shop-" leaves 58 characters for the environment.
+        let longest = "a".repeat(58);
+        let too_long = "a".repeat(59);
+        for name in [
+            "",
+            "   ",
+            "!!!",
+            "qa\nfake",
+            "qa\u{202E}",
+            too_long.as_str(),
+            &"a".repeat(200),
+        ] {
+            let result = service
+                .create_new_environment(project.id, name.to_string(), "main".to_string(), None)
+                .await;
+            assert!(
+                matches!(&result, Err(EnvironmentError::InvalidName { project_id, .. }) if *project_id == project.id),
+                "{name:?} must be refused, got {:?}",
+                result.map(|environment| environment.subdomain)
+            );
+            let problem = Problem::from(result.unwrap_err());
+            assert_eq!(problem.status_code, axum::http::StatusCode::BAD_REQUEST);
+        }
+        let stored = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .count(db.as_ref())
+            .await
+            .expect("count environments");
+        assert_eq!(stored, 0, "a refused name must write nothing");
+
+        let created = service
+            .create_new_environment(
+                project.id,
+                format!("  {longest}  "),
+                "main".to_string(),
+                None,
+            )
+            .await
+            .expect("a name that fits the label is accepted");
+        assert_eq!(created.name, longest);
+        assert_eq!(created.subdomain, format!("shop-{longest}"));
+        assert_eq!(created.subdomain.len(), MAX_LABEL_LEN);
+    }
+
+    /// A deleted environment stored before names were trimmed and checked is
+    /// restored when it is created again under exactly its stored name, not
+    /// replaced by a new environment or refused.
+    #[tokio::test]
+    async fn a_deleted_environment_with_an_old_name_is_restored_by_that_name() {
+        use temps_entities::{preset::Preset, upstream_config::UpstreamList};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Docker unavailable, skipping environment restore test: {error:#}");
+                return;
+            }
+            Err(error) => panic!("environment restore test database setup failed: {error:#}"),
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            repo_owner: Set("owner".to_string()),
+            repo_name: Set("repo".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(Preset::NextJs),
+            directory: Set("/".to_string()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert project");
+        let mut deleted = Vec::new();
+        for (name, subdomain) in [
+            (" staging ", "shop-staging-old"),
+            ("qa\u{1b}[1m", "shop-qa-old"),
+        ] {
+            let environment = environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set(name.to_string()),
+                slug: Set(subdomain.to_string()),
+                host: Set(String::new()),
+                subdomain: Set(subdomain.to_string()),
+                upstreams: Set(UpstreamList::default()),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+                deleted_at: Set(Some(chrono::Utc::now())),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("insert soft-deleted environment");
+            deleted.push(environment);
+        }
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            db.clone(),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
+
+        for old in &deleted {
+            let restored = service
+                .create_new_environment(project.id, old.name.clone(), "main".to_string(), None)
+                .await
+                .expect("the deleted environment is restored by its stored name");
+            assert_eq!(restored.id, old.id, "{:?}", old.name);
+            assert_eq!(restored.name, old.name);
+            assert_eq!(restored.subdomain, old.subdomain);
+            assert!(restored.deleted_at.is_none());
+        }
+        let count = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("read environments")
+            .len();
+        assert_eq!(count, 2, "nothing new was created by the restores");
+
+        // An active environment stored with surrounding spaces still
+        // conflicts with the same name submitted again, in any case.
+        environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set(" prod ".to_string()),
+            slug: Set("shop-prod-old".to_string()),
+            host: Set(String::new()),
+            subdomain: Set("shop-prod-old".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert active environment");
+        for submitted in [" prod ", " PROD "] {
+            let error = service
+                .create_new_environment(project.id, submitted.to_string(), "main".to_string(), None)
+                .await
+                .expect_err("the name is taken");
+            assert!(
+                matches!(error, EnvironmentError::NameAlreadyExists { .. }),
+                "{submitted:?}: {error:?}"
+            );
+        }
+
+        // A new name with a control character is still refused.
+        let error = service
+            .create_new_environment(
+                project.id,
+                "qa\u{1b}[2m".to_string(),
+                "main".to_string(),
+                None,
+            )
+            .await
+            .expect_err("a new name with ESC");
+        assert!(
+            matches!(error, EnvironmentError::InvalidName { .. }),
+            "{error:?}"
         );
     }
 

@@ -12,6 +12,7 @@ use sea_orm::{
     DatabaseConnection, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Statement, TransactionTrait,
 };
+use temps_core::names::check_printable;
 use temps_entities::surveys;
 use tracing::{info, warn};
 
@@ -35,7 +36,7 @@ pub const DEFAULT_RESULTS_DAYS: i64 = 30;
 pub const MAX_RESULTS_DAYS: i64 = 366;
 
 pub fn normalize_pagination(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
-    let page = page.unwrap_or(1).max(1);
+    let page = temps_core::pagination::clamp_page(page);
     let page_size = page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
@@ -303,8 +304,11 @@ impl SurveyService {
         project_id: i32,
         request: CreateSurvey,
     ) -> Result<Survey, SurveyError> {
+        let name = request.name.trim();
+        check_printable("name", name)
+            .map_err(|source| SurveyError::InvalidName { project_id, source })?;
         let definition = SurveyDefinition {
-            name: request.name.trim().to_string(),
+            name: name.to_string(),
             description: normalize_description(request.description),
             status: request.status,
             questions: request.questions,
@@ -376,7 +380,14 @@ impl SurveyService {
 
         let mut definition = before.definition();
         if let Some(name) = request.name {
-            definition.name = name.trim().to_string();
+            let name = name.trim();
+            // A name saved before this check is kept when sent back
+            // unchanged; only a new name must be free of control characters.
+            if name != before.name {
+                check_printable("name", name)
+                    .map_err(|source| SurveyError::InvalidName { project_id, source })?;
+            }
+            definition.name = name.to_string();
         }
         if let Some(description) = request.description {
             definition.description = normalize_description(description);
@@ -949,6 +960,91 @@ mod tests {
         assert!(transaction_log(service).is_empty());
     }
 
+    /// A name with a line break, a control character or a bidi override is
+    /// refused on create, by position and code point, before the database.
+    #[tokio::test]
+    async fn create_refuses_a_name_with_control_or_bidi_characters() {
+        for (name, codepoint) in [
+            ("Checkout\nfeedback", "U+000A"),
+            ("Checkout\u{1b}[31m", "U+001B"),
+            ("Checkout\u{7}", "U+0007"),
+            ("Checkout \u{202E}kcabdeef", "U+202E"),
+        ] {
+            let service = service(MockDatabase::new(DatabaseBackend::Postgres));
+            let request = CreateSurvey {
+                name: name.into(),
+                ..create_request(SurveyStatus::Draft)
+            };
+            let error = service.create(7, request).await.unwrap_err();
+            assert!(
+                matches!(&error, SurveyError::InvalidName { project_id: 7, .. }),
+                "{name:?}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(codepoint), "{message}");
+            assert!(!message.contains(name), "the name is echoed raw: {message}");
+            assert!(transaction_log(service).is_empty(), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_refuses_a_new_name_with_a_control_character() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![model(1, 7, "draft")]]);
+        let service = service(db);
+        let error = service
+            .update(
+                7,
+                1,
+                UpdateSurvey {
+                    name: Some("Renamed\u{202E}".into()),
+                    ..UpdateSurvey::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, SurveyError::InvalidName { project_id: 7, .. }),
+            "{error}"
+        );
+        assert!(
+            statements(service)
+                .iter()
+                .all(|sql| !sql.starts_with("UPDATE")),
+            "a refused rename must not write"
+        );
+    }
+
+    /// A survey saved with a control character in its name before the check
+    /// still saves when an edit sends the same name back.
+    #[tokio::test]
+    async fn an_update_keeps_a_name_saved_before_the_check() {
+        let legacy = surveys::Model {
+            name: "Old\u{1b}[31m".into(),
+            ..model(1, 7, "draft")
+        };
+        let after = surveys::Model {
+            description: Some("Edited".into()),
+            ..legacy.clone()
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![legacy.clone()]])
+            .append_query_results(vec![vec![after]]);
+        let (_, saved) = service(db)
+            .update(
+                7,
+                1,
+                UpdateSurvey {
+                    name: Some(legacy.name.clone()),
+                    description: Some(Some("Edited".into())),
+                    ..UpdateSurvey::default()
+                },
+            )
+            .await
+            .expect("an unchanged legacy name is kept");
+        assert_eq!(saved.name, legacy.name);
+    }
+
     #[tokio::test]
     async fn activating_beyond_the_cap_is_refused() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1201,5 +1297,19 @@ mod tests {
             values[0]
         );
         assert!(values[1].contains("\"nps,why\""), "answered: {}", values[1]);
+    }
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::normalize_pagination;
+    use temps_core::config::MAX_PAGE;
+
+    #[test]
+    fn a_huge_page_is_clamped_so_its_offset_still_binds() {
+        let (page, page_size) = normalize_pagination(Some(i64::MAX as u64), None);
+        assert_eq!(page, MAX_PAGE);
+        assert!(i64::try_from((page - 1) * page_size).is_ok());
+        assert_eq!(normalize_pagination(Some(0), Some(0)), (1, 1));
     }
 }

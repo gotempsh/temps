@@ -285,6 +285,7 @@ pub(super) fn start_node_control(
     if let Some(workflow_service) =
         service_context.get_service::<temps_deployments::WorkflowExecutionService>()
     {
+        spawn_abandoned_container_cleanup(workflow_service.clone());
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -306,6 +307,39 @@ pub(super) fn start_node_control(
     }
 
     node_routes
+}
+
+/// Remove the containers of failed and cancelled deployments that nothing
+/// recorded (a restart of this server interrupts a deployment without its
+/// cleanup), and stop the ones kept for their logs when Docker starts them
+/// again. Its own task, one pass at a time, for the same reasons as the
+/// superseded cleanup. The first pass waits until the deployments this start
+/// marked cancelled have settled.
+fn spawn_abandoned_container_cleanup(
+    workflow_service: Arc<temps_deployments::WorkflowExecutionService>,
+) {
+    const FIRST_PASS_AFTER: std::time::Duration = std::time::Duration::from_secs(150);
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + FIRST_PASS_AFTER, EVERY);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut state = temps_deployments::AbandonedCleanupState::default();
+        loop {
+            interval.tick().await;
+            let pass = workflow_service
+                .remove_abandoned_containers(&mut state)
+                .await;
+            if pass.removed > 0 || pass.stopped > 0 {
+                tracing::info!(
+                    removed = pass.removed,
+                    stopped = pass.stopped,
+                    "Cleaned up containers of failed and cancelled deployments"
+                );
+            }
+        }
+    });
+    debug!("Abandoned container cleanup started (every 300s)");
 }
 
 /// The heartbeat's follower of standalone managed services' overlay

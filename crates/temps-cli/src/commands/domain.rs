@@ -1168,6 +1168,33 @@ async fn execute_delete(cmd: DeleteDomainCommand) -> anyhow::Result<()> {
 // Provision domain (HTTP-01)
 // ========================================
 
+/// What to do with a pending provisioning. Without TXT records it is an
+/// HTTP-01 challenge: the proxy serves its token, so the only step left is
+/// validating the order once the CA can reach the domain.
+fn pending_provision_lines(challenge: &DomainChallengeResponse) -> Vec<String> {
+    if challenge.txt_records.is_empty() {
+        return vec![format!(
+            "  {} HTTP-01 challenge started for {}. Once port 80 of this domain reaches the \
+             server, validate it with: temps domain order finalize --domain-id <id>",
+            "⏳".bright_yellow(),
+            challenge.domain.bright_cyan()
+        )];
+    }
+    std::iter::once(format!(
+        "  {} Challenge is pending. DNS records needed:",
+        "⏳".bright_yellow()
+    ))
+    .chain(challenge.txt_records.iter().map(|record| {
+        format!(
+            "    {} {} = {}",
+            "TXT".bright_white(),
+            record.name.bright_cyan(),
+            record.value.bright_white()
+        )
+    }))
+    .collect()
+}
+
 async fn execute_provision(cmd: ProvisionDomainCommand) -> anyhow::Result<()> {
     println!();
     println!(
@@ -1220,17 +1247,8 @@ async fn execute_provision(cmd: ProvisionDomainCommand) -> anyhow::Result<()> {
             print_domain_details(&domain);
         }
         ProvisionApiResponse::Pending(challenge) => {
-            println!(
-                "  {} Challenge is pending. DNS records needed:",
-                "⏳".bright_yellow()
-            );
-            for record in &challenge.txt_records {
-                println!(
-                    "    {} {} = {}",
-                    "TXT".bright_white(),
-                    record.name.bright_cyan(),
-                    record.value.bright_white()
-                );
+            for line in pending_provision_lines(&challenge) {
+                println!("{line}");
             }
         }
         ProvisionApiResponse::Error(err) => {
@@ -2154,6 +2172,34 @@ fn validate_private_key(key_pem: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pending answer without TXT records is an HTTP-01 challenge: the hint
+    /// is the order to finalize, never DNS records to add; with records, the
+    /// records.
+    #[test]
+    fn a_pending_http01_challenge_points_at_finalizing_its_order() {
+        let pending = |txt_records: Vec<TxtRecord>| DomainChallengeResponse {
+            domain: "app.example.com".to_string(),
+            txt_records,
+            status: "challenge_requested".to_string(),
+        };
+        let http01 = pending_provision_lines(&pending(vec![])).join("\n");
+        assert!(http01.contains("app.example.com"), "{http01}");
+        assert!(
+            http01.contains("temps domain order finalize --domain-id"),
+            "{http01}"
+        );
+        assert!(!http01.contains("TXT"), "{http01}");
+
+        let dns = pending_provision_lines(&pending(vec![TxtRecord {
+            name: "_acme-challenge.app.example.com".to_string(),
+            value: "token".to_string(),
+        }]))
+        .join("\n");
+        assert!(dns.contains("DNS records needed"), "{dns}");
+        assert!(dns.contains("_acme-challenge.app.example.com"), "{dns}");
+        assert!(!dns.contains("finalize"), "{dns}");
+    }
     use axum::{
         http::{header, HeaderMap, StatusCode},
         response::{Html, IntoResponse},

@@ -506,6 +506,13 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Deployment State Conflict")
                     .with_detail(err.to_string())
             }
+            // The request is well-formed, but the artifact it would reuse
+            // is gone: the deployment's state does not allow it, not a fault.
+            DeploymentError::RollbackImageMissing { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Rollback Image Missing")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::MicroVmReplicaCannotBePaused { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Deployment Cannot Be Paused")
@@ -792,7 +799,11 @@ pub async fn get_deployment(
     tag = "Projects",
     responses(
         (status = 200, description = "Rollback initiated successfully", body = DeploymentResponse),
+        (status = 400, description = "The deployment cannot be rolled back to in its current state"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access"),
         (status = 404, description = "Project or deployment not found"),
+        (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -5278,6 +5289,7 @@ pub(crate) mod tests {
                 db.clone(),
                 queue_service.clone(),
                 deployment_token_service,
+                encryption_service.clone(),
             )
             .expect("cron service"),
         );
@@ -5299,7 +5311,7 @@ pub(crate) mod tests {
             external_service_manager,
             config_service.clone(),
             dsn_service,
-            encryption_service,
+            encryption_service.clone(),
         ));
 
         let rustfs_service = Arc::new(temps_providers::externalsvc::RustfsService::new(
@@ -5361,6 +5373,14 @@ pub(crate) mod tests {
             Arc::new(temps_core::DockerHandle::available(Arc::new(
                 bollard::Docker::connect_with_local_defaults().expect("docker"),
             ))),
+            Arc::new(
+                crate::services::ci_dispatch::CiDispatchService::new(
+                    db.clone(),
+                    encryption_service.clone(),
+                    temp_dir.clone(),
+                )
+                .expect("CI dispatch service"),
+            ),
         ));
 
         let failure_report_service = Arc::new(

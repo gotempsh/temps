@@ -577,16 +577,45 @@ mod tests {
         assert_eq!(behind[0].applied_change, change);
     }
 
-    /// Numbering the change is bounded too: past its budget it gives up
-    /// (and nothing is waited for) instead of holding the drain.
+    /// Numbering the change is bounded too: when the database stalls it
+    /// gives up at its budget (and nothing is waited for) instead of holding
+    /// the drain.
+    ///
+    /// The stall is real, not a zero budget: `tokio::time::timeout` polls the
+    /// query before its timer, which fires no sooner than the next
+    /// millisecond, so a fast database answers within even `Duration::ZERO`.
+    /// An open `ALTER SEQUENCE` holds a lock `nextval` waits for until the
+    /// transaction ends, so the numbering cannot finish in any budget.
     #[tokio::test]
     async fn numbering_the_change_gives_up_at_its_deadline() {
+        use sea_orm::TransactionTrait;
+
         let Some(database) = database_or_skip().await else {
             return;
         };
         let db = database.db.as_ref();
-        assert_eq!(number_route_change(db, Duration::ZERO).await, None);
-        assert!(!wait_for_separate_proxies(db, Duration::ZERO).await);
+        let blocker = db.begin().await.expect("begin the blocking transaction");
+        blocker
+            .execute_unprepared("ALTER SEQUENCE route_change_seq INCREMENT BY 1")
+            .await
+            .expect("lock route_change_seq");
+
+        let budget = Duration::from_millis(300);
+        let started = tokio::time::Instant::now();
+        assert_eq!(number_route_change(db, budget).await, None);
+        assert!(!wait_for_separate_proxies(db, budget).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "both gave up near their budget, took {:?}",
+            started.elapsed()
+        );
+
+        // Released, the same database numbers changes again: the stall, not
+        // a broken connection, is what made it give up.
+        blocker.rollback().await.expect("release route_change_seq");
+        assert!(number_route_change(db, Duration::from_secs(10))
+            .await
+            .is_some());
     }
 
     /// A proxy process that stopped heartbeating is not waited for.

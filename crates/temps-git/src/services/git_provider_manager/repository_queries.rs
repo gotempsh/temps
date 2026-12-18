@@ -56,6 +56,15 @@ impl GitProviderManager {
         // Get the provider service
         let provider_service = self.get_provider_service(connection.provider_id).await?;
 
+        // A generic Git host has no API to look a commit up. Say so before
+        // its credentials are checked: a public repository on one has none,
+        // and "no access token" would read as a failed lookup.
+        if matches!(provider_service.provider_type(), GitProviderType::Generic) {
+            return Err(GitProviderManagerError::ProviderError(
+                GitProviderError::NotImplemented,
+            ));
+        }
+
         // Get access token (with automatic refresh if needed)
         let access_token = self
             .validate_and_refresh_connection_token(connection_id)
@@ -368,6 +377,57 @@ mod tests {
             Arc::new(GitHubProvider::new(Some(server.url()), auth_method));
         manager.providers_cache.write().await.insert(7, service);
         manager
+    }
+
+    /// A public repository on a generic Git host has no access token, and
+    /// the host no API to look a commit up: the lookup says it cannot be
+    /// done, not that the credentials are missing, so a named commit is
+    /// deployed as given rather than refused.
+    #[tokio::test]
+    async fn a_commit_lookup_on_a_generic_host_without_a_token_is_not_implemented() {
+        use crate::services::generic_provider::GenericProvider;
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        // Only the connection is read; no token is ever asked for.
+        let connection = connection_fixture(11, None);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[connection]])
+                .into_connection(),
+        );
+        let manager = GitProviderManager::new(
+            db.clone(),
+            Arc::new(
+                temps_core::EncryptionService::new(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .expect("test encryption key should be valid"),
+            ),
+            Arc::new(MockJobQueue) as Arc<dyn JobQueue>,
+            create_test_config_service(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+        let generic: Arc<dyn GitProviderService> = Arc::new(GenericProvider::new(
+            None,
+            AuthMethod::OAuth {
+                client_id: String::new(),
+                client_secret: String::new(),
+                redirect_uri: String::new(),
+            },
+        ));
+        manager.providers_cache.write().await.insert(7, generic);
+
+        let error = manager
+            .get_commit_info(11, "owner", "repository", "deadbeef")
+            .await
+            .expect_err("a generic host cannot look a commit up");
+        assert!(
+            matches!(
+                error,
+                GitProviderManagerError::ProviderError(GitProviderError::NotImplemented)
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

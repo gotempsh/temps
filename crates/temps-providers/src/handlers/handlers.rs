@@ -1004,6 +1004,7 @@ async fn create_service(
     let target_project_id = request.project_id;
     let engine = crate::externalsvc::ServiceType::from(request.service_type.clone()).to_string();
 
+    let service_name = request.name.clone();
     let service_config = crate::services::CreateExternalServiceRequest {
         name: request.name.clone(),
         service_type: request.service_type.into(),
@@ -1021,9 +1022,45 @@ async fn create_service(
             .collect(),
     };
 
+    // The creation and everything that follows it (the project link, the
+    // audit entry, monitoring) run in a task of their own: a client that goes
+    // away -- a closed page, a dropped connection, a client timeout -- cancels
+    // only this wait, never a service half created or created but unlinked
+    // and unaudited (#2503).
+    let creation = tokio::spawn(create_service_and_follow_up(
+        app_state.clone(),
+        auth.user_id(),
+        metadata,
+        engine,
+        target_project_id,
+        service_config,
+    ));
+    match creation.await {
+        Ok(result) => result,
+        Err(join_error) => Err(internal_server_error()
+            .detail(format!(
+                "Creating service '{}' stopped before it finished: {join_error}",
+                service_name
+            ))
+            .build()),
+    }
+}
+
+/// Create a service and do what its creation request asked for afterwards:
+/// link it to `target_project_id`, audit it, set up its monitoring. Runs in a
+/// task of its own (see [`create_service`]), so it finishes even when the
+/// request that started it goes away.
+async fn create_service_and_follow_up(
+    app_state: Arc<AppState>,
+    user_id: i32,
+    metadata: RequestMetadata,
+    engine: String,
+    target_project_id: Option<i32>,
+    service_config: crate::services::CreateExternalServiceRequest,
+) -> Result<(StatusCode, Json<crate::services::ExternalServiceInfo>), Problem> {
     match app_state
         .external_service_manager
-        .create_service_for_user(service_config, auth.user_id())
+        .create_service_for_user(service_config, user_id)
         .await
     {
         Ok(service) => {
@@ -1042,7 +1079,7 @@ async fn create_service(
                         &app_state,
                         &service,
                         AuditContext {
-                            user_id: auth.user_id(),
+                            user_id,
                             ip_address: Some(metadata.ip_address.clone()),
                             user_agent: metadata.user_agent.clone(),
                         },
@@ -1079,7 +1116,7 @@ async fn create_service(
                         &app_state,
                         &service,
                         AuditContext {
-                            user_id: auth.user_id(),
+                            user_id,
                             ip_address: Some(metadata.ip_address.clone()),
                             user_agent: metadata.user_agent.clone(),
                         },
@@ -1094,7 +1131,7 @@ async fn create_service(
             // Create audit log with metadata
             let audit = ExternalServiceCreatedAudit {
                 context: AuditContext {
-                    user_id: auth.user_id(),
+                    user_id,
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
@@ -1136,9 +1173,7 @@ async fn create_service(
                     .await
                 {
                     crate::handlers::metrics_handlers::provision_otlp_ingest_key(
-                        &app_state,
-                        &model,
-                        auth.user_id(),
+                        &app_state, &model, user_id,
                     )
                     .await;
                 }
@@ -1171,7 +1206,14 @@ async fn create_service(
             if let Some(problem) = worker_node_required(&e) {
                 return Err(problem);
             }
-            if error_msg.contains("validation failed") {
+            // A rejected name, port or password is the caller's to fix: a
+            // 400 naming the field and the rule, before any container or
+            // volume was created (#2455). Matched on the variant, not on the
+            // message, so a reworded error cannot turn it into a 500.
+            if matches!(
+                e,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ) {
                 return Err(bad_request().detail(&error_msg).build());
             }
             Err(external_service_problem(
@@ -1380,7 +1422,10 @@ async fn update_service(
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
-            if e.to_string().contains("validation failed") {
+            if matches!(
+                e,
+                crate::services::ExternalServiceError::ParameterValidationFailed { .. }
+            ) {
                 Err(bad_request().detail(e.to_string()).build())
             } else {
                 Err(external_service_problem(
@@ -6436,6 +6481,47 @@ mod tests {
                 destinations: Some(0),
             }),
         })
+    }
+
+    #[tokio::test]
+    async fn data_import_writes_require_a_write_grant_on_a_linked_project() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        // The same instance-level User can read both projects but only
+        // write project 7. An unconfirmed replacement must reach validation
+        // for that writer and be denied earlier for the viewer.
+        let start = "/external-services/17/data-imports";
+        let cancel = "/external-services/17/data-imports/42/cancel";
+        let replacement = r#"{"source_url":"postgres://db.example.invalid/app","target_database":"app","replace":true}"#;
+        for (project_id, path, body, expected) in [
+            (99, start, replacement, StatusCode::FORBIDDEN),
+            (99, cancel, "", StatusCode::FORBIDDEN),
+            (7, start, replacement, StatusCode::BAD_REQUEST),
+        ] {
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+                "data-import-project-role-test",
+            ));
+            let (service, mut link) = preview_service(&encryption);
+            link.project_id = project_id;
+            let db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .append_query_results([vec![link]])
+                .into_connection();
+            let mut state = preview_state(Arc::new(db), encryption, vec![project_id]);
+            Arc::get_mut(&mut state)
+                .expect("fresh state")
+                .project_access_checker = Some(Arc::new(NarrowedServiceAccessChecker));
+            let app = crate::handlers::data_import_handlers::configure_routes().with_state(state);
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .extension(test_auth_context_with_role(temps_auth::Role::User))
+                .extension(test_request_metadata())
+                .body(Body::from(body))
+                .expect("data import request");
+            let response = app.oneshot(request).await.expect("data import response");
+            assert_eq!(response.status(), expected, "project {project_id}, {path}");
+        }
     }
 
     #[tokio::test]

@@ -821,6 +821,9 @@ impl DomainService {
     /// not silently un-register it elsewhere unless the caller explicitly
     /// asks for that.
     ///
+    /// Refused (`ReceivingStillConfigured`) while a receiving domain is set up
+    /// on it, since the database would delete its stored mail with it.
+    ///
     /// Regardless of `delete_from_provider`, a provider-side failure (network
     /// error, revoked credentials, the identity-domain mismatch guard
     /// rejecting a stale UUID) never blocks removing Temps' own record — an
@@ -828,6 +831,15 @@ impl DomainService {
     /// local row is also what the authorization/sending checks use.
     pub async fn delete(&self, id: i32, delete_from_provider: bool) -> Result<(), EmailError> {
         let domain = self.get(id).await?;
+        // Before the provider-side identity is touched: a refused deletion
+        // changes nothing. Checked again under a lock before the row goes.
+        crate::services::refuse_while_receiving(
+            self.db.as_ref(),
+            "email domain",
+            id,
+            temps_entities::email_inbound_domains::Column::DomainId,
+        )
+        .await?;
 
         debug!(
             "Deleting domain: {} (delete_from_provider: {})",
@@ -849,10 +861,26 @@ impl DomainService {
             None
         };
 
-        // Delete from database
-        email_domains::Entity::delete_by_id(domain.id)
-            .exec(self.db.as_ref())
+        // Lock, check again and delete in one transaction, so a receiving
+        // domain set up since the check above is never removed by the cascade
+        // without its cleanup.
+        use sea_orm::{QuerySelect, TransactionTrait};
+        let txn = self.db.begin().await?;
+        email_domains::Entity::find_by_id(domain.id)
+            .lock_exclusive()
+            .one(&txn)
             .await?;
+        crate::services::refuse_while_receiving(
+            &txn,
+            "email domain",
+            id,
+            temps_entities::email_inbound_domains::Column::DomainId,
+        )
+        .await?;
+        email_domains::Entity::delete_by_id(domain.id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
 
         if let Some(Err(e)) = provider_delete_result {
             error!(
@@ -1040,6 +1068,7 @@ fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ses_test_endpoint;
     use crate::providers::{DnsRecordStatus, EmailProviderType, MockEmailProvider, SesCredentials};
     use crate::services::provider_service::{CreateProviderRequest, ProviderCredentials};
     use sea_orm::{DatabaseBackend, MockDatabase};
@@ -1181,7 +1210,7 @@ mod tests {
             credentials: ProviderCredentials::Ses(SesCredentials {
                 access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                endpoint_url: None,
+                endpoint_url: Some(ses_test_endpoint()),
             }),
         };
         service.create(request).await.unwrap()
@@ -2037,6 +2066,125 @@ mod tests {
         assert!(
             remaining.is_none(),
             "local record must still be deleted even though the provider was skipped"
+        );
+    }
+
+    /// Deleting a sending domain or provider that still receives mail would
+    /// cascade into the receiving domain and its stored mail and leave the
+    /// SES receipt rule behind: refused with nothing removed. A domain of the
+    /// same provider that does not receive still deletes.
+    #[tokio::test]
+    async fn a_domain_or_provider_that_still_receives_mail_is_not_deleted() {
+        use sea_orm::PaginatorTrait;
+        use temps_entities::email_inbound_domains;
+        let Some((db, domain_service, provider_service)) = setup_test_env().await else {
+            return;
+        };
+        let provider = create_test_provider(&provider_service).await;
+        let receiving = create_test_domain(&db.db, provider.id, "in.example.com").await;
+        let neighbour = create_test_domain(&db.db, provider.id, "send-only.example.com").await;
+        email_inbound_domains::ActiveModel {
+            provider_id: Set(provider.id),
+            domain_id: Set(receiving.id),
+            domain: Set("in.example.com".to_string()),
+            region: Set("us-east-1".to_string()),
+            status: Set("active".to_string()),
+            rule_name: Set("temps-inbound-test".to_string()),
+            retention_days: Set(30),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+
+        let refused = domain_service.delete(receiving.id, false).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(EmailError::ReceivingStillConfigured { receiving_domains, .. })
+                    if receiving_domains == "in.example.com"
+            ),
+            "{refused:?}"
+        );
+        let refused = provider_service.delete(provider.id).await;
+        assert!(
+            matches!(refused, Err(EmailError::ReceivingStillConfigured { .. })),
+            "{refused:?}"
+        );
+        let problem = temps_core::problemdetails::Problem::from(refused.unwrap_err());
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+
+        // Nothing was removed.
+        assert!(email_domains::Entity::find_by_id(receiving.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            email_inbound_domains::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            1
+        );
+        // The neighbour, which receives nothing, still deletes.
+        domain_service.delete(neighbour.id, false).await.unwrap();
+        assert!(email_domains::Entity::find_by_id(neighbour.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Receiving set up while the deletion runs: the setup's insert is not
+    /// committed when the delete starts. The delete waits for it and then
+    /// refuses, instead of letting the cascade remove a receiving domain
+    /// whose AWS resources nothing would clean up.
+    #[tokio::test]
+    async fn receiving_set_up_during_a_delete_is_seen_not_cascaded_away() {
+        use sea_orm::{PaginatorTrait, TransactionTrait};
+        use temps_entities::email_inbound_domains;
+        let Some((db, domain_service, provider_service)) = setup_test_env().await else {
+            return;
+        };
+        let provider = create_test_provider(&provider_service).await;
+        let domain = create_test_domain(&db.db, provider.id, "racing.example.com").await;
+
+        let setup_txn = db.db.begin().await.unwrap();
+        email_inbound_domains::ActiveModel {
+            provider_id: Set(provider.id),
+            domain_id: Set(domain.id),
+            domain: Set("racing.example.com".to_string()),
+            region: Set("us-east-1".to_string()),
+            status: Set("pending".to_string()),
+            rule_name: Set("temps-inbound-race".to_string()),
+            retention_days: Set(30),
+            ..Default::default()
+        }
+        .insert(&setup_txn)
+        .await
+        .unwrap();
+
+        let deleting = tokio::spawn({
+            let domain_service = domain_service.clone();
+            async move { domain_service.delete(domain.id, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!deleting.is_finished(), "the delete waits for the setup");
+        setup_txn.commit().await.unwrap();
+
+        let result = deleting.await.unwrap();
+        assert!(
+            matches!(result, Err(EmailError::ReceivingStillConfigured { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            email_inbound_domains::Entity::find()
+                .count(db.db.as_ref())
+                .await
+                .unwrap(),
+            1,
+            "the receiving domain survives"
         );
     }
 

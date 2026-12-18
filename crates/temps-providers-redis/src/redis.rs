@@ -167,6 +167,14 @@ const MIN_PASSWORD_LENGTH: usize = 8;
 /// Guard operation for a recreate that applies changed overrides.
 const ENV_OVERRIDES_OPERATION: &str = "applying its environment overrides";
 
+/// Guard operation for a recreate that applies the service's stored
+/// configuration: changed environment overrides, or an edited host port.
+const RECONFIGURE_OPERATION: &str = "applying its current configuration";
+
+/// The port Redis listens on inside its container; the host port the service
+/// is configured with is published to it.
+const REDIS_CONTAINER_PORT: &str = "6379/tcp";
+
 /// Environment of a Redis container: the password, then the operator's
 /// overrides (which never name a `REDIS*` variable: the policy refuses them).
 fn redis_container_env(config: &RedisConfig, password: &str) -> Vec<String> {
@@ -615,18 +623,25 @@ impl RedisService {
                 .unwrap_or_default();
 
             if existing_image == config.docker_image {
-                // Same image: only changed environment overrides call for a
-                // new container. Never for an imported, operator-owned one.
+                // Same image: changed environment overrides and an edited
+                // host port call for a new container. Never for an imported,
+                // operator-owned one.
                 let drift = match config.container_name {
                     Some(_) => None,
-                    None => {
+                    None => super::drift_reasons([
                         crate::env_overrides::container_drift(
                             docker,
                             &container_name,
                             &config.env_overrides,
                         )
-                        .await
-                    }
+                        .await,
+                        super::port_util::container_host_port_drift(
+                            docker,
+                            &container_name,
+                            &[(REDIS_CONTAINER_PORT, &config.port)],
+                        )
+                        .await,
+                    ]),
                 };
                 let Some(drift) = drift else {
                     info!(
@@ -636,7 +651,7 @@ impl RedisService {
                     return Ok(());
                 };
                 info!(
-                    "Container {} has environment drift ({}), recreating it",
+                    "Container {} has configuration drift ({}), recreating it",
                     container_name, drift
                 );
                 return super::keep_original_when_untouched(
@@ -645,7 +660,7 @@ impl RedisService {
                         config,
                         password,
                         resource_limits,
-                        ENV_OVERRIDES_OPERATION,
+                        RECONFIGURE_OPERATION,
                     )
                     .await,
                     &self.instance_name(),
@@ -740,7 +755,10 @@ impl RedisService {
 
         let volume_name = format!("redis_data_{}", self.instance_name());
         let mut host_config = bollard::models::HostConfig {
-            port_bindings: Some(crate::utils::local_port_binding("6379/tcp", &config.port)),
+            port_bindings: Some(crate::utils::local_port_binding(
+                REDIS_CONTAINER_PORT,
+                &config.port,
+            )),
             mounts: Some(vec![bollard::models::Mount {
                 target: Some("/data".to_string()),
                 source: Some(volume_name.clone()),
@@ -771,7 +789,7 @@ impl RedisService {
         });
         let container_config = bollard::models::ContainerCreateBody {
             image: Some(config.docker_image.clone()),
-            exposed_ports: Some(Vec::from(["6379/tcp".to_string()])),
+            exposed_ports: Some(Vec::from([REDIS_CONTAINER_PORT.to_string()])),
             env: Some(env_vars),
             labels: Some(
                 container_labels
@@ -3736,6 +3754,182 @@ mod tests {
         )
         .unwrap();
         (docker, created)
+    }
+
+    /// A fake daemon that reports one existing container for `container_name`,
+    /// created from `image`, running, bound to host port `host_port`, with
+    /// `volume` mounted at `/data`. Every create request is recorded; the
+    /// first is refused so the test ends without a real container.
+    async fn daemon_with_container(
+        container_name: &'static str,
+        image: &'static str,
+        host_port: &'static str,
+        volume: &'static str,
+    ) -> (Docker, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::http::{Method, StatusCode, Uri};
+
+        let creates = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = creates.clone();
+        let app = axum::Router::new().fallback(
+            move |method: Method, uri: Uri, body: axum::body::Bytes| {
+                let recorded = recorded.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let summary = serde_json::json!([{
+                        "Id": "oldcontainerid",
+                        "Names": [format!("/{container_name}")],
+                        "Image": image,
+                        "State": "running",
+                    }]);
+                    let inspect = serde_json::json!({
+                        "Id": "oldcontainerid",
+                        "Name": format!("/{container_name}"),
+                        "Config": { "Image": image, "Env": [], "Cmd": [] },
+                        "State": { "Status": "running", "Running": true },
+                        "HostConfig": {
+                            "PortBindings": {
+                                "6379/tcp": [{ "HostIp": "127.0.0.1", "HostPort": host_port }],
+                            },
+                        },
+                        "Mounts": [{
+                            "Type": "volume",
+                            "Name": volume,
+                            "Source": format!("/var/lib/docker/volumes/{volume}/_data"),
+                            "Destination": "/data",
+                        }],
+                    });
+                    if path.ends_with("/containers/create") {
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                            recorded.lock().unwrap_or_else(|e| e.into_inner()).push(value);
+                        }
+                        return (StatusCode::CONFLICT, r#"{"message":"refused"}"#.to_string());
+                    }
+                    if path.ends_with("/containers/json") {
+                        return (StatusCode::OK, summary.to_string());
+                    }
+                    if path.ends_with("/json") && path.contains("/containers/") {
+                        return (StatusCode::OK, inspect.to_string());
+                    }
+                    if path.ends_with("/volumes/create") {
+                        return (
+                            StatusCode::CREATED,
+                            r#"{"Name":"v","Driver":"local","Mountpoint":"/v","Labels":{},"Scope":"local","Options":{}}"#
+                                .to_string(),
+                        );
+                    }
+                    if method == Method::GET && path.ends_with("/networks") {
+                        return (
+                            StatusCode::OK,
+                            serde_json::json!([{ "Name": temps_core::NETWORK_NAME.as_str() }])
+                                .to_string(),
+                        );
+                    }
+                    (StatusCode::OK, "{}".to_string())
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake daemon");
+        let address = listener.local_addr().expect("the fake daemon's address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("connect to the fake daemon");
+        (docker, creates)
+    }
+
+    /// The reported bug (#2454): editing a managed service's `port` was
+    /// stored but never applied, because only an image change made the
+    /// engine replace the container. The container kept the old host port,
+    /// so Temps' own connections to the service went to a port nothing
+    /// answered on and every linked deployment failed.
+    ///
+    /// The replacement must also keep the data: it mounts the service's
+    /// existing `redis_data_<name>` volume at the same place, which is what
+    /// the shared recreate guard requires before it touches anything.
+    #[tokio::test]
+    async fn an_edited_port_recreates_the_container_and_keeps_its_data_volume() {
+        let (docker, creates) = daemon_with_container(
+            "redis-cache",
+            "redis:7.4.10-alpine",
+            "6460",
+            "redis_data_cache",
+        )
+        .await;
+        let service = RedisService::new("cache".to_string(), Arc::new(docker.clone()));
+        let config = RedisConfig {
+            host: "localhost".to_string(),
+            port: "6390".to_string(),
+            password: "pw".to_string(),
+            docker_image: "redis:7.4.10-alpine".to_string(),
+            container_name: None,
+            env_overrides: BTreeMap::new(),
+        };
+
+        // The fake daemon refuses the replacement's create, so the call ends
+        // in an error either way; what matters is that a replacement was
+        // attempted at all, and what it would have been created with.
+        let _ = service
+            .create_container_once(&docker, &config, "pw", &ServiceResourceLimits::default())
+            .await;
+
+        let creates = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let replacement = creates
+            .first()
+            .expect("the container bound to 6460 is replaced when the service now says 6390");
+        assert_eq!(
+            replacement["HostConfig"]["PortBindings"]["6379/tcp"][0]["HostPort"],
+            serde_json::json!("6390"),
+            "the replacement is bound to the edited port: {replacement:#}"
+        );
+        let mounts = replacement["HostConfig"]["Mounts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            mounts.iter().any(|mount| {
+                mount["Source"] == serde_json::json!("redis_data_cache")
+                    && mount["Target"] == serde_json::json!("/data")
+            }),
+            "the replacement mounts the service's existing data volume: {replacement:#}"
+        );
+    }
+
+    /// The port that is already applied must not replace anything: an
+    /// unchanged service would otherwise lose its container on every
+    /// initialization.
+    #[tokio::test]
+    async fn the_applied_port_leaves_the_container_alone() {
+        let (docker, creates) = daemon_with_container(
+            "redis-cache",
+            "redis:7.4.10-alpine",
+            "6460",
+            "redis_data_cache",
+        )
+        .await;
+        let service = RedisService::new("cache".to_string(), Arc::new(docker.clone()));
+        let config = RedisConfig {
+            host: "localhost".to_string(),
+            port: "6460".to_string(),
+            password: "pw".to_string(),
+            docker_image: "redis:7.4.10-alpine".to_string(),
+            container_name: None,
+            env_overrides: BTreeMap::new(),
+        };
+
+        service
+            .create_container_once(&docker, &config, "pw", &ServiceResourceLimits::default())
+            .await
+            .expect("the existing container is reused");
+
+        assert!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "nothing is recreated when the stored port is the one the container is bound to"
+        );
     }
 
     /// Regression test for issue #1780: every recreate of a service overridden

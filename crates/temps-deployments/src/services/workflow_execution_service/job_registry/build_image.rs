@@ -428,17 +428,6 @@ async fn ci_image_builder(
                 deployment.id
             )));
         }
-        let encryption = service.encryption_service.get().ok_or_else(|| {
-            WorkflowExecutionError::InvalidJobConfig(
-                "CI build encryption service unavailable".into(),
-            )
-        })?;
-        let ci_dispatch = crate::services::ci_dispatch::CiDispatchService::new(
-            service.db.clone(),
-            encryption.clone(),
-            service.config_service.data_dir(),
-        )
-        .map_err(|error| WorkflowExecutionError::InvalidJobConfig(error.to_string()))?;
         builder = builder.external_build(true);
         let (target_nodes, target_labels) = resolve_placement_constraints(
             environment.deployment_config.as_ref(),
@@ -485,7 +474,7 @@ async fn ci_image_builder(
                         node_id: selected.node_id,
                         node_name: selected.node_name,
                         builder: Arc::new(crate::services::ci_dispatch::CiImageBuilder {
-                            service: ci_dispatch.clone(),
+                            service: service.ci_dispatch.clone(),
                             deployment_id: deployment.id,
                             target: selected.remote,
                         }),
@@ -509,7 +498,7 @@ async fn ci_image_builder(
                 }
                 builder = builder.build_location_notice(format!("CI builds run remotely. Artifacts use the control plane's daemon because no eligible worker can receive them: {error}"));
                 Arc::new(crate::services::ci_dispatch::CiImageBuilder {
-                    service: ci_dispatch,
+                    service: service.ci_dispatch.clone(),
                     deployment_id: deployment.id,
                     target: service.image_builder.clone(),
                 })

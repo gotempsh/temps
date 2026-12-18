@@ -249,6 +249,52 @@ class RuleTests(unittest.TestCase):
         )
         self.assertEqual(counts(self.root)["temps-demo"].get("reqwest_client_own_tls"), 5)
 
+    def test_rcgen_default_keys_are_counted_in_production_code_only(self) -> None:
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": (
+                    "use rcgen::generate_simple_self_signed;\n"
+                    "// Not this: rcgen::generate_simple_self_signed(names)\n"
+                    "fn own() { let _ = rcgen::generate_simple_self_signed(names); }\n"
+                    "fn named() { let _ = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256); }\n"
+                    "#[cfg(test)]\nmod tests { fn t() { let _ = rcgen::generate_simple_self_signed(names); } }\n"
+                )
+            },
+        )
+        self.assertEqual(counts(self.root)["temps-demo"].get("rcgen_default_key"), 2)
+
+    def test_files_a_test_module_loads_by_path_are_test_code(self) -> None:
+        call = "fn t() { let _ = rcgen::generate_simple_self_signed(names); }\n"
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": '#[path = "wired.rs"]\nmod production;\n#[cfg(test)]\nmod tests;\n',
+                "src/tests.rs": '#[cfg(unix)]\n#[path = "traffic_tests.rs"]\nmod traffic;\n',
+                "src/traffic_tests.rs": (
+                    '#[path = "more_tests.rs"]\n#[allow(dead_code)]\nmod more;\n'
+                    '#[path = "../src/parent_tests.rs"]\nmod parent;\n'
+                    '/*\n#[path = "wired.rs"]\nmod wired;\n*/\n'
+                    'mod nested {\n    #[path = "nested.rs"]\n    mod helper;\n}\n'
+                    "const DOC: &str = r#\"\n#[path = \"quoted.rs\"]\nmod quoted;\n\"#;\n" + call
+                ),
+                "src/more_tests.rs": call,
+                "src/parent_tests.rs": call,
+                # Loaded by production code, or only mentioned in a test file.
+                # The one named in `mod nested` is another directory's.
+                "src/nested.rs": call,
+                "src/wired.rs": call,
+                "src/quoted.rs": call,
+            },
+        )
+        found = rule_drift.collect(self.root)["temps-demo"].findings
+        self.assertEqual(
+            [f.path for f in found if f.metric == "rcgen_default_key"],
+            [f"crates/temps-demo/src/{name}.rs" for name in ("nested", "quoted", "wired")],
+        )
+
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})
         self.assertNotIn("anyhow_in_library", counts(self.root).get("temps-cli", {}))

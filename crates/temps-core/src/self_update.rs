@@ -32,8 +32,9 @@ pub const SELF_UPDATE_JOURNAL_FILE: &str = "self-update.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisorKind {
-    /// Started by systemd (detected via `INVOCATION_ID`). The unit installed by
-    /// `deploy.sh` carries `Restart=always`, so exiting restarts on the new binary.
+    /// Started by systemd (detected via `INVOCATION_ID`). The update exits with a
+    /// non-zero status, which `Restart=always` and `Restart=on-failure` both
+    /// relaunch; a unit whose `Restart=` would not gets a manual restart instead.
     Systemd,
     /// Started by launchd (detected via `XPC_SERVICE_NAME`), the macOS install path.
     Launchd,
@@ -109,6 +110,85 @@ impl SelfUpdateRestartMode {
         match self {
             Self::Automatic => "automatic",
             Self::Manual => "manual",
+        }
+    }
+}
+
+/// How an update puts the new binary into service.
+///
+/// Reported in the capability so the operator knows BEFORE the click whether
+/// the public ports stay up, go down for a restart, or do not change at all —
+/// the three are minutes apart in consequence, and only one of them is
+/// zero-downtime (ADR-130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfUpdatePath {
+    /// Pingora's graceful upgrade: a successor process started from the new
+    /// binary receives the public listening sockets over a unix socket, so
+    /// ports 80/443 never close. Nothing else on the host is interrupted for
+    /// longer than it takes the successor to bind the remaining listeners.
+    SocketHandoff,
+    /// The process exits once the binary is replaced and the supervisor
+    /// relaunches it: the public ports close for the duration of the restart.
+    Restart,
+    /// The binary is replaced and nothing restarts: temps keeps serving the
+    /// OLD version until the operator restarts it themselves.
+    Install,
+}
+
+impl SelfUpdatePath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SocketHandoff => "socket_handoff",
+            Self::Restart => "restart",
+            Self::Install => "install",
+        }
+    }
+
+    /// Whether the public ports keep serving throughout.
+    pub fn is_zero_downtime(self) -> bool {
+        matches!(self, Self::SocketHandoff)
+    }
+}
+
+/// Why an update cannot hand its public listeners to a successor and has to
+/// close them instead. Exactly one is reported — the most fundamental one
+/// wins, so the operator fixes the real obstacle first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfUpdateHandoffBlocker {
+    /// This process does not bind the public ports (`--role=console`), so it
+    /// has no listening sockets to hand over; the sibling `temps proxy`
+    /// holds them.
+    NotServingPublicPorts,
+    /// Pingora transfers listening sockets over `SCM_RIGHTS`, which it
+    /// implements on Linux only.
+    UnsupportedOs,
+    /// Nothing that can be told "the main process is now this other PID":
+    /// launchd, a container, or no supervisor at all.
+    SupervisorCannotFollow,
+    /// systemd runs this unit, but not as `Type=notify` with
+    /// `NotifyAccess=main` or `all`, so the `MAINPID=` notification that
+    /// moves the unit onto the successor would be ignored.
+    UnitNotNotify,
+    /// The data directory is nested too deeply for the handoff's unix
+    /// sockets: their addresses would not fit in `sun_path`, so neither
+    /// process could bind them.
+    SocketPathTooLong,
+    /// Two processes briefly share the host and this one would not fit twice
+    /// in the memory still available.
+    InsufficientMemory,
+}
+
+impl SelfUpdateHandoffBlocker {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotServingPublicPorts => "not_serving_public_ports",
+            Self::UnsupportedOs => "unsupported_os",
+            Self::SupervisorCannotFollow => "supervisor_cannot_follow",
+            Self::UnitNotNotify => "unit_not_notify",
+            Self::SocketPathTooLong => "socket_path_too_long",
+            Self::InsufficientMemory => "insufficient_memory",
         }
     }
 }
@@ -260,6 +340,21 @@ pub struct SelfUpdateCapability {
     /// Whether applying an update also restarts temps, or only installs the
     /// binary and leaves the restart to the operator.
     pub restart_mode: SelfUpdateRestartMode,
+    /// How the new binary is put into service: handed the public listening
+    /// sockets (no downtime), picked up by a restart, or only installed
+    /// (ADR-130). Answered before the click, so "Update now" can say what it
+    /// costs instead of the operator finding out from a dropped connection.
+    #[serde(default = "default_update_path")]
+    pub update_path: SelfUpdatePath,
+    /// Operator-facing explanation of `update_path`, naming the specific
+    /// thing that decided it (the role, the OS, the unit's `Type=`, the
+    /// memory figures) rather than restating the enum.
+    #[serde(default)]
+    pub update_path_reason: String,
+    /// Set iff `update_path` is not `socket_handoff`: the one obstacle to a
+    /// zero-downtime handoff, so the operator can clear it.
+    #[serde(default)]
+    pub handoff_blocker: Option<SelfUpdateHandoffBlocker>,
     /// Absolute path of the binary that would be replaced.
     pub binary_path: String,
     /// Something true about this topology that the operator must know *before*
@@ -281,6 +376,12 @@ pub struct SelfUpdateCapability {
     /// Name of the migration currently running. `Some` while `phase == migrating`
     /// and a migration step is in flight.
     pub current_migration_name: Option<String>,
+}
+
+/// What an update does on an install whose capability predates `update_path`
+/// (a stored or proxied older payload): the behaviour every install had then.
+fn default_update_path() -> SelfUpdatePath {
+    SelfUpdatePath::Restart
 }
 
 /// Accepted-update receipt returned by `start`.
@@ -461,6 +562,45 @@ mod tests {
         assert!(!SelfUpdatePhase::PendingRestart.is_active());
         assert!(!SelfUpdatePhase::Idle.is_active());
         assert!(!SelfUpdatePhase::Failed.is_active());
+    }
+
+    #[test]
+    fn test_only_the_socket_handoff_keeps_the_public_ports_serving() {
+        // The console renders "no downtime" from this and nothing else, so a
+        // new path must decide explicitly whether it earns that claim.
+        assert!(SelfUpdatePath::SocketHandoff.is_zero_downtime());
+        assert!(!SelfUpdatePath::Restart.is_zero_downtime());
+        assert!(!SelfUpdatePath::Install.is_zero_downtime());
+    }
+
+    #[test]
+    fn test_a_capability_without_an_update_path_reads_as_a_restart() {
+        // A payload written before `update_path` existed described an install
+        // that always exited and came back, so that is what it must mean —
+        // never the zero-downtime claim.
+        let json = r#"{
+            "can_apply": true,
+            "blocker": null,
+            "reason": null,
+            "manual_command": "temps upgrade",
+            "current_version": "v0.1.0",
+            "channel": "stable",
+            "channel_is_pinned": false,
+            "supervisor": "systemd",
+            "restart_mode": "automatic",
+            "binary_path": "/usr/local/bin/temps",
+            "caveat": null,
+            "phase": "idle",
+            "phase_error": null,
+            "last_attempt": null,
+            "migrations_applied": null,
+            "migrations_total": null,
+            "current_migration_name": null
+        }"#;
+        let parsed: SelfUpdateCapability = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(parsed.update_path, SelfUpdatePath::Restart);
+        assert_eq!(parsed.handoff_blocker, None);
+        assert_eq!(parsed.update_path_reason, "");
     }
 
     #[test]

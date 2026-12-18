@@ -28,7 +28,7 @@ Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to i
 curl -fsSL https://temps.sh/deploy.sh | bash
 ```
 
-在一台全新的 Ubuntu 24.04 或 22.04 服务器上运行。它会在缺少 Docker 时自动安装，运行 PostgreSQL，把 Temps 设置为带自动 HTTPS 的系统服务，并输出控制台地址和管理员密码。还没有域名？选择 `quick` 模式即可获得 `https://console.<服务器IP>.sslip.io`。
+在一台全新的 Ubuntu 24.04 或 22.04 服务器上运行。它会在缺少 Docker 时自动安装，运行 PostgreSQL，把 Temps 设置为带自动 HTTPS 的系统服务，并输出控制台地址和管理员密码。还没有域名？选择 `quick` 模式即可获得 `https://console.203-0-113-7.sslip.io`（服务器 IP，用短横线连接）。
 
 [快速开始](https://temps.sh/docs/quickstart?utm_source=github&utm_medium=repo&utm_content=install_zh) · [如何选择服务器](https://temps.sh/docs/choosing-a-server?utm_source=github&utm_medium=repo&utm_content=install_zh) · 不想自己维护服务器？ [Temps Cloud](https://temps.sh/pricing?utm_source=github&utm_medium=repo&utm_content=cloud_cta_zh)
 

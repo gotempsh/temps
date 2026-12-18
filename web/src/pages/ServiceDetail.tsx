@@ -115,6 +115,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { TimeAgo } from '@/components/utils/TimeAgo'
 import { ServiceClusterDnsWarning } from '@/components/storage/ServiceClusterDnsWarning'
 import { clusterDnsNeedsRecheck } from '@/components/storage/cluster-dns-warning'
+import { ServiceFailedCallout } from '@/components/storage/ServiceFailedCallout'
 import { ServiceReadinessPanel } from '@/components/storage/ServiceReadinessPanel'
 import { serviceRefetchInterval } from '@/lib/service-readiness'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
@@ -1138,6 +1139,21 @@ export function ServiceDetail() {
               retryPending={startService.isPending}
               onTryAnotherImage={() => setIsUpgradeDialogOpen(true)}
               onRecreate={() => setIsDeleteDialogOpen(true)}
+            />
+
+            {/*
+              Why a standalone service failed when the readiness panel has
+              nothing to say, such as a creation that was interrupted, with
+              Start and Delete. Renders nothing otherwise.
+            */}
+            <ServiceFailedCallout
+              status={service.service.status}
+              topology={service.service.topology}
+              errorMessage={service.service.error_message}
+              readiness={service.service.readiness}
+              onStart={handleServiceAction}
+              startPending={startService.isPending}
+              onDelete={() => setIsDeleteDialogOpen(true)}
             />
 
             {/*

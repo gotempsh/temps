@@ -4,6 +4,16 @@
 //! Retention, expiry deadlines, previews and the cleanup of expired backups.
 
 use super::*;
+use chrono::Datelike;
+
+/// Longest retention a schedule may be given: ten years, the same bound as
+/// the per-database backup schedules.
+///
+/// It is checked when a schedule is written. A schedule stored before the
+/// bound existed keeps its own period; it is never shortened, because that
+/// would delete backups their owner meant to keep.
+pub(crate) const MAX_SCHEDULE_RETENTION_DAYS: i32 =
+    crate::services::database_backup::MAX_RETENTION_DAYS;
 
 pub(super) fn validate_retention_period(days: i32) -> Result<(), BackupError> {
     if days < 1 {
@@ -11,13 +21,30 @@ pub(super) fn validate_retention_period(days: i32) -> Result<(), BackupError> {
             "retention_period must be >= 1".to_string(),
         ));
     }
+    if days > MAX_SCHEDULE_RETENTION_DAYS {
+        return Err(BackupError::Validation(format!(
+            "retention_period must be <= {MAX_SCHEDULE_RETENTION_DAYS} days (got {days})"
+        )));
+    }
     Ok(())
 }
 
+/// The moment before which a schedule's backups have expired.
+///
+/// Fails for a period no date can express, which the caller must treat as
+/// "nothing expires", never as a reason to delete. Periods above
+/// [`MAX_SCHEDULE_RETENTION_DAYS`] that a date can express are used as they
+/// are. A cutoff before year 1 is refused even where chrono could hold it:
+/// PostgreSQL cannot, and would fail the query instead.
 pub(super) fn retention_cutoff(days: i32) -> Result<DateTime<Utc>, BackupError> {
-    validate_retention_period(days)?;
+    if days < 1 {
+        return Err(BackupError::Validation(
+            "retention_period must be >= 1".to_string(),
+        ));
+    }
     Utc::now()
         .checked_sub_signed(Duration::days(i64::from(days)))
+        .filter(|cutoff| cutoff.year() >= 1)
         .ok_or_else(|| {
             BackupError::Validation(format!(
                 "retention_period {} days is outside the supported date range",
@@ -156,7 +183,33 @@ impl BackupService {
 
         for schedule in &schedules {
             if schedule.retention_period > 0 {
-                let cutoff = retention_cutoff(schedule.retention_period)?;
+                // One schedule whose period cannot be evaluated keeps all its
+                // backups and is reported; the others are still cleaned up.
+                let cutoff = match retention_cutoff(schedule.retention_period) {
+                    Ok(cutoff) => cutoff,
+                    Err(e) => {
+                        error!(
+                            schedule_id = schedule.id,
+                            schedule_name = %schedule.name,
+                            retention_period_days = schedule.retention_period,
+                            error = %e,
+                            "Skipping retention for a backup schedule whose retention period cannot be evaluated; its backups are kept until the period is fixed"
+                        );
+                        report.failed += 1;
+                        if report.failures.len() < 100 {
+                            report.failures.push(RetentionCleanupFailure {
+                                backup_id: format!("schedule:{}", schedule.id),
+                                reason: format!(
+                                    "Backup schedule '{}' (id {}) was skipped and its backups were kept: {}. Set a retention period between 1 and {} days",
+                                    schedule.name, schedule.id, e, MAX_SCHEDULE_RETENTION_DAYS
+                                ),
+                                partial: false,
+                                deleted_objects: 0,
+                            });
+                        }
+                        continue;
+                    }
+                };
                 let mut last_id = 0;
                 loop {
                     use sea_orm::QuerySelect;
@@ -394,6 +447,156 @@ mod tests {
         assert!(validate_retention_period(-1).is_err());
         assert!(validate_retention_period(1).is_ok());
         assert!(validate_retention_period(3650).is_ok());
+        assert_eq!(MAX_SCHEDULE_RETENTION_DAYS, 3650);
+        let error = validate_retention_period(MAX_SCHEDULE_RETENTION_DAYS + 1)
+            .expect_err("a period above the cap must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "Validation error: retention_period must be <= 3650 days (got 3651)"
+        );
+        assert!(validate_retention_period(i32::MAX).is_err());
+    }
+
+    /// A stored period above the cap that a date can still express keeps
+    /// working as written: it is never shortened. Periods no PostgreSQL
+    /// timestamp can express are refused instead of producing a cutoff.
+    #[test]
+    fn retention_cutoff_keeps_long_periods_and_refuses_unrepresentable_ones() {
+        let cutoff = retention_cutoff(36_500).expect("a century is representable");
+        let expected = Utc::now() - Duration::days(36_500);
+        assert!((cutoff - expected).num_seconds().abs() < 60, "{cutoff}");
+        for days in [10_000_000, 100_000_000, i32::MAX] {
+            let error = retention_cutoff(days).expect_err("no date can hold this cutoff");
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the supported date range"),
+                "{days}: {error}"
+            );
+        }
+    }
+
+    fn mock_service(db: Arc<sea_orm::DatabaseConnection>) -> BackupService {
+        BackupService::new(
+            db.clone(),
+            create_mock_external_service_manager(db),
+            create_mock_alarm_service(),
+            create_mock_config_service(),
+            Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
+            Arc::new(NoopJobQueue),
+        )
+    }
+
+    fn schedule_with_retention(id: i32, retention_period: i32) -> backup_schedules::Model {
+        backup_schedules::Model {
+            retention_period,
+            ..make_test_schedule(id, 1)
+        }
+    }
+
+    /// Schedules whose period cannot be evaluated are reported and skipped
+    /// without a single query for their backups, and the schedule after them
+    /// is still previewed (#2483: one bad schedule used to stop cleanup for
+    /// every schedule).
+    #[tokio::test]
+    async fn unscoped_preview_skips_unevaluable_schedules_and_previews_the_rest() {
+        let healthy = schedule_with_retention(4, 7);
+        let mut expired_backup = make_test_backup_model(41);
+        expired_backup.schedule_id = Some(healthy.id);
+        expired_backup.started_at = Utc::now() - Duration::days(8);
+
+        // Query sequence: every schedule, then the healthy schedule's one
+        // candidate batch and an empty batch. A query for a skipped schedule's
+        // backups would consume these results and fail the assertions.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![
+                    schedule_with_retention(1, i32::MAX),
+                    schedule_with_retention(2, 100_000_000),
+                    schedule_with_retention(3, 10_000_000),
+                    healthy,
+                ]])
+                .append_query_results(vec![vec![expired_backup], vec![]])
+                .into_connection(),
+        );
+        let service = mock_service(db.clone());
+
+        let report = service
+            .preview_retention(None)
+            .await
+            .expect("one schedule's bad period must not fail the whole preview");
+
+        assert_eq!(report.expired, 1);
+        assert_eq!(report.candidate_backup_ids, vec!["uuid-41"]);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.failed, 3);
+        let skipped: Vec<&str> = report
+            .failures
+            .iter()
+            .map(|failure| failure.backup_id.as_str())
+            .collect();
+        assert_eq!(skipped, vec!["schedule:1", "schedule:2", "schedule:3"]);
+        for failure in &report.failures {
+            assert!(
+                failure
+                    .reason
+                    .contains("was skipped and its backups were kept")
+                    && failure
+                        .reason
+                        .contains("Set a retention period between 1 and 3650 days"),
+                "{}",
+                failure.reason
+            );
+            assert!(!failure.partial);
+            assert_eq!(failure.deleted_objects, 0);
+        }
+        assert!(report.failures[0].reason.contains("test-schedule-1"));
+
+        drop(service);
+        let statements = Arc::try_unwrap(db)
+            .expect("service dropped, leaving one database reference")
+            .into_transaction_log();
+        assert_eq!(
+            statements.len(),
+            3,
+            "no query may run for a skipped schedule"
+        );
+    }
+
+    /// The deleting run behaves the same: it returns a report instead of an
+    /// error, deletes nothing for the skipped schedule and still checks the
+    /// healthy one.
+    #[tokio::test]
+    async fn unscoped_cleanup_reports_unevaluable_schedule_and_keeps_its_backups() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![
+                    schedule_with_retention(1, i32::MAX),
+                    schedule_with_retention(2, 7),
+                ]])
+                // The healthy schedule has nothing expired.
+                .append_query_results(vec![Vec::<temps_entities::backups::Model>::new()])
+                .into_connection(),
+        );
+        let service = mock_service(db.clone());
+
+        let report = service
+            .enforce_retention(None, None)
+            .await
+            .expect("one schedule's bad period must not fail the cleanup");
+
+        assert!(!report.dry_run);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.failures[0].backup_id, "schedule:1");
+
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped, leaving one database reference")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "the healthy schedule must still be queried");
+        let sql = format!("{log:?}");
+        assert!(!sql.contains("DELETE"), "{sql}");
     }
 
     #[tokio::test]

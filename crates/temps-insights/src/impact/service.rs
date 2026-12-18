@@ -288,6 +288,178 @@ pub fn first_line(text: &str) -> String {
         .collect()
 }
 
+/// Resolve the change a comparison is about: look it up in the project, or
+/// refuse it as the run endpoint does. Saved insights check their definition
+/// with this too, so one that is accepted can run.
+pub(crate) async fn resolve_change(
+    db: &DatabaseConnection,
+    project_id: i32,
+    kind: ChangeKind,
+    id: Option<i64>,
+    at: Option<DateTime<Utc>>,
+) -> Result<ChangeEvent, InsightsError> {
+    let need_id = || {
+        id.ok_or_else(|| {
+            InsightsError::validation(
+                project_id,
+                format!("change_id is required for a {kind:?} change"),
+            )
+        })
+    };
+    match kind {
+        ChangeKind::Instant => {
+            let at = at.ok_or_else(|| {
+                InsightsError::validation(project_id, "`at` is required for an instant")
+            })?;
+            // The other kinds look the change up in the project; an
+            // instant names none, so the project is checked on its own.
+            crate::common::ensure_project(db, project_id).await?;
+            Ok(ChangeEvent {
+                kind,
+                id: None,
+                at,
+                ended_at: None,
+                label: format!("{}", at.format("%Y-%m-%dT%H:%M:%SZ")),
+                api_path: None,
+            })
+        }
+        ChangeKind::Deployment => {
+            let id = i32::try_from(need_id()?)
+                .map_err(|_| InsightsError::validation(project_id, "change_id is out of range"))?;
+            deployment(db, project_id, id).await
+        }
+        ChangeKind::FlagChange => flag_change(db, project_id, need_id()?).await,
+        ChangeKind::Alarm => {
+            let id = i32::try_from(need_id()?)
+                .map_err(|_| InsightsError::validation(project_id, "change_id is out of range"))?;
+            alarm(db, project_id, id).await
+        }
+    }
+}
+
+async fn deployment(
+    db: &DatabaseConnection,
+    project_id: i32,
+    deployment_id: i32,
+) -> Result<ChangeEvent, InsightsError> {
+    let mut b = Binds::default();
+    let sql = format!(
+        "SELECT id, COALESCE(ready_at, created_at) AS at, commit_message FROM deployments \
+         WHERE project_id = {} AND id = {}",
+        b.push(project_id),
+        b.push(deployment_id)
+    );
+    let row = DeploymentRow::find_by_statement(statement(sql, b))
+        .one(db)
+        .await
+        .map_err(InsightsError::db(
+            project_id,
+            format!("load deployment {deployment_id}"),
+        ))?
+        .ok_or(InsightsError::ResourceNotFound {
+            project_id,
+            resource: "Deployment",
+            id: deployment_id.to_string(),
+        })?;
+    Ok(ChangeEvent {
+        kind: ChangeKind::Deployment,
+        id: Some(i64::from(row.id)),
+        at: row.at,
+        ended_at: None,
+        label: row
+            .commit_message
+            .as_deref()
+            .map(first_line)
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| format!("Deployment {}", row.id)),
+        api_path: Some(format!("/projects/{project_id}/deployments/{}", row.id)),
+    })
+}
+
+async fn flag_change(
+    db: &DatabaseConnection,
+    project_id: i32,
+    audit_id: i64,
+) -> Result<ChangeEvent, InsightsError> {
+    let id = i32::try_from(audit_id)
+        .map_err(|_| InsightsError::validation(project_id, "change_id is out of range"))?;
+    let mut b = Binds::default();
+    let ops = b.push(
+        FLAG_CHANGE_OPERATIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+    );
+    let sql = format!(
+        "SELECT id, audit_date AS at, operation_type, (data::jsonb ->> 'key') AS flag_key \
+         FROM audit_logs \
+         WHERE id = {} AND operation_type = ANY({ops}::text[]) \
+           AND (data::jsonb ->> 'project_id') = {}",
+        b.push(id),
+        b.push(project_id.to_string())
+    );
+    let row = FlagChangeRow::find_by_statement(statement(sql, b))
+        .one(db)
+        .await
+        .map_err(InsightsError::db(
+            project_id,
+            format!("load flag change {audit_id}"),
+        ))?
+        .ok_or(InsightsError::ResourceNotFound {
+            project_id,
+            resource: "Flag change",
+            id: audit_id.to_string(),
+        })?;
+    let key = row.flag_key.unwrap_or_default();
+    Ok(ChangeEvent {
+        kind: ChangeKind::FlagChange,
+        id: Some(i64::from(row.id)),
+        at: row.at,
+        ended_at: None,
+        label: format!(
+            "{} {}",
+            row.operation_type
+                .trim_start_matches("FEATURE_FLAG_")
+                .to_lowercase(),
+            key
+        ),
+        api_path: (!key.is_empty()).then(|| format!("/projects/{project_id}/flags/{key}")),
+    })
+}
+
+async fn alarm(
+    db: &DatabaseConnection,
+    project_id: i32,
+    alarm_id: i32,
+) -> Result<ChangeEvent, InsightsError> {
+    let mut b = Binds::default();
+    let sql = format!(
+        "SELECT id, fired_at, resolved_at, title FROM alarms WHERE project_id = {} AND id = {}",
+        b.push(project_id),
+        b.push(alarm_id)
+    );
+    let row = AlarmRow::find_by_statement(statement(sql, b))
+        .one(db)
+        .await
+        .map_err(InsightsError::db(
+            project_id,
+            format!("load alarm {alarm_id}"),
+        ))?
+        .ok_or(InsightsError::ResourceNotFound {
+            project_id,
+            resource: "Alarm",
+            id: alarm_id.to_string(),
+        })?;
+    Ok(ChangeEvent {
+        kind: ChangeKind::Alarm,
+        id: Some(i64::from(row.id)),
+        at: row.fired_at,
+        ended_at: row.resolved_at,
+        label: row.title,
+        api_path: Some(format!("/projects/{project_id}/alarms")),
+    })
+}
+
 impl ImpactService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -346,45 +518,7 @@ impl ImpactService {
         id: Option<i64>,
         at: Option<DateTime<Utc>>,
     ) -> Result<ChangeEvent, InsightsError> {
-        let need_id = || {
-            id.ok_or_else(|| {
-                InsightsError::validation(
-                    project_id,
-                    format!("change_id is required for a {kind:?} change"),
-                )
-            })
-        };
-        match kind {
-            ChangeKind::Instant => {
-                let at = at.ok_or_else(|| {
-                    InsightsError::validation(project_id, "`at` is required for an instant")
-                })?;
-                // The other kinds look the change up in the project; an
-                // instant names none, so the project is checked on its own.
-                crate::common::ensure_project(self.db.as_ref(), project_id).await?;
-                Ok(ChangeEvent {
-                    kind,
-                    id: None,
-                    at,
-                    ended_at: None,
-                    label: format!("{}", at.format("%Y-%m-%dT%H:%M:%SZ")),
-                    api_path: None,
-                })
-            }
-            ChangeKind::Deployment => {
-                let id = i32::try_from(need_id()?).map_err(|_| {
-                    InsightsError::validation(project_id, "change_id is out of range")
-                })?;
-                self.deployment(project_id, id).await
-            }
-            ChangeKind::FlagChange => self.flag_change(project_id, need_id()?).await,
-            ChangeKind::Alarm => {
-                let id = i32::try_from(need_id()?).map_err(|_| {
-                    InsightsError::validation(project_id, "change_id is out of range")
-                })?;
-                self.alarm(project_id, id).await
-            }
-        }
+        resolve_change(self.db.as_ref(), project_id, kind, id, at).await
     }
 
     pub async fn deployment(
@@ -392,118 +526,7 @@ impl ImpactService {
         project_id: i32,
         deployment_id: i32,
     ) -> Result<ChangeEvent, InsightsError> {
-        let mut b = Binds::default();
-        let sql = format!(
-            "SELECT id, COALESCE(ready_at, created_at) AS at, commit_message FROM deployments \
-             WHERE project_id = {} AND id = {}",
-            b.push(project_id),
-            b.push(deployment_id)
-        );
-        let row = DeploymentRow::find_by_statement(statement(sql, b))
-            .one(self.db.as_ref())
-            .await
-            .map_err(InsightsError::db(
-                project_id,
-                format!("load deployment {deployment_id}"),
-            ))?
-            .ok_or(InsightsError::ResourceNotFound {
-                project_id,
-                resource: "Deployment",
-                id: deployment_id.to_string(),
-            })?;
-        Ok(ChangeEvent {
-            kind: ChangeKind::Deployment,
-            id: Some(i64::from(row.id)),
-            at: row.at,
-            ended_at: None,
-            label: row
-                .commit_message
-                .as_deref()
-                .map(first_line)
-                .filter(|l| !l.is_empty())
-                .unwrap_or_else(|| format!("Deployment {}", row.id)),
-            api_path: Some(format!("/projects/{project_id}/deployments/{}", row.id)),
-        })
-    }
-
-    async fn flag_change(
-        &self,
-        project_id: i32,
-        audit_id: i64,
-    ) -> Result<ChangeEvent, InsightsError> {
-        let id = i32::try_from(audit_id)
-            .map_err(|_| InsightsError::validation(project_id, "change_id is out of range"))?;
-        let mut b = Binds::default();
-        let ops = b.push(
-            FLAG_CHANGE_OPERATIONS
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
-        );
-        let sql = format!(
-            "SELECT id, audit_date AS at, operation_type, (data::jsonb ->> 'key') AS flag_key \
-             FROM audit_logs \
-             WHERE id = {} AND operation_type = ANY({ops}::text[]) \
-               AND (data::jsonb ->> 'project_id') = {}",
-            b.push(id),
-            b.push(project_id.to_string())
-        );
-        let row = FlagChangeRow::find_by_statement(statement(sql, b))
-            .one(self.db.as_ref())
-            .await
-            .map_err(InsightsError::db(
-                project_id,
-                format!("load flag change {audit_id}"),
-            ))?
-            .ok_or(InsightsError::ResourceNotFound {
-                project_id,
-                resource: "Flag change",
-                id: audit_id.to_string(),
-            })?;
-        let key = row.flag_key.unwrap_or_default();
-        Ok(ChangeEvent {
-            kind: ChangeKind::FlagChange,
-            id: Some(i64::from(row.id)),
-            at: row.at,
-            ended_at: None,
-            label: format!(
-                "{} {}",
-                row.operation_type
-                    .trim_start_matches("FEATURE_FLAG_")
-                    .to_lowercase(),
-                key
-            ),
-            api_path: (!key.is_empty()).then(|| format!("/projects/{project_id}/flags/{key}")),
-        })
-    }
-
-    async fn alarm(&self, project_id: i32, alarm_id: i32) -> Result<ChangeEvent, InsightsError> {
-        let mut b = Binds::default();
-        let sql = format!(
-            "SELECT id, fired_at, resolved_at, title FROM alarms WHERE project_id = {} AND id = {}",
-            b.push(project_id),
-            b.push(alarm_id)
-        );
-        let row = AlarmRow::find_by_statement(statement(sql, b))
-            .one(self.db.as_ref())
-            .await
-            .map_err(InsightsError::db(
-                project_id,
-                format!("load alarm {alarm_id}"),
-            ))?
-            .ok_or(InsightsError::ResourceNotFound {
-                project_id,
-                resource: "Alarm",
-                id: alarm_id.to_string(),
-            })?;
-        Ok(ChangeEvent {
-            kind: ChangeKind::Alarm,
-            id: Some(i64::from(row.id)),
-            at: row.fired_at,
-            ended_at: row.resolved_at,
-            label: row.title,
-            api_path: Some(format!("/projects/{project_id}/alarms")),
-        })
+        deployment(self.db.as_ref(), project_id, deployment_id).await
     }
 
     /// Compare `metrics` around `change`.

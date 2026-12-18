@@ -465,6 +465,7 @@ async fn receive_build(
             .build_image_with_callback(BuildRequestWithCallback {
                 request,
                 log_callback: Some(callback),
+                output_secrets: Default::default(),
             })
             .await?;
         if let Some(expected) = requested_platform {
@@ -1159,6 +1160,7 @@ mod tests {
             self.build_image_with_callback(BuildRequestWithCallback {
                 request,
                 log_callback: None,
+                output_secrets: Default::default(),
             })
             .await
         }
@@ -1332,6 +1334,7 @@ mod tests {
                     log_path: source.path().join("build.log"),
                 },
                 log_callback: Some(callback),
+                output_secrets: Default::default(),
             },
         )
         .await

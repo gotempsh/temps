@@ -580,13 +580,18 @@ impl CertificateLoader {
     }
 
     fn generate_self_signed_origin_cert(sni: &str) -> Result<CachedCert> {
-        let certified =
-            rcgen::generate_simple_self_signed(vec![sni.to_string()]).map_err(|error| {
+        // `rcgen::generate_simple_self_signed` with the key algorithm named.
+        let (cert, signing_key) = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .and_then(|key| {
+                let params = rcgen::CertificateParams::new(vec![sni.to_string()])?;
+                Ok((params.self_signed(&key)?, key))
+            })
+            .map_err(|error| {
                 anyhow::anyhow!("failed to generate origin certificate for {sni}: {error}")
             })?;
         Ok(CachedCert::new(
-            vec![certified.cert.der().to_vec()],
-            certified.signing_key.serialize_der(),
+            vec![cert.der().to_vec()],
+            signing_key.serialize_der(),
             CachedKeyType::Pkcs8,
         ))
     }
@@ -824,6 +829,21 @@ mod tests {
 
         assert!(cached.openssl_identity().is_err());
         assert!(cached.openssl_identity().is_err());
+    }
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to.
+    #[test]
+    fn a_self_signed_origin_certificate_has_a_p256_key() {
+        let cached = CertificateLoader::generate_self_signed_origin_cert("preview.example.com")
+            .expect("generate origin certificate");
+        let key = rcgen::KeyPair::try_from(cached.key_der.as_slice()).expect("parse key");
+        assert_eq!(key.algorithm(), &rcgen::PKCS_ECDSA_P256_SHA256);
+
+        let identity = cached.openssl_identity().expect("parse identity");
+        assert!(identity.chain[0]
+            .public_key()
+            .expect("leaf public key")
+            .public_eq(&identity.key));
     }
 
     #[test]

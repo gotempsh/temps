@@ -19,14 +19,17 @@
 //! 4. **role**: build-only nodes never host replicas; a dedicated node
 //!    (`temps.sh/role=dedicated`) only hosts placements that pin it by id;
 //! 5. **labels** (`target_labels` semantics: keys AND, array values OR);
-//! 6. **architecture**: no image for the node's platform (an unreported
+//! 6. **blocked**: an almost full disk, or an address app ports are never
+//!    published on ([`NodePlacementBlock`]); a node that reports no disk data
+//!    is kept;
+//! 7. **architecture**: no image for the node's platform (an unreported
 //!    platform keeps the node, with a warning);
-//! 7. **driver capability**: the node's runtime cannot provide the
+//! 8. **driver capability**: the node's runtime cannot provide the
 //!    requested isolation;
-//! 8. **socket grant** (ADR-045): the project is declared and this node does
+//! 9. **socket grant** (ADR-045): the project is declared and this node does
 //!    not grant it;
-//! 9. **capacity on enforcing nodes**: the reservations, plus this
-//!    placement, exceed capacity minus `system_reserved`.
+//! 10. **capacity on enforcing nodes**: the reservations, plus this
+//!     placement, exceed capacity minus `system_reserved`.
 //!
 //! The errors are decided on the sets `NodeScheduler` decided them on: a node
 //! the label selector excludes counts as never considered (as it is dropped
@@ -54,6 +57,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
+use temps_core::node_placement::NodePlacementBlock;
 use temps_entities::node_resource_settings::{NodeResourcePolicy, SystemReserved};
 use temps_workload::{Isolation, PlacementSpec, Resources, WorkloadKind};
 
@@ -266,6 +270,10 @@ pub struct NodeFacts {
     /// Whether the last heartbeat is within the threshold. Always `true`
     /// for the control plane.
     pub heartbeat_fresh: bool,
+    /// Why the node cannot take workloads although it is online (an almost
+    /// full disk, an address app ports are never published on). Always
+    /// `None` for the control plane.
+    pub block: Option<NodePlacementBlock>,
     pub role: NodeRole,
     /// Label values as strings (`target_labels` compares them as strings).
     pub labels: BTreeMap<String, String>,
@@ -316,6 +324,7 @@ impl NodeFacts {
             name: "control-plane".to_string(),
             status: "active".to_string(),
             heartbeat_fresh: true,
+            block: None,
             role: NodeRole::Ordinary,
             labels: BTreeMap::new(),
             architecture,
@@ -489,6 +498,11 @@ pub enum ExclusionReason {
     Edge,
     /// Dedicated, and this placement does not pin it.
     Dedicated,
+    /// Online, but it cannot take workloads: an almost full disk, or an
+    /// address app ports are never published on.
+    Blocked {
+        block: NodePlacementBlock,
+    },
     /// Its labels do not satisfy the selector.
     LabelMismatch,
     IncompatibleArchitecture {
@@ -522,7 +536,8 @@ pub enum ExclusionReason {
 
 impl ExclusionReason {
     /// Counted by the anti-affinity shortfall: permanent reasons. Load,
-    /// availability and dedication are not (`NodeScheduler`'s rule).
+    /// availability (a blocked node included) and dedication are not
+    /// (`NodeScheduler`'s rule).
     fn counts_toward_shortfall(&self) -> bool {
         matches!(
             self,
@@ -546,6 +561,7 @@ impl ExclusionReason {
             ExclusionReason::BuildOnly => "BuildOnlyNode",
             ExclusionReason::Edge => "EdgeNode",
             ExclusionReason::Dedicated => "DedicatedNode",
+            ExclusionReason::Blocked { block } => block.code(),
             ExclusionReason::LabelMismatch => "LabelMismatch",
             ExclusionReason::IncompatibleArchitecture { .. } => "IncompatibleArchitecture",
             ExclusionReason::UnverifiedArchitecture => "UnverifiedArchitecture",
@@ -578,6 +594,7 @@ impl fmt::Display for ExclusionReason {
                 "is dedicated (temps.sh/role=dedicated) and only runs placements that pin it \
                  in target_nodes",
             ),
+            ExclusionReason::Blocked { block } => write!(f, "{block}"),
             ExclusionReason::LabelMismatch => f.write_str("does not match the label selector"),
             ExclusionReason::IncompatibleArchitecture {
                 node_platform,
@@ -676,6 +693,10 @@ pub enum ScheduleError {
          Pin one by id to use it"
     )]
     DedicatedNodesNotPinned { excluded: String },
+    /// At least one worker is online but blocked ([`ExclusionReason::Blocked`])
+    /// and nothing else can take it.
+    #[error("no node can take it: {excluded}")]
+    WorkersBlocked { excluded: String },
     #[error("no node satisfies the placement constraints: {excluded}")]
     PlacementConstraintsUnsatisfied { excluded: String },
     #[error("anti-affinity needs {replicas} nodes, {available} can run it ({cause}): {excluded}")]
@@ -722,6 +743,7 @@ impl ScheduleError {
         match self {
             ScheduleError::LocalWorkloadsDisabled { .. } => "LocalWorkloadsDisabled",
             ScheduleError::DedicatedNodesNotPinned { .. } => "DedicatedNodesNotPinned",
+            ScheduleError::WorkersBlocked { .. } => "WorkersBlocked",
             ScheduleError::PlacementConstraintsUnsatisfied { .. } => {
                 "PlacementConstraintsUnsatisfied"
             }
@@ -936,6 +958,11 @@ impl UnifiedScheduler {
         }
         if !request.placement.labels_match(&node.labels) {
             return Some(ExclusionReason::LabelMismatch);
+        }
+        if let Some(block) = &node.block {
+            return Some(ExclusionReason::Blocked {
+                block: block.clone(),
+            });
         }
         if !request.image_platforms.is_empty() {
             if let Some(platform) = node.architecture.as_deref() {
@@ -1153,14 +1180,34 @@ impl UnifiedScheduler {
 
         if let Some(gate) = &request.socket_gate {
             if socket_survivors == 0 && !(local_enabled && local_grants_socket) {
+                // Only a blocked host that grants the socket explains the
+                // refusal: a blocked host without the grant could not take it
+                // either way.
+                let blocked: Vec<&NodeExclusion> = hard
+                    .iter()
+                    .copied()
+                    .filter(|e| matches!(e.reason, ExclusionReason::Blocked { .. }))
+                    .filter(|e| {
+                        nodes
+                            .iter()
+                            .any(|node| node.id == e.node_id && node.grants_socket)
+                    })
+                    .collect();
+                let mut reason = "no schedulable host grants it: the granting hosts are inactive, \
+                     draining, dedicated to environments that pin them, or excluded by the \
+                     requested node/label placement"
+                    .to_string();
+                if !blocked.is_empty() {
+                    reason = format!(
+                        "no schedulable host grants it: {}",
+                        join_exclusions(&blocked)
+                    );
+                }
                 return Err(Rejected::new(
                     &exclusions,
                     ScheduleError::DockerSocketNotSchedulable {
                         project_slug: gate.project_slug.clone(),
-                        reason: "no schedulable host grants it: the granting hosts are inactive, \
-                             draining, dedicated to environments that pin them, or excluded by \
-                             the requested node/label placement"
-                            .to_string(),
+                        reason,
                     },
                 ));
             }
@@ -1169,6 +1216,19 @@ impl UnifiedScheduler {
             return Err(Rejected::new(
                 &exclusions,
                 ScheduleError::LocalWorkloadsDisabled { replicas },
+            ));
+        }
+        if eligible.is_empty()
+            && !include_local
+            && hard
+                .iter()
+                .any(|e| matches!(e.reason, ExclusionReason::Blocked { .. }))
+        {
+            return Err(Rejected::new(
+                &exclusions,
+                ScheduleError::WorkersBlocked {
+                    excluded: join_exclusions(&hard),
+                },
             ));
         }
         if eligible.is_empty()
@@ -1843,6 +1903,7 @@ mod tests {
             name: name.to_string(),
             status: "active".to_string(),
             heartbeat_fresh: true,
+            block: None,
             role: NodeRole::Ordinary,
             labels: BTreeMap::new(),
             architecture: Some("linux/amd64".to_string()),
@@ -1980,6 +2041,69 @@ mod tests {
             refused.is_err(),
             "a placement pinned to an edge must fail, got {refused:?}"
         );
+    }
+
+    fn full_disk() -> NodePlacementBlock {
+        NodePlacementBlock::DiskFull {
+            free_bytes: 0,
+            total_bytes: 40 << 30,
+            required_free_bytes: 2 << 30,
+        }
+    }
+
+    /// The other workers take the replicas, spread or not: like load, a full
+    /// disk never fails an anti-affinity placement that can wrap around.
+    #[test]
+    fn a_blocked_worker_is_skipped_and_the_rest_take_the_replicas() {
+        let mut full = worker(1, "full");
+        full.block = Some(full_disk());
+        let mut public = worker(2, "public");
+        public.block = Some(NodePlacementBlock::AddressNotPrivate {
+            address: "203.0.113.10".into(),
+        });
+        let nodes = vec![full, public, worker(3, "ok")];
+        let resources = Resources::default();
+        let placement = PlacementSpec {
+            replicas: 3,
+            spread: true,
+            ..PlacementSpec::default()
+        };
+        let outcome = scheduler()
+            .schedule(&nodes, &request(&placement, &resources))
+            .expect("the remaining worker takes all of them");
+        assert_eq!(outcome.nodes, vec![3, 3, 3]);
+        assert_eq!(
+            reasons(&outcome),
+            vec![(1, "NodeDiskFull"), (2, "NodeAddressNotPrivate")]
+        );
+        let shown = outcome.exclusions[0].to_string();
+        assert!(
+            shown.contains("node 1 (full) has almost no free disk (0 MiB free of 40.0 GiB"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn when_only_blocked_workers_are_left_the_error_says_why() {
+        let mut full = worker(1, "full");
+        full.block = Some(full_disk());
+        let resources = Resources::default();
+        for placement in [
+            PlacementSpec::default(),
+            PlacementSpec {
+                nodes: Some(vec![1]),
+                ..PlacementSpec::default()
+            },
+        ] {
+            let mut config = SchedulerConfig::new(platforms_equal);
+            config.local_workloads_enabled = false;
+            let error = UnifiedScheduler::new(config)
+                .schedule(&[control(), full.clone()], &request(&placement, &resources))
+                .expect_err("nothing can take it");
+            assert_eq!(error.reason(), "WorkersBlocked");
+            assert!(error.to_string().contains("node 1 (full)"), "{error}");
+            assert!(error.to_string().contains("free some space"), "{error}");
+        }
     }
 
     #[test]
@@ -2216,6 +2340,37 @@ mod tests {
         let placed = scheduler().schedule(&nodes, &req).expect("local grants");
         assert_eq!(placed.nodes, vec![0]);
         assert!(placed.socket_required);
+    }
+
+    #[test]
+    fn the_socket_refusal_names_only_blocked_hosts_that_grant_it() {
+        let mut granting = worker(1, "granting");
+        granting.grants_socket = true;
+        granting.block = Some(full_disk());
+        let mut other = worker(2, "other");
+        other.block = Some(full_disk());
+        let placement = PlacementSpec::default();
+        let resources = Resources::default();
+        let mut req = request(&placement, &resources);
+        req.socket_gate = Some(SocketGate {
+            project_slug: "infra-agent".into(),
+            control_plane_grants: false,
+        });
+        let error = scheduler()
+            .schedule(&[control(), granting.clone(), other.clone()], &req)
+            .expect_err("the only granting host is blocked");
+        assert_eq!(error.reason(), "DockerSocketNotSchedulable");
+        let message = error.to_string();
+        assert!(message.contains("node 1 (granting)"), "{message}");
+        assert!(!message.contains("node 2 (other)"), "{message}");
+
+        // When no granting host is blocked, the generic reason stays.
+        granting.block = None;
+        granting.status = "inactive".to_string();
+        let error = scheduler()
+            .schedule(&[control(), granting, other], &req)
+            .expect_err("the granting host is inactive");
+        assert!(!error.to_string().contains("node 2 (other)"), "{error}");
     }
 
     #[test]

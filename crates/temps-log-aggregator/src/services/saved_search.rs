@@ -188,7 +188,7 @@ impl LogSavedSearchService {
         page: Option<u64>,
         page_size: Option<u64>,
     ) -> Result<(Vec<Model>, u64), LogAggregatorError> {
-        let page = page.unwrap_or(1).max(1);
+        let page = temps_core::pagination::clamp_page(page);
         let page_size = page_size.unwrap_or(20).clamp(1, 100);
         let paginator = Entity::find()
             .filter(Column::ProjectId.eq(project_id))
@@ -313,10 +313,13 @@ impl LogSavedSearchService {
         update: SavedSearchUpdate,
     ) -> Result<Model, LogAggregatorError> {
         let existing = self.get(project_id, saved_search_id).await?;
+        // A name saved before the character check is kept when an edit sends
+        // it back unchanged, so an old saved search can still be edited.
+        let renamed = update.name.filter(|name| name.trim() != existing.name);
         let mut active: ActiveModel = existing.into();
 
         let mut new_name = None;
-        if let Some(name) = update.name {
+        if let Some(name) = renamed {
             let name = validate_name(&name)?;
             new_name = Some(name.clone());
             active.name = Set(name);
@@ -491,6 +494,12 @@ fn validate_name(name: &str) -> Result<String, LogAggregatorError> {
             message: format!("Saved search name must be {MAX_NAME_LEN} characters or fewer"),
         });
     }
+    // Named by position and code point, never echoed raw.
+    temps_core::names::check_printable("name", name).map_err(|error| {
+        LogAggregatorError::Validation {
+            message: error.to_string(),
+        }
+    })?;
     Ok(name.to_string())
 }
 
@@ -557,6 +566,26 @@ mod tests {
 
     fn service(db: sea_orm::DatabaseConnection) -> LogSavedSearchService {
         LogSavedSearchService::new(Arc::new(db))
+    }
+
+    // ── Names ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_name_with_a_control_or_bidi_character_is_refused() {
+        for (name, codepoint) in [
+            ("5xx\nnow", "U+000A"),
+            ("5xx\u{1b}[2J", "U+001B"),
+            ("5xx \u{202E}won", "U+202E"),
+        ] {
+            let error = validate_name(name).expect_err("refused");
+            let message = error.to_string();
+            assert!(message.contains(codepoint), "{message}");
+            assert!(!message.contains(name), "echoed raw: {message}");
+        }
+        assert_eq!(
+            validate_name("  5xx now  ").ok().as_deref(),
+            Some("5xx now")
+        );
     }
 
     // ── The query shape ─────────────────────────────────────────────────
@@ -691,6 +720,50 @@ mod tests {
             }
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    /// A saved search stored with a control character before the check still
+    /// saves when an edit sends its name back; a new bad name is refused
+    /// before anything is written.
+    #[tokio::test]
+    async fn an_update_keeps_an_old_name_but_refuses_a_new_bad_one() {
+        let mut legacy = model(1, 7, &query());
+        legacy.name = "5xx\u{1b}[2J".into();
+        let mut pinned = legacy.clone();
+        pinned.pinned = true;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![legacy.clone()]])
+            .append_query_results([vec![pinned]])
+            .into_connection();
+        let saved = service(db)
+            .update(
+                7,
+                1,
+                SavedSearchUpdate {
+                    name: Some(legacy.name.clone()),
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("an unchanged old name still saves");
+        assert_eq!(saved.name, legacy.name);
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![legacy.clone()]])
+            .into_connection();
+        let error = service(db)
+            .update(
+                7,
+                1,
+                SavedSearchUpdate {
+                    name: Some("5xx\u{202E}".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a new name with a bidi override is refused");
+        assert!(error.to_string().contains("U+202E"), "{error}");
     }
 
     #[tokio::test]

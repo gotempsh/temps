@@ -205,3 +205,21 @@ test('a custom schedule shows the six-field, seconds-first format it needs', () 
   expect(view.queryAllByText(/Use names such as SUN/)).toHaveLength(1)
   api.restore()
 })
+
+test('a new schedule always runs on its cron and is created as a full backup', async () => {
+  const { api, bodies } = mockCreate()
+  const view = renderPage()
+
+  // There is no backup type to pick: every scheduled run is a full backup,
+  // and the schedule presets are shown without choosing anything first.
+  expect(view.container.querySelector('#backup-type')).toBeNull()
+  expect(view.queryByText('Manual')).toBeNull()
+  expect(view.getByLabelText(/Custom/)).toBeTruthy()
+
+  fireEvent.change(byId(view, 'name'), { target: { value: 'Nightly' } })
+  fireEvent.click(view.getByRole('button', { name: 'Create schedule' }))
+
+  await waitFor(() => expect(bodies).toHaveLength(1))
+  expect(bodies[0]).toMatchObject({ name: 'Nightly', backup_type: 'full' })
+  api.restore()
+})

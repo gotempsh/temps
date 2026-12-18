@@ -48,12 +48,20 @@ impl SuppressionService {
         Self { db }
     }
 
-    /// Trim + lowercase for storage/lookup comparison. `pub(crate)` so
-    /// callers filtering a recipient list against `suppressed_among`'s
-    /// results (which come back normalized, not in their original casing)
-    /// can match them correctly.
-    pub(crate) fn normalize(email: &str) -> String {
-        email.trim().to_lowercase()
+    /// The comparison key for a recipient: its bare address, trimmed and
+    /// lowercased. A recipient written with a display name
+    /// (`Some One <someone@example.net>`) is reduced to the address inside,
+    /// so it matches the bare address a suppression or a provider event
+    /// carries. Public because SNS event correlation in `temps-email-tracking`
+    /// must compare stored recipients the same way.
+    pub fn normalize(email: &str) -> String {
+        let trimmed = email.trim();
+        if trimmed.contains('<') {
+            if let Ok(mailbox) = trimmed.parse::<lettre::message::Mailbox>() {
+                return mailbox.email.to_string().to_lowercase();
+            }
+        }
+        trimmed.to_lowercase()
     }
 
     /// Add an address to the suppression list, or update its reason if it's
@@ -154,7 +162,7 @@ impl SuppressionService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<suppressed_recipients::Model>, u64), EmailError> {
-        let page = page.max(1);
+        let page = temps_core::pagination::clamp_page(Some(page));
         let page_size = std::cmp::min(page_size, 100).max(1);
 
         let paginator = suppressed_recipients::Entity::find()
@@ -250,6 +258,18 @@ mod tests {
         assert_eq!(
             SuppressionService::normalize("  Person@Example.COM  "),
             "person@example.com"
+        );
+    }
+
+    #[test]
+    fn normalize_reduces_a_named_mailbox_to_its_address() {
+        assert_eq!(
+            SuppressionService::normalize("Some One <Blocked@Example.NET>"),
+            "blocked@example.net"
+        );
+        assert_eq!(
+            SuppressionService::normalize("\"One, Some\" <blocked@example.net>"),
+            "blocked@example.net"
         );
     }
 
@@ -349,6 +369,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(result, vec!["bad@example.com".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn suppressed_among_finds_a_suppressed_address_written_with_a_display_name() {
+        let (_db, service, domain_id, _) = require_setup!();
+        service
+            .suppress(
+                "blocked@example.net",
+                SuppressionReason::Complained,
+                domain_id,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let result = service
+            .suppressed_among(
+                domain_id,
+                &[
+                    "Some One <blocked@example.net>".to_string(),
+                    "Other <good@example.net>".to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, vec!["blocked@example.net".to_string()]);
     }
 
     #[tokio::test]
