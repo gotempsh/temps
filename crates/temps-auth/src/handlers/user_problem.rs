@@ -151,3 +151,40 @@ impl From<UserServiceError> for Problem {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_restore_is_a_conflict_that_names_the_user_and_address() {
+        let cases = [
+            (
+                UserServiceError::RestoreEmailTaken {
+                    user_id: 41,
+                    email: "taken@example.test".to_string(),
+                },
+                "taken@example.test",
+            ),
+            (
+                UserServiceError::RestoreEmailUnrecoverable {
+                    user_id: 41,
+                    stored_email: "deleted_123_".to_string(),
+                },
+                "deleted_123_",
+            ),
+        ];
+        for (error, address) in cases {
+            let problem = Problem::from(error);
+            assert_eq!(problem.status_code, StatusCode::CONFLICT, "{problem:?}");
+            let detail = problem
+                .body
+                .get("detail")
+                .and_then(|detail| detail.as_str())
+                .unwrap_or_default();
+            assert!(detail.contains("user 41"), "{detail}");
+            assert!(detail.contains(address), "{detail}");
+            assert!(detail.contains("then restore them again"), "{detail}");
+        }
+    }
+}
