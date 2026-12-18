@@ -156,3 +156,26 @@ describe('the Temps skill shortcut and identity mode', () => {
     expect(text).toContain('skip the manual steps below')
   })
 })
+
+describe('identifying users and identity mode', () => {
+  const identifySection = (text: string) =>
+    text.slice(
+      text.indexOf('## Identify Users'),
+      text.indexOf('## Verification')
+    )
+
+  // `identify` stores nothing for a cookieless project: an agent handed the
+  // example would add code that silently records no user.
+  test('a cookieless project is told identify records nothing, not given code', () => {
+    const section = identifySection(prompt(true))
+    expect(section).not.toContain('identify(')
+    expect(section).toContain('do not call `identify`')
+    expect(section).toContain('switches visitor identity to persistent')
+  })
+
+  test('a persistent project keeps the identify example', () => {
+    const section = identifySection(prompt(false))
+    expect(section).toContain('identify(user.id, {')
+    expect(section).not.toContain('cookieless')
+  })
+})

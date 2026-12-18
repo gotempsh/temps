@@ -66,6 +66,39 @@ ${invoke}
 ${after}`
 }
 
+/**
+ * How to identify users. A cookieless project stores no visitor id, so
+ * `identify` has nothing to attach the user to and the SDK skips the call.
+ * Its prompt says so instead of handing the
+ * agent code that records nothing.
+ */
+function identifySection(cookieless: boolean): string {
+  if (cookieless) {
+    return "This project is cookieless, so do not call `identify`: no visitor id is stored on the device, so there is nothing to attach a user to, and the SDK skips the call. To identify users, the project owner first switches visitor identity to persistent in the project's analytics settings."
+  }
+  return `\`\`\`tsx
+'use client';
+import { useTempsAnalytics } from '@temps-sdk/react-analytics';
+import { useEffect } from 'react';
+
+function UserProfile({ user }) {
+  const { identify } = useTempsAnalytics();
+
+  useEffect(() => {
+    if (user) {
+      identify(user.id, {
+        email: user.email,
+        name: user.name,
+        plan: user.subscription?.plan
+      });
+    }
+  }, [user, identify]);
+
+  return <div>Profile</div>;
+}
+\`\`\``
+}
+
 export function analyticsAiPrompt({
   framework: fw,
   installCommand,
@@ -144,27 +177,7 @@ function MyComponent() {
 
 ## Identify Users
 
-\`\`\`tsx
-'use client';
-import { useTempsAnalytics } from '@temps-sdk/react-analytics';
-import { useEffect } from 'react';
-
-function UserProfile({ user }) {
-  const { identify } = useTempsAnalytics();
-
-  useEffect(() => {
-    if (user) {
-      identify(user.id, {
-        email: user.email,
-        name: user.name,
-        plan: user.subscription?.plan
-      });
-    }
-  }, [user, identify]);
-
-  return <div>Profile</div>;
-}
-\`\`\`
+${identifySection(cookieless)}
 
 ## Verification
 
