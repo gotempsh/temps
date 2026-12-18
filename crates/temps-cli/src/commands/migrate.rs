@@ -148,6 +148,29 @@ where
     }
 }
 
+/// Runs a phase that checks `stop` between its batches. On interrupt it sets
+/// `stop` and waits for the phase, so the batch under way commits or rolls
+/// back and nothing is left running when the command reports the stop.
+/// Returns the phase's result and whether it was interrupted.
+async fn finish_batch_on_interrupt<P, I, T>(
+    stop: &std::sync::atomic::AtomicBool,
+    phase: P,
+    interrupt: I,
+) -> (T, bool)
+where
+    P: Future<Output = T>,
+    I: Future,
+{
+    tokio::pin!(phase);
+    tokio::select! {
+        result = &mut phase => (result, false),
+        _ = interrupt => {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            (phase.await, true)
+        }
+    }
+}
+
 async fn interrupted_maintenance_error(
     database_url: &str,
     backend_pid: i32,
@@ -362,13 +385,25 @@ async fn run_post_migration_maintenance(
 
     // Sessions and grants older than ADR-131 phase 2 get their consumer
     // reference in committed batches; an interrupted run resumes at startup.
-    match race_maintenance(
-        temps_schema::run_access_consumer_backfill(db),
-        tokio::signal::ctrl_c(),
+    // The backfill owns its batches, so Ctrl+C lets the batch under way finish
+    // rather than cancelling a backend that may belong to an earlier phase.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stopping = || stop.load(std::sync::atomic::Ordering::SeqCst);
+    let (result, interrupted) = finish_batch_on_interrupt(
+        &stop,
+        temps_schema::run_access_consumer_backfill_until(db, &stopping),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!();
+            println!(
+                "{}",
+                "Interrupted — finishing the access consumer batch under way…".yellow()
+            );
+        },
     )
-    .await
-    {
-        MaintenanceRace::Completed(Ok(summary)) => {
+    .await;
+    match (result, interrupted) {
+        (Ok(summary), false) => {
             if summary.sessions > 0 || summary.grants > 0 {
                 info!(
                     batches = summary.batches,
@@ -386,7 +421,7 @@ async fn run_post_migration_maintenance(
                 }
             }
         }
-        MaintenanceRace::Completed(Err(error)) => {
+        (Err(error), false) => {
             info!("Access consumer backfill skipped/failed (the server resumes it at startup): {error}");
             if !use_json {
                 println!(
@@ -397,13 +432,21 @@ async fn run_post_migration_maintenance(
                 );
             }
         }
-        MaintenanceRace::Interrupted => {
-            return Err(interrupted_maintenance_error(
-                database_url,
-                current_pid(),
-                "access consumer backfill",
-            )
-            .await)
+        (Ok(summary), true) => {
+            return Err(anyhow::anyhow!(
+                "access consumer backfill was interrupted after its batch under way \
+                 committed, so no statement is left running ({} sessions and {} grants \
+                 linked so far). Re-run `temps migrate`, or start `temps serve`, to resume it.",
+                summary.sessions,
+                summary.grants
+            ))
+        }
+        (Err(error), true) => {
+            return Err(anyhow::anyhow!(
+                "access consumer backfill was interrupted and its batch under way failed and \
+                 rolled back, so no statement is left running: {error}. Re-run `temps migrate`, \
+                 or start `temps serve`, to resume it."
+            ))
         }
     }
 
@@ -1469,6 +1512,58 @@ mod tests {
         assert_eq!(finished["table"], "events");
         assert_eq!(finished["per_chunk"], true);
         assert_eq!(finished["elapsed_ms"], 2_000);
+    }
+
+    /// Ctrl+C during the consumer backfill lets the batch under way finish
+    /// and starts no other, instead of dropping it mid-transaction.
+    #[tokio::test]
+    async fn an_interrupt_lets_the_batch_under_way_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let stop = AtomicBool::new(false);
+        let started = AtomicU32::new(0);
+        let finished = AtomicU32::new(0);
+        let (in_batch_tx, in_batch_rx) = tokio::sync::oneshot::channel::<()>();
+        let phase = async {
+            let mut in_batch = Some(in_batch_tx);
+            while !stop.load(Ordering::SeqCst) {
+                started.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = in_batch.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+            finished.load(Ordering::SeqCst)
+        };
+        let interrupt = async {
+            let _ = in_batch_rx.await;
+        };
+
+        let (batches, interrupted) =
+            super::finish_batch_on_interrupt(&stop, phase, interrupt).await;
+
+        assert!(interrupted);
+        assert_eq!(batches, 1, "the batch under way finished");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "no batch started after the interrupt"
+        );
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batched_phase_that_ends_first_is_not_interrupted() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (result, interrupted) = super::finish_batch_on_interrupt(
+            &stop,
+            std::future::ready(7),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!((result, interrupted), (7, false));
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
