@@ -446,10 +446,15 @@ Where the implementation differs from the text above, and why:
   refused.
 - **Renewal** starts a replacing session at the bundle's current version and
   leaves the old one serving its open connections until it expires, so a
-  streamed response is never cut. A key holds at most 4 live sessions and an
-  instance 128 (one data plane binding each, `MAX_WORKER_BINDINGS`). A
-  session that another live session renewed does not count against either
-  cap, so agents sharing a full key can all renew. `temps vault run` stops
+  streamed response is never cut, or until the replacement is renewed in
+  turn: renewing a session ends the one it replaced, so a chain of
+  renewals, however fast, holds at most two live sessions. A key holds at
+  most 4 sessions that have not been renewed; one that another live session
+  renewed does not count, so agents sharing a full key can all renew, and a
+  key has at most 8 live sessions. The instance cap, 128, counts every live
+  session, renewed or not: each takes one data plane binding
+  (`MAX_WORKER_BINDINGS`), so a session the proxy could not serve is never
+  issued. `temps vault run` stops
   renewing only when the key is refused (401, 403), the session is gone (404)
   or ended (409); any other refusal is retried until the session expires.
 - **Rotation is refused** for agent keys (409): a new secret would leave the
@@ -468,7 +473,10 @@ Where the implementation differs from the text above, and why:
   handshake or head at once, 8 per source address, each for at most 10
   seconds. Authorized tunnels hold separate places (256), so silent clients
   cannot crowd them out; past the per-source or global budget a new
-  connection is closed at once and counted.
+  connection is closed at once and counted. `temps vault run` tries such a
+  connection again up to three times, 100, 200 and 400 ms apart, before it
+  answers its agent with a 502: nothing has been sent before the handshake,
+  so a burst of parallel requests from one address only waits.
 - **The command shown with a new key** does not contain the key, so copying
   it never puts the secret in shell history; the key is shown next to it
   once, to store as `TEMPS_API_KEY`.
