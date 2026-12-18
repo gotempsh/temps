@@ -328,6 +328,19 @@ function SandboxCell({ event }: { event: VaultAccessEventResponse }) {
       </Link>
     )
   }
+  if (event.api_key_name) {
+    return (
+      <span className="[overflow-wrap:anywhere]">
+        {event.api_key_name}
+        <span className="text-muted-foreground">
+          {' · agent key'}
+          {event.api_key_issuer_name
+            ? `, issued by ${event.api_key_issuer_name}`
+            : ''}
+        </span>
+      </span>
+    )
+  }
   return (
     <span className="text-muted-foreground [overflow-wrap:anywhere]">
       {event.consumer_id ?? '—'}

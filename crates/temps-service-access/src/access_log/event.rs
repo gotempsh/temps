@@ -99,7 +99,7 @@ impl AccessEvent {
                 .and_then(positive_id),
             method: detail("method").map(|m| truncate(m, MAX_SHORT_TEXT)),
             host: detail("host").map(|h| truncate(h, MAX_TEXT)),
-            path: detail("path").map(path_without_query),
+            path: detail("path").map(redacted_path),
             status: detail("status").and_then(|s| s.parse().ok()),
             duration_ms: detail("duration_ms").and_then(|d| d.parse().ok()),
             detail: DETAIL_ALLOWLIST
@@ -143,13 +143,116 @@ fn positive_id(value: &str) -> Option<i32> {
     value.parse().ok().filter(|id: &i32| *id > 0)
 }
 
-/// The data plane records `uri().path()`, which has no query. Cut at `?` and
-/// `#` anyway, so a query string can never be stored whatever it sends.
-fn path_without_query(path: &str) -> String {
+/// What a path segment that may carry a secret or an identifier is stored as.
+pub const REDACTED_SEGMENT: &str = "*";
+/// Longest path segment kept as written.
+const MAX_KEPT_SEGMENT: usize = 24;
+/// Most digits a path segment kept as written may hold.
+const MAX_KEPT_DIGITS: usize = 4;
+/// How common credentials start. A segment with one of these prefixes is
+/// redacted even when it otherwise looks like a word (`sk-live-...`).
+const CREDENTIAL_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_",
+    "rk_",
+    "pk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xox",
+    "key-",
+    "key_",
+    "token-",
+    "token_",
+    "secret",
+    "bearer",
+];
+
+/// The path as stored (ADR-132 §4). The data plane records `uri().path()`,
+/// which has no query; it is cut at `?` and `#` anyway, so a query string can
+/// never be stored whatever it sends. A segment can carry a secret
+/// (`/v1/<token>/...`), so only words are kept as written: at most 24
+/// lower-case ASCII letters, digits, `.`, `-` and `_`, with at most 4 digits
+/// (`v1`, `messages`, `chat`, `completions`), not starting with a common
+/// credential prefix ([`CREDENTIAL_PREFIXES`]). Every other segment becomes
+/// [`REDACTED_SEGMENT`], so tokens and identifiers never reach the table.
+pub fn redacted_path(path: &str) -> String {
     let end = path.find(['?', '#']).unwrap_or(path.len());
-    truncate(&path[..end], MAX_TEXT)
+    let redacted = path[..end]
+        .split('/')
+        .map(|segment| {
+            if segment.is_empty() || plain_word(segment) {
+                segment
+            } else {
+                REDACTED_SEGMENT
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    truncate(&redacted, MAX_TEXT)
+}
+
+fn plain_word(segment: &str) -> bool {
+    segment.len() <= MAX_KEPT_SEGMENT
+        && segment.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+        && segment.bytes().filter(u8::is_ascii_digit).count() <= MAX_KEPT_DIGITS
+        // `.` and `..` are kept as written by no client; redact them too.
+        && segment.bytes().any(|b| b.is_ascii_alphanumeric())
+        && !CREDENTIAL_PREFIXES
+            .iter()
+            .any(|prefix| segment.starts_with(prefix))
 }
 
 fn truncate(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn words_are_kept_and_anything_that_may_be_a_secret_is_redacted() {
+        for (path, stored) in [
+            ("/v1/messages", "/v1/messages"),
+            ("/v1/chat/completions", "/v1/chat/completions"),
+            ("/2024-06-01/models", "/*/models"),
+            // A token or an identifier in a segment never reaches the table.
+            (
+                "/v1/sk-ant-api03-AbCdEf0123456789/messages",
+                "/v1/*/messages",
+            ),
+            // A word-like secret is caught by its credential prefix.
+            ("/v1/sk-live-never-stored/messages", "/v1/*/messages"),
+            ("/hooks/xoxb-abc-def/post", "/hooks/*/post"),
+            // Mixed case is redacted too: a word kept must be plainly lower case.
+            (
+                "/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/getMe",
+                "/*/*",
+            ),
+            ("/v1/files/file_0a1b2c3d4e5f6a7b", "/v1/files/*"),
+            ("/repos/acme/app/issues/12345", "/repos/acme/app/issues/*"),
+            ("/v1/tokens/9f86d081884c7d659a2feaa0", "/v1/tokens/*"),
+            ("/v1/%73ecret", "/v1/*"),
+            ("/a/../b", "/a/*/b"),
+            // The query string and fragment are cut first.
+            ("/v1/messages?key=secret#frag", "/v1/messages"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(redacted_path(path), stored, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_long_path_stays_bounded() {
+        let long = "/v1".repeat(1_000);
+        assert!(redacted_path(&long).chars().count() <= MAX_TEXT);
+    }
 }

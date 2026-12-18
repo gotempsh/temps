@@ -1032,7 +1032,8 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
     let secret = "sk-live-never-stored";
     let inject = brokered("proxy.inject")
         .detail("authorization", format!("Bearer {secret}"))
-        .detail("path", format!("/v1/messages?key={secret}"));
+        // A secret in a path segment as well as in the query string.
+        .detail("path", format!("/v1/{secret}/messages?key={secret}"));
     let mut response = brokered("proxy.response")
         .detail("status", "200")
         .detail("duration_ms", "12");
@@ -1064,7 +1065,11 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
     assert_eq!(inject_row.grant_id, Some(grant_of_rule()));
     assert_eq!(inject_row.service_id.as_deref(), Some("svc_model"));
     assert_eq!(inject_row.vault_id.as_deref(), Some("vault_1"));
-    assert_eq!(inject_row.path.as_deref(), Some("/v1/messages"));
+    assert_eq!(inject_row.path.as_deref(), Some("/v1/*/messages"));
+    assert!(
+        !format!("{rows:?}").contains(secret),
+        "no stored field carries the secret"
+    );
     assert_eq!(rows[1].status, Some(200));
     let refused_row = &rows[2];
     assert_eq!(refused_row.outcome, "denied");
@@ -2388,4 +2393,40 @@ async fn the_event_that_brings_a_window_to_the_threshold_counts_before_it_closes
         "the window was over the threshold: its alarm is not resolved"
     );
     assert!(writer.window.is_firing(key));
+}
+
+/// An agent key's events keep its name and issuer after the key, and with it
+/// its consumer, is deleted (ADR-132 §4).
+#[tokio::test]
+async fn a_deleted_agent_key_is_still_named_in_the_log() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    // What the key's trigger recorded when it was issued; the key is gone.
+    db.execute_unprepared(
+        "INSERT INTO access_consumer_attributions(consumer_id,name,issued_by) \
+           VALUES('consumer_api_key_77','laptop agent',9701); \
+         INSERT INTO vault_access_events(at,event_id,action,outcome,consumer_id,vault_id,detail) \
+           VALUES(now(),'evt_agent','proxy.inject','success','consumer_api_key_77','vault_1','{}')",
+    )
+    .await
+    .unwrap();
+    let page = AccessLogService::new(db.clone())
+        .list(VaultAccessEventQuery {
+            vault_id: Some("vault_1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let event = page
+        .items
+        .iter()
+        .find(|item| item.event_id == "evt_agent")
+        .unwrap();
+    assert_eq!(event.consumer_id.as_deref(), Some("consumer_api_key_77"));
+    assert_eq!(event.api_key_name.as_deref(), Some("laptop agent"));
+    assert_eq!(event.api_key_issuer_name.as_deref(), Some("Log user"));
+    test.cleanup().await;
 }

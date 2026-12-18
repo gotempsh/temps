@@ -49445,6 +49445,14 @@ export type VaultAccessEventResponse = {
      * `access_log.dropped` where events could not be recorded.
      */
     action: string;
+    /**
+     * For an agent key's events: who issued the key.
+     */
+    api_key_issuer_name?: string | null;
+    /**
+     * For an agent key's events: the key's name, kept after it is deleted.
+     */
+    api_key_name?: string | null;
     at: string;
     consumer_id?: string | null;
     /**

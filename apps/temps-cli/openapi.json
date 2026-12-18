@@ -103443,6 +103443,20 @@
             "description": "e.g. `proxy.inject`, `proxy.response`, `proxy.deny`, or\n`access_log.dropped` where events could not be recorded.",
             "type": "string"
           },
+          "api_key_issuer_name": {
+            "description": "For an agent key's events: who issued the key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_key_name": {
+            "description": "For an agent key's events: the key's name, kept after it is deleted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "at": {
             "format": "date-time",
             "type": "string"

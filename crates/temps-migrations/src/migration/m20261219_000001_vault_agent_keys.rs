@@ -24,9 +24,14 @@
 //! every write at once) and validated by the post-migration maintenance, so
 //! this migration never scans those tables under its locks.
 //!
+//! `access_consumer_attributions` keeps an agent key's name and issuer, with
+//! no foreign key, so the access log still says whose events they were after
+//! the key (and with it its consumer) is deleted.
+//!
 //! `down` refuses while a bundle-scoped key, an agent session, an agent grant
 //! or an agent link exists: that history has no place in the old schema, and
-//! dropping the scope would widen what a key can do.
+//! dropping the scope would widen what a key can do. It also refuses while a
+//! key's attribution is kept, until an admin deletes it on purpose.
 
 use sea_orm_migration::prelude::*;
 
@@ -126,6 +131,30 @@ CREATE TRIGGER access_api_key_deactivation AFTER UPDATE OF is_active ON api_keys
 DROP TRIGGER IF EXISTS access_api_key_deletion ON api_keys;
 CREATE TRIGGER access_api_key_deletion BEFORE DELETE ON api_keys
  FOR EACH ROW WHEN (OLD.bundle_id IS NOT NULL) EXECUTE FUNCTION access_api_key_revoked();
+
+-- Who an agent key's events belong to, kept after the key and its consumer
+-- are deleted: no foreign key, written when the key is issued or renamed.
+CREATE TABLE IF NOT EXISTS access_consumer_attributions (
+ consumer_id text PRIMARY KEY CHECK (consumer_id LIKE 'consumer\_api\_key\_%'),
+ name text NOT NULL,
+ issued_by integer,
+ recorded_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE OR REPLACE FUNCTION access_consumer_attribution() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO access_consumer_attributions(consumer_id, name, issued_by)
+  VALUES ('consumer_api_key_' || NEW.id, NEW.name, COALESCE(NEW.created_by_user_id, NEW.user_id))
+  ON CONFLICT (consumer_id) DO UPDATE SET name = EXCLUDED.name, recorded_at = now()
+   WHERE access_consumer_attributions.name IS DISTINCT FROM EXCLUDED.name;
+ RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS access_consumer_attribution ON api_keys;
+CREATE TRIGGER access_consumer_attribution AFTER INSERT OR UPDATE OF name ON api_keys
+ FOR EACH ROW WHEN (NEW.bundle_id IS NOT NULL) EXECUTE FUNCTION access_consumer_attribution();
+INSERT INTO access_consumer_attributions(consumer_id, name, issued_by)
+ SELECT 'consumer_api_key_' || id, name, COALESCE(created_by_user_id, user_id)
+ FROM api_keys WHERE bundle_id IS NOT NULL
+ ON CONFLICT DO NOTHING;
 "#
         );
         manager.get_connection().execute_unprepared(&sql).await?;
@@ -135,8 +164,11 @@ CREATE TRIGGER access_api_key_deletion BEFORE DELETE ON api_keys
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let sql = format!(
             r#"
-DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; BEGIN
+DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; named bigint := 0; BEGIN
  LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants IN ACCESS EXCLUSIVE MODE;
+ IF to_regclass('access_consumer_attributions') IS NOT NULL THEN
+  SELECT count(*) INTO named FROM access_consumer_attributions;
+ END IF;
  SELECT count(*) INTO keys FROM api_keys WHERE bundle_id IS NOT NULL;
  SELECT count(*) INTO sessions FROM access_sessions WHERE consumer_kind <> 'sandbox';
  SELECT count(*) INTO grants FROM access_grants WHERE sandbox_id IS NULL;
@@ -144,7 +176,13 @@ DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; BEGIN
  IF keys + sessions + grants + links > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade vault agent keys: % bundle-scoped API keys, % agent sessions, % agent grants and % agent links exist; delete the agent keys (which removes their consumers, links, sessions and grants) before downgrading', keys, sessions, grants, links;
  END IF;
+ IF named > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade vault agent keys: % agent keys are still named in the access log (access_consumer_attributions); delete those rows to accept losing the names, then downgrade', named;
+ END IF;
 END $$;
+DROP TRIGGER IF EXISTS access_consumer_attribution ON api_keys;
+DROP FUNCTION IF EXISTS access_consumer_attribution();
+DROP TABLE IF EXISTS access_consumer_attributions;
 DROP TRIGGER IF EXISTS access_api_key_deletion ON api_keys;
 DROP TRIGGER IF EXISTS access_api_key_deactivation ON api_keys;
 DROP FUNCTION IF EXISTS access_api_key_revoked();
@@ -348,6 +386,8 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
             error.contains("2 bundle-scoped API keys, 2 agent sessions, 2 agent grants and 2 agent links exist"),
             "{error}"
         );
+        // Renaming a key updates its attribution.
+        db.execute_unprepared("UPDATE api_keys SET name='renamed agent' WHERE id=9963").await.unwrap();
         db.execute_unprepared("DELETE FROM api_keys WHERE id IN (9961,9963)").await.unwrap();
         let left = "SELECT concat_ws(',', \
              (SELECT count(*) FROM access_consumers WHERE kind='api_key'), \
@@ -355,6 +395,15 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
              (SELECT count(*) FROM access_sessions WHERE consumer_kind='api_key'), \
              (SELECT count(*) FROM access_grants WHERE sandbox_id IS NULL))";
         assert_eq!(strings(&db, left).await, vec!["0,0,0,0".to_string()]);
+        // The access log can still say whose events they were.
+        let attributions = "SELECT consumer_id || ' ' || name || ' ' || issued_by \
+             FROM access_consumer_attributions ORDER BY 1";
+        let kept = strings(&db, attributions).await;
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[1].starts_with("consumer_api_key_9963 renamed agent "), "{kept:?}");
+        let error = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(error.contains("2 agent keys are still named in the access log"), "{error}");
+        db.execute_unprepared("DELETE FROM access_consumer_attributions").await.unwrap();
 
         // Down restores the previous schema, which refuses the new values.
         Migration.down(&manager).await.unwrap();

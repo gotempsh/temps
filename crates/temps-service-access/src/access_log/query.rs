@@ -54,6 +54,10 @@ pub struct VaultAccessEventResponse {
     /// The sandbox's public ID, when it still exists.
     pub sandbox_id: Option<String>,
     pub sandbox_name: Option<String>,
+    /// For an agent key's events: the key's name, kept after it is deleted.
+    pub api_key_name: Option<String>,
+    /// For an agent key's events: who issued the key.
+    pub api_key_issuer_name: Option<String>,
     /// The Temps access session the request was granted by.
     pub session_id: Option<String>,
     pub grant_id: Option<String>,
@@ -92,6 +96,8 @@ struct Row {
     project_id: Option<i32>,
     sandbox_public_id: Option<String>,
     sandbox_name: Option<String>,
+    api_key_name: Option<String>,
+    api_key_issuer_name: Option<String>,
     session_id: Option<String>,
     grant_id: Option<String>,
     service_id: Option<String>,
@@ -130,6 +136,8 @@ impl From<Row> for VaultAccessEventResponse {
             project_id: row.project_id,
             sandbox_id: row.sandbox_public_id,
             sandbox_name: row.sandbox_name,
+            api_key_name: row.api_key_name,
+            api_key_issuer_name: row.api_key_issuer_name,
             session_id: row.session_id,
             grant_id: row.grant_id,
             service_id: row.service_id,
@@ -192,11 +200,14 @@ impl AccessLogService {
             DatabaseBackend::Postgres,
             format!(
                 "SELECT e.event_id, e.at, e.action, e.outcome, e.consumer_id, e.project_id, \
-                 sb.public_id AS sandbox_public_id, sb.name AS sandbox_name, e.session_id, \
+                 sb.public_id AS sandbox_public_id, sb.name AS sandbox_name, \
+                 ca.name AS api_key_name, iu.name AS api_key_issuer_name, e.session_id, \
                  e.grant_id, e.service_id, svc.name AS service_name, e.vault_id, \
                  v.name AS vault_name, e.method, e.host, e.path, e.status, e.duration_ms, e.detail \
                  FROM vault_access_events e \
                  LEFT JOIN sandboxes sb ON sb.id = e.sandbox_id \
+                 LEFT JOIN access_consumer_attributions ca ON ca.consumer_id = e.consumer_id \
+                 LEFT JOIN users iu ON iu.id = ca.issued_by \
                  LEFT JOIN sandbox_access_services svc ON svc.id = e.service_id \
                  LEFT JOIN access_vaults v ON v.id = e.vault_id \
                  {where_sql} ORDER BY e.at DESC, e.event_id DESC LIMIT ${limit} OFFSET ${}",
