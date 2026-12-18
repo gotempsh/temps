@@ -211,14 +211,37 @@ describe('analytics prompt and identity mode', () => {
     const text = prompt(true)
     expect(text).toContain('This project is cookieless')
     expect(text).not.toContain('stable per browser and per tab')
-    // The browser payloads it is told to send carry no ids. (The one-off
-    // verification curl may; the server ignores them for this project.)
-    const payloads = text.slice(
-      text.indexOf('Payloads (JSON)'),
-      text.indexOf('Verify:')
+    // Neither the payloads it is told to send nor the verification curl
+    // carry ids.
+    expect(text).toContain('"event_name":"page_view"')
+    expect(text).not.toContain('visitor_id":')
+    expect(text).not.toContain('session_id":')
+  })
+})
+
+// ADR 109 D3: the server refuses session replay for a cookieless project,
+// and a replay needs an id stored on the device.
+describe('session replay prompt and identity mode', () => {
+  const prompt = (cookieless: boolean) =>
+    monitoringSetupPrompt(
+      'session_replay',
+      project,
+      'https://console.example.com',
+      signalFixture('session_replay'),
+      { cookieless }
     )
-    expect(payloads).toContain('"event_name":"page_view"')
-    expect(payloads).not.toContain('visitor_id":')
-    expect(payloads).not.toContain('session_id":')
+
+  test('a persistent project gets the replay flow', () => {
+    expect(prompt(false)).toContain('"visitorId"')
+  })
+
+  test('a cookieless project is told not to add replay and where to turn it on', () => {
+    const text = prompt(true)
+    expect(text).toContain('Do not add session replay')
+    expect(text).toContain(
+      'https://console.example.com/projects/my-app/analytics/settings#visitor-identity'
+    )
+    expect(text).not.toContain('visitorId')
+    expect(text).not.toContain('rrweb')
   })
 })

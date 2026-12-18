@@ -106,6 +106,62 @@ describe('OTLP protobuf encoding', () => {
   })
 })
 
+/** A `Storage` over a map, throwing on every call when `blocked`. */
+function fakeStorage(entries: Record<string, string>, blocked: boolean) {
+  const map = new Map(Object.entries(entries))
+  const guard = () => {
+    if (blocked) throw new DOMException('blocked', 'SecurityError')
+  }
+  const storage = {
+    getItem: (k: string) => (guard(), map.get(k) ?? null),
+    setItem: (k: string, v: string) => (guard(), void map.set(k, v)),
+    removeItem: (k: string) => (guard(), void map.delete(k)),
+  }
+  return { map, storage }
+}
+
+/**
+ * Runs a browser snippet against fake page globals and returns what it left
+ * in storage and the JSON bodies it sent with `fetch`.
+ */
+function runBrowserSnippet(
+  snippet: string,
+  {
+    local,
+    session,
+    blocked = false,
+  }: {
+    local: Record<string, string>
+    session: Record<string, string>
+    blocked?: boolean
+  }
+) {
+  const localStore = fakeStorage(local, blocked)
+  const sessionStore = fakeStorage(session, blocked)
+  const bodies: Record<string, unknown>[] = []
+  const globals: Record<string, unknown> = {
+    localStorage: localStore.storage,
+    sessionStorage: sessionStore.storage,
+    fetch: (_url: string, init: { body: string }) => {
+      bodies.push(JSON.parse(init.body))
+      return Promise.resolve(new Response(null, { status: 204 }))
+    },
+    location: {
+      pathname: '/pricing',
+      search: '',
+      hostname: 'apps.example.com',
+    },
+    document: { title: 'Pricing', referrer: '' },
+    navigator: { language: 'en', sendBeacon: () => true },
+    screen: { width: 1280, height: 800 },
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: () => {},
+  }
+  new Function(...Object.keys(globals), snippet)(...Object.values(globals))
+  return { local: localStore.map, session: sessionStore.map, bodies }
+}
+
 describe('curl examples', () => {
   test('analytics posts JSON with the key header template', () => {
     const curl = analyticsCurl(signalFixture('analytics'))
@@ -133,13 +189,50 @@ describe('curl examples', () => {
     const snippet = analyticsBrowserSnippet(signalFixture('analytics'), {
       cookieless: true,
     })
-    expect(snippet).not.toContain('localStorage')
-    expect(snippet).not.toContain('sessionStorage')
+    expect(snippet).not.toContain('setItem')
+    expect(snippet).not.toContain('getItem')
     expect(snippet).not.toContain('crypto.randomUUID')
     expect(snippet).toContain('const ids = {};')
     // Still a working tracker: page views and the page-leave beacon.
     expect(snippet).toContain("track('page_view')")
     expect(snippet).toContain('navigator.sendBeacon')
+  })
+
+  // ADR 109 D3: a page that switches from the persistent snippet to the
+  // cookieless one deletes the ids the persistent snippets stored.
+  test('a cookieless project’s browser snippet deletes ids an earlier snippet stored', () => {
+    const page = runBrowserSnippet(
+      analyticsBrowserSnippet(signalFixture('analytics'), { cookieless: true }),
+      {
+        local: { temps_vid: 'v_earlier', unrelated: 'kept' },
+        session: { temps_sid: 's_earlier', temps_rid: 's_replay' },
+      }
+    )
+    expect(Object.fromEntries(page.local)).toEqual({ unrelated: 'kept' })
+    expect(Object.fromEntries(page.session)).toEqual({})
+    expect(page.bodies).toHaveLength(1)
+    expect(page.bodies[0]).not.toHaveProperty('visitor_id')
+    expect(page.bodies[0]).not.toHaveProperty('session_id')
+  })
+
+  test('a cookieless project’s browser snippet still runs where storage is blocked', () => {
+    const page = runBrowserSnippet(
+      analyticsBrowserSnippet(signalFixture('analytics'), { cookieless: true }),
+      { local: {}, session: {}, blocked: true }
+    )
+    expect(page.bodies).toHaveLength(1)
+  })
+
+  test('a persistent project’s browser snippet keeps the ids it stored', () => {
+    const page = runBrowserSnippet(
+      analyticsBrowserSnippet(signalFixture('analytics')),
+      { local: { temps_vid: 'v_earlier' }, session: { temps_sid: 's_earlier' } }
+    )
+    expect(page.local.get('temps_vid')).toBe('v_earlier')
+    expect(page.bodies[0]).toMatchObject({
+      visitor_id: 'v_earlier',
+      session_id: 's_earlier',
+    })
   })
 
   test('errors post a Sentry envelope keyed from $SENTRY_DSN', () => {
