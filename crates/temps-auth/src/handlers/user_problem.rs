@@ -81,6 +81,13 @@ impl From<UserServiceError> for Problem {
             UserServiceError::EmailTaken { .. } => problem_new(StatusCode::CONFLICT)
                 .with_title("Email already in use")
                 .with_detail(err.to_string()),
+            e @ UserServiceError::DeletedEmailEncodingTaken { .. } => {
+                problem_new(StatusCode::CONFLICT)
+                    .with_title("Stored email already in use")
+                    .with_detail(format!(
+                        "{e}. Restore the user and then change their email, or choose a different email."
+                    ))
+            }
             UserServiceError::Encryption(msg) => {
                 error!("Encryption error: {}", msg);
                 problem_new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -186,5 +193,32 @@ mod tests {
             assert!(detail.contains(address), "{detail}");
             assert!(detail.contains("then restore them again"), "{detail}");
         }
+    }
+
+    #[test]
+    fn a_colliding_stored_form_is_a_conflict_that_does_not_call_the_address_taken() {
+        let problem = Problem::from(UserServiceError::DeletedEmailEncodingTaken {
+            user_id: 41,
+            email: "alice@example.test".to_string(),
+            stored_email: "deleted_1765000000_alice@example.test".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT, "{problem:?}");
+        let title = problem
+            .body
+            .get("title")
+            .and_then(|title| title.as_str())
+            .unwrap_or_default();
+        assert_eq!(title, "Stored email already in use");
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|detail| detail.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("deleted user 41"), "{detail}");
+        assert!(
+            detail.contains("deleted_1765000000_alice@example.test"),
+            "{detail}"
+        );
+        assert!(!detail.contains("already exists"), "{detail}");
     }
 }

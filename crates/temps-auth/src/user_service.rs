@@ -212,6 +212,19 @@ pub enum UserServiceError {
     #[error("A user with email {email} already exists")]
     EmailTaken { email: String },
 
+    /// The requested address is free, but a deleted account stores it as
+    /// `deleted_<unix seconds>_<email>`, and another account already holds
+    /// exactly that value as its own address.
+    #[error(
+        "Cannot set email {email} on deleted user {user_id}: a deleted account stores it as \
+         {stored_email}, which another account already uses as its address"
+    )]
+    DeletedEmailEncodingTaken {
+        user_id: i32,
+        email: String,
+        stored_email: String,
+    },
+
     #[error("Encryption error: {0}")]
     Encryption(String),
 
@@ -1132,7 +1145,10 @@ impl UserService {
     /// [`delete_user`](Self::delete_user) stores theirs,
     /// `deleted_<unix seconds>_<email>`, so [`restore_user`](Self::restore_user)
     /// gives the account exactly that address and never mistakes an
-    /// administrator's address for one the delete encoded.
+    /// administrator's address for one the delete encoded. When another
+    /// account already holds that encoded value as its own address the edit
+    /// is [`UserServiceError::DeletedEmailEncodingTaken`] (409), not
+    /// `EmailTaken`: the requested address itself is free.
     pub async fn update_user(
         &self,
         user_id: i32,
@@ -1194,29 +1210,58 @@ impl UserService {
         // A deleted account keeps its address encoded, so the new one stays
         // free until a restore checks and claims it, and restore reads back
         // exactly this address, even one that itself starts `deleted_<n>_`.
+        let is_deleted = existing_user.deleted_at.is_some();
         let stored_email = email.as_ref().map(|email| match existing_user.deleted_at {
             Some(deleted_at) => deleted_user_email(deleted_at.timestamp(), email),
             None => email.clone(),
         });
 
+        // The encoded form is what the unique index sees for a deleted
+        // account, and an active account may legitimately hold an address of
+        // that shape. That is not the requested address being taken (it was
+        // checked above), so say what actually collides.
+        let encoding_taken =
+            |email: &str, stored_email: &str| UserServiceError::DeletedEmailEncodingTaken {
+                user_id,
+                email: email.to_string(),
+                stored_email: stored_email.to_string(),
+            };
+        if let (true, Some(email), Some(stored_email)) = (is_deleted, &email, &stored_email) {
+            if let Some(holder) =
+                other_user_with_email(&transaction, Some(user_id), stored_email).await?
+            {
+                warn!(
+                    user_id,
+                    holder_user_id = holder.id,
+                    "Refusing to update deleted user's email: its stored form belongs to another account"
+                );
+                return Err(encoding_taken(email, stored_email));
+            }
+        }
+
         let mut user_update: temps_entities::users::ActiveModel = existing_user.into();
-        if let Some(stored_email) = stored_email {
-            user_update.email = Set(stored_email);
+        if let Some(stored_email) = &stored_email {
+            user_update.email = Set(stored_email.clone());
         }
         if let Some(name) = name {
             user_update.name = Set(name);
         }
 
-        let updated_user =
-            user_update
-                .update(&transaction)
-                .await
-                .map_err(|error| match &email {
-                    // The index is the backstop for a claim that lands between
-                    // the check and this write.
-                    Some(email) => email_taken_or(error, email),
-                    None => error.into(),
-                })?;
+        let updated_user = user_update.update(&transaction).await.map_err(|error| {
+            // The index is the backstop for a claim that lands between the
+            // check and this write. For a deleted account it only ever sees
+            // the encoded form.
+            match (&email, &stored_email) {
+                (Some(email), Some(stored_email)) if is_deleted => {
+                    match email_taken_or(error, stored_email) {
+                        UserServiceError::EmailTaken { .. } => encoding_taken(email, stored_email),
+                        other => other,
+                    }
+                }
+                (Some(email), _) => email_taken_or(error, email),
+                _ => error.into(),
+            }
+        })?;
 
         let user_with_roles = user_with_roles_in(&transaction, updated_user.id).await?;
         transaction.commit().await?;
@@ -3078,6 +3123,56 @@ mod tests {
             restored_emails,
             ["renamed@example.test", "deleted_123_alice@example.test"]
         );
+    }
+
+    #[tokio::test]
+    async fn editing_a_deleted_account_reports_a_collision_of_its_stored_form_accurately() {
+        let Some(db) = email_update_db().await else {
+            return;
+        };
+        let service = user_service_with_roles(&db).await;
+        let deleted_id = create_account(&service, "Gone", "gone@example.test").await;
+        service.delete_user(deleted_id).await.unwrap();
+        let deleted_at = stored_user(&db, deleted_id)
+            .await
+            .deleted_at
+            .expect("the account is deleted");
+        let encoded = deleted_user_email(deleted_at.timestamp(), "alice@example.test");
+        // An active account may hold an address of the delete's own shape.
+        let holder_id = create_account(&service, "Holder", &encoded).await;
+        let before = stored_user(&db, deleted_id).await;
+
+        let error = service
+            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .await
+            .expect_err("the stored form collides with the active account");
+
+        assert!(
+            matches!(
+                &error,
+                UserServiceError::DeletedEmailEncodingTaken { user_id, email, stored_email }
+                    if *user_id == deleted_id
+                        && email == "alice@example.test"
+                        && *stored_email == encoded
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            stored_user(&db, deleted_id).await,
+            before,
+            "nothing written"
+        );
+        assert_eq!(stored_user(&db, holder_id).await.email, encoded);
+
+        // The deleted account still comes back with its own address, and the
+        // requested one was free all along.
+        let restored = service.restore_user(deleted_id).await.unwrap();
+        assert_eq!(restored.user.email, "gone@example.test");
+        let edited = service
+            .update_user(deleted_id, Some("alice@example.test".to_string()), None)
+            .await
+            .unwrap();
+        assert_eq!(edited.user.email, "alice@example.test");
     }
 
     #[tokio::test]
