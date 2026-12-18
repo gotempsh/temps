@@ -73,7 +73,9 @@ const GRANT_CHANGE_COLUMNS: &str = "project_id, service_id, sandbox_id, service_
 /// Every relation `up_sql` alters, renames or replaces, or points a new
 /// foreign key at, under the names it may have when the upgrade starts (a
 /// first run finds the old tables, a rerun the new ones and the views).
-const UP_RELATIONS: &str = "'access_consumers','api_keys','access_sessions',\
+/// The foundation upgrade takes them too, for an upgrade that applies both
+/// in one transaction.
+pub(super) const UP_RELATIONS: &str = "'access_consumers','api_keys','access_sessions',\
      'access_service_revisions','access_bundle_revisions','sandbox_service_grants',\
      'sandbox_access_services','access_grants','access_services'";
 
