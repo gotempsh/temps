@@ -199,7 +199,11 @@ impl RouteQuery {
             return true;
         };
         match self.source {
-            Scope::Any => !sources.is_empty(),
+            // Only a source this binary knows can ever be sent, so a filter
+            // naming none of them matches nothing, as delivery finds.
+            Scope::Any => sources
+                .iter()
+                .any(|stored| NotificationSource::parse(stored).is_some()),
             Scope::Exactly(None) => false,
             Scope::Exactly(Some(accepted)) => sources
                 .iter()
@@ -2020,6 +2024,21 @@ pub(crate) mod tests {
             !notification_in(None, None, None).matches_sources(Some(&sources)),
             "a notification without a source skips source-filtered routes"
         );
+    }
+
+    /// A source this binary does not know (stored by a newer one) is never
+    /// sent, so coverage must not report a route filtered only on such
+    /// sources as covering anything: delivery would skip it.
+    #[test]
+    fn coverage_and_delivery_agree_on_a_filter_of_unknown_sources() {
+        let unknown = vec!["future_kind".to_string()];
+        assert!(!RouteQuery::any().matches_sources(Some(&unknown)));
+        assert!(!RouteQuery::partial(Some(1), None, None).matches_sources(Some(&unknown)));
+        for source in NotificationSource::ALL {
+            assert!(!notification_in(None, None, Some(source)).matches_sources(Some(&unknown)));
+        }
+        let mixed = vec!["future_kind".to_string(), "uptime".to_string()];
+        assert!(RouteQuery::any().matches_sources(Some(&mixed)));
     }
 
     #[test]
