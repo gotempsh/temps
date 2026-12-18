@@ -149,10 +149,15 @@ deletion cascades its grants away) or changed, including when a later one
 with the same content remains, which would rebuild it with a later date; or a vault whose membership
 rows no longer match its `service_ids`. It locks the tables its checks read
 against writes first, so nothing changes between a check and the drop. It
-takes those locks all at once or not at all, retrying for up to 30 seconds,
-so it never waits holding one and cannot deadlock with a write under way.
-Its stamp sorts after every migration on `main`: Sea-ORM rolls back in
-registry order, so a one-step rollback must find it last.
+locks every table it reads, alters or drops in the strongest mode any step
+needs (`ACCESS EXCLUSIVE`), all at once or not at all, retrying for up to 30
+seconds, so it never waits holding one and cannot deadlock with a write
+under way, even one that locked a row before writing it. Its stamp sorts
+after every migration on `main`: Sea-ORM rolls back in registry order, so a
+one-step rollback must find it last. `scripts/check_migration_order.py`
+checks that for every pull request against its base as it is then, and
+`rollback_order_tests` upgrades from `main`'s schema, rolls back one step
+and checks what was reverted.
 
 **Phase 2: the code reads and writes the new model
 (`m20261221_000002_access_data_model_references`).**
