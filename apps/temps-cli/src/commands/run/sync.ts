@@ -57,6 +57,11 @@ export interface SyncOptions {
   outDir?: string
 }
 
+/** Where a patch that did not apply is kept: one copy per sandbox, next to its pending sync point. */
+export function conflictPatchFile(pendingFile: string): string {
+  return `${pendingFile.replace(/\.tree$/, '')}.conflict.patch`
+}
+
 /** Returns true when the checkout is in sync with the sandbox afterwards. */
 export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean> {
   if (existsSync(o.pendingFile)) {
@@ -122,8 +127,7 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
       }
       return false
     }
-    // One saved copy per sandbox, next to its pending sync point.
-    const conflictFile = o.pendingFile.replace(/\.tree$/, '') + '.conflict.patch'
+    const conflictFile = conflictPatchFile(o.pendingFile)
     const applied = applyPatchFile(o.ws.root, patchFile, conflictFile)
     if (!(o.quiet && applied.repeated) && (!o.quiet || header.size > 0)) o.log(`temps run: ${applied.message}`)
     if (applied.ok) rmSync(conflictFile, { force: true })

@@ -514,6 +514,7 @@ Apply the changes made in this directory's sandbox (from `temps run`) to the loc
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--sandbox <id>` | Pull from this sandbox instead of the one linked to this directory | - | No |
+| `--mark-synced` | Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand) | - | No |
 
 ### `sandbox fs`
 

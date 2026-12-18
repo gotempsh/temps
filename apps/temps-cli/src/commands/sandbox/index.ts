@@ -682,7 +682,11 @@ export function registerSandboxCommands(program: Command): void {
       "Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout",
     )
     .option('--sandbox <id>', 'Pull from this sandbox instead of the one linked to this directory')
-    .action(async (options: { sandbox?: string }) => {
+    .option(
+      '--mark-synced',
+      "Apply nothing; record the sandbox's current state as synced (after resolving a conflict by hand)",
+    )
+    .action(async (options: { sandbox?: string; markSynced?: boolean }) => {
       const { pullAction } = await import('../run/index.js')
       await pullAction(options)
     })

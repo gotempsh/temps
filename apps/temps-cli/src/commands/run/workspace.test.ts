@@ -680,6 +680,25 @@ describe('syncOnce', () => {
     expect(readdirSync(dirname(saved)).filter((f) => f.endsWith('.patch'))).toEqual([basename(saved)])
   })
 
+  test('a conflict resolved by hand lets syncing resume', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    writeFileSync(join(t.root, 'a.txt'), 'local edit\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.at(-1)).toContain('--mark-synced')
+
+    // The user takes the sandbox's version.
+    writeFileSync(join(t.root, 'a.txt'), 'one\nagent\n')
+    expect(await t.sync()).toBe(true)
+    expect(t.logs.at(-1)).toContain('already in the checkout')
+    expect(existsSync(t.pendingFile.replace(/\.tree$/, '.conflict.patch'))).toBe(false)
+
+    // Later agent edits sync as usual.
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\nlater\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nagent\nlater\n')
+  })
+
   test('a truncated piece is refused and nothing is applied', async () => {
     const t = setup({ tamper: (b) => b.subarray(0, b.length - 1) })
     writeFileSync(join(t.box, 'a.txt'), 'agent\n')

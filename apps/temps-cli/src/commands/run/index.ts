@@ -21,7 +21,7 @@
  * shim on PATH — can point at it unchanged.
  */
 
-import { realpathSync, statSync } from 'node:fs'
+import { realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import type { Command } from 'commander'
 
@@ -32,10 +32,11 @@ import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './ag
 import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
 import { PathRewriter, RewriteChain } from './path-map.js'
 import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
-import { runAgentSession, STOP_GRACE_MS } from './session.js'
-import { type SandboxOps, syncOnce } from './sync.js'
+import { runAgentSession, type SessionResult, STOP_GRACE_MS } from './session.js'
+import { conflictPatchFile, type SandboxOps, syncOnce } from './sync.js'
 import {
   baselineScript,
+  branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
   explicitSandboxMismatch,
@@ -216,7 +217,7 @@ export async function resolveSandbox(
   a: Api,
   ws: WorkspaceIdentity,
   opts: RunOptions,
-): Promise<{ sbx: SandboxInfo; managed: boolean }> {
+): Promise<{ sbx: SandboxInfo; managed: boolean; unseeded?: boolean }> {
   if (opts.sandbox) {
     const sbx = await getSandbox(a, opts.sandbox)
     if (!sbx) throw new Error(`Sandbox ${opts.sandbox} not found`)
@@ -234,7 +235,7 @@ async function findOrCreate(
   a: Api,
   ws: WorkspaceIdentity,
   opts: RunOptions,
-): Promise<{ sbx: SandboxInfo; managed: boolean }> {
+): Promise<{ sbx: SandboxInfo; managed: boolean; unseeded?: boolean }> {
   const known = readState()[ws.key]
   if (known && !opts.new) {
     const sbx = await getSandbox(a, known.sandboxId)
@@ -262,13 +263,23 @@ async function findOrCreate(
       `temps run: created ${sbx.id} without uploading; it is not linked to this directory and nothing ` +
         `syncs back. Reuse it with --sandbox ${sbx.id}.`,
     )
-    return { sbx, managed: false }
+    return { sbx, managed: false, unseeded: true }
   }
   // The directory is linked to it only once it is ready to use. Until then
   // nothing would ever reuse or remove it, so a failure in either step
   // removes it and lets the next run start clean.
+  // The checkout must stay on the revision this sandbox is for: switching
+  // branches meanwhile would seed it with one branch's files under the
+  // other's name. Checked before the upload reads it and again before the
+  // link is saved.
+  const stillOnRevision = () => {
+    const moved = branchMismatch(ws, sbx.id)
+    if (moved) throw new Error(`The checkout changed while the sandbox was being set up: ${moved}`)
+  }
   try {
+    stillOnRevision()
     await upload(a, sbx, ws)
+    stillOnRevision()
     await updateState((state) => {
       state[ws.key] = linkSandbox(state[ws.key], {
         sandboxId: sbx.id,
@@ -390,7 +401,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // Checked before anything is created: a bad option must not leave a
   // sandbox behind or replace this directory's link.
   const syncSecs = parseSyncEvery(opts.syncEvery)
-  const { sbx, managed } = await resolveSandbox(a, ws, opts)
+  const { sbx, managed, unseeded } = await resolveSandbox(a, ws, opts)
   const tab = opts.tab ?? newTabId()
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
   const mapPaths = !tty && opts.pathMap !== false && ws.root !== sbx.cwd
@@ -408,7 +419,9 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
         }, syncSecs * 1000)
       : null
   const cmd = buildRemoteCommand({
-    dir: remoteDir(sbx.cwd, ws.root, real(cwd)),
+    // Nothing was uploaded to an unseeded sandbox, so a subdirectory of the
+    // checkout does not exist there; start in its own directory.
+    dir: unseeded ? sbx.cwd : remoteDir(sbx.cwd, ws.root, real(cwd)),
     binary: spec.binary,
     args: agentArgs(spec, args, opts.bypass !== false),
     tty,
@@ -419,6 +432,10 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // the version this CLI speaks.
   if (!tty) await writeFile(a, sbx.id, PIPE_HELPER_PATH, Buffer.from(PIPE_HELPER))
 
+  // A transport error ends the session like a lost connection: the
+  // periodic sync stops and the final one still runs, then the error is
+  // reported.
+  let sessionError: Error | undefined
   const result = await runAgentSession({
     baseUrl: a.baseUrl,
     apiKey: a.apiKey,
@@ -439,6 +456,9 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
         AbortSignal.timeout(STOP_GRACE_MS),
       ).catch(() => undefined)
     },
+  }).catch((e: Error): SessionResult => {
+    sessionError = e
+    return { code: 1, programExited: false, detached: false, lost: true }
   })
 
   if (syncTimer) clearInterval(syncTimer)
@@ -455,10 +475,11 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     // and a later pull picks up the rest.
     await pull(a, sbx, ws, { automatic: true }).catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
   }
+  if (sessionError) throw sessionError
   process.exitCode = result.code
 }
 
-export async function pullAction(opts: { sandbox?: string }): Promise<void> {
+export async function pullAction(opts: { sandbox?: string; markSynced?: boolean }): Promise<void> {
   const a = await api()
   const ws = identifyWorkspace(process.cwd(), a.baseUrl)
   if (!ws.isGit) throw new Error('temps sandbox pull needs a git checkout')
@@ -474,7 +495,29 @@ export async function pullAction(opts: { sandbox?: string }): Promise<void> {
   if (!id) throw new Error('No sandbox is linked to this directory; run `temps run <agent>` first or pass --sandbox')
   const sbx = await getSandbox(a, id)
   if (!sbx) throw new Error(`Sandbox ${id} not found`)
+  if (opts.markSynced) {
+    await markSynced(a, sbx, ws)
+    return
+  }
   if (!(await pull(a, sbx, ws))) process.exitCode = 1
+}
+
+/**
+ * Record everything in the sandbox now as synced, applying nothing: the way
+ * out of a conflict the user resolved by hand. Changes the sandbox holds that
+ * are not in the checkout are not brought back after this.
+ */
+async function markSynced(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<void> {
+  await withFileLock(pullLockFile(ws.key), async () => {
+    const res = await exec(a, sbx.id, baselineScript(sbx.cwd))
+    if (res.exit_code !== 0) {
+      throw new Error(`Could not record the sync point in ${sbx.id} (exit ${res.exit_code}): ${res.stderr.trim()}`)
+    }
+    const pending = pendingSyncFile(sbx.id)
+    rmSync(pending, { force: true })
+    rmSync(conflictPatchFile(pending), { force: true })
+  })
+  log(`temps run: recorded ${sbx.id}'s current state as synced; later changes there sync as usual.`)
 }
 
 const collect = (val: string, prev: string[] = []) => [...prev, val]

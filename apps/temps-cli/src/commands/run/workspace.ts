@@ -748,6 +748,12 @@ export function applyPatchFile(
     const files = stat.status === 0 ? stat.stdout.split('\n').filter((l) => l.trim() !== '').length : 0
     return { ok: true, message: `Applied ${files} changed file(s) from the sandbox.` }
   }
+  // Already applied, typically by hand from the copy saved after a
+  // conflict: the checkout has these changes, so the sync can move on.
+  const reverse = spawnSync('git', ['apply', '--binary', '--reverse', '--check', file], { cwd: root, encoding: 'utf8' })
+  if (reverse.status === 0) {
+    return { ok: true, message: "The sandbox's changes are already in the checkout; recorded them as synced." }
+  }
   const saved = saveTo ?? join(tmpdir(), `temps-run-${Date.now()}.patch`)
   const repeated =
     existsSync(saved) && statSync(saved).size === statSync(file).size && fileDigest(saved) === fileDigest(file)
@@ -762,7 +768,8 @@ export function applyPatchFile(
     repeated,
     message:
       `Could not apply the sandbox's changes cleanly (${(res.stderr ?? '').trim()}). ` +
-      `The patch is saved at ${saved}; apply it by hand with \`git apply --3way ${saved}\`.`,
+      `The patch is saved at ${saved}; apply it by hand with \`git apply --3way ${saved}\`. ` +
+      'Syncing resumes once it is applied; if you resolve it differently, run `temps sandbox pull --mark-synced`.',
   }
 }
 

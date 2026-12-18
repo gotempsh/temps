@@ -9,14 +9,24 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { parseSyncEvery, resolveSandbox } from './index.js'
-import { explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile } from './workspace.js'
+import { parseSyncEvery, resolveSandbox, runAction } from './index.js'
+import { explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile, writeState } from './workspace.js'
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
+/** Called on each upload write (lets a test act in the middle of an upload). */
+let onUploadWrite: (() => void) | undefined
 const server = createServer((req: IncomingMessage, res) => {
+  // The CLI talks to `<server>/api`; record paths without that prefix.
+  req.url = req.url?.replace(/^\/api(?=\/)/, '')
   calls.push(`${req.method} ${req.url}`)
   req.resume()
+  if (req.url?.endsWith('/fs/write')) onUploadWrite?.()
+  if (req.method === 'GET' && req.url === '/v1/sandboxes/sbx_new') {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
+    return
+  }
   if (req.method === 'POST' && /^\/v1\/sandboxes\/sbx_new\/(fs\/write|stop)$/.test(req.url ?? '')) {
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end('{}')
@@ -35,6 +45,11 @@ const server = createServer((req: IncomingMessage, res) => {
   res.writeHead(500)
   res.end()
 })
+// The terminal endpoint: the connection breaks during the upgrade.
+server.on('upgrade', (req: IncomingMessage, socket) => {
+  calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
+  socket.destroy()
+})
 await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
 const api = { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, apiKey: 'tk_test' }
 afterAll(() => server.close())
@@ -46,6 +61,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'temps-run-home-'))
   process.env.HOME = home
   calls.length = 0
+  onUploadWrite = undefined
 })
 afterEach(() => {
   process.env.HOME = savedHome
@@ -73,6 +89,8 @@ test('a sandbox created with --no-upload is not linked to the directory or synce
 
   expect(result.sbx.id).toBe('sbx_new')
   expect(result.managed).toBe(false)
+  // Nothing was uploaded, so the agent starts in the sandbox's own directory.
+  expect(result.unseeded).toBe(true)
   // Created, then nothing else: no upload, no link.
   expect(calls).toEqual(['POST /v1/sandboxes'])
   expect(readState()[ws.key]).toBeUndefined()
@@ -153,4 +171,49 @@ test('a sandbox replaced with --new can still be pulled into its own checkout', 
 
   for (let i = 0; i < 30; i++) linked = linkSandbox(linked, rec(`sbx_${i}`))
   expect(linked.previous?.length).toBe(20)
+})
+
+test('switching branches while the sandbox is set up discards it instead of seeding the wrong files', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'add', '-A'])
+  execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-qm', 'init'])
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  onUploadWrite = () => {
+    onUploadWrite = undefined
+    execFileSync('git', ['-C', repo, 'checkout', '-q', '-b', 'other'])
+  }
+
+  const r = await quietly(() => resolveSandbox(api, ws, {}))
+  expect(r.error?.message).toContain('The checkout changed while the sandbox was being set up')
+  expect(r.error?.message).toContain('Removed the new sandbox sbx_new')
+  expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+  expect(readState()[ws.key]).toBeUndefined()
+})
+
+test('a connection error during the session still runs the final sync, then reports the error', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({
+    [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' },
+  })
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  try {
+    const r = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo }))
+    expect(r.error?.message).toContain('Could not reach sandbox sbx_new')
+    const upgrade = calls.indexOf('UPGRADE /v1/sandboxes/sbx_new/terminal')
+    expect(upgrade).toBeGreaterThan(-1)
+    // The final sync ran after the session broke.
+    expect(calls.slice(upgrade + 1)).toContain('POST /v1/sandboxes/sbx_new/exec')
+  } finally {
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
 })
