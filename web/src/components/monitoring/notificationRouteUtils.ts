@@ -158,22 +158,55 @@ type RouteFilterDraft = {
   sources: string[]
 }
 
-// An update carries the filters only when they differ from the saved route, so editing the name
-// or destinations never lifts or rewrites a project or source filter. Choosing every project on a
-// route whose projects were deleted changes `project_filter` and sends the empty list that lifts it.
+const sameValue = (a: unknown, b: unknown) => {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const left = [...a].sort()
+    const right = [...b].sort()
+    return (
+      left.length === right.length &&
+      left.every((value, index) => Object.is(value, right[index]))
+    )
+  }
+  return Object.is(a, b)
+}
+
+// An update carries only the fields that differ from the saved route, so a save never writes back
+// a value (enabled, destinations, filters) the user did not change, as it stood when the page
+// loaded: another operator's change made meanwhile stands. Choosing every project on a route whose
+// projects were deleted changes `project_filter` and sends the empty list that lifts it.
 export const routeUpdateBody = <T extends RouteFilterDraft>(
   saved: T,
   draft: T
-) => {
+): Partial<Omit<T, 'project_filter'>> => {
   const { projects, sources, project_filter, ...rest } = draft
   const projectsChanged =
     saved.project_filter !== project_filter ||
     !sameRouteProjects(saved.projects, projects)
+  const changed = Object.fromEntries(
+    Object.entries(rest).filter(
+      ([key, value]) => !sameValue(value, saved[key as keyof T])
+    )
+  ) as Partial<Omit<T, 'project_filter'>>
   return {
-    ...rest,
+    ...changed,
     ...(projectsChanged ? { projects } : {}),
     ...(sameRouteSources(saved.sources, sources) ? {} : { sources }),
   }
+}
+
+// The destinations a form shows: the saved ones with the user's own ticks and unticks applied, so
+// a refetch that adds or removes another destination still shows through, and a save does not put
+// back one another operator removed meanwhile.
+export const applyProviderToggles = (
+  saved: readonly number[],
+  toggles: Readonly<Record<number, boolean>>
+): number[] => {
+  const kept = saved.filter((id) => toggles[id] !== false)
+  const added = Object.entries(toggles)
+    .filter(([, checked]) => checked)
+    .map(([id]) => Number(id))
+    .filter((id) => !kept.includes(id))
+  return [...kept, ...added]
 }
 
 // Applies a form edit and keeps only the fields it actually changed. The form shows

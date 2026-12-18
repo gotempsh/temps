@@ -5,6 +5,7 @@ import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
   applyDraftEdit,
+  applyProviderToggles,
   configuredSlackChannel,
   metricRuleCoverageEnvironment,
   routeProjectsLabel,
@@ -125,10 +126,6 @@ describe('notification route presentation', () => {
     // A route whose projects were all deleted keeps its filter when only the name changes.
     expect(routeUpdateBody(saved, { ...saved, name: 'Renamed' })).toEqual({
       name: 'Renamed',
-      enabled: true,
-      min_severity: 'debug',
-      max_severity: 'emergency',
-      provider_ids: [1],
     })
     const narrowed = {
       ...saved,
@@ -165,13 +162,10 @@ describe('notification route presentation', () => {
     // Selecting a project and deselecting it again ends on the same empty list, but not the same filter.
     const reselected = { ...deleted, projects: [], project_filter: false }
     expect(routeUpdateBody(deleted, reselected)).toEqual({
-      name: 'Shop alerts',
-      provider_ids: [1],
       projects: [],
     })
     expect(routeUpdateBody(deleted, { ...deleted, name: 'Renamed' })).toEqual({
       name: 'Renamed',
-      provider_ids: [1],
     })
   })
 
@@ -233,6 +227,52 @@ describe('editing a route while another operator changes it', () => {
       name: 'Uptime',
     }))
     expect(changes).toEqual({ sources: ['uptime'], name: 'Uptime' })
+  })
+})
+
+describe('saving a route another operator changed meanwhile', () => {
+  const saved = {
+    name: 'Ops',
+    enabled: true,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [1, 2],
+    project_filter: false,
+    projects: [] as { project_id: number; environment_id?: number | null }[],
+    sources: [] as string[],
+  }
+
+  it('sends only what the user changed, never the enabled state or destinations as loaded', () => {
+    // Loaded enabled with destinations 1 and 2; meanwhile it was disabled and 2 removed.
+    const refetched = { ...saved, enabled: false, provider_ids: [1] }
+    const changes = applyDraftEdit(refetched, {}, (current) => ({
+      ...current,
+      name: 'Ops on call',
+    }))
+    expect(routeUpdateBody(refetched, { ...refetched, ...changes })).toEqual({
+      name: 'Ops on call',
+    })
+  })
+
+  it('applies the user ticks over the saved destinations, not over the ones first loaded', () => {
+    // The user ticked destination 3; another operator removed 2 meanwhile.
+    const toggles = { 3: true }
+    expect(applyProviderToggles(saved.provider_ids, toggles)).toEqual([1, 2, 3])
+    expect(applyProviderToggles([1], toggles)).toEqual([1, 3])
+    expect(applyProviderToggles([1, 3], { 1: false })).toEqual([3])
+    const refetched = { ...saved, provider_ids: [1] }
+    expect(
+      routeUpdateBody(refetched, {
+        ...refetched,
+        provider_ids: applyProviderToggles(refetched.provider_ids, toggles),
+      })
+    ).toEqual({ provider_ids: [1, 3] })
+  })
+
+  it('treats the same destinations in another order as unchanged', () => {
+    expect(routeUpdateBody(saved, { ...saved, provider_ids: [2, 1] })).toEqual(
+      {}
+    )
   })
 })
 

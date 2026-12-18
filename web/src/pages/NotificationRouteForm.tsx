@@ -16,6 +16,7 @@ import type {
 } from '@/api/client/types.gen'
 import {
   applyDraftEdit,
+  applyProviderToggles,
   configuredSlackChannel,
   routeCreateBody,
   routeUpdateBody,
@@ -75,6 +76,15 @@ type RouteDraft = {
   project_filter: boolean
   projects: NotificationRouteProject[]
   sources: string[]
+}
+
+// The user's own edits to one route: changed fields, and destinations ticked
+// (true) or unticked (false). Kept with the id of the route they were made
+// on, so they never carry over to another route the page moves to.
+type RouteDraftEdits = {
+  routeId: number
+  changes: Partial<Omit<RouteDraft, 'provider_ids'>>
+  providerToggles: Record<number, boolean>
 }
 
 type RouteFieldErrors = {
@@ -138,8 +148,19 @@ export function NotificationRouteForm() {
     ...getNotificationRouteOptions({ path: { id: routeId } }),
     enabled: isEditing && Number.isInteger(routeId) && routeId > 0,
   })
-  const [draftChanges, setDraftChanges] = useState<Partial<RouteDraft>>({})
+  const [draftEdits, setDraftEdits] = useState<RouteDraftEdits>({
+    routeId,
+    changes: {},
+    providerToggles: {},
+  })
   const [fieldErrors, setFieldErrors] = useState<RouteFieldErrors>({})
+  const editsOf = (edits: RouteDraftEdits): RouteDraftEdits =>
+    edits.routeId === routeId
+      ? edits
+      : { routeId, changes: {}, providerToggles: {} }
+  // Edits made on another route (the page moved from one route to the next)
+  // do not apply to this one.
+  const currentEdits = editsOf(draftEdits)
   const baseDraft = useMemo<RouteDraft>(
     () =>
       route
@@ -156,12 +177,25 @@ export function NotificationRouteForm() {
         : emptyDraft(),
     [route]
   )
-  const draft = useMemo(
-    () => ({ ...baseDraft, ...draftChanges }),
-    [baseDraft, draftChanges]
-  )
+  const draft: RouteDraft = {
+    ...baseDraft,
+    ...currentEdits.changes,
+    provider_ids: applyProviderToggles(
+      baseDraft.provider_ids,
+      currentEdits.providerToggles
+    ),
+  }
   const setDraft = (update: (current: RouteDraft) => RouteDraft) => {
-    setDraftChanges((current) => applyDraftEdit(baseDraft, current, update))
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      // Destinations change only through their own ticks, below.
+      const { provider_ids: _providerIds, ...changes } = applyDraftEdit(
+        baseDraft,
+        edits.changes,
+        update
+      )
+      return { ...edits, changes }
+    })
   }
 
   useEffect(() => {
@@ -211,12 +245,13 @@ export function NotificationRouteForm() {
 
   const toggleProvider = (providerId: number, checked: boolean) => {
     setFieldErrors((current) => ({ ...current, providers: undefined }))
-    setDraft((current) => ({
-      ...current,
-      provider_ids: checked
-        ? [...current.provider_ids, providerId]
-        : current.provider_ids.filter((candidate) => candidate !== providerId),
-    }))
+    setDraftEdits((current) => {
+      const edits = editsOf(current)
+      return {
+        ...edits,
+        providerToggles: { ...edits.providerToggles, [providerId]: checked },
+      }
+    })
   }
 
   const save = (event: FormEvent<HTMLFormElement>) => {
