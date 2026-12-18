@@ -291,6 +291,23 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     expect(launches).toBe(1)
   })
 
+  test('rejoining an interactive tab counts as launched without its start marker', async () => {
+    let launches = 0
+    const r = await session(
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'ready', existed: true }))
+        // The replay: the agent's later output, the marker long gone.
+        ws.send(Buffer.from('…replayed screen;'))
+        ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+        ws.close()
+      },
+      { readyMarker: undefined, startMarker: READY_MARKER, onLaunched: () => launches++ },
+    )
+    expect(r.result.launched).toBe(true)
+    expect(launches).toBe(1)
+    expect(r.stdout).toBe('…replayed screen;')
+  })
+
   test('an interactive command that fails before its start marker is not a launch, and its message is shown', async () => {
     const r = await session(
       (ws) => {

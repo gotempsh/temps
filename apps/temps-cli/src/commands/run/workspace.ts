@@ -511,6 +511,13 @@ export function newTabId(): string {
  */
 export const READY_MARKER = '\u001b]777;temps-run-ready\u0007'
 
+/** The variable that proves a session's variables reached the command (see `buildRemoteCommand`). */
+export const SESSION_TOKEN_VAR = 'TEMPS_RUN_SESSION'
+
+const OLD_SERVER =
+  'temps run: this Temps server did not pass the session variables (the agent credentials) to the sandbox; ' +
+  'it predates them. Upgrade the server. The agent was not started.'
+
 /**
  * The shell command the sandbox runs for one agent invocation.
  *
@@ -532,6 +539,11 @@ export function buildRemoteCommand(opts: {
   tab: string
   /** Where the pipe helper was written (tests run it from elsewhere). */
   helper?: string
+  /**
+   * Expected in {@link SESSION_TOKEN_VAR}: without it the session's
+   * variables did not arrive, and the agent is not started.
+   */
+  sessionToken?: string
 }): string {
   const argv = [opts.binary, ...opts.args].map(shq).join(' ')
   const pid = pidFile(opts.tab)
@@ -539,6 +551,9 @@ export function buildRemoteCommand(opts: {
   const bin = shq(opts.binary)
   const missing = shq(`temps run: ${opts.binary} is not installed in the sandbox`)
   return [
+    opts.sessionToken
+      ? `[ "\${${SESSION_TOKEN_VAR}:-}" = ${shq(opts.sessionToken)} ] || { echo ${shq(OLD_SERVER)} >&2; exit 125; }; `
+      : '',
     `mkdir -p /tmp/temps-run && echo $$ > ${shq(pid)}; `,
     `cd ${shq(opts.dir)} || exit 127; `,
     opts.tty

@@ -535,6 +535,14 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           detached = true
           code = 1
           socket.close()
+        } else if (event.existed === true && !ttyStarted) {
+          // Rejoining a tab whose agent already started: its start marker
+          // may have scrolled out of the bounded replay, so the tab's
+          // existence is the launch.
+          ttyStarted = true
+          markLaunched()
+          if (ttyPre.length > 0) write(process.stdout, undefined, ttyPre)
+          ttyPre = Buffer.alloc(0)
         }
       } else if (event.type === 'exit') {
         // Exited before the helper started (a missing directory or perl):

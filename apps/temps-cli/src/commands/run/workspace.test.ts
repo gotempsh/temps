@@ -42,6 +42,7 @@ import {
   PATCH_PART_BYTES,
   pullScript,
   READY_MARKER,
+  SESSION_TOKEN_VAR,
   readState,
   sanitizeRemoteUrl,
   remoteDir,
@@ -475,6 +476,22 @@ describe('remote command', () => {
       expect(r.stdout).not.toContain(READY_MARKER)
       expect(r.stderr).toContain('no-such-agent-xyz is not installed in the sandbox')
     }
+  })
+
+  test('with a session token the agent starts only if the session variables arrived', () => {
+    const d = scratch()
+    const cmd = buildRemoteCommand({ dir: d, binary: 'echo', args: ['started'], tty: true, tab: 't2', sessionToken: 'tok123' })
+    const without = spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env: { PATH: process.env.PATH } })
+    expect(without.status).toBe(125)
+    expect(without.stdout).not.toContain('started')
+    expect(without.stdout).not.toContain(READY_MARKER)
+    expect(without.stderr).toContain('did not pass the session variables')
+    const wrong = spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env: { PATH: process.env.PATH, [SESSION_TOKEN_VAR]: 'other' } })
+    expect(wrong.status).toBe(125)
+    const ok = spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env: { PATH: process.env.PATH, [SESSION_TOKEN_VAR]: 'tok123' } })
+    expect(ok.status).toBe(0)
+    expect(ok.stdout).toContain('started')
+    rmSync('/tmp/temps-run/t2.pid', { force: true })
   })
 
   test('shq survives single quotes', () => {

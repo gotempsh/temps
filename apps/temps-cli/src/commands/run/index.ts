@@ -22,6 +22,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { isIPv4 } from 'node:net'
 import { realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import type { Command } from 'commander'
@@ -52,6 +53,7 @@ import {
   pendingSyncFile,
   pullLockFile,
   READY_MARKER,
+  SESSION_TOKEN_VAR,
   readState,
   remoteDir,
   shq,
@@ -623,7 +625,9 @@ export function plaintextCredentialProblem(baseUrl: string, names: string[]): st
   }
   if (url.protocol !== 'http:') return null
   const host = url.hostname.replace(/^\[|\]$/g, '')
-  if (host === 'localhost' || host === '::1' || /^127\./.test(host)) return null
+  // Only an address that is loopback by itself: a name such as
+  // `127.example.com` can resolve anywhere.
+  if (host === 'localhost' || host === '::1' || (isIPv4(host) && host.startsWith('127.'))) return null
   return (
     `Refusing to send ${names.join(', ')} to ${url.origin} over plain HTTP: anyone on the network path could ` +
     'read them. Use an https:// API URL, or pass --allow-plaintext if this network is trusted.'
@@ -661,6 +665,12 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   const syncSecs = parseSyncEvery(opts.syncEvery)
   const plaintext = plaintextCredentialProblem(a.baseUrl, Object.keys(env))
   if (plaintext && !opts.allowPlaintext) throw new Error(plaintext)
+  // Sent with the variables and checked by the command before the agent
+  // starts: a server that predates session variables ignores them (and
+  // would start the agent without the caller's credentials), and then the
+  // token is missing too.
+  const sessionToken = Object.keys(env).length > 0 ? randomBytes(12).toString('hex') : undefined
+  if (sessionToken) env[SESSION_TOKEN_VAR] = sessionToken
   const { sbx, managed, unseeded } = await resolveSandbox(a, ws, opts)
   const tab = opts.tab ?? newTabId()
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
@@ -680,6 +690,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     args: agentArgs(spec, args, opts.bypass !== false),
     tty,
     tab,
+    sessionToken,
   })
 
   // The pipe helper is written on every piped run, so a sandbox always has

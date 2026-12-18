@@ -65,7 +65,10 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
   req.url = req.url?.replace(/^\/api(?=\/)/, '')
   calls.push(`${req.method} ${req.url}`)
   if (req.url?.endsWith('/exec')) execScripts.push((JSON.parse(body) as { cmd: string[] }).cmd.at(-1) ?? '')
-  if (req.url?.endsWith('/fs/write')) onUploadWrite?.()
+  if (req.url?.endsWith('/fs/write')) {
+    onUploadWrite?.()
+    writeBodies.push(body)
+  }
   if (failWrites && req.url?.endsWith('/fs/write')) {
     res.writeHead(500)
     res.end()
@@ -119,6 +122,9 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
 // The terminal endpoint: by default the connection breaks during the
 // upgrade; with `launchThenDrop` the tab opens and the connection is then lost.
 let launchThenDrop = false
+/** Bodies of `/fs/write` calls, and the first frame each terminal received. */
+let writeBodies: string[] = []
+let envFrames: string[] = []
 /** The tab opens, its command fails before the start marker (say a missing agent) and exits 127. */
 let tabFailsBeforeStart = false
 const wss = new WebSocketServer({ noServer: true })
@@ -130,7 +136,8 @@ server.on('upgrade', (req: IncomingMessage, socket, head) => {
     return
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    ws.once('message', () => {
+    ws.once('message', (m: Buffer) => {
+      envFrames.push(m.toString())
       if (tabFailsBeforeStart) {
         ws.send(JSON.stringify({ type: 'ready', existed: false }))
         ws.send(Buffer.from('temps run: sh is not installed in the sandbox\r\n'))
@@ -162,6 +169,8 @@ beforeEach(() => {
   createDelayMs = 0
   launchThenDrop = false
   tabFailsBeforeStart = false
+  writeBodies = []
+  envFrames = []
   createFails = undefined
   creation = null
   createBodies = []
@@ -517,6 +526,10 @@ test('credentials are not sent over plain HTTP to another host', () => {
   expect(plaintextCredentialProblem('http://127.0.0.1:8180/api', ['ANTHROPIC_API_KEY'])).toBeNull()
   expect(plaintextCredentialProblem('http://localhost/api', ['X'])).toBeNull()
   expect(plaintextCredentialProblem('http://[::1]:80/api', ['X'])).toBeNull()
+  // A name that only looks like a loopback address can resolve anywhere.
+  expect(plaintextCredentialProblem('http://127.example.test/api', ['X'])).toContain('Refusing')
+  expect(plaintextCredentialProblem('http://127.0.0.1.example.test/api', ['X'])).toContain('Refusing')
+  expect(plaintextCredentialProblem('http://127.10.20.30:8080/api', ['X'])).toBeNull()
   expect(plaintextCredentialProblem('http://10.0.0.5/api', [])).toBeNull()
 })
 
@@ -679,5 +692,37 @@ test('--mark-synced refuses when the checkout changed branch while it waited for
     process.env.TEMPS_TOKEN = saved.token
     if (saved.url === undefined) delete process.env.TEMPS_API_URL
     if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+})
+
+test('forwarded variables carry a session token the staged command checks before starting the agent', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  launchThenDrop = true
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN, extra: process.env.EXTRA_VAR }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  process.env.EXTRA_VAR = 'value'
+  try {
+    await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo, env: ['EXTRA_VAR'] }))
+    const vars = (JSON.parse(envFrames[0] ?? '{}') as { vars?: Record<string, string> }).vars ?? {}
+    expect(vars.EXTRA_VAR).toBe('value')
+    const token = vars.TEMPS_RUN_SESSION
+    expect(token).toMatch(/^[0-9a-f]{24}$/)
+    const staged = writeBodies
+      .map((b) => JSON.parse(b) as { path: string; content_b64?: string; contents_b64?: string })
+      .find((b) => b.path.includes('/temps-run/cmd/'))
+    const script = Buffer.from(staged?.content_b64 ?? staged?.contents_b64 ?? '', 'base64').toString()
+    expect(script).toContain(`= '${token}' ]`)
+  } finally {
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+    if (saved.extra === undefined) delete process.env.EXTRA_VAR
+    else process.env.EXTRA_VAR = saved.extra
   }
 })
