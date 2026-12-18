@@ -194,13 +194,17 @@ export function AgentKeyForm({
   )
   const chosenBundle: AccessBundleResponse | undefined =
     bundles.data?.items.find((b) => b.id === selectedBundle)
-  const bundleBlocked =
-    !!chosenBundle &&
-    services.some(
-      (s) =>
-        chosenBundle.service_ids.includes(s.id) &&
-        (!s.enabled || !s.has_credential)
-    )
+  const chosenServices = chosenBundle
+    ? services.filter((s) => chosenBundle.service_ids.includes(s.id))
+    : []
+  const bundleBlocked = chosenServices.some(
+    (s) => !s.enabled || !s.has_credential
+  )
+  // A GitHub repository service uses this instance's GitHub connection,
+  // which an agent outside Temps cannot use: its sessions are refused.
+  const bundleHasGithub = chosenServices.some(
+    (s) => !!s.policy.github_repository
+  )
 
   const issue = useMutation({
     mutationFn: (values: FormValues) =>
@@ -234,6 +238,17 @@ export function AgentKeyForm({
 
   if (capability.isPending)
     return <CardsSkeleton label="Loading agent key form" />
+  if (capability.isError)
+    return (
+      <Callout tone="error" title="Could not check your vault permissions">
+        <div className="space-y-2">
+          <p>{problemDetail(capability.error, 'The request failed.')}</p>
+          <Button type="button" onClick={() => void capability.refetch()}>
+            Retry
+          </Button>
+        </div>
+      </Callout>
+    )
   if (!canManage)
     return (
       <Callout title="Instance administrator permission is required">
@@ -432,11 +447,19 @@ export function AgentKeyForm({
                   {errors.bundle_id.message}
                 </p>
               )}
-              {bundleBlocked && (
-                <Callout tone="warning" title="Sessions will be refused">
-                  Sessions are refused until every service in this bundle is
-                  enabled and has a credential.
+              {bundleHasGithub ? (
+                <Callout tone="warning" title="Agents cannot use this bundle">
+                  It holds a GitHub repository service, which uses this
+                  instance&apos;s GitHub connection. Choose a bundle without
+                  one.
                 </Callout>
+              ) : (
+                bundleBlocked && (
+                  <Callout tone="warning" title="Sessions will be refused">
+                    Sessions are refused until every service in this bundle is
+                    enabled and has a credential.
+                  </Callout>
+                )
               )}
             </section>
           )}

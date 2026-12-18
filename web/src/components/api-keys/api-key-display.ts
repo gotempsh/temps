@@ -89,6 +89,17 @@ export function apiKeyCanActivate(
   return !key.is_active && key.role_type !== AGENT_KEY_ROLE
 }
 
+/**
+ * Whether the console offers to deactivate a key. Deactivating an agent key
+ * revokes it for good (its sessions end and it cannot be reactivated), so it
+ * is revoked from its vault's "Agent keys" tab, with a confirmation, instead.
+ */
+export function apiKeyCanDeactivate(
+  key: Pick<ApiKeyResponse, 'is_active' | 'role_type'>
+): boolean {
+  return key.is_active && key.role_type !== AGENT_KEY_ROLE
+}
+
 export function permissionCountLabel(count: number): string {
   return `${count} ${count === 1 ? 'permission' : 'permissions'}`
 }

@@ -39,6 +39,7 @@ import { ReadFailure } from '@/components/ui/read-failure'
 import {
   API_KEY_EXPIRY_TONE_CLASS,
   apiKeyCanActivate,
+  apiKeyCanDeactivate,
   apiKeyExpiryTone,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
@@ -343,16 +344,15 @@ export function ApiKeyTable({
             <DropdownMenuItem onClick={() => onEdit(key)}>
               Edit
             </DropdownMenuItem>
-            {key.is_active ? (
+            {apiKeyCanDeactivate(key) && (
               <DropdownMenuItem onClick={() => onDeactivate(key.id)}>
                 Deactivate
               </DropdownMenuItem>
-            ) : (
-              apiKeyCanActivate(key) && (
-                <DropdownMenuItem onClick={() => onActivate(key.id)}>
-                  Activate
-                </DropdownMenuItem>
-              )
+            )}
+            {apiKeyCanActivate(key) && (
+              <DropdownMenuItem onClick={() => onActivate(key.id)}>
+                Activate
+              </DropdownMenuItem>
             )}
             <DropdownMenuItem
               className="text-destructive"

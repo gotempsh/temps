@@ -5,6 +5,7 @@ import { expect, test } from 'bun:test'
 import {
   apiKeyExpiryTone,
   apiKeyCanActivate,
+  apiKeyCanDeactivate,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
   msUntilApiKeyExpiry,
@@ -77,6 +78,18 @@ test('a revoked agent key is not offered for reactivation', () => {
     apiKeyCanActivate({ is_active: false, role_type: 'vault_launcher' })
   ).toBe(false)
   expect(apiKeyCanActivate({ is_active: true, role_type: 'custom' })).toBe(
+    false
+  )
+})
+
+test('an agent key is never offered a reversible deactivation', () => {
+  expect(apiKeyCanDeactivate({ is_active: true, role_type: 'custom' })).toBe(
+    true
+  )
+  expect(
+    apiKeyCanDeactivate({ is_active: true, role_type: 'vault_launcher' })
+  ).toBe(false)
+  expect(apiKeyCanDeactivate({ is_active: false, role_type: 'custom' })).toBe(
     false
   )
 })

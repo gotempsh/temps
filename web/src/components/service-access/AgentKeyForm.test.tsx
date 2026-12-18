@@ -111,13 +111,20 @@ function Location() {
 }
 
 function routes(options: {
+  capabilityFails?: boolean
+  github?: boolean
   canManage?: boolean
   vaults?: number
   onIssue?: (body: Record<string, unknown>) => Response
 }) {
   return mockApi({
     'GET /service-access/capability': () =>
-      jsonResponse(capability(options.canManage ?? true)),
+      options.capabilityFails
+        ? jsonResponse(
+            { status: 503, title: 'Unavailable', detail: 'Storage is busy' },
+            503
+          )
+        : jsonResponse(capability(options.canManage ?? true)),
     'GET /vault-agent/proxy': () =>
       jsonResponse({
         enabled: false,
@@ -136,7 +143,25 @@ function routes(options: {
         page_size: 20,
       }),
     'GET /access-vaults/vault_fixture': () =>
-      jsonResponse({ vault, services: [service] }),
+      jsonResponse({
+        vault,
+        services: [
+          options.github
+            ? {
+                ...service,
+                policy: {
+                  ...service.policy,
+                  github_repository: {
+                    connection_id: 1,
+                    owner: 'example',
+                    repository: 'service',
+                    protocol: 'api',
+                  },
+                },
+              }
+            : service,
+        ],
+      }),
     'GET /access-vaults/vault_fixture/bundles': () =>
       jsonResponse({ items: [bundle], total: 1, page: 1, page_size: 20 }),
     'GET /api-keys/permissions': () =>
@@ -351,6 +376,43 @@ test('with no vault the agent option explains itself and links to vault setup', 
     expect(
       ui.getByRole('link', { name: /Set up a vault/ }).getAttribute('href')
     ).toBe('/vault')
+  } finally {
+    client.clear()
+    api.restore()
+  }
+})
+
+test('a failed permission check says so and can be retried', async () => {
+  const api = routes({ capabilityFails: true })
+  const client = mountIssuePage()
+  try {
+    const ui = within(document.body)
+    await waitFor(() =>
+      expect(
+        ui.getByText('Could not check your vault permissions')
+      ).toBeTruthy()
+    )
+    expect(ui.getByText('Storage is busy')).toBeTruthy()
+    expect(ui.getByRole('button', { name: 'Retry' })).toBeTruthy()
+    expect(
+      ui.queryByText('Instance administrator permission is required')
+    ).toBeNull()
+  } finally {
+    client.clear()
+    api.restore()
+  }
+})
+
+test('a bundle with a GitHub repository service is flagged as unusable by agents', async () => {
+  const api = routes({ github: true })
+  const client = mountIssuePage()
+  try {
+    const ui = within(document.body)
+    await waitFor(() => expect(ui.getByText('Model access')).toBeTruthy())
+    fireEvent.click(ui.getByRole('radio', { name: /Model access/ }))
+    await waitFor(() =>
+      expect(ui.getByText('Agents cannot use this bundle')).toBeTruthy()
+    )
   } finally {
     client.clear()
     api.restore()
