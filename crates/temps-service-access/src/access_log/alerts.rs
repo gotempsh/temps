@@ -76,6 +76,16 @@ pub enum AlertAction {
     },
 }
 
+impl AlertAction {
+    /// The (type, project) the change is about.
+    pub fn key(&self) -> (VaultAlarm, Option<i32>) {
+        match self {
+            Self::Fire(fire) => fire.key(),
+            Self::Resolve { alarm, project_id } => (*alarm, *project_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FireVaultAlarm {
     pub alarm: VaultAlarm,
@@ -324,9 +334,11 @@ impl AlertWindow {
 
     /// Tracks an alarm as open: one raised before a restart, or one whose
     /// resolution did not take effect, so the next quiet window closes it
-    /// (again) and a lasting problem does not raise a second one.
+    /// (again) and a lasting problem does not raise a second one. The alarm
+    /// is known open, so no raise owns it any more: a raise of it that fails
+    /// later must not stop it being closed.
     pub fn reopen(&mut self, key: (VaultAlarm, Option<i32>)) {
-        self.firing.entry(key).or_insert(0);
+        self.firing.insert(key, 0);
     }
 
     #[cfg(test)]

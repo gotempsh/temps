@@ -213,9 +213,10 @@ fn spawn(
 /// effect, so the window can try it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlarmFeedback {
-    /// Never raised: forget it, so the next window over the threshold raises
-    /// it again. Carries the raise's attempt, so a late failure leaves a
-    /// newer raise of the same alarm tracked.
+    /// Never raised (an error, or suppressed by the alarm cooldown): forget
+    /// it, so the next window over the threshold raises it again. Carries the
+    /// raise's attempt, so a late failure leaves a newer raise of the same
+    /// alarm tracked.
     FireFailed((VaultAlarm, Option<i32>), u64),
     /// Not closed: keep it open, so the next quiet window closes it again.
     ResolveFailed((VaultAlarm, Option<i32>)),
@@ -243,10 +244,12 @@ impl AlarmFeedbackBox {
     pub(super) fn report(&self, feedback: AlarmFeedback) {
         let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = reports.entry(feedback.key()).or_insert(feedback);
-        // Two failed raises of one alarm: the newer one is what the writer
-        // may still be tracking.
+        // A failed resolution means an alarm is still open: it wins over a
+        // failed raise, which it would otherwise be lost behind. Between two
+        // failed raises, the newer is what the writer may still be tracking.
         let newer = match (*entry, feedback) {
             (AlarmFeedback::FireFailed(_, kept), AlarmFeedback::FireFailed(_, new)) => new > kept,
+            (AlarmFeedback::ResolveFailed(_), AlarmFeedback::FireFailed(..)) => false,
             _ => true,
         };
         if newer {
@@ -464,21 +467,25 @@ impl Writer {
     /// the next one when it is due. Never waits: it awaits only a read that
     /// has already finished.
     pub(super) async fn retry_open_alarms(&mut self) {
-        self.release_held_alarms_when_overdue();
+        // A read that finished is applied before overdue held alarms are
+        // released, so one it shows open is not raised a second time.
         if let Some(running) = self.open_alarms.running.take() {
-            if !running.is_finished() {
+            if running.is_finished() {
+                let read = match running.await {
+                    Ok(read) => read,
+                    // A panic or a cancel: read every type again.
+                    _ => OpenAlarms {
+                        open: Vec::new(),
+                        unread: std::mem::take(&mut self.open_alarms.unread),
+                    },
+                };
+                self.apply_open_alarms(read);
+            } else {
                 self.open_alarms.running = Some(running);
-                return;
             }
-            let read = match running.await {
-                Ok(read) => read,
-                // A panic or a cancel: read every type again.
-                _ => OpenAlarms {
-                    open: Vec::new(),
-                    unread: std::mem::take(&mut self.open_alarms.unread),
-                },
-            };
-            self.apply_open_alarms(read);
+        }
+        self.release_held_alarms_when_overdue();
+        if self.open_alarms.running.is_some() {
             return;
         }
         let due = self
@@ -658,22 +665,34 @@ pub(super) async fn with_deadline<T>(
 /// Carries out alarm changes one after another. Each runs in its own task,
 /// so one that outlasts [`ALARM_DEADLINE`] (a slow notification channel) is
 /// not cancelled half done: it finishes on its own and reports back, while
-/// this loop moves on. Changes are rare (one per alarm and window at most),
-/// so the tasks left running stay few.
+/// this loop moves on. A change waits for a slow earlier change to the same
+/// alarm and project, so a resolution never runs before the raise it closes
+/// has stored its alarm; other alarms do not wait. Changes are rare (one per
+/// alarm and window at most), so the tasks left running stay few.
 pub(super) async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
     db: Arc<DatabaseConnection>,
     feedback: Arc<AlarmFeedbackBox>,
 ) {
+    // Changes still running past the deadline, by alarm and project.
+    let mut slow: HashMap<(VaultAlarm, Option<i32>), JoinHandle<()>> = HashMap::new();
     while let Some(action) = rx.recv().await {
-        // Taken before the change starts: a fire queued after a resolution
-        // is inserted later, so the resolution cannot close it.
-        let decided_at = Utc::now();
+        slow.retain(|_, change| !change.is_finished());
+        let key = action.key();
+        let earlier = slow.remove(&key);
         let alarms = Arc::clone(&alarms);
         let db = Arc::clone(&db);
         let feedback = Arc::clone(&feedback);
-        let change = tokio::spawn(async move {
+        let mut change = tokio::spawn(async move {
+            if let Some(earlier) = earlier {
+                // Its outcome was reported by itself; only the order matters.
+                let _ = earlier.await;
+            }
+            // Taken once every earlier change to this alarm is done, and
+            // before any later one starts: a resolution closes the raises
+            // before it and never one after it.
+            let decided_at = Utc::now();
             let mut action = action;
             if let AlertAction::Fire(fire) = &mut action {
                 name_sandbox(db.as_ref(), fire).await;
@@ -682,11 +701,16 @@ pub(super) async fn run_alarms(
                 feedback.report(failed);
             }
         });
-        if tokio::time::timeout(ALARM_DEADLINE, change).await.is_err() {
+        if tokio::time::timeout(ALARM_DEADLINE, &mut change)
+            .await
+            .is_err()
+        {
             tracing::warn!(
                 deadline_secs = ALARM_DEADLINE.as_secs(),
                 "A vault access alarm change is slow; it finishes in the background"
             );
+            // Not polled to completion, so a later change can still await it.
+            slow.insert(key, change);
         }
     }
 }
@@ -747,12 +771,16 @@ pub(super) async fn apply_alarm(
                     None
                 }
                 Ok(None) => {
+                    // No alarm row was created (one of this type was raised
+                    // in the project in the last few minutes, even if since
+                    // resolved), so do not track it as open: a later window
+                    // over the threshold raises it once the cooldown ends.
                     tracing::debug!(
                         alarm_type,
                         project_id = ?fire.project_id,
-                        "Vault access alarm suppressed by its cooldown"
+                        "Vault access alarm suppressed by its cooldown; a later window tries again"
                     );
-                    None
+                    Some(AlarmFeedback::FireFailed(fire.key(), fire.attempt))
                 }
                 Err(error) => {
                     tracing::warn!(%error, alarm_type, project_id = ?fire.project_id, "Cannot fire vault access alarm; the next window over the threshold tries again");

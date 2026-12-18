@@ -1504,3 +1504,97 @@ async fn a_tick_closes_the_window_before_it_releases_held_alarms() {
     );
     assert!(!writer.window.is_firing(key));
 }
+
+#[test]
+fn an_alarm_left_open_by_a_failed_resolution_stays_tracked_whatever_a_later_raise_does() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let refused = stored(proxy_event("proxy.deny", AuditOutcome::Denied));
+    let mut window = AlertWindow::new(Utc::now());
+    let mut actions = Vec::new();
+    for _ in 0..DENIED_THRESHOLD {
+        actions.extend(window.observe(&refused, Utc::now()));
+    }
+    let Some(AlertAction::Fire(raise)) = actions.pop() else {
+        panic!("expected a fire")
+    };
+    // An earlier resolution of this alarm did not take effect (failed or
+    // rejected by the queue), and then this raise fails too.
+    window.reopen(key);
+    window.forget(key, raise.attempt);
+    assert!(
+        window.is_firing(key),
+        "the open alarm is still closed later"
+    );
+
+    let feedback = AlarmFeedbackBox::default();
+    feedback.report(AlarmFeedback::ResolveFailed(key));
+    feedback.report(AlarmFeedback::FireFailed(key, raise.attempt));
+    assert_eq!(feedback.take(), [AlarmFeedback::ResolveFailed(key)]);
+}
+
+/// Fires suppressed by the alarm cooldown.
+struct CooldownAlarms;
+
+#[async_trait::async_trait]
+impl AlarmSink for CooldownAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        Ok(None)
+    }
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        Ok(Vec::new())
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_raise_the_cooldown_suppressed_is_tried_again_later() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let suppressed = apply_alarm(&CooldownAlarms, fire(key.0, key.1), Utc::now()).await;
+    assert_eq!(suppressed, Some(AlarmFeedback::FireFailed(key, 1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_finished_is_applied_before_overdue_alarms_are_released() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
+    // Lists project 7 as open after 5 seconds.
+    writer.alarms = Arc::new(SlowReadAlarms);
+    writer.start_open_alarms_read();
+    writer.queue_alarms(vec![fire(key.0, key.1)]);
+    // The read finishes before the hold runs out, but the writer only gets
+    // to it after.
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert!(writer.open_alarms.running.as_ref().unwrap().is_finished());
+    tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
+    writer.retry_open_alarms().await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "already open: not raised again"
+    );
+    assert!(writer.window.is_firing(key));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resolution_waits_for_a_slow_raise_of_the_same_alarm() {
+    let alarms = Arc::new(SlowAlarms::default());
+    let (tx, rx) = mpsc::channel(4);
+    let key = (VaultAlarm::CredentialRejected, Some(7));
+    tx.send(fire(key.0, key.1)).await.unwrap();
+    tx.send(AlertAction::Resolve {
+        alarm: key.0,
+        project_id: key.1,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    run_alarms(rx, alarms.clone(), mock_db(), Arc::default()).await;
+    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    assert_eq!(*alarms.finished.lock().unwrap(), ["fire", "resolve"]);
+}
