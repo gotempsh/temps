@@ -14,6 +14,7 @@ import {
   readlinkSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -199,7 +200,7 @@ describe('file lock', () => {
     expect(readFileSync(lock, 'utf8')).toBe('999999:someone-else')
   })
 
-  test('a stale lock replaced before the takeover is put back, not removed', () => {
+  test('a stale lock replaced before the takeover is left alone', () => {
     const lock = join(scratch(), 'x.lock')
     writeFileSync(lock, '123:new-owner')
     // We judged an older content stale; the file now holds a new owner's.
@@ -208,6 +209,39 @@ describe('file lock', () => {
     writeFileSync(lock, '42:dead-owner')
     expect(takeOverStale(lock, '42:dead-owner')).toBe(true)
     expect(existsSync(lock)).toBe(false)
+  })
+
+  test('only one of two processes that judged the same lock stale removes it', () => {
+    const lock = join(scratch(), 'x.lock')
+    writeFileSync(lock, '42:dead-owner')
+    // Another process is mid-takeover: it holds the guard.
+    writeFileSync(`${lock}.takeover`, '')
+    expect(takeOverStale(lock, '42:dead-owner')).toBe(false)
+    expect(readFileSync(lock, 'utf8')).toBe('42:dead-owner')
+    // It took the lock over and acquired it; we judged the old content stale.
+    rmSync(`${lock}.takeover`)
+    writeFileSync(lock, `${process.pid}:winner`)
+    expect(takeOverStale(lock, '42:dead-owner')).toBe(false)
+    expect(readFileSync(lock, 'utf8')).toBe(`${process.pid}:winner`)
+    expect(existsSync(`${lock}.takeover`)).toBe(false)
+  })
+
+  test('a takeover guard left by a dead process does not block takeovers forever', () => {
+    const lock = join(scratch(), 'x.lock')
+    writeFileSync(lock, '42:dead-owner')
+    writeFileSync(`${lock}.takeover`, '')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(`${lock}.takeover`, old, old)
+    expect(takeOverStale(lock, '42:dead-owner')).toBe(false)
+    expect(takeOverStale(lock, '42:dead-owner')).toBe(true)
+  })
+
+  test('a lock path that cannot be read fails instead of spinning', async () => {
+    const lock = join(scratch(), 'x.lock')
+    mkdirSync(lock)
+    const started = Date.now()
+    await expect(withFileLock(lock, () => 'ran', { timeoutMs: 0 })).rejects.toThrow(`Could not read the lock file ${lock}`)
+    expect(Date.now() - started).toBeLessThan(1000)
   })
 
   test('a live holder times out with the path to delete', async () => {

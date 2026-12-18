@@ -116,7 +116,12 @@ interface Run {
 }
 
 /** Run the helper as the sandbox would, feeding it `input` frames. */
-function runHelper(argv: string[], input: Buffer[], timeoutMs = 10_000): Promise<Run> {
+function runHelper(
+  argv: string[],
+  input: Buffer[],
+  timeoutMs = 10_000,
+  stall?: { afterBytes: number; ms: number },
+): Promise<Run> {
   return new Promise((resolve, reject) => {
     const started = Date.now()
     const child = spawn('perl', [helper, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] })
@@ -131,8 +136,17 @@ function runHelper(argv: string[], input: Buffer[], timeoutMs = 10_000): Promise
       reject(new Error('helper did not finish'))
     }, timeoutMs)
     const wire: Buffer[] = []
+    let received = 0
     child.stdout.on('data', (chunk: Buffer) => {
       wire.push(chunk)
+      received += chunk.length
+      // A slow client: once, stop reading the helper for a while.
+      if (stall && received >= stall.afterBytes) {
+        const ms = stall.ms
+        stall = undefined
+        child.stdout.pause()
+        setTimeout(() => child.stdout.resume(), ms)
+      }
       for (const f of dec.push(chunk)) {
         if (f.type === FRAME_STDOUT) out.push(f.payload)
         else if (f.type === FRAME_STDERR) err.push(f.payload)
@@ -199,6 +213,17 @@ describe.skipIf(!hasPerl)('pipe helper', () => {
     expect(r.stdout.toString()).toBe('started\n')
     expect(r.exit).toBe('0')
     expect(r.ms).toBeLessThan(5000)
+  })
+
+  test('a slow reader still gets output that was flowing when the program exited', async () => {
+    // The program exits at once; output it started keeps coming for a while,
+    // and the client stops reading for longer than the idle second.
+    const r = await runHelper(['sh', '-c', '(sleep 0.3; head -c 4194304 /dev/zero | tr "\\0" x) & exit 0'], [], 20_000, {
+      afterBytes: 1024 * 1024,
+      ms: 2500,
+    })
+    expect(r.stdout.length).toBe(4194304)
+    expect(r.exit).toBe('0')
   })
 
   test('TERM sent to the helper reaches the program', async () => {

@@ -385,6 +385,16 @@ function inboundPaths(gitRoot: string, logical: string, remote: string): Rewrite
   return new RewriteChain(roots.map((root) => new PathRewriter(root, remote)))
 }
 
+/**
+ * The agent to run in the sandbox. Launchers pass it as an absolute path on
+ * *their* host (`/usr/local/bin/codex`), which means nothing in the sandbox:
+ * only the name is kept. A relative path (`./scripts/agent`) names a file in
+ * the checkout, which the sandbox has too, so it is kept as given.
+ */
+export function remoteAgentName(agent: string): string {
+  return agent.startsWith('/') ? basename(agent) : agent
+}
+
 /** Largest delay `setInterval` honours; anything above it fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1
 
@@ -406,9 +416,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // explicitly (Paseo's daemon starts Codex's app-server that way).
   const cwd = opts.workspace ? resolve(opts.workspace) : process.cwd()
   const ws = identifyWorkspace(cwd, a.baseUrl)
-  // Launchers pass the agent as an absolute path on *their* host
-  // (`/usr/local/bin/codex`); inside the sandbox only the name matters.
-  const spec = agentSpec(agent.includes('/') ? basename(agent) : agent)
+  const spec = agentSpec(remoteAgentName(agent))
   const env = sessionEnv(spec, opts.env ?? [], process.env)
   const warning = missingCredentialWarning(agent, spec, env)
   if (warning) log(`temps run: ${warning}`)
@@ -420,19 +428,6 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   const tab = opts.tab ?? newTabId()
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
   const mapPaths = !tty && opts.pathMap !== false && ws.root !== sbx.cwd
-  let syncing = false
-  const syncTimer =
-    managed && ws.isGit && syncSecs > 0
-      ? setInterval(() => {
-          if (syncing) return
-          syncing = true
-          void pull(a, sbx, ws, { quiet: true, automatic: true })
-            .catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
-            .finally(() => {
-              syncing = false
-            })
-        }, syncSecs * 1000)
-      : null
   const cmd = buildRemoteCommand({
     // Nothing was uploaded to an unseeded sandbox, so a subdirectory of the
     // checkout does not exist there; start in its own directory.
@@ -446,6 +441,23 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   // The pipe helper is written on every piped run, so a sandbox always has
   // the version this CLI speaks.
   if (!tty) await writeFile(a, sbx.id, PIPE_HELPER_PATH, Buffer.from(PIPE_HELPER))
+
+  // Started only now that the agent is about to run, so no sync touches the
+  // checkout for a run that never started. Nothing between here and
+  // `clearInterval` below throws: the session's own errors are caught.
+  let syncing = false
+  const syncTimer =
+    managed && ws.isGit && syncSecs > 0
+      ? setInterval(() => {
+          if (syncing) return
+          syncing = true
+          void pull(a, sbx, ws, { quiet: true, automatic: true })
+            .catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
+            .finally(() => {
+              syncing = false
+            })
+        }, syncSecs * 1000)
+      : null
 
   // A transport error ends the session like a lost connection: the
   // periodic sync stops and the final one still runs, then the error is

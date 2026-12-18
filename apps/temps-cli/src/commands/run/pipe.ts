@@ -191,9 +191,11 @@ export class FrameDecoder {
  * - stdout and stderr are relayed as `O` and `R` frames as they arrive.
  * - TERM, HUP and INT are forwarded to the agent; its status is sent as `X`
  *   and becomes the helper's own exit status.
- * - Once the agent has exited, output still arriving from processes it left
- *   behind is relayed for at most a second, so a stray background child
- *   holding the pipe open cannot keep the session alive.
+ * - Once the agent has exited, its output is relayed until the pipes have
+ *   been idle for a second, timed from the last write to the client so a
+ *   slow reader never cuts it short. A stray background child that holds a
+ *   pipe open but stays quiet cannot keep the session alive; one that keeps
+ *   writing is cut off after 30 seconds, and the cut is reported on stderr.
  */
 export const PIPE_HELPER = String.raw`use strict;
 use warnings;
@@ -246,7 +248,7 @@ sub frame {
 
 my ($ibuf, $pend) = ('', '');
 my ($tty_open, $in_open, $out_open, $err_open, $eof_req) = (1, 1, 1, 1, 0);
-my ($status, $reaped_at);
+my ($status, $reaped_at, $quiet_since);
 # Until the program has exited and its output is drained: a program that
 # closes stdout and stderr early may still be reading stdin.
 while ($out_open || $err_open || !defined $status) {
@@ -258,16 +260,25 @@ while ($out_open || $err_open || !defined $status) {
   my $n = select(my $rout = $rin, my $wout = $win, undef, 0.2);
   if (!defined $status && waitpid($pid, POSIX::WNOHANG()) == $pid) {
     $status = $?;
-    $reaped_at = Time::HiRes::time();
+    $reaped_at = $quiet_since = Time::HiRes::time();
   }
-  last if defined $reaped_at && Time::HiRes::time() - $reaped_at > 1;
+  if (defined $reaped_at) {
+    my $now = Time::HiRes::time();
+    # Leave only when nothing is waiting to be read: data still in a pipe
+    # was written by the agent and must reach the client.
+    last if $n <= 0 && $now - $quiet_since > 1;
+    if ($now - $reaped_at > 30 && ($out_open || $err_open)) {
+      frame('R', "temps run: output from processes the program left running was cut off 30s after it exited\n");
+      last;
+    }
+  }
   next if $n <= 0;
   for my $s ([$out_r, 'O', \$out_open], [$err_r, 'R', \$err_open]) {
     my ($fh, $type, $open) = @$s;
     next unless $$open && vec($rout, fileno($fh), 1);
     my $r = sysread($fh, my $buf, 65536);
     if (!defined $r) { next if $!{EINTR} || $!{EAGAIN}; $r = 0 }
-    if ($r == 0) { $$open = 0; close $fh } else { frame($type, $buf) }
+    if ($r == 0) { $$open = 0; close $fh } else { frame($type, $buf); $quiet_since = Time::HiRes::time() if defined $reaped_at }
   }
   if ($tty_open && vec($rout, fileno(STDIN), 1)) {
     my $r = sysread(STDIN, my $buf, 65536);

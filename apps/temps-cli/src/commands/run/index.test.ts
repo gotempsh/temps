@@ -9,19 +9,26 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { parseSyncEvery, resolveSandbox, runAction, unpackScript } from './index.js'
+import { parseSyncEvery, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
 import { buildUploadBundle, explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile, writeState } from './workspace.js'
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
 /** Called on each upload write (lets a test act in the middle of an upload). */
 let onUploadWrite: (() => void) | undefined
+/** Make every `/fs/write` fail. */
+let failWrites = false
 const server = createServer((req: IncomingMessage, res) => {
   // The CLI talks to `<server>/api`; record paths without that prefix.
   req.url = req.url?.replace(/^\/api(?=\/)/, '')
   calls.push(`${req.method} ${req.url}`)
   req.resume()
   if (req.url?.endsWith('/fs/write')) onUploadWrite?.()
+  if (failWrites && req.url?.endsWith('/fs/write')) {
+    res.writeHead(500)
+    res.end()
+    return
+  }
   if (req.method === 'GET' && req.url === '/v1/sandboxes/sbx_new') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
@@ -62,6 +69,7 @@ beforeEach(() => {
   process.env.HOME = home
   calls.length = 0
   onUploadWrite = undefined
+  failWrites = false
 })
 afterEach(() => {
   process.env.HOME = savedHome
@@ -246,5 +254,36 @@ test('setting up a workspace fails when its .git does not unpack, and works when
     expect(execFileSync('git', ['-C', good.wd, 'rev-parse', '-q', '--verify', 'refs/temps-run/baseline']).length).toBeGreaterThan(0)
   } finally {
     bundle.dispose()
+  }
+})
+
+test('a host path to the agent becomes its name, a path in the checkout is kept', () => {
+  expect(remoteAgentName('/usr/local/bin/codex')).toBe('codex')
+  expect(remoteAgentName('claude')).toBe('claude')
+  expect(remoteAgentName('./scripts/agent')).toBe('./scripts/agent')
+  expect(remoteAgentName('node_modules/.bin/tool')).toBe('node_modules/.bin/tool')
+})
+
+test('periodic syncs never start for a run whose agent could not be started', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  failWrites = true
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  try {
+    // Piped (no TTY in tests), so the pipe helper is written first, and fails.
+    const r = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo, syncEvery: '2' }))
+    expect(r.error).toBeDefined()
+    await new Promise((res) => setTimeout(res, 2500))
+    expect(calls.filter((c) => c.endsWith('/exec'))).toEqual([])
+  } finally {
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
   }
 })

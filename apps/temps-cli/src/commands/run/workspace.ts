@@ -27,7 +27,6 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -244,37 +243,46 @@ export interface LockOptions {
 /** How often a held lock's mtime is refreshed, so a long hold never looks stale by age. */
 const LOCK_HEARTBEAT_MS = 30_000
 
+/** A takeover guard older than this was left by a process that died mid-takeover. */
+const TAKEOVER_GUARD_STALE_MS = 10_000
+
 /**
- * Move a stale lock aside, but only if it is still the one we judged stale
- * (`seen` is its content then). Between our look and the move another
- * process may have taken it over and created a fresh one; a lock moved by
- * mistake is put back (unless a newer one already exists) and we report
- * failure, so the caller looks again instead of entering with its owner.
+ * Remove a stale lock, but only if it is still the one we judged stale
+ * (`seen` is its content then). Takeovers are serialised by a guard file
+ * (`<lock>.takeover`, `O_EXCL`), and the lock is removed only while holding
+ * it and only if it still holds `seen`: a process that judged the same lock
+ * stale but lost the race finds a different owner's token and leaves that
+ * lock alone. Nothing is ever moved aside, so the lock path is never empty
+ * while someone owns it. Returns true when the stale lock is gone and the
+ * caller may try to acquire it.
  */
 export function takeOverStale(lock: string, seen: string): boolean {
-  const aside = `${lock}.${randomBytes(6).toString('hex')}.stale`
+  const guard = `${lock}.takeover`
   try {
-    renameSync(lock, aside)
-  } catch {
-    return false // gone already: just try to acquire again
+    closeSync(openSync(guard, 'wx', 0o600))
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
+    // Someone else is taking over; a guard that stays is a dead process's.
+    try {
+      if (Date.now() - statSync(guard).mtimeMs > TAKEOVER_GUARD_STALE_MS) rmSync(guard, { force: true })
+    } catch {
+      // gone meanwhile
+    }
+    return false
   }
-  let moved = ''
   try {
-    moved = readFileSync(aside, 'utf8')
-  } catch {
-    // unreadable: treat as not the one we saw
-  }
-  if (moved === seen) {
-    rmSync(aside, { force: true })
+    let current: string
+    try {
+      current = readFileSync(lock, 'utf8')
+    } catch {
+      return true // released meanwhile: free to acquire
+    }
+    if (current !== seen) return false
+    rmSync(lock, { force: true })
     return true
+  } finally {
+    rmSync(guard, { force: true })
   }
-  try {
-    linkSync(aside, lock)
-  } catch {
-    // a newer lock exists already; the one we moved cannot go back
-  }
-  rmSync(aside, { force: true })
-  return false
 }
 
 /**
@@ -308,11 +316,14 @@ export async function withFileLock<T>(lock: string, fn: () => Promise<T> | T, op
       const age = Date.now() - statSync(lock).mtimeMs
       // An empty file is a lock being written right now, not a dead one.
       stale = age > staleMs || (Number.isInteger(owner) && owner > 0 && !pidAlive(owner))
-    } catch {
-      continue // released between our open and our read: try again
+    } catch (e) {
+      // Released between our open and our read: try again at once. Anything
+      // else (a directory, no permission) will not go away by retrying.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw new Error(`Could not read the lock file ${lock}: ${(e as Error).message}`)
     }
     if (stale && takeOverStale(lock, seen)) continue
-    if (Date.now() > deadline) {
+    if (Date.now() >= deadline) {
       throw new LockTimeoutError(lock)
     }
     if (!warned) {
