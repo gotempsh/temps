@@ -3972,7 +3972,10 @@ impl RunOps for LiveOps {
     }
 
     async fn delete_certificate(&self, host: &str) -> Result<(), String> {
-        self.deps.domains.delete_domain(host).await.map_err(text)
+        // The row `start_certificate` created is stored under the canonical
+        // name, and delete matches that name exactly.
+        let host = temps_domains::normalize_domain_name(host);
+        self.deps.domains.delete_domain(&host).await.map_err(text)
     }
 
     async fn resolve(&self, host: &str) -> Vec<IpAddr> {

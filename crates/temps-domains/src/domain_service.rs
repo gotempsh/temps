@@ -1675,13 +1675,21 @@ impl DomainService {
         Ok(None)
     }
 
-    /// Delete a domain
+    /// Delete the domain stored under exactly `domain_name`, and its
+    /// certificates.
+    ///
+    /// Unlike the other by-name lookups this never folds case: two rows can
+    /// differ only in capitals (one stored before names were normalized),
+    /// and a retried delete, or one typed with other capitals, must not
+    /// remove the other row and its certificate. A name no row is stored
+    /// under, such as the one a successful delete just removed, is
+    /// `NotFound`.
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
-        // Resolve the one row meant (any spelling of a canonical name finds
-        // it), then delete that row by its primary key.
-        let domain = find_domain_row_by_name(self.db.as_ref(), domain_name)
+        let domain = domains::Entity::find()
+            .filter(domains::Column::Domain.eq(domain_name))
+            .one(self.db.as_ref())
             .await?
             .ok_or_else(|| DomainServiceError::NotFound(domain_name.to_string()))?;
         let result = domains::Entity::delete_by_id(domain.id)
@@ -2517,8 +2525,10 @@ impl DomainService {
             }
         };
 
+        // Stored canonical (no trailing dot), the form
+        // `latest_on_demand_attempt` looks up and `domains` rows carry.
         let row = on_demand_cert_attempts::ActiveModel {
-            hostname: Set(hostname.to_string()),
+            hostname: Set(normalize_domain_name(hostname)),
             trigger: Set("tls_callback".to_string()),
             challenge_served: Set(Some(challenge_served)),
             acme_request_sent: Set(Some(acme_request_sent)),
@@ -2541,13 +2551,20 @@ impl DomainService {
 
     /// Fetch the most recent on-demand cert attempt for a hostname (used by the
     /// console "Certificates" surface and `temps domain cert-status`).
+    ///
+    /// `hostname` is normalized like the name attempts are recorded under
+    /// ([`normalize_domain_name`]); an attempt recorded before that, under
+    /// the SNI name with its trailing dot, is found too.
     pub async fn latest_on_demand_attempt(
         &self,
         hostname: &str,
     ) -> Result<Option<on_demand_cert_attempts::Model>, DomainServiceError> {
+        let canonical = normalize_domain_name(hostname);
+        let dotted = format!("{canonical}.");
         let row = on_demand_cert_attempts::Entity::find()
-            .filter(on_demand_cert_attempts::Column::Hostname.eq(hostname))
+            .filter(on_demand_cert_attempts::Column::Hostname.is_in([canonical, dotted]))
             .order_by_desc(on_demand_cert_attempts::Column::CreatedAt)
+            .order_by_desc(on_demand_cert_attempts::Column::Id)
             .one(self.db.as_ref())
             .await?;
         Ok(row)
@@ -2625,16 +2642,18 @@ impl DomainService {
     /// `hostname` is resolved like every other by-name lookup
     /// ([`find_domain_row_by_name`]), so `App.Example.com` finds the
     /// `app.example.com` row `create_domain` stored. Attempts are recorded
-    /// under the lowercased SNI name, so they are looked up by the canonical
+    /// under the canonical SNI name, so they are looked up by the canonical
     /// form of `hostname`.
+    ///
+    /// This is read-only, so a name matching several legacy spellings is
+    /// not refused: it reports the canonical row if one exists, else the
+    /// oldest spelling, and the latest attempt either way.
     pub async fn on_demand_cert_status(
         &self,
         hostname: &str,
     ) -> Result<OnDemandCertStatus, DomainServiceError> {
-        let domain = find_domain_row_by_name(self.db.as_ref(), hostname).await?;
-        let latest_attempt = self
-            .latest_on_demand_attempt(&normalize_domain_name(hostname))
-            .await?;
+        let domain = find_domain_row_for_status(self.db.as_ref(), hostname).await?;
+        let latest_attempt = self.latest_on_demand_attempt(hostname).await?;
         Ok(OnDemandCertStatus {
             domain,
             latest_attempt,
@@ -2730,6 +2749,28 @@ pub async fn find_domain_row_by_name<C: sea_orm::ConnectionTrait>(
              use the exact stored name",
             name, variants[0].domain, variants[1].domain
         ))),
+    }
+}
+
+/// The `domains` row a status read reports for `name`: what
+/// [`find_domain_row_by_name`] resolves, except that several legacy
+/// spellings of the name are not refused but resolved to the oldest one
+/// (lowest id), so the answer is stable. Only for read-only reports; anything
+/// that acts on the row must use [`find_domain_row_by_name`].
+async fn find_domain_row_for_status<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    name: &str,
+) -> Result<Option<domains::Model>, DomainServiceError> {
+    match find_domain_row_by_name(db, name).await {
+        Err(DomainServiceError::InvalidDomain(_)) => Ok(domains::Entity::find()
+            .filter(
+                Expr::expr(Func::lower(Expr::col(domains::Column::Domain)))
+                    .eq(normalize_domain_name(name).as_str()),
+            )
+            .order_by_asc(domains::Column::Id)
+            .one(db)
+            .await?),
+        other => other,
     }
 }
 
@@ -5684,9 +5725,15 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Deleting by another spelling removes only the canonical row; the
-        // legacy row sharing its name ignoring case survives.
-        service.delete_domain("App.Example.TEST").await.unwrap();
+        // Delete matches the stored name exactly: another spelling removes
+        // nothing, the stored one removes only that row, and the legacy row
+        // sharing its name ignoring case survives.
+        let err = service.delete_domain("App.Example.TEST").await.unwrap_err();
+        assert!(
+            matches!(&err, DomainServiceError::NotFound(n) if n == "App.Example.TEST"),
+            "{err:?}"
+        );
+        service.delete_domain("app.example.test").await.unwrap();
         assert!(domains::Entity::find_by_id(created.id)
             .one(db)
             .await
@@ -5697,6 +5744,166 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// Two rows differing only in capitals, each with a certificate:
+    /// deleting one, then retrying that delete, never removes the other row
+    /// or its certificate, and the retry is `NotFound`.
+    #[tokio::test]
+    async fn test_delete_domain_retry_keeps_a_case_variant_and_its_certificate() {
+        let Some((test_db, service)) =
+            normalization_test_service("delete retry keeps case variant").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let row = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("active".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        let cert = |name: &str| tls_acme_certificates::ActiveModel {
+            domain: Set(name.to_string()),
+            certificate: Set(format!("cert for {name}")),
+            private_key: Set(format!("key for {name}")),
+            expires_at: Set(Utc::now() + Duration::days(60)),
+            issued_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let canonical = row("shop.example.test").insert(db).await.unwrap();
+        cert("shop.example.test").insert(db).await.unwrap();
+        let legacy = row("Shop.Example.TEST").insert(db).await.unwrap();
+        let legacy_cert = cert("Shop.Example.TEST").insert(db).await.unwrap();
+
+        service.delete_domain("shop.example.test").await.unwrap();
+        let retry = service
+            .delete_domain("shop.example.test")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&retry, DomainServiceError::NotFound(n) if n == "shop.example.test"),
+            "a retried delete is NotFound: {retry:?}"
+        );
+
+        assert!(domains::Entity::find_by_id(canonical.id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            domains::Entity::find_by_id(legacy.id)
+                .one(db)
+                .await
+                .unwrap()
+                .map(|r| r.domain)
+                .as_deref(),
+            Some("Shop.Example.TEST")
+        );
+        let certs = tls_acme_certificates::Entity::find().all(db).await.unwrap();
+        assert_eq!(
+            certs.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![legacy_cert.id],
+            "only the deleted row's certificate is gone"
+        );
+    }
+
+    /// `cert-status` for a name with several legacy spellings and no
+    /// canonical row still answers: the oldest spelling's row and the
+    /// latest attempt, instead of the ambiguity error by-name actions return.
+    #[tokio::test]
+    async fn test_on_demand_cert_status_reports_an_ambiguous_name() {
+        let Some((test_db, service)) =
+            normalization_test_service("cert-status ambiguous name").await
+        else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        let row = |name: &str| domains::ActiveModel {
+            domain: Set(name.to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        };
+        let oldest = row("Twin.Example.TEST").insert(db).await.unwrap();
+        row("TWIN.example.test").insert(db).await.unwrap();
+        on_demand_cert_attempts::ActiveModel {
+            hostname: Set("twin.example.test".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        // Acting on the name is still refused...
+        assert!(service.get_domain("twin.example.test").await.is_err());
+        // ...but its status is reported, the same way every time.
+        for _ in 0..2 {
+            let status = service
+                .on_demand_cert_status("twin.example.test")
+                .await
+                .unwrap();
+            assert_eq!(status.domain.map(|r| r.id), Some(oldest.id));
+            assert_eq!(
+                status.latest_attempt.map(|a| a.outcome).as_deref(),
+                Some("failed")
+            );
+        }
+    }
+
+    /// An attempt for an SNI name ending in a dot is recorded under the
+    /// canonical name and found by any spelling; one recorded with the dot
+    /// before that is found too.
+    #[tokio::test]
+    async fn test_on_demand_attempt_for_a_trailing_dot_name_is_found() {
+        let Some((test_db, service)) = normalization_test_service("cert-status trailing dot").await
+        else {
+            return;
+        };
+        service
+            .record_on_demand_outcome("dot.example.test.", false, false, None, None, Utc::now())
+            .await;
+        let stored = on_demand_cert_attempts::Entity::find()
+            .all(test_db.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|a| a.hostname.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dot.example.test"]
+        );
+        for spelling in ["dot.example.test", "dot.example.test.", "Dot.Example.TEST."] {
+            let status = service.on_demand_cert_status(spelling).await.unwrap();
+            assert_eq!(
+                status.latest_attempt.map(|a| a.outcome).as_deref(),
+                Some("issued"),
+                "cert-status({spelling:?}) finds the attempt"
+            );
+        }
+
+        on_demand_cert_attempts::ActiveModel {
+            hostname: Set("old.example.test.".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+        let status = service
+            .on_demand_cert_status("old.example.test")
+            .await
+            .unwrap();
+        assert_eq!(
+            status.latest_attempt.map(|a| a.outcome).as_deref(),
+            Some("failed")
+        );
     }
 
     /// A legacy row stored with other capitals is reused, not refused as a
