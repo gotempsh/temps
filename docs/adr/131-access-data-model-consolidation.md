@@ -154,7 +154,7 @@ Its stamp sorts after every migration on `main`: Sea-ORM rolls back in
 registry order, so a one-step rollback must find it last.
 
 **Phase 2: the code reads and writes the new model
-(`m20261218_000001_access_data_model_references`).**
+(`m20261221_000002_access_data_model_references`).**
 - The service layer reads revisions, consumers and membership from the new
   tables:
   - a session approves the services, name and lifetime of the pinned bundle
@@ -202,6 +202,9 @@ registry order, so a one-step rollback must find it last.
 - ADR-132's API key consumers land here, as a second kind in
   `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
   issues one until ADR-132 phase 2. The downgrade refuses while one exists.
+  It takes every table it alters up front, all at once or not at all like
+  phase 1's, so an approval writing a session and then its grants cannot
+  deadlock with it.
   The table has a row per sandbox, so its new foreign key and checks are
   added `NOT VALID` and its `api_key_id` index is built concurrently, both
   by the post-migration maintenance. The column needs no unique index: the
@@ -265,6 +268,8 @@ registry order, so a one-step rollback must find it last.
     recovered revision's source grant or session is gone or a vault's
     membership rows disagree with its array;
   - a sandbox deletion that commits while `down` runs is seen by its checks;
+  - a writer holding one of the tables `down` locks finishes, and `down`
+    completes after it, instead of one of them failing on a deadlock;
   - the existing vault and access test suites pass unchanged with the
     triggers in place.
 - **Each later phase:** the previous binary runs against the new schema; a
@@ -275,7 +280,9 @@ registry order, so a one-step rollback must find it last.
   through them get their consumer; the batched backfill fills history and
   is idempotent; the revision references validate on existing history; a
   same-version content change is refused; a downgrade refuses while an API
-  key consumer exists and otherwise restores the previous schema. The
+  key consumer exists and otherwise restores the previous schema, and does
+  not deadlock with an approval under way. Starting from `main`'s schema,
+  upgrading and rolling back one step reverts this phase's migration. The
   previous release's access test suite also runs against the new schema;
   the only test it fails is one whose fixture edits a bundle with manual SQL
   without moving its version, which phase 2 refuses on purpose.

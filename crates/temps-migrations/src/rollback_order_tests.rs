@@ -16,7 +16,10 @@ use crate::Migrator;
 
 /// The migrations this branch adds that `main` does not have yet, in the
 /// order they run. Drop a name once its pull request has merged.
-const NOT_ON_MAIN: &[&str] = &["m20261221_000001_access_data_model_foundation"];
+const NOT_ON_MAIN: &[&str] = &[
+    "m20261221_000001_access_data_model_foundation",
+    "m20261221_000002_access_data_model_references",
+];
 
 async fn applied(db: &impl ConnectionTrait) -> Vec<String> {
     db.query_all(Statement::from_string(

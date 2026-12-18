@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Fill `access_consumer_id` on the sessions and grants that existed before
-//! `m20261218_000001_access_data_model_references`, in committed batches.
+//! `m20261221_000002_access_data_model_references`, in committed batches.
 //!
 //! Rows written since the migration get the reference from the service code
 //! or, for the previous binary, from a trigger, so only older rows are left.

@@ -193,9 +193,31 @@ END $$;
 fn down_sql() -> String {
     format!(
         r#"
--- Hold off new consumers until the downgrade is done, so none is created
--- between the check and the drop of the column it needs.
-LOCK TABLE access_consumers IN SHARE ROW EXCLUSIVE MODE;
+-- Take every table the steps below alter before any of them, so no new
+-- consumer is created between the check and the drop of the column it
+-- needs. The locks are taken all at once or not at all: holding one table
+-- while waiting for another could deadlock with a write under way (an
+-- approval writes a session, then its grants), and Postgres would fail one
+-- of the two. A failed attempt rolls back to the savepoint, which releases
+-- what it took, and is retried.
+DO $$
+DECLARE
+ attempts integer := 0;
+BEGIN
+ LOOP
+  BEGIN
+   LOCK TABLE access_consumers, access_sessions, access_grants, access_services
+    IN ACCESS EXCLUSIVE MODE NOWAIT;
+   RETURN;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'cannot downgrade the access data model references: access consumers, sessions, grants or services were still in use after 30 seconds; stop every Temps process using this database and run the downgrade again';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
+END $$;
 DO $$ DECLARE agents bigint; BEGIN
  SELECT count(*) INTO agents FROM access_consumers WHERE kind = 'api_key';
  IF agents > 0 THEN
@@ -551,6 +573,48 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         Migration.up(&manager).await.unwrap();
         assert_eq!(relkind(&db, "sandbox_access_services").await, "v");
 
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_never_deadlocks_with_an_approval_under_way() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model references lock order: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+
+        // An approval writes its session, then its grants. The downgrade
+        // alters the grants before the sessions.
+        let approval = db.begin().await.unwrap();
+        approval
+            .execute_unprepared("UPDATE access_sessions SET id = id WHERE false")
+            .await
+            .unwrap();
+        let downgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.down(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!downgrade.is_finished(), "the downgrade waits for the approval");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            approval.execute_unprepared("UPDATE access_grants SET id = id WHERE false"),
+        )
+        .await
+        .expect("the approval is not held up by a lock the downgrade took")
+        .unwrap();
+        approval.commit().await.unwrap();
+
+        downgrade.await.unwrap().unwrap();
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
         test.cleanup().await;
     }
 }
