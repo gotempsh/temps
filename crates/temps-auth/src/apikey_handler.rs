@@ -513,6 +513,7 @@ pub async fn activate_api_key(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
         (status = 404, description = "Not found"),
+        (status = 409, description = "An agent key: issue a new one and revoke it instead"),
         (status = 428, description = "Recent MFA verification required"),
         (status = 500, description = "Internal server error")
     ),
@@ -542,6 +543,14 @@ pub async fn rotate_api_key(
         .get_api_key(auth.user_id(), api_key_id)
         .await
         .map_err(|e| e.to_problem())?;
+    // Said before the ceiling check, which no caller passes for an agent
+    // key's role and would answer with a misleading 403.
+    if temps_authz::Role::from_str(&target.role_type) == Some(temps_authz::Role::VaultLauncher) {
+        return Err(
+            crate::apikey_service::ApiKeyServiceError::AgentKeyNotRotatable { api_key_id }
+                .to_problem(),
+        );
+    }
     enforce_permission_ceiling_for_role(&auth, &target.role_type, target.permissions.as_deref())?;
 
     let rotated = state

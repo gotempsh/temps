@@ -363,6 +363,12 @@ pub enum ApiKeyServiceError {
          issue a new key instead of reactivating it"
     )]
     AgentKeyRevoked { api_key_id: i32 },
+
+    #[error(
+        "agent key {api_key_id} cannot be rotated: issue a new key for its bundle, \
+         then revoke this one, which also ends its sessions"
+    )]
+    AgentKeyNotRotatable { api_key_id: i32 },
 }
 
 impl ApiKeyServiceError {
@@ -449,6 +455,13 @@ impl ApiKeyServiceError {
                 .title("Agent Key Revoked")
                 .detail(self.to_string())
                 .build(),
+            ApiKeyServiceError::AgentKeyNotRotatable { .. } => {
+                ErrorBuilder::new(StatusCode::CONFLICT)
+                    .type_("https://temps.sh/probs/agent-key-not-rotatable")
+                    .title("Agent Key Cannot Be Rotated")
+                    .detail(self.to_string())
+                    .build()
+            }
             ApiKeyServiceError::OwnerPermissionExceeded { .. } => {
                 ErrorBuilder::new(StatusCode::FORBIDDEN)
                     .type_("https://temps.sh/probs/permission-ceiling-exceeded")
@@ -1262,11 +1275,12 @@ impl ApiKeyService {
                 ApiKeyServiceError::NotFound(format!("API key {} not found", api_key_id))
             })?;
 
-        let new_secret = if api_key.bundle_id.is_some() {
-            generate_secret(AGENT_KEY_PREFIX)
-        } else {
-            self.generate_api_key_for_scope(api_key.project_id)
-        };
+        // A new secret would leave the key's live sessions running on the
+        // old one's authority; a new key plus a revocation ends them.
+        if api_key.bundle_id.is_some() {
+            return Err(ApiKeyServiceError::AgentKeyNotRotatable { api_key_id });
+        }
+        let new_secret = self.generate_api_key_for_scope(api_key.project_id);
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
 

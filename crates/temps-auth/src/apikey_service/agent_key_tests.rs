@@ -187,7 +187,7 @@ async fn agent_keys_are_issued_only_from_a_vault_with_a_bounded_expiry() {
 }
 
 #[tokio::test]
-async fn a_revoked_agent_key_stays_revoked_and_rotation_keeps_its_scope() {
+async fn a_revoked_agent_key_stays_revoked_and_an_agent_key_is_not_rotated() {
     let (db, service, issuer, bundle_id) = setup().await;
     let (row, secret) = ApiKeyService::insert_agent_key(
         db.db.as_ref(),
@@ -199,14 +199,18 @@ async fn a_revoked_agent_key_stays_revoked_and_rotation_keeps_its_scope() {
     .await
     .unwrap();
 
-    let rotated = service.rotate_api_key(issuer.id, row.id).await.unwrap();
-    assert!(rotated.api_key.starts_with(AGENT_KEY_PREFIX));
-    assert!(service
-        .validate_api_key_with_scope(secret.expose())
-        .await
-        .is_err());
+    // Rotation would keep its sessions on the old secret's authority.
+    let error = service.rotate_api_key(issuer.id, row.id).await.unwrap_err();
+    assert!(
+        matches!(error, ApiKeyServiceError::AgentKeyNotRotatable { api_key_id } if api_key_id == row.id),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_problem().status_code,
+        axum::http::StatusCode::CONFLICT
+    );
     let validated = service
-        .validate_api_key_with_scope(&rotated.api_key)
+        .validate_api_key_with_scope(secret.expose())
         .await
         .unwrap();
     assert_eq!(validated.bundle_id.as_deref(), Some(bundle_id.as_str()));

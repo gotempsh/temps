@@ -1684,8 +1684,14 @@ fn admin_role_holds_every_other_predefined_role_permission() {
     // The cap keeps a predefined role intact only while the owner's role
     // covers it. Admin-owned keys of any predefined role must therefore
     // survive the cap unchanged, or every admin's restricted keys would
-    // silently degrade to custom grants.
+    // silently degrade to custom grants. An agent key's role is the
+    // exception: it is never capped, and its key works only while its
+    // issuer is an admin (`agent_key_tests`), so Admin need not hold its
+    // session permission, which no person uses.
     for role in Role::all() {
+        if role == Role::VaultLauncher {
+            continue;
+        }
         for permission in role.permissions() {
             assert!(
                 Role::Admin.has_permission(permission),
