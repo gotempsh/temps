@@ -1598,3 +1598,49 @@ async fn a_resolution_waits_for_a_slow_raise_of_the_same_alarm() {
     tokio::time::sleep(std::time::Duration::from_secs(120)).await;
     assert_eq!(*alarms.finished.lock().unwrap(), ["fire", "resolve"]);
 }
+
+/// A raise that never finishes (a notification channel gone silent); records
+/// resolutions.
+#[derive(Default)]
+struct HungAlarms {
+    resolved: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for HungAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        std::future::pending().await
+    }
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        *self.resolved.lock().unwrap() += 1;
+        Ok(vec![1])
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_change_holds_later_changes_to_its_alarm_only_for_a_while() {
+    let alarms = Arc::new(HungAlarms::default());
+    let (tx, rx) = mpsc::channel(4);
+    let key = (VaultAlarm::CredentialRejected, Some(7));
+    tx.send(fire(key.0, key.1)).await.unwrap();
+    tx.send(AlertAction::Resolve {
+        alarm: key.0,
+        project_id: key.1,
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    run_alarms(rx, alarms.clone(), mock_db(), Arc::default()).await;
+    tokio::time::sleep(super::writer::EARLIER_CHANGE_DEADLINE / 2).await;
+    assert_eq!(*alarms.resolved.lock().unwrap(), 0, "waits for the raise");
+    tokio::time::sleep(super::writer::EARLIER_CHANGE_DEADLINE).await;
+    assert_eq!(*alarms.resolved.lock().unwrap(), 1, "then goes ahead");
+}

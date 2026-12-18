@@ -50,6 +50,10 @@ pub const MAX_BUFFER_AGE: Duration = Duration::from_secs(1);
 pub const ALARM_QUEUE: usize = 64;
 const INSERT_ATTEMPTS: u32 = 3;
 const ALARM_DEADLINE: Duration = Duration::from_secs(15);
+/// Longest a change waits for a slow earlier change to the same alarm. Long
+/// enough for a slow insert or notification channel; past it the change goes
+/// ahead, so one that hangs for good cannot hold that alarm's later changes.
+pub(super) const EARLIER_CHANGE_DEADLINE: Duration = Duration::from_secs(120);
 /// Longest one database call of the writer may take.
 pub(super) const DB_DEADLINE: Duration = Duration::from_secs(10);
 /// After a failed read of the alarms left open before a restart, the next
@@ -687,7 +691,17 @@ pub(super) async fn run_alarms(
         let mut change = tokio::spawn(async move {
             if let Some(earlier) = earlier {
                 // Its outcome was reported by itself; only the order matters.
-                let _ = earlier.await;
+                if tokio::time::timeout(EARLIER_CHANGE_DEADLINE, earlier)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        alarm = ?key.0,
+                        project_id = ?key.1,
+                        deadline_secs = EARLIER_CHANGE_DEADLINE.as_secs(),
+                        "An earlier vault access alarm change is still running; this one goes ahead"
+                    );
+                }
             }
             // Taken once every earlier change to this alarm is done, and
             // before any later one starts: a resolution closes the raises
