@@ -171,6 +171,38 @@ where
     }
 }
 
+/// What `temps migrate` prints when Ctrl+C stops the access consumer
+/// backfill. Nothing in JSON mode, whose stdout carries only NDJSON events;
+/// the command's error reports the stop.
+fn backfill_interrupt_notice(use_json: bool) -> Option<&'static str> {
+    (!use_json).then_some("Interrupted — finishing the access consumer batch under way…")
+}
+
+/// The error for an access consumer backfill stopped by Ctrl+C, once its
+/// batch under way has returned. A batch that returned an error may still
+/// have committed (a failed `COMMIT` reply), so it says the outcome is
+/// unknown; a rerun is safe either way, since only rows still missing their
+/// reference are filled.
+fn interrupted_backfill_error<E: std::fmt::Display>(
+    result: Result<temps_schema::AccessConsumerBackfillSummary, E>,
+) -> anyhow::Error {
+    match result {
+        Ok(summary) => anyhow::anyhow!(
+            "access consumer backfill was interrupted after its batch under way \
+             committed, so no statement is left running ({} sessions and {} grants \
+             linked so far). Re-run `temps migrate`, or start `temps serve`, to resume it.",
+            summary.sessions,
+            summary.grants
+        ),
+        Err(error) => anyhow::anyhow!(
+            "access consumer backfill was interrupted and its batch under way returned an \
+             error, so whether that batch committed is unknown; no statement is left running: \
+             {error}. Re-running is safe, since only rows still missing their consumer \
+             reference are filled: re-run `temps migrate`, or start `temps serve`, to resume it."
+        ),
+    }
+}
+
 async fn interrupted_maintenance_error(
     database_url: &str,
     backend_pid: i32,
@@ -394,11 +426,10 @@ async fn run_post_migration_maintenance(
         temps_schema::run_access_consumer_backfill_until(db, &stopping),
         async {
             let _ = tokio::signal::ctrl_c().await;
-            println!();
-            println!(
-                "{}",
-                "Interrupted — finishing the access consumer batch under way…".yellow()
-            );
+            if let Some(notice) = backfill_interrupt_notice(use_json) {
+                println!();
+                println!("{}", notice.yellow());
+            }
         },
     )
     .await;
@@ -432,22 +463,7 @@ async fn run_post_migration_maintenance(
                 );
             }
         }
-        (Ok(summary), true) => {
-            return Err(anyhow::anyhow!(
-                "access consumer backfill was interrupted after its batch under way \
-                 committed, so no statement is left running ({} sessions and {} grants \
-                 linked so far). Re-run `temps migrate`, or start `temps serve`, to resume it.",
-                summary.sessions,
-                summary.grants
-            ))
-        }
-        (Err(error), true) => {
-            return Err(anyhow::anyhow!(
-                "access consumer backfill was interrupted and its batch under way failed and \
-                 rolled back, so no statement is left running: {error}. Re-run `temps migrate`, \
-                 or start `temps serve`, to resume it."
-            ))
-        }
+        (result, true) => return Err(interrupted_backfill_error(result)),
     }
 
     Ok(outcome)
@@ -1551,6 +1567,39 @@ mod tests {
             "no batch started after the interrupt"
         );
         assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_backfill_interrupt_notice_stays_out_of_json_output() {
+        assert_eq!(super::backfill_interrupt_notice(true), None);
+        assert!(super::backfill_interrupt_notice(false).is_some());
+    }
+
+    #[test]
+    fn an_interrupted_batch_that_failed_is_not_reported_as_rolled_back() {
+        let failed =
+            super::interrupted_backfill_error::<&str>(Err("connection reset during COMMIT"))
+                .to_string();
+        assert!(!failed.contains("rolled back"), "{failed}");
+        assert!(
+            failed.contains("whether that batch committed is unknown"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("connection reset during COMMIT"),
+            "{failed}"
+        );
+
+        let committed = super::interrupted_backfill_error::<&str>(Ok(
+            temps_schema::AccessConsumerBackfillSummary {
+                batches: 2,
+                sessions: 3,
+                grants: 4,
+                stopped: true,
+            },
+        ))
+        .to_string();
+        assert!(committed.contains("3 sessions and 4 grants"), "{committed}");
     }
 
     #[tokio::test]
