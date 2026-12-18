@@ -56,6 +56,17 @@ impl GrantCache {
         self.entries.len()
     }
 
+    /// The cached resolutions of `grant_ids`; nothing is queried.
+    pub fn cached<'a>(
+        &self,
+        grant_ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, GrantResolution> {
+        grant_ids
+            .into_iter()
+            .filter_map(|id| self.entries.get(id).map(|row| (id.to_owned(), row.clone())))
+            .collect()
+    }
+
     /// Resolves `grant_ids`, querying only those not cached. A grant the
     /// database does not know is absent from the result and is not cached,
     /// so it is looked up again next time.

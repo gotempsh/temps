@@ -67,6 +67,12 @@ CREATE INDEX IF NOT EXISTS idx_vault_access_events_vault_at
     ON vault_access_events (vault_id, at DESC);
 CREATE INDEX IF NOT EXISTS idx_vault_access_events_consumer_at
     ON vault_access_events (consumer_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_vault_access_events_sandbox_at
+    ON vault_access_events (sandbox_id, at DESC);
+-- Gap rows show in every scoped view: the scoped queries read them apart,
+-- through this index, instead of scanning the whole history for them.
+CREATE INDEX IF NOT EXISTS idx_vault_access_events_gaps_at
+    ON vault_access_events (at DESC) WHERE action = 'access_log.dropped';
 "#,
         )
         .await?;

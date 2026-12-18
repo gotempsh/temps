@@ -43,7 +43,7 @@ use super::{
         ALERT_WINDOW_SECS,
     },
     event::AccessEvent,
-    resolve::GrantCache,
+    resolve::{GrantCache, GrantResolution},
     store::{gap_marker, insert_rows, StoredEvent},
 };
 
@@ -58,6 +58,15 @@ const ALARM_DEADLINE: Duration = Duration::from_secs(15);
 /// enough for a slow insert or notification channel; past it the change goes
 /// ahead, so one that hangs for good cannot hold that alarm's later changes.
 pub(super) const EARLIER_CHANGE_DEADLINE: Duration = Duration::from_secs(120);
+/// Alarm changes carried out at once. A change waits for a free one, so
+/// changes that hang (an alarm service or notification channel gone silent)
+/// cannot pile up tasks; meanwhile the bounded alarm queue fills, and the
+/// writer retries what it could not queue in a later window.
+pub(super) const MAX_ALARM_CHANGES: usize = 8;
+/// Longest one alarm change may take before it is given up. A raise given
+/// up stays tracked (the next window over the threshold checks whether it
+/// is open); a resolution given up is tried again by the next quiet window.
+pub(super) const ALARM_WORK_DEADLINE: Duration = Duration::from_secs(300);
 /// Tries at closing an alarm a slow raise stored after its condition ended,
 /// the first retry after [`LATE_CLOSE_FIRST_RETRY`], doubling up to
 /// [`LATE_CLOSE_MAX_RETRY`]: about 45 minutes in all.
@@ -416,11 +425,15 @@ impl UnresolvedRejections {
     /// Keeps the credential rejections of a batch whose grants could not be
     /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`] that can still count
     /// (from `oldest` on), without what counting them does not need.
-    fn keep(&mut self, batch: &[AccessEvent], oldest: DateTime<Utc>) {
+    fn keep<'e>(
+        &mut self,
+        batch: impl IntoIterator<Item = &'e AccessEvent>,
+        oldest: DateTime<Utc>,
+    ) {
         self.drop_older_than(oldest);
         let mut lost = 0usize;
         for event in batch
-            .iter()
+            .into_iter()
             .filter(|e| e.is_credential_rejection() && e.grant_id.is_some() && e.at >= oldest)
         {
             if self.events.len() >= MAX_UNRESOLVED_REJECTIONS {
@@ -657,16 +670,12 @@ impl Writer {
             Ok(Ok(grants)) => grants,
             Ok(Err(error)) => {
                 // Stored anyway, with what the event itself says.
-                tracing::warn!(%error, events = events.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
-                self.unresolved_rejections
-                    .keep(&events, self.oldest_countable());
-                Default::default()
+                tracing::warn!(%error, events = events.len(), "Vault access log stores a batch without the sandbox, service and vault of grants it has not looked up before");
+                self.resolve_from_cache(&events)
             }
             Err(TimedOut) => {
-                tracing::warn!(events = events.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
-                self.unresolved_rejections
-                    .keep(&events, self.oldest_countable());
-                Default::default()
+                tracing::warn!(events = events.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without the sandbox, service and vault of grants it has not looked up before");
+                self.resolve_from_cache(&events)
             }
         };
         let stored: Vec<StoredEvent> = events
@@ -699,6 +708,24 @@ impl Writer {
         }
         self.dropped.add(lost);
         self.dropped.restore_unreported(unreported);
+    }
+
+    /// When the grant lookup fails: the grants already cached still resolve,
+    /// and only the credential rejections of the others wait for a retry.
+    fn resolve_from_cache(&mut self, events: &[AccessEvent]) -> HashMap<String, GrantResolution> {
+        let cached = self
+            .grants
+            .cached(events.iter().filter_map(|e| e.grant_id.as_deref()));
+        let oldest = self.oldest_countable();
+        self.unresolved_rejections.keep(
+            events.iter().filter(|e| {
+                e.grant_id
+                    .as_ref()
+                    .is_some_and(|id| !cached.contains_key(id))
+            }),
+            oldest,
+        );
+        cached
     }
 
     /// Looks up again, once due, the grants of credential rejections stored
@@ -937,8 +964,8 @@ pub(super) async fn with_deadline<T>(
 /// has stored its alarm; other alarms do not wait. The wait is bounded by
 /// [`EARLIER_CHANGE_DEADLINE`]: a resolution that stops waiting keeps watching
 /// the raise, and closes the alarm it stores by its ID if the resolution did
-/// not. Changes are rare (one per alarm and window at most), so the tasks
-/// left running stay few.
+/// not. At most [`MAX_ALARM_CHANGES`] changes run at once, each given up
+/// after [`ALARM_WORK_DEADLINE`], so hung changes cannot pile up tasks.
 pub(super) async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
@@ -948,7 +975,12 @@ pub(super) async fn run_alarms(
     // Changes still running past the deadline, by alarm and project.
     // Each change's task answers with the alarm a raise stored.
     let mut slow: HashMap<(VaultAlarm, Option<i32>), JoinHandle<Option<i32>>> = HashMap::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_ALARM_CHANGES));
     while let Some(action) = rx.recv().await {
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            // The semaphore is never closed.
+            return;
+        };
         slow.retain(|_, change| !change.is_finished());
         let key = action.key();
         let earlier = slow.remove(&key);
@@ -956,6 +988,7 @@ pub(super) async fn run_alarms(
         let db = Arc::clone(&db);
         let feedback = Arc::clone(&feedback);
         let mut change = tokio::spawn(async move {
+            let _permit = permit;
             // A failed outcome was reported by the change itself; here only
             // the order matters, and whether a raise stored its alarm late.
             let mut still_running = None;
@@ -978,7 +1011,26 @@ pub(super) async fn run_alarms(
             // before it and never one after it.
             let decided_at = Utc::now();
             let resolving = matches!(action, AlertAction::Resolve { .. });
-            let applied = carry_out(alarms.as_ref(), db.as_ref(), action, decided_at).await;
+            let applied = match tokio::time::timeout(
+                ALARM_WORK_DEADLINE,
+                carry_out(alarms.as_ref(), db.as_ref(), action, decided_at),
+            )
+            .await
+            {
+                Ok(applied) => applied,
+                Err(_) => {
+                    tracing::warn!(
+                        alarm = ?key.0,
+                        project_id = ?key.1,
+                        deadline_secs = ALARM_WORK_DEADLINE.as_secs(),
+                        "A vault access alarm change did not finish in time; it is given up"
+                    );
+                    Applied {
+                        failed: resolving.then_some(AlarmFeedback::ResolveFailed(key)),
+                        ..Applied::default()
+                    }
+                }
+            };
             if let Some(failed) = applied.failed {
                 feedback.report(failed);
             }
@@ -1085,8 +1137,13 @@ async fn close_late_alarm(
 ) -> bool {
     let mut delay = LATE_CLOSE_FIRST_RETRY;
     for attempt in 1..=LATE_CLOSE_ATTEMPTS {
-        match alarms.close(alarm_id, key.1).await {
-            Ok(()) | Err(AlarmError::NotFound { .. }) => {
+        let closed = match with_deadline(alarms.close(alarm_id, key.1)).await {
+            Ok(Ok(()) | Err(AlarmError::NotFound { .. })) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(TimedOut) => Err(format!("no answer within {}s", DB_DEADLINE.as_secs())),
+        };
+        match closed {
+            Ok(()) => {
                 tracing::info!(
                     alarm_id,
                     alarm = ?key.0,
@@ -1121,7 +1178,11 @@ async fn untrack_if_none_open(
 ) {
     let mut delay = LATE_CLOSE_FIRST_RETRY;
     for attempt in 1..=LATE_CLOSE_ATTEMPTS {
-        match alarms.is_open(key.1, key.0.alarm_type()).await {
+        let open = match with_deadline(alarms.is_open(key.1, key.0.alarm_type())).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(TimedOut) => Err(format!("no answer within {}s", DB_DEADLINE.as_secs())),
+        };
+        match open {
             Ok(false) => {
                 feedback.report(AlarmFeedback::FireFailed(key, 0));
                 return;

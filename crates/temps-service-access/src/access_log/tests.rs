@@ -2493,3 +2493,186 @@ async fn a_grant_through_a_vault_linked_to_its_sandbox_is_resolved_as_such() {
     );
     test.cleanup().await;
 }
+
+/// A scoped view reads its gap rows through their partial index, and its
+/// own rows through the scope's index, never by scanning the history.
+#[tokio::test]
+async fn scoped_access_log_views_read_through_indexes() {
+    use sea_orm::TransactionTrait;
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    let (mut writer, dropped, _alarms) = writer(db.clone());
+    let mut events: Vec<AccessEvent> = (0..50)
+        .map(|_| AccessEvent::from_audit(&brokered("proxy.inject")))
+        .collect();
+    writer.flush(&mut events).await;
+    dropped.add_for_tests(3);
+    writer.flush(&mut Vec::new()).await;
+
+    let service = AccessLogService::new(db.clone());
+    for query in [
+        VaultAccessEventQuery {
+            sandbox_id: Some("sbx_log".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            vault_id: Some("vault_1".into()),
+            outcome: Some("success".into()),
+            ..Default::default()
+        },
+        VaultAccessEventQuery {
+            consumer_id: Some("consumer_sandbox_42".into()),
+            ..Default::default()
+        },
+    ] {
+        let listed = service.list(query.clone()).await.unwrap();
+        let gaps = listed
+            .items
+            .iter()
+            .filter(|item| item.action == DROPPED_ACTION)
+            .count();
+        if query.outcome.is_none() {
+            assert_eq!((listed.total, gaps), (51, 1), "{query:?}");
+        } else {
+            assert_eq!((listed.total, gaps), (50, 0), "{query:?}");
+        }
+
+        let (events, values) = super::query::events_sql(&query);
+        let txn = db.begin().await.unwrap();
+        txn.execute_unprepared("SET LOCAL enable_seqscan = off")
+            .await
+            .unwrap();
+        let plan: Vec<String> = txn
+            .query_all(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("EXPLAIN SELECT e.at FROM {events} ORDER BY e.at DESC LIMIT 20"),
+                values,
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect();
+        let plan = plan.join("\n");
+        assert!(!plan.contains("Seq Scan"), "{query:?}\n{plan}");
+        if query.outcome.is_none() {
+            assert!(plan.contains("gaps_at"), "{query:?}\n{plan}");
+        }
+        txn.rollback().await.unwrap();
+    }
+    test.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_failed_grant_lookup_still_resolves_the_grants_already_cached() {
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![grant_row()]])
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_exec_results([inserted(1), inserted(REJECTED_THRESHOLD as u64 + 1)])
+            .into_connection(),
+    );
+    let (mut writer, _, mut alarm_rx) = writer(db);
+    // The grant is looked up, and cached.
+    writer
+        .flush(&mut vec![AccessEvent::from_audit(&brokered(
+            "proxy.inject",
+        ))])
+        .await;
+
+    // The next lookup fails: the cached grant still resolves its
+    // rejections, and only the one of a grant never looked up waits.
+    let mut batch = rejections(Utc::now());
+    let other = Uuid::new_v4();
+    batch.push(AccessEvent::from_audit(
+        &brokered("proxy.response")
+            .target(format!("rule:{other}"))
+            .detail("status", "401"),
+    ));
+    writer.flush(&mut batch).await;
+    let Ok(AlertAction::Fire(fire)) = alarm_rx.try_recv() else {
+        panic!("the cached grant's rejections raise their alarm");
+    };
+    assert_eq!(fire.subject, "svc_model");
+    assert_eq!(writer.unresolved_rejections.events.len(), 1);
+    assert_eq!(
+        writer.unresolved_rejections.events[0].grant_id,
+        event::grant_id_of_target(&format!("rule:{other}"))
+    );
+}
+
+/// Raises that never finish, counting how many are in flight at once.
+#[derive(Default)]
+struct PilingAlarms {
+    started: std::sync::atomic::AtomicUsize,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for PilingAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.started.fetch_add(1, SeqCst);
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        let _in_flight = InFlight(Arc::clone(&self.in_flight));
+        std::future::pending().await
+    }
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        Ok(Vec::new())
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+    async fn close(&self, _: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hung_alarm_changes_are_capped_and_given_up_after_a_deadline() {
+    use super::writer::{ALARM_WORK_DEADLINE, MAX_ALARM_CHANGES};
+    use std::sync::atomic::Ordering::SeqCst;
+    let alarms = Arc::new(PilingAlarms::default());
+    let changes = MAX_ALARM_CHANGES * 2 + 1;
+    let (tx, rx) = mpsc::channel(changes);
+    for project in 0..changes {
+        tx.send(fire(VaultAlarm::AccessDenied, Some(project as i32)))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    let loop_task = tokio::spawn(run_alarms(rx, alarms.clone(), mock_db(), Arc::default()));
+
+    tokio::time::sleep(ALARM_WORK_DEADLINE / 2).await;
+    assert_eq!(
+        alarms.started.load(SeqCst),
+        MAX_ALARM_CHANGES,
+        "the rest wait"
+    );
+    assert_eq!(alarms.in_flight.load(SeqCst), MAX_ALARM_CHANGES);
+
+    // Each round is given up at the deadline, making room for the next.
+    tokio::time::sleep(ALARM_WORK_DEADLINE * 3).await;
+    assert_eq!(alarms.started.load(SeqCst), changes);
+    assert_eq!(alarms.in_flight.load(SeqCst), 0, "none left hanging");
+    assert_eq!(alarms.peak.load(SeqCst), MAX_ALARM_CHANGES);
+    loop_task.await.unwrap();
+}
