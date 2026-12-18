@@ -190,9 +190,11 @@ deleted key still say whose they were.
   carry no header, body or query string, but a path segment can carry a
   secret (`/v1/<token>/...`). The shipper keeps a segment only when it is at
   most 24 characters of lower-case ASCII letters, digits, `.`, `-` and `_`,
-  with at most 4 digits (`v1`, `messages`, `chat`, `completions`), and
-  replaces every other segment with `*`. Identifiers and tokens therefore
-  never reach the table; a test covers it.
+  holds at least one letter or digit and at most 4 digits, and does not
+  start with a common credential prefix (`sk-`, `ghp_`, `xox`, ...): `v1`,
+  `messages`, `chat` and `completions` are kept. Every other segment is
+  stored as `*`, so identifiers and tokens never reach the table; a test
+  covers it.
 
 - The data plane already batches events. The shipper inserts each batch in
   one statement through a bounded channel, with `ON CONFLICT (event_id, at)
