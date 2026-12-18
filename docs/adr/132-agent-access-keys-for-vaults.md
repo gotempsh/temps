@@ -399,6 +399,11 @@ Where the implementation differs from the text above, and why:
   is enforced there. Snapshot leases last 30 seconds, which bounds the rest.
 - **GitHub repository services** are refused for agents (409): they use the
   host's GitHub connection, which an agent outside Temps cannot use yet.
+- **Console:** besides the "Agent vault access" key type on the API key page,
+  a vault has an "Agent keys" tab that issues and revokes keys for its
+  bundles, and the listener has its own page, Settings → Vault agent proxy.
+  A revoked agent key is never offered for reactivation; a new one is issued
+  instead.
 
 ## Open questions
 
