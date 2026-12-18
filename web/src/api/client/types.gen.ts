@@ -2646,6 +2646,139 @@ export type AnswerCount = {
 export type AnswerValue = string | number | Array<string>;
 
 /**
+ * A 401 or 403 from the Messages routes, which comes in either of two
+ * shapes. Temps refusing the credential or its permission answers with RFC
+ * 7807 Problem Details (`application/problem+json`). The model policy
+ * refusing a model the request names, or Anthropic refusing a caller's own
+ * key, answers in Anthropic's error shape (`application/json`).
+ */
+export type AnthropicAccessError = AnthropicErrorResponse | ProblemDetails;
+
+/**
+ * Request body of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicCountTokensRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Claude model whose tokenizer counts the request.
+     */
+    model: string;
+};
+
+export type AnthropicError = {
+    message: string;
+    /**
+     * `invalid_request_error`, `authentication_error`, `permission_error`,
+     * `not_found_error`, `request_too_large`, `rate_limit_error`,
+     * `api_error`, `timeout_error` or `overloaded_error`.
+     */
+    type: string;
+};
+
+/**
+ * An error in Anthropic's shape, which Anthropic's SDKs read. Errors from
+ * Anthropic are forwarded as they came; the gateway's own (limits, routing,
+ * validation) use the same shape.
+ */
+export type AnthropicErrorResponse = {
+    error: AnthropicError;
+    /**
+     * Always `error`
+     */
+    type: string;
+};
+
+/**
+ * A message as returned by Anthropic.
+ */
+export type AnthropicMessage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Text, `thinking`, `redacted_thinking`, `tool_use` and server tool
+     * result blocks, exactly as Anthropic returned them.
+     */
+    content: Array<{
+        [key: string]: unknown;
+    }>;
+    id: string;
+    model: string;
+    /**
+     * Always `assistant`
+     */
+    role: string;
+    /**
+     * `end_turn`, `max_tokens`, `tool_use`, `pause_turn`, `refusal`, …
+     */
+    stop_reason?: string | null;
+    /**
+     * Always `message`
+     */
+    type: string;
+    usage: AnthropicMessageUsage;
+};
+
+/**
+ * Token usage of a message, as Anthropic reports it.
+ */
+export type AnthropicMessageUsage = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Input tokens written to the prompt cache.
+     */
+    cache_creation_input_tokens?: number | null;
+    /**
+     * Input tokens read from the prompt cache.
+     */
+    cache_read_input_tokens?: number | null;
+    /**
+     * Input tokens neither read from nor written to the prompt cache.
+     */
+    input_tokens?: number;
+    output_tokens?: number;
+};
+
+/**
+ * Request body of `POST /ai/v1/messages`, Anthropic's Messages API.
+ */
+export type AnthropicMessagesRequest = {
+    [key: string]: unknown;
+} & {
+    /**
+     * Most tokens to generate.
+     */
+    max_tokens: number;
+    /**
+     * Claude model to run, e.g. `claude-opus-5-5`. Must be served by an
+     * Anthropic provider key.
+     */
+    model: string;
+    /**
+     * Stream the reply as Anthropic's server-sent events.
+     */
+    stream?: boolean | null;
+};
+
+/**
+ * One JSON payload of the Messages SSE stream (`message_start`,
+ * `content_block_delta`, `message_delta`, `ping`, `error`, …).
+ */
+export type AnthropicStreamEvent = {
+    [key: string]: unknown;
+} & {
+    type: string;
+};
+
+/**
+ * Reply of `POST /ai/v1/messages/count_tokens`.
+ */
+export type AnthropicTokenCount = {
+    input_tokens: number;
+};
+
+/**
  * A single caller entry in the top-callers breakdown.
  */
 export type ApiCallerEntry = {
@@ -39770,6 +39903,23 @@ export type SelfUpdateAttempt = {
 export type SelfUpdateBlocker = 'disabled_by_flag' | 'disabled_by_setting' | 'not_supported' | 'binary_not_writable' | 'unsupported_platform' | 'in_progress';
 
 /**
+ * Why an update cannot hand its public listeners to a successor and has to
+ * close them instead. Exactly one is reported — the most fundamental one
+ * wins, so the operator fixes the real obstacle first.
+ */
+export type SelfUpdateHandoffBlocker = 'not_serving_public_ports' | 'unsupported_os' | 'supervisor_cannot_follow' | 'unit_not_notify' | 'socket_path_too_long' | 'insufficient_memory';
+
+/**
+ * How an update puts the new binary into service.
+ *
+ * Reported in the capability so the operator knows BEFORE the click whether
+ * the public ports stay up, go down for a restart, or do not change at all —
+ * the three are minutes apart in consequence, and only one of them is
+ * zero-downtime (ADR-130).
+ */
+export type SelfUpdatePath = 'socket_handoff' | 'restart' | 'install';
+
+/**
  * Where an in-flight update has got to. Polled by the console so a long
  * download shows progress instead of an indefinite spinner.
  */
@@ -46628,6 +46778,7 @@ export type UpdateCapabilityResponse = {
      * needs it whether or not an update exists.
      */
     current_version: string;
+    handoff_blocker?: SelfUpdateHandoffBlocker | null;
     last_attempt?: SelfUpdateAttempt | null;
     /**
      * The equivalent command to run by hand. Always present.
@@ -46664,6 +46815,17 @@ export type UpdateCapabilityResponse = {
      * What would restart the process: `systemd`, `launchd`, `container`, `none`.
      */
     supervisor: SupervisorKind;
+    /**
+     * How the new binary is put into service: `socket_handoff` (the public
+     * ports never close), `restart` (they close for the restart) or
+     * `install` (nothing changes until the operator restarts). ADR-130.
+     */
+    update_path: SelfUpdatePath;
+    /**
+     * Operator-facing explanation of `update_path`, naming the specific
+     * thing that decided it.
+     */
+    update_path_reason: string;
     /**
      * What a new worker installs to match this server: this release, or,
      * for a build made between releases (which no release contains), the
@@ -58254,6 +58416,10 @@ export type ChatCompletionsErrors = {
      * Internal error
      */
     500: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type ChatCompletionsError = ChatCompletionsErrors[keyof ChatCompletionsErrors];
@@ -58287,6 +58453,10 @@ export type EmbeddingsErrors = {
      * Model not found
      */
     404: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type EmbeddingsError = EmbeddingsErrors[keyof EmbeddingsErrors];
@@ -58450,6 +58620,73 @@ export type FileContentResponses = {
 };
 
 export type FileContentResponse = FileContentResponses[keyof FileContentResponses];
+
+export type CountTokensData = {
+    body: AnthropicCountTokensRequest;
+    headers?: {
+        /**
+         * Anthropic API version, forwarded. Defaults to 2023-06-01.
+         */
+        'anthropic-version'?: string | null;
+        /**
+         * Comma-separated Anthropic betas, forwarded.
+         */
+        'anthropic-beta'?: string | null;
+        /**
+         * A Temps API key or deployment token, as Anthropic's SDKs send their key. `Authorization: Bearer` works too.
+         */
+        'x-api-key'?: string | null;
+    };
+    path?: never;
+    query?: never;
+    url: '/ai/v1/messages/count_tokens';
+};
+
+export type CountTokensErrors = {
+    /**
+     * Invalid request, or the model is not served by Anthropic
+     */
+    400: AnthropicErrorResponse;
+    /**
+     * No valid Temps credential, answered as RFC 7807 Problem Details before the request is read; or Anthropic refused a caller's own key, forwarded in Anthropic's error shape
+     */
+    401: AnthropicAccessError;
+    /**
+     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the model policy does not allow a model the request names, or Anthropic refused a caller's own key, in Anthropic's error shape
+     */
+    403: AnthropicAccessError;
+    /**
+     * Model or provider not configured
+     */
+    404: AnthropicErrorResponse;
+    /**
+     * Request body larger than 32 MiB
+     */
+    413: unknown;
+    /**
+     * Project rate limit reached (a spent budget does not refuse a count)
+     */
+    429: AnthropicErrorResponse;
+    /**
+     * Internal error
+     */
+    500: AnthropicErrorResponse;
+    /**
+     * Anthropic refused the shared key's credentials, or could not be reached
+     */
+    502: AnthropicErrorResponse;
+};
+
+export type CountTokensError = CountTokensErrors[keyof CountTokensErrors];
+
+export type CountTokensResponses = {
+    /**
+     * Input tokens the request would use
+     */
+    200: AnthropicTokenCount;
+};
+
+export type CountTokensResponse = CountTokensResponses[keyof CountTokensResponses];
 
 export type ListModelsData = {
     body?: never;

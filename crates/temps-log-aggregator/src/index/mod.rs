@@ -37,6 +37,10 @@ pub enum IndexOutcome {
     /// No index is configured (or it is disabled by the version gate). The
     /// manifest stays unmarked so a later-configured index can backfill.
     Skipped,
+    /// The chunk is no longer live (withdrawn, compacted away or purged), so
+    /// nothing was written: rows written now would outlive the forget that
+    /// removed the chunk's rows, with nothing queued to remove them.
+    Withdrawn,
 }
 
 /// Everything the plugin registers for the index: the writer-side sink and

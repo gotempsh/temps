@@ -38,6 +38,7 @@ pub mod feature_maturity;
 pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
+pub mod handoff;
 pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
@@ -86,7 +87,7 @@ pub mod tunnel_origin;
 pub mod workflow_ingress;
 /// Immutable image references embedded at compile time in official releases.
 pub mod release_images {
-    pub const LOCAL_PREVIEW_GATEWAY_IMAGE: &str = "ghcr.io/gotempsh/temps-preview-gateway@sha256:02d5cdd382c3285d569032e84321d5ce8fc089372a3f08651119f6eda8cb1448";
+    pub const LOCAL_PREVIEW_GATEWAY_IMAGE: &str = "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a";
     include!(concat!(env!("OUT_DIR"), "/release_images.rs"));
 }
 pub mod docker_handle;
@@ -134,13 +135,14 @@ pub use docker_handle::{
     WORKER_NODE_REQUIRED_TYPE, WORKER_NODE_SETUP_PATH,
 };
 pub use docker_socket_grant::{DockerSocketGrant, DOCKER_SOCKET_PROJECTS_ENV};
+pub use handoff::{HandoffGates, ReleaseHold, ReleaseSignal};
 pub use pagination::PageQuery;
 pub use problemdetails::ProblemDetails;
 pub use self_update::{
     ReleaseCheckResult, ReleaseComparison, SelfUpdateAttempt, SelfUpdateBlocker,
-    SelfUpdateCapability, SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy,
-    SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater, StartedSelfUpdate, SupervisorKind,
-    SELF_UPDATE_JOURNAL_FILE,
+    SelfUpdateCapability, SelfUpdateError, SelfUpdateHandoffBlocker, SelfUpdatePath,
+    SelfUpdatePhase, SelfUpdatePolicy, SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater,
+    StartedSelfUpdate, SupervisorKind, SELF_UPDATE_JOURNAL_FILE,
 };
 pub use serve_profile::{
     policy_or_default, LocalWorkloadPolicy, PROFILE_CONTROL_PLANE, PROFILE_FULL,

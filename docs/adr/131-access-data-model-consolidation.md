@@ -29,7 +29,7 @@ schema working, so the current tables carry four kinds of debt:
     did this person approve" is answered from copies, not references.
 - **Sandbox-only consumers.** `sandbox_id NOT NULL` sits on sessions,
   grants, runtimes and authorizations, next to
-  `consumer_kind CHECK (= 'sandbox')`. Every new kind of consumer (ADR-130's
+  `consumer_kind CHECK (= 'sandbox')`. Every new kind of consumer (ADR-132's
   API keys, and later deployments, functions, jobs or CI identities) would
   add a nullable column to each of these tables. ADR-118 asks for the
   opposite.
@@ -156,7 +156,7 @@ be rebuilt.
   old names for the previous binary, as ADR-103 did for runtime records.
 - Revisions become strict: a content change without a new version is
   refused.
-- ADR-130's API key consumers land here, as a second kind in
+- ADR-132's API key consumers land here, as a second kind in
   `access_consumers`.
 
 **Phase 3: arrays become derived.**
@@ -220,5 +220,5 @@ be rebuilt.
   explicit consumer links.
 - [ADR-118](./118-workload-capabilities-written-once.md): workload
   capabilities written once.
-- [ADR-130](./130-agent-access-keys-for-vaults.md): vault access for
+- [ADR-132](./132-agent-access-keys-for-vaults.md): vault access for
   outside agents, the first new consumer kind.

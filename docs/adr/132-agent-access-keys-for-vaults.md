@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
-# ADR-130: Vault access for outside agents through bundle-scoped API keys, with an access log and alerts
+# ADR-132: Vault access for outside agents through bundle-scoped API keys, with an access log and alerts
 
 **Status:** Draft
 **Date:** 2026-12-17

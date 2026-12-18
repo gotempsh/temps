@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# No Cargo.lock on purpose: `reqwest` with its default features reaches
+# `openssl-sys` through `native-tls`, so the build needs the OpenSSL headers.
+
+[package]
+name = "sample-rust-openssl-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["json"] }
+
+# Its own workspace root, so `cargo build` inside the fixture does not
+# attach it to the repository's workspace.
+[workspace]
