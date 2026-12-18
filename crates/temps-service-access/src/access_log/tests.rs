@@ -1958,3 +1958,16 @@ async fn late_rejections_from_the_window_before_never_count_with_this_one() {
         "together they could span more than five minutes"
     );
 }
+
+#[test]
+fn rejections_too_old_to_count_are_dropped_and_counted_for_the_log() {
+    let now = Utc::now();
+    let mut kept = super::writer::UnresolvedRejections::default();
+    kept.events = rejections(now - Duration::seconds(700));
+    kept.events.extend(rejections(now).into_iter().take(3));
+    assert_eq!(
+        kept.drop_older_than(now - Duration::seconds(600)),
+        REJECTED_THRESHOLD as usize
+    );
+    assert_eq!(kept.events.len(), 3);
+}

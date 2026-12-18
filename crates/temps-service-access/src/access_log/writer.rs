@@ -410,12 +410,17 @@ impl UnresolvedRejections {
         }
     }
 
-    /// Drops those too old to count, from before `oldest`.
-    fn drop_older_than(&mut self, oldest: DateTime<Utc>) {
+    /// Drops those too old to count, from before `oldest`, and says how
+    /// many: they are stored, but the rejection alarm never counted them.
+    pub(super) fn drop_older_than(&mut self, oldest: DateTime<Utc>) -> usize {
+        let kept = self.events.len();
         self.events.retain(|event| event.at >= oldest);
+        let dropped = kept - self.events.len();
+        log_uncounted_rejections(dropped);
         if self.events.is_empty() {
             self.retry_at = None;
         }
+        dropped
     }
 
     fn due(&self) -> bool {
@@ -717,12 +722,7 @@ impl Writer {
             }
         }
         actions.extend(self.window.observe_previous_window(&previous));
-        if too_old > 0 {
-            tracing::warn!(
-                too_old,
-                "Vault credential rejections waited for their grants longer than a window; they are stored but not counted toward the rejection alarm"
-            );
-        }
+        log_uncounted_rejections(too_old);
         self.queue_alarms(actions);
     }
 
@@ -810,6 +810,17 @@ impl Writer {
                 }
             }
         }
+    }
+}
+
+/// Says how many credential rejections waited for their grants too long to
+/// count toward the rejection alarm, if any.
+fn log_uncounted_rejections(too_old: usize) {
+    if too_old > 0 {
+        tracing::warn!(
+            too_old,
+            "Vault credential rejections waited for their grants longer than a window; they are stored but not counted toward the rejection alarm"
+        );
     }
 }
 
