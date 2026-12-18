@@ -98,6 +98,45 @@ fn resolve_independent_proxy_gates(
     Ok((project_ip_gate, request_policy_gate))
 }
 
+/// Fills the consumer reference of sessions and grants older than ADR-131
+/// phase 2, in committed batches, retrying until it completes. Readers derive
+/// it from the sandbox meanwhile, so this only has to finish eventually.
+///
+/// Scoped like the other maintenance tasks: a successor does not write before
+/// it is released, and the task stops when this process hands over.
+fn access_consumer_backfill(
+    gates: &temps_core::HandoffGates,
+    db: Arc<sea_orm::DatabaseConnection>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    self_update::handoff::scoped(gates, "access consumer reference backfill", async move {
+        let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
+        loop {
+            match temps_schema::run_access_consumer_backfill(db.as_ref()).await {
+                Ok(summary) => {
+                    if summary.sessions > 0 || summary.grants > 0 {
+                        tracing::info!(
+                            batches = summary.batches,
+                            sessions = summary.sessions,
+                            grants = summary.grants,
+                            "Filled the consumer reference of existing access sessions and grants"
+                        );
+                    }
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        retry_in = ?retry_delay,
+                        error = %e,
+                        "Access consumer reference backfill failed; retrying"
+                    );
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = next_post_migration_index_retry(retry_delay);
+                }
+            }
+        }
+    })
+}
+
 fn next_post_migration_index_retry(current: std::time::Duration) -> std::time::Duration {
     current
         .saturating_mul(2)
@@ -1098,37 +1137,7 @@ impl ServeCommand {
                 },
             ));
 
-            // Sessions and grants older than ADR-131 phase 2 get their consumer
-            // reference in committed batches. Readers derive it from the
-            // sandbox meanwhile, so this only has to finish eventually.
-            let consumer_db = db.clone();
-            rt.spawn(async move {
-                let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
-                loop {
-                    match temps_schema::run_access_consumer_backfill(consumer_db.as_ref()).await {
-                        Ok(summary) => {
-                            if summary.sessions > 0 || summary.grants > 0 {
-                                tracing::info!(
-                                    batches = summary.batches,
-                                    sessions = summary.sessions,
-                                    grants = summary.grants,
-                                    "Filled the consumer reference of existing access sessions and grants"
-                                );
-                            }
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                retry_in = ?retry_delay,
-                                error = %e,
-                                "Access consumer reference backfill failed; retrying"
-                            );
-                            tokio::time::sleep(retry_delay).await;
-                            retry_delay = next_post_migration_index_retry(retry_delay);
-                        }
-                    }
-                }
-            });
+            rt.spawn(access_consumer_backfill(&handoff_gates, db.clone()));
 
             let backfill_db = db.clone();
             rt.spawn(self_update::handoff::scoped(
@@ -2623,6 +2632,34 @@ mod server_database_tests {
 mod post_migration_tests {
     use super::*;
     use sea_orm::ConnectionTrait;
+
+    #[tokio::test]
+    async fn the_access_consumer_backfill_waits_for_release_and_stops_at_handover() {
+        // Every query fails, so the backfill alone would retry forever.
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let gates = temps_core::HandoffGates::successor();
+        let task = tokio::spawn(access_consumer_backfill(&gates, db));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            gates.stop.outstanding().is_empty(),
+            "a successor's backfill has not started before it is released"
+        );
+
+        gates.start.fire();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            gates.stop.outstanding(),
+            ["access consumer reference backfill"],
+            "once released it runs, and a handover waits for it"
+        );
+        gates.stop.fire();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the backfill stops when this process hands over")
+            .unwrap();
+    }
 
     #[test]
     fn index_retry_backoff_grows_and_caps() {
