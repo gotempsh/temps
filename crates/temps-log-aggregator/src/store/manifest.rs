@@ -1033,11 +1033,13 @@ impl ManifestRepo {
                 return Retirement::Refused;
             }
         }
+        // A source that is itself an unfinished merge is refused: its own
+        // sources are still live, so the replacement holds their lines twice.
         let retired = match txn
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "UPDATE log_chunks SET deleted_at = now() \
-                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL",
+                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL AND merged_from IS NULL",
                 [Value::from(ids.to_vec())],
             ))
             .await
@@ -1379,7 +1381,10 @@ impl ManifestRepo {
     }
 
     /// Live chunks of one container ending within `[start, end)`, oldest
-    /// first — the compactor's input for one stream-day.
+    /// first — the compactor's input for one stream-day. An unfinished merge
+    /// is left out: its sources are still live, so merging it with them
+    /// would store each of their lines twice. Its marker clears when its
+    /// sources are retired, and from then on it is an input like any other.
     pub async fn for_container_window(
         &self,
         container_id: &str,
@@ -1388,7 +1393,7 @@ impl ManifestRepo {
     ) -> Result<Vec<Manifest>, LogAggregatorError> {
         let sql = format!(
             "SELECT {MANIFEST_COLUMNS} FROM log_chunks \
-             WHERE deleted_at IS NULL AND container_id = $1 \
+             WHERE deleted_at IS NULL AND merged_from IS NULL AND container_id = $1 \
                AND ended_at >= $2 AND ended_at < $3 \
              ORDER BY ended_at ASC"
         );
@@ -1396,9 +1401,10 @@ impl ManifestRepo {
             .await
     }
 
-    /// Container ids with at least `min_chunks` live chunks ending within
-    /// `[start, end)`, or with an unfinished merge among them: compaction
-    /// candidates.
+    /// Compaction candidates: containers with an unfinished merge, of any
+    /// day, so a stopped pass is settled even when its day has passed, then
+    /// containers with at least `min_chunks` live chunks ending within
+    /// `[start, end)` that are no unfinished merge.
     pub async fn fragmented_containers(
         &self,
         start: DateTime<Utc>,
@@ -1408,10 +1414,17 @@ impl ManifestRepo {
     ) -> Result<Vec<String>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT container_id FROM log_chunks \
-                 WHERE deleted_at IS NULL AND ended_at >= $1 AND ended_at < $2 \
-                 GROUP BY container_id \
-                 HAVING COUNT(*) >= $3 OR bool_or(merged_from IS NOT NULL) LIMIT $4"
+                "SELECT container_id FROM ( \
+                     SELECT container_id, 0 AS rank FROM log_chunks \
+                     WHERE deleted_at IS NULL AND merged_from IS NOT NULL \
+                     GROUP BY container_id \
+                   UNION ALL \
+                     SELECT container_id, 1 AS rank FROM log_chunks \
+                     WHERE deleted_at IS NULL AND merged_from IS NULL \
+                       AND ended_at >= $1 AND ended_at < $2 \
+                     GROUP BY container_id HAVING COUNT(*) >= $3 \
+                 ) AS candidates \
+                 GROUP BY container_id ORDER BY min(rank) LIMIT $4"
                     .to_string(),
                 vec![
                     start.into(),

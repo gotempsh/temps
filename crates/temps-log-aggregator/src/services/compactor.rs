@@ -303,7 +303,9 @@ impl CompactorService {
                 seq,
                 storage_key, "another pass swapped this merged log chunk in; keeping it"
             ),
-            MergeWithdrawal::Missing => {}
+            // GC removed the row; its index rows may still be there, from
+            // a write that landed after an earlier forget.
+            MergeWithdrawal::Missing => self.forget_in_index(&[seq], "withdrawn").await,
         }
         Ok(withdrawal)
     }

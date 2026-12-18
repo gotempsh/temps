@@ -14695,8 +14695,18 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
             ("merged".to_string(), Some(1))
         ]
     );
+    assert_eq!(
+        unfinished_merges_index_count(&db).await?,
+        1,
+        "unfinished merges are indexed"
+    );
 
     roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(
+        unfinished_merges_index_count(&db).await?,
+        0,
+        "the index is dropped"
+    );
     let column = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -14717,4 +14727,18 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
     assert_eq!(chunks.try_get::<i64>("", "n")?, 2, "every chunk is kept");
     Migrator::up(&db, None).await?;
     Ok(())
+}
+
+/// How many indexes named `idx_log_chunks_unfinished_merges` exist.
+async fn unfinished_merges_index_count(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM pg_indexes \
+             WHERE indexname = 'idx_log_chunks_unfinished_merges'"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?)
 }

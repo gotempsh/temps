@@ -562,13 +562,37 @@ impl SwapFixture {
 
     /// Live manifests in the window the sources were written to (not
     /// recomputed, so a test running across UTC midnight still looks at
-    /// the same day).
+    /// the same day), unfinished merges included.
     async fn live(&self) -> Vec<Manifest> {
         let (start, end) = self.window;
-        self.manifests
-            .for_container_window(&self.sources[0].labels.container_id, start, end)
+        let rows = self
+            .db
+            .connection_arc()
+            .query_all(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT seq FROM log_chunks \
+                 WHERE deleted_at IS NULL AND container_id = $1 \
+                   AND ended_at >= $2 AND ended_at < $3 \
+                 ORDER BY ended_at ASC, seq ASC",
+                [
+                    self.sources[0].labels.container_id.clone().into(),
+                    start.into(),
+                    end.into(),
+                ],
+            ))
             .await
-            .unwrap()
+            .unwrap();
+        let mut live = Vec::new();
+        for row in rows {
+            let seq: i64 = row.try_get("", "seq").unwrap();
+            live.extend(
+                self.manifests
+                    .by_seq(&crate::store::LogAccessScope::All, seq)
+                    .await
+                    .unwrap(),
+            );
+        }
+        live
     }
 
     fn source_ids(&self) -> Vec<uuid::Uuid> {
@@ -754,6 +778,87 @@ async fn sources_are_retired_only_for_a_live_unfinished_merge() {
             Retirement::Refused
         ),
         "a finished swap is not finished again"
+    );
+}
+
+/// A pass that takes the lock from one that lost it may find that pass's
+/// merged chunk inserted after it looked for unfinished merges. It never
+/// merges that chunk with its sources: the input leaves it out, and a
+/// merge that included it anyway is refused its retirement and withdrawn.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_is_never_merged_with_its_own_sources() {
+    let Some(fx) = SwapFixture::new("swap-unfinished-input-30").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    let (start, end) = fx.window;
+    let input = fx
+        .manifests
+        .for_container_window(&fx.sources[0].labels.container_id, start, end)
+        .await
+        .unwrap();
+    assert_eq!(input, fx.sources, "the unfinished merge is no input");
+
+    let compactor = fx.compactor();
+    let mut group = fx.group().await;
+    group
+        .lines
+        .extend(compactor.read_all(&merged).await.unwrap());
+    group.sources.push(merged.clone());
+    let report = compactor.merge_group(group).await.unwrap();
+    assert_eq!(report.chunks_out, 0, "{report:?}");
+    let mut expected = fx.sources.clone();
+    expected.push(merged);
+    assert_eq!(
+        fx.live().await,
+        expected,
+        "the merge holding every line twice is withdrawn and retires nothing"
+    );
+}
+
+/// A merge left unfinished on an earlier day is settled by the next run,
+/// although compaction runs over the previous day only.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_of_an_earlier_day_is_settled() {
+    let Some(fx) = SwapFixture::new("swap-unfinished-day-00031").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    let (start, end) = fx.window;
+    let day = chrono::Duration::days(1);
+    let report = fx.compactor().compact_window(start + day, end + day).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+}
+
+/// A merged chunk GC has already removed may still have index rows (a
+/// write that landed after its forget): withdrawing it forgets them again.
+#[tokio::test]
+#[serial_test::serial]
+async fn withdrawing_a_merged_chunk_gc_removed_still_forgets_it() {
+    let Some(fx) = SwapFixture::new("swap-gc-removed-forget-32").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.set_live(&[merged.id], false).await;
+    assert_eq!(fx.manifests.hard_delete(&[merged.id]).await.unwrap(), 1);
+    let sink = Arc::new(RecordingSink::default());
+    let withdrawal = fx
+        .compactor()
+        .with_line_index(sink.clone())
+        .withdraw_replacement(merged.id, merged.seq, &merged.storage_key)
+        .await
+        .unwrap();
+    assert_eq!(withdrawal, crate::store::manifest::MergeWithdrawal::Missing);
+    assert_eq!(
+        *sink.events.lock().unwrap(),
+        [format!("forget [{}]", merged.seq)]
     );
 }
 
