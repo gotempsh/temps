@@ -181,10 +181,20 @@ impl OpenAiNativeClient {
     }
 }
 
-/// Read a provider reply into memory, refusing more than
+/// Read an OpenAI reply into memory, refusing more than
 /// [`MAX_NATIVE_JSON_BYTES`].
 pub async fn read_reply(
     response: reqwest::Response,
+    path: &str,
+) -> Result<UpstreamReply, AiGatewayError> {
+    read_provider_reply(response, "openai", path).await
+}
+
+/// Read `provider`'s reply into memory, refusing more than
+/// [`MAX_NATIVE_JSON_BYTES`].
+pub async fn read_provider_reply(
+    response: reqwest::Response,
+    provider: &str,
     path: &str,
 ) -> Result<UpstreamReply, AiGatewayError> {
     let status = response.status();
@@ -197,14 +207,14 @@ pub async fn read_reply(
         .content_length()
         .is_some_and(|length| length > MAX_NATIVE_JSON_BYTES as u64)
     {
-        return Err(oversized(path));
+        return Err(oversized(provider, path));
     }
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if body.len().saturating_add(chunk.len()) > MAX_NATIVE_JSON_BYTES {
-            return Err(oversized(path));
+            return Err(oversized(provider, path));
         }
         body.extend_from_slice(&chunk);
     }
@@ -215,9 +225,9 @@ pub async fn read_reply(
     })
 }
 
-fn oversized(path: &str) -> AiGatewayError {
+fn oversized(provider: &str, path: &str) -> AiGatewayError {
     AiGatewayError::TranslationError {
-        provider: "openai".to_string(),
+        provider: provider.to_string(),
         reason: format!(
             "Reply from /{path} exceeded the {} MiB limit",
             MAX_NATIVE_JSON_BYTES / (1024 * 1024)

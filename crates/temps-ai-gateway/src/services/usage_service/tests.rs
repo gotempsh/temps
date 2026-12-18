@@ -934,6 +934,7 @@ fn usage_log_model(
         project_id,
         token_id,
         price_known: None,
+        write_id: None,
     }
 }
 

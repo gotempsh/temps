@@ -506,7 +506,15 @@ impl TempsPlugin for AiGatewayPlugin {
             // gateway handler, so it needs the usage service to record tokens
             // for them; otherwise assistant traffic would be invisible in
             // AI Gateway usage and spend views.
-            let usage_service = Arc::new(UsageService::new(db.clone()));
+            // Usage rows the database refuses are kept in a journal under the
+            // data directory until they are written, across restarts.
+            let unwritten_usage_journal = context
+                .require_service::<temps_config::ConfigService>()
+                .get_data_subdir("ai-gateway")
+                .join("unwritten-usage.jsonl");
+            let usage_service = Arc::new(
+                UsageService::new(db.clone()).with_unwritten_usage_journal(unwritten_usage_journal),
+            );
             context.register_service(usage_service.clone());
             let gateway_ai_service = Arc::new(
                 crate::services::GatewayAiService::new(gateway_service.clone(), db.clone())
@@ -754,6 +762,7 @@ impl TempsPlugin for AiGatewayPlugin {
             .merge(handlers::configure_pricing_routes())
             .merge(handlers::configure_gateway_routes())
             .merge(handlers::configure_native_routes())
+            .merge(handlers::configure_anthropic_routes())
             .merge(handlers::configure_provider_status_routes())
             .merge(handlers::configure_structured_output_routes())
             .with_state(app_state);
@@ -765,6 +774,9 @@ impl TempsPlugin for AiGatewayPlugin {
         let mut schema = <handlers::gateway::AiGatewayApiDoc as OpenApiTrait>::openapi();
         let native_schema = <handlers::native::AiGatewayNativeApiDoc as OpenApiTrait>::openapi();
         schema.merge(native_schema);
+        let anthropic_schema =
+            <handlers::anthropic_messages::AiGatewayAnthropicApiDoc as OpenApiTrait>::openapi();
+        schema.merge(anthropic_schema);
         let admin_schema = <handlers::providers::AiGatewayAdminApiDoc as OpenApiTrait>::openapi();
         schema.merge(admin_schema);
         let usage_schema = <handlers::usage::AiGatewayUsageApiDoc as OpenApiTrait>::openapi();
