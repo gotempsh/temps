@@ -5550,11 +5550,16 @@ pub(crate) mod tests {
             .await?
             .expect("the alarm row");
         assert_eq!(alarm.alarm_type, "deployment_failed");
+        // The alarm names the failed recovery and where its error is; the
+        // raw reason stays in the deployment's logs.
+        let recovery = format!("recovery deployment {} failed", deployment.id);
+        let logs = format!("/deployments/{}", deployment.id);
         assert!(
-            alarm
-                .message
-                .as_deref()
-                .is_some_and(|message| message.contains("no node can run this deployment")),
+            alarm.message.as_deref().is_some_and(|message| {
+                message.contains(&recovery)
+                    && message.contains(&logs)
+                    && !message.contains("no node can run this deployment")
+            }),
             "{:?}",
             alarm.message
         );

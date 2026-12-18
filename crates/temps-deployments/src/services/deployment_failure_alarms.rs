@@ -268,6 +268,20 @@ pub(crate) fn failed_deployment_alarm(
 /// confirms its routes.
 const SUCCEEDED_STATES: [&str; 2] = ["completed", "deployed"];
 
+/// Metadata key marking an alarm stored without a notification, so its
+/// resolution sends none either.
+const SILENT_KEY: &str = "stored_silently";
+
+/// Whether `alarm` was stored without a notification.
+fn stored_silently(alarm: &alarms::Model) -> bool {
+    alarm
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(SILENT_KEY))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Whether `alarm` is one [`failed_deployment_alarm`] raised: it names the
 /// kind of failure, which a failover recovery's alarm does not.
 pub(crate) fn raised_by_failure_alarms(alarm: &alarms::Model) -> bool {
@@ -464,9 +478,20 @@ impl DeploymentFailureAlarms {
             .map_err(database("the project"))?
             .map(|project| project.slug)
             .unwrap_or_else(|| format!("project-{}", deployment.project_id));
-        let request =
+        let mut request =
             failed_deployment_alarm(&deployment, &project_slug, &event.environment_name, reason);
         let notify = notifies_at(NotificationSeverity::Warning, &preferences);
+        if !notify {
+            // Only on an alarm nobody is told about: notification channels
+            // render every metadata key.
+            if let Some(fields) = request
+                .metadata
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                fields.insert(SILENT_KEY.into(), true.into());
+            }
+        }
         let fired = if notify {
             self.alarm_service.fire_alarm(request).await
         } else {
@@ -523,11 +548,20 @@ impl DeploymentFailureAlarms {
         if open.is_empty() {
             return Ok(0);
         }
-        let closed = self
+        // An alarm nobody was told about closes without a recovery
+        // notification either.
+        let (silent, notified): (Vec<_>, Vec<_>) = open.into_iter().partition(stored_silently);
+        let mut closed = self
             .alarm_service
-            .resolve_open_alarms(open, AlarmType::DeploymentFailed)
+            .resolve_open_alarms(notified, AlarmType::DeploymentFailed)
             .await
             .map_err(resolve_error)?;
+        closed.extend(
+            self.alarm_service
+                .resolve_open_alarms_silent(silent, AlarmType::DeploymentFailed)
+                .await
+                .map_err(resolve_error)?,
+        );
         if !closed.is_empty() {
             info!(
                 project_id = event.project_id,
@@ -1348,6 +1382,72 @@ mod tests {
             .await;
         assert_eq!(alarm_of_failed().await.status, "resolved");
     }
+
+    /// An alarm stored without a notification (the minimum severity is above
+    /// warning) closes without a recovery notification too: the operator
+    /// was never told it opened.
+    #[tokio::test]
+    async fn a_silently_stored_alarm_closes_silently() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, failed) = failed_deployment_in(&db).await;
+        NotificationPreferencesService::new(db.clone())
+            .update_preferences(NotificationPreferences {
+                minimum_severity: "critical".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("preferences");
+        let notifications = Arc::new(RecordingNotifications::default());
+        let listener = listener(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(RecordingQueue::default()),
+        );
+
+        let outcome = listener
+            .on_deployment_failed(&DeploymentFailedJob {
+                deployment_id: failed.id,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+            })
+            .await
+            .expect("handled");
+        assert_eq!(
+            outcome,
+            DeploymentFailureAlarmOutcome::RaisedWithoutNotification
+        );
+        let closed = listener
+            .on_deployment_succeeded(&DeploymentSucceededJob {
+                deployment_id: failed.id + 1,
+                project_id: project.id,
+                environment_id: environment.id,
+                environment_name: environment.name.clone(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            })
+            .await
+            .expect("resolved");
+        assert_eq!(closed, 1);
+
+        let alarm = alarms::Entity::find()
+            .filter(alarms::Column::DeploymentId.eq(failed.id))
+            .one(db.as_ref())
+            .await
+            .expect("alarm query")
+            .expect("the alarm row");
+        assert_eq!(alarm.status, "resolved");
+        let sent = notifications.0.lock().expect("lock");
+        assert!(sent.is_empty(), "no notification at all: {sent:?}");
+    }
+
     /// A required `build_image` job that failed is a build error whatever the
     /// classifier calls its cause: a full disk is a resource failure, and it
     /// used to fall under "Deployment failures".

@@ -540,7 +540,12 @@ impl DeploymentService {
                     active_dep.state = Set("failed".to_string());
                     active_dep.finished_at = Set(Some(chrono::Utc::now()));
                     active_dep.cancelled_reason = Set(Some(failure_message.clone()));
-                    let _ = active_dep.update(self.db.as_ref()).await;
+                    // Published here, once: the caller's fail_reuse_deployment
+                    // then finds the deployment failed and publishes nothing.
+                    // When this write fails, that call marks it and publishes.
+                    if active_dep.update(self.db.as_ref()).await.is_ok() {
+                        self.publish_reuse_failure(promoted_id, &failure_message).await;
+                    }
 
                     return Err(DeploymentError::Other(format!(
                         "Failed to deploy image during promotion: {failure_message}"

@@ -34,12 +34,10 @@ use temps_monitoring::alarm_service::{
 };
 use tracing::{debug, error, info, warn};
 
+use super::failure_classifier::describe_failure;
+
 /// `context_vars.trigger` of a deployment queued by failover recovery.
 const FAILOVER_RECOVERY_TRIGGER: &str = "failover_recovery";
-
-/// Longest failure reason quoted in an alarm; the deployment's logs have the
-/// rest.
-const MAX_REASON_CHARS: usize = 500;
 
 /// Attempts per event: a database blip must not lose an alarm, and a
 /// database that stays down must not hold up the events behind it for long
@@ -115,17 +113,9 @@ pub(crate) fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>
     )
 }
 
-fn shortened(reason: &str) -> String {
-    let reason = reason.trim();
-    if reason.chars().count() <= MAX_REASON_CHARS {
-        return reason.to_string();
-    }
-    let mut short: String = reason.chars().take(MAX_REASON_CHARS).collect();
-    short.push('…');
-    short
-}
-
-/// The alarm for a failed recovery deployment.
+/// The alarm for a failed recovery deployment. It names the classified
+/// cause and its fix, never the raw reason: that can hold container output
+/// or a probed URL, and credentials in them.
 pub(crate) fn failed_recovery_alarm(
     deployment: &deployments::Model,
     replaced_deployment_id: Option<i64>,
@@ -138,9 +128,15 @@ pub(crate) fn failed_recovery_alarm(
         .cancelled_reason
         .as_deref()
         .or(event_reason)
-        .filter(|reason| !reason.trim().is_empty())
-        .map(shortened)
-        .unwrap_or_else(|| "no reason was recorded".to_string());
+        .filter(|reason| !reason.trim().is_empty());
+    let cause = match describe_failure(reason, Some(deployment.project_id)) {
+        Some(failure) => format!(
+            ": {}. {}",
+            failure.title.trim_end_matches('.'),
+            failure.remediation
+        ),
+        None => "; no reason was recorded.".to_string(),
+    };
     let replaced = replaced_deployment_id
         .map(|id| format!(" to replace deployment {id}"))
         .unwrap_or_default();
@@ -155,8 +151,8 @@ pub(crate) fn failed_recovery_alarm(
         title: format!("Failover recovery of {label} failed"),
         message: format!(
             "A node went offline and Temps redeployed {label}{replaced}, but the recovery \
-             deployment {id} failed: {reason}. Nothing retries it: {label} may have no running \
-             replica until it is redeployed. Read the deployment's logs at \
+             deployment {id} failed{cause} Nothing retries it: {label} may have no running \
+             replica until it is redeployed. Read the full error in the deployment's logs at \
              /projects/{project_slug}/deployments/{id}, fix the cause (for example a placement \
              that only allows offline nodes), then redeploy.",
             id = deployment.id,
@@ -518,7 +514,13 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("to replace deployment 41"), "{sql}");
-        assert!(sql.contains("is listed in"), "the failure reason: {sql}");
+        let failure = describe_failure(deployment(42, None).cancelled_reason.as_deref(), Some(3))
+            .expect("classified");
+        assert!(sql.contains(&failure.title), "the classified cause: {sql}");
+        assert!(
+            !sql.contains("worker-2"),
+            "the raw reason stays in the logs: {sql}"
+        );
         assert!(
             jobs.iter().any(|job| matches!(job, Job::AlarmFired(_))),
             "the alarm reaches notifications and webhooks"
@@ -625,14 +627,19 @@ mod tests {
     }
 
     #[test]
-    fn the_alarm_falls_back_to_the_event_reason_and_shortens_long_ones() {
+    fn the_alarm_falls_back_to_the_event_reason_and_never_quotes_it() {
         let mut failed = deployment(42, None);
         failed.cancelled_reason = None;
-        let long = "x".repeat(MAX_REASON_CHARS + 50);
-        let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some(&long));
-        assert!(alarm
-            .message
-            .contains(&format!("{}…", "x".repeat(MAX_REASON_CHARS))));
+        let event_reason = "Required job 'pull_external_image' failed: Failed to pull image \
+                            registry.example.test/team/app:missing: manifest unknown";
+        let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some(event_reason));
+        let failure = describe_failure(Some(event_reason), Some(3)).expect("classified");
+        assert!(alarm.message.contains(&failure.title), "{}", alarm.message);
+        assert!(
+            !alarm.message.contains("manifest unknown"),
+            "{}",
+            alarm.message
+        );
         assert!(!alarm.message.contains("to replace deployment"));
 
         let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some("  "));
@@ -643,6 +650,33 @@ mod tests {
         );
         assert_eq!(alarm.deployment_id, Some(42));
         assert_eq!(alarm.environment_id, Some(7));
+    }
+
+    /// Container output or a probed URL in the failure reason can carry a
+    /// credential the masking does not know; the critical notification
+    /// never quotes the reason.
+    #[test]
+    fn a_credential_in_the_failure_reason_never_reaches_the_recovery_alarm() {
+        let secret = "s3cr3t-T0ken-value";
+        for reason in [
+            format!(
+                "Required job 'deploy_compose' failed: service web is not ready: container \
+                 exited (1); last output:\n{secret}\nlistening failed"
+            ),
+            format!(
+                "Required job 'deploy_container' failed: health check timed out probing \
+                 /ready?token={secret}"
+            ),
+        ] {
+            let mut failed = deployment(42, None);
+            failed.cancelled_reason = Some(reason.clone());
+            let alarm =
+                failed_recovery_alarm(&failed, Some(41), "shop", "production", Some(&reason));
+            let metadata = alarm.metadata.expect("metadata").to_string();
+            for text in [&alarm.title, &alarm.message, &metadata] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
     }
 
     #[test]

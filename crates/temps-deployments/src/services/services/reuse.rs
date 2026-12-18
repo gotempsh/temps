@@ -507,10 +507,13 @@ impl DeploymentService {
 
     /// Publish `DeploymentFailed` for a promotion or rollback that failed,
     /// as the build pipeline does for its deployments, so the failure
-    /// reaches the alarm listener, webhooks and pull request comments. A
-    /// lookup or queue failure is logged: the deployment still shows as
-    /// failed.
-    async fn publish_reuse_failure(&self, deployment_id: i32, reason: &str) {
+    /// reaches the alarm listener, webhooks and pull request comments. Call
+    /// it once, where the deployment is marked failed. The event carries
+    /// the classified cause, not `reason`: that can hold container output or
+    /// a probed URL with a credential, and webhooks and plugins forward the
+    /// event as it is. A lookup or queue failure is logged: the deployment
+    /// still shows as failed.
+    pub(super) async fn publish_reuse_failure(&self, deployment_id: i32, reason: &str) {
         let found = deployments::Entity::find_by_id(deployment_id)
             .find_also_related(environments::Entity)
             .one(self.db.as_ref())
@@ -540,7 +543,11 @@ impl DeploymentService {
             environment_name: environment
                 .map(|environment| environment.name)
                 .unwrap_or_default(),
-            error_message: Some(reason.to_string()),
+            error_message: crate::services::failure_classifier::describe_failure(
+                Some(reason),
+                Some(deployment.project_id),
+            )
+            .map(|failure| failure.title),
         });
         if let Err(error) = self.queue_service.send(event).await {
             warn!(
@@ -591,15 +598,9 @@ impl DeploymentService {
                         "cancelled" | "stopped" | "completed" | "deployed" | "failed"
                     ) =>
                 {
-                    // A failed deploy step of the same promotion or rollback
-                    // recorded the failure without publishing it.
-                    if deployment.state == "failed" {
-                        self.publish_reuse_failure(
-                            deployment_id,
-                            deployment.cancelled_reason.as_deref().unwrap_or(&reason),
-                        )
-                        .await;
-                    }
+                    // Whoever recorded the terminal state published it: a
+                    // failed deploy step does, and so does an earlier call
+                    // of this function for the same promotion or rollback.
                     DeploymentError::Other(format!(
                         "{reason}; terminal state '{}' was preserved{}",
                         deployment.state,
