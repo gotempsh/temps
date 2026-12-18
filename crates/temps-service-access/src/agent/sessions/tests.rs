@@ -654,6 +654,76 @@ async fn a_chain_of_renewals_holds_at_most_two_live_sessions() {
     assert!(refused(&reply), "{reply}");
 }
 
+/// The instance cap counts every live session, renewed or not, so the
+/// proxy can serve each one it issued: at the cap, a renewal is refused too.
+#[tokio::test]
+async fn the_instance_cap_counts_every_live_session_renewals_included() {
+    let Some(f) = fixture("agent instance cap").await else {
+        return;
+    };
+    // Another key fills the proxy to one place short of the cap.
+    let (other, _) = f
+        .agent
+        .issue_key(
+            &f.vault_id,
+            ADMIN,
+            IssueAgentKeyRequest {
+                name: "Second agent".into(),
+                bundle_id: f.bundle.id.clone(),
+                expires_at: Utc::now() + Duration::days(30),
+            },
+        )
+        .await
+        .unwrap();
+    let seed = f
+        .agent
+        .start_session(other.id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "INSERT INTO access_sessions SELECT (jsonb_populate_record(NULL::access_sessions, \
+           to_jsonb(s) || jsonb_build_object('id', 'session_fill_' || g, \
+             'agent_token_hash', encode(sha256(('fill' || g)::bytea), 'hex'), 'consent', '{}'::jsonb))).* \
+         FROM access_sessions s, generate_series(1, $1) g WHERE s.id = $2",
+        [
+            (MAX_LIVE_SESSIONS - 2).into(),
+            seed.session_id.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        live_agent_sessions(f.db.as_ref()).await,
+        MAX_LIVE_SESSIONS - 1
+    );
+
+    let last = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let full = |error: AgentAccessError| {
+        assert!(
+            matches!(error, AgentAccessError::ProxyFull { live } if live == MAX_LIVE_SESSIONS),
+            "{error}"
+        );
+    };
+    full(
+        f.agent
+            .start_session(f.key_id, &f.bundle.id, no_env())
+            .await
+            .unwrap_err(),
+    );
+    // Its replacement would be one more session for the proxy to serve.
+    full(
+        f.agent
+            .renew_session(f.key_id, &f.bundle.id, &last.session_id, no_env())
+            .await
+            .unwrap_err(),
+    );
+}
+
 /// An agent key's link has no project, and agents never use GitHub
 /// repository services: it must not block saving a vault that holds one.
 #[tokio::test]
