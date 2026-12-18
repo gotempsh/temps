@@ -10,10 +10,15 @@
 //!
 //! `NULL` (every existing row) means the chunk is no unfinished merge. A
 //! nullable column without a default is added without rewriting the table,
-//! and the previous binary never writes or reads it. A partial index holds
-//! only the unfinished merges, normally none, so each compaction run finds
-//! the containers that have one without scanning the table; building it
-//! reads `log_chunks` once, one row per stored chunk.
+//! and the previous binary never writes or reads it.
+//!
+//! The partial index that lets each compaction run find the containers with
+//! an unfinished merge without scanning the table
+//! (`idx_log_chunks_unfinished_merges`) is not built here: building it reads
+//! every stored chunk, which would hold up startup inside this migration's
+//! transaction. `temps_schema::run_post_migration_indexes` builds it
+//! `CONCURRENTLY` once the server is up; until then the lookup scans
+//! `log_chunks` and finds the same rows. `down` drops it if it was built.
 
 use sea_orm_migration::prelude::*;
 
@@ -26,14 +31,6 @@ impl MigrationTrait for Migration {
         manager
             .get_connection()
             .execute_unprepared("ALTER TABLE log_chunks ADD COLUMN IF NOT EXISTS merged_from UUID[]")
-            .await?;
-        manager
-            .get_connection()
-            .execute_unprepared(
-                "CREATE INDEX IF NOT EXISTS idx_log_chunks_unfinished_merges \
-                 ON log_chunks (container_id) \
-                 WHERE deleted_at IS NULL AND merged_from IS NOT NULL",
-            )
             .await?;
         Ok(())
     }

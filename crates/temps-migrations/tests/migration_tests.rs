@@ -14619,7 +14619,9 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
 
 /// `log_chunks.merged_from` is added as a nullable column: a chunk stored
 /// before it reads as no unfinished merge, a merged chunk can record its
-/// sources, and `down` drops the column and keeps every chunk.
+/// sources, and `down` drops the column and keeps every chunk. Its partial
+/// index is left to the post-migration build, which reads the whole table
+/// concurrently; `down` drops it once built.
 #[tokio::test]
 async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<()> {
     const MIGRATION: &str = "m20261218_000001_log_chunks_merged_from";
@@ -14697,9 +14699,16 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
     );
     assert_eq!(
         unfinished_merges_index_count(&db).await?,
-        1,
-        "unfinished merges are indexed"
+        0,
+        "the migration does not scan log_chunks to build the index"
     );
+    // As `run_post_migration_indexes` builds it after boot.
+    db.execute_unprepared(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_log_chunks_unfinished_merges \
+         ON log_chunks (container_id) WHERE deleted_at IS NULL AND merged_from IS NOT NULL",
+    )
+    .await?;
+    assert_eq!(unfinished_merges_index_count(&db).await?, 1);
 
     roll_back_through(&db, MIGRATION).await?;
     assert_eq!(
