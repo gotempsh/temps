@@ -114,6 +114,15 @@ impl TempsPlugin for NotificationsPlugin {
     fn configure_routes(&self, context: &PluginContext) -> Option<PluginRoutes> {
         // Get the notification state
         let notification_state = context.require_service::<NotificationState>();
+        // Resolved here, after every plugin registered its services.
+        let notification_state = Arc::new(
+            notification_state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(
+                    context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+                ),
+        );
 
         // Build notification routes using the existing configure_routes function
         let routes = configure_routes().with_state(notification_state);

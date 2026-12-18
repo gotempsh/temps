@@ -24,8 +24,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_authz::permission_guard;
 use temps_authz::RequireAuth;
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
@@ -33,12 +33,17 @@ use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
+#[derive(Clone)]
 pub struct NotificationState {
     notification_service: Arc<NotificationService>,
     notification_routing_service: Arc<NotificationRoutingService>,
     notification_preferences_service: Arc<NotificationPreferencesService>,
     digest_service: Arc<DigestService>,
     pub audit_service: Arc<dyn AuditLogger>,
+    /// Team-based project access, when a plugin provides it. A route
+    /// filtered to a project forwards that project's notifications, so
+    /// naming one in a route needs access to it.
+    project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 }
 
 impl NotificationState {
@@ -55,8 +60,39 @@ impl NotificationState {
             notification_preferences_service,
             digest_service,
             audit_service,
+            project_access_checker: None,
         }
     }
+
+    /// Checks route project filters against `checker`, which a plugin
+    /// registers; without one, team membership restricts nothing.
+    pub fn with_project_access_checker(
+        mut self,
+        checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    ) -> Self {
+        self.project_access_checker = checker;
+        self
+    }
+}
+
+/// Refuses a route project filter, or a coverage question, about a project
+/// the caller cannot access: a route filtered to a project sends that
+/// project's notifications to the route's destinations, so a caller confined
+/// to some projects (a plugin's grant, a team membership) must not name
+/// another, nor edit a route that already forwards one.
+async fn authorize_route_projects(
+    auth: &temps_authz::AuthContext,
+    checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    project_ids: impl IntoIterator<Item = i32>,
+) -> Result<(), Problem> {
+    let mut project_ids: Vec<i32> = project_ids.into_iter().collect();
+    project_ids.sort_unstable();
+    project_ids.dedup();
+    for project_id in project_ids {
+        project_scope_guard!(auth, project_id);
+        project_access_guard!(auth, project_id, *checker);
+    }
+    Ok(())
 }
 // ── Audit types ──────────────────────────────────────────────────────────────
 
@@ -2502,6 +2538,12 @@ async fn create_notification_route(
     Json(request): Json<CreateNotificationRouteRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    authorize_route_projects(
+        &auth,
+        &app_state.project_access_checker,
+        request.projects.iter().map(|row| row.project_id),
+    )
+    .await?;
     let route = app_state
         .notification_routing_service
         .create(CreateNotificationRoute {
@@ -2549,6 +2591,23 @@ async fn update_notification_route(
     Json(request): Json<UpdateNotificationRouteRequest>,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // Both the projects the route forwards now (its destinations or filters
+    // may change) and the ones it is given.
+    let current = app_state
+        .notification_routing_service
+        .get(id)
+        .await
+        .map_err(notification_route_problem)?;
+    authorize_route_projects(
+        &auth,
+        &app_state.project_access_checker,
+        current
+            .projects
+            .iter()
+            .chain(request.projects.iter().flatten())
+            .map(|row| row.project_id),
+    )
+    .await?;
     let route = app_state
         .notification_routing_service
         .update(
@@ -2706,6 +2765,7 @@ async fn get_notification_delivery_coverage(
     Query(query): Query<NotificationDeliveryCoverageQuery>,
 ) -> Result<Json<NotificationDeliveryCoverageResponse>, Problem> {
     permission_guard!(auth, NotificationProvidersRead);
+    authorize_route_projects(&auth, &app_state.project_access_checker, query.project_id).await?;
     let severity = NotificationRoutingService::parse_severity(&query.severity)
         .map_err(notification_route_problem)?;
     let source = query
@@ -4173,6 +4233,156 @@ mod tests {
             let (status, problem) = route_coverage(&state, query.clone()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {problem}");
         }
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    struct AllowedProjects(Vec<i32>);
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for AllowedProjects {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(self.0.contains(&project_id))
+        }
+    }
+
+    fn member_auth_context() -> temps_authz::AuthContext {
+        let user = test_auth_context().user.expect("a session user");
+        temps_authz::AuthContext::new_session(user, temps_authz::Role::User)
+    }
+
+    /// A route filtered to a project sends that project's notifications to
+    /// the route's destinations: a member confined to some projects by their
+    /// team must not name, edit or ask coverage about another one.
+    #[tokio::test]
+    async fn route_project_filters_need_access_to_each_project() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (own_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "own").await;
+        let (other_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "other").await;
+        let state = Arc::new(
+            state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(Some(Arc::new(AllowedProjects(vec![own_project])))),
+        );
+        let (_, provider) = create_webhook(
+            &state,
+            serde_json::json!({"name": "member hook", "config": {"url": "https://hooks.example.com/m"}}),
+        )
+        .await;
+        let provider_id = provider["id"].as_i64().expect("an id");
+        let route_body = |projects: serde_json::Value| {
+            serde_json::json!({
+                "name": format!("Route for {projects}"),
+                "min_severity": "debug",
+                "max_severity": "emergency",
+                "provider_ids": [provider_id],
+                "projects": projects,
+            })
+        };
+
+        let (status, problem) = create_route(
+            &state,
+            member_auth_context(),
+            route_body(
+                serde_json::json!([{"project_id": own_project}, {"project_id": other_project}]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/project-access-denied"
+        );
+
+        let (status, own_route) = create_route(
+            &state,
+            member_auth_context(),
+            route_body(serde_json::json!([{"project_id": own_project}])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{own_route}");
+
+        // Widening their own route to the other project is refused too.
+        let own_route_id = own_route["id"].as_i64().expect("an id") as i32;
+        let update = |auth: temps_authz::AuthContext, id: i32, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let request: UpdateNotificationRouteRequest =
+                    serde_json::from_value(body).expect("update request should parse");
+                outcome(
+                    update_notification_route(
+                        State(state),
+                        Path(id),
+                        RequireAuth(auth),
+                        Extension(test_request_metadata()),
+                        Json(request),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let (status, problem) = update(
+            member_auth_context(),
+            own_route_id,
+            serde_json::json!({"projects": [{"project_id": other_project}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+
+        // An admin's route for the other project cannot be redirected by the member.
+        let (status, other_route) = create_route(
+            &state,
+            test_auth_context(),
+            route_body(serde_json::json!([{"project_id": other_project}])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{other_route}");
+        let other_route_id = other_route["id"].as_i64().expect("an id") as i32;
+        let (status, problem) = update(
+            member_auth_context(),
+            other_route_id,
+            serde_json::json!({"name": "Redirected"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        let unchanged = state
+            .notification_routing_service
+            .get(other_route_id)
+            .await
+            .expect("route loads");
+        assert_ne!(unchanged.name, "Redirected");
+
+        // Coverage about a project the member cannot see is refused; their own answers.
+        let coverage = |project_id: i32| {
+            let state = state.clone();
+            async move {
+                let query: NotificationDeliveryCoverageQuery = serde_json::from_value(
+                    serde_json::json!({"severity": "error", "project_id": project_id}),
+                )
+                .expect("coverage query should parse");
+                outcome(
+                    get_notification_delivery_coverage(
+                        State(state),
+                        RequireAuth(member_auth_context()),
+                        Query(query),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        assert_eq!(coverage(other_project).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(coverage(own_project).await.0, StatusCode::OK);
 
         test_db.cleanup_all_tables().await.ok();
     }
