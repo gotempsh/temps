@@ -622,7 +622,11 @@ impl CronMonitorService {
             if let Some(config) = &config {
                 Self::initialize_deadlines(&tx, monitor.id, config).await?;
                 if monitor.enabled {
-                    Self::evaluate_deadlines(&tx, &monitor, config, now).await?;
+                    // A stored schedule this build cannot evaluate skips only
+                    // the missed-start check, so the check-in is still stored
+                    // and a new schedule it carries replaces the old one below.
+                    let next = config.next_after(now).ok();
+                    Self::evaluate_deadlines(&tx, &monitor, config, next, now).await?;
                 }
                 Self::reschedule(&tx, monitor.id, config).await?;
                 pending.remove(&monitor.id);
@@ -685,8 +689,12 @@ impl CronMonitorService {
                 }
             }
             if let Some(config) = &config {
-                // Paired completions do not shift the next expected start.
-                tx.execute(sql("UPDATE cron_monitors SET last_check_in_at=$2,next_expected_at=CASE WHEN $4 THEN $3 ELSE next_expected_at END WHERE id=$1",vec![monitor.id.into(),now.into(),config.next_after(now)?.into(),(run.is_none()||(!monitor.managed_config && item.config.is_some())).into()])).await?;
+                // Paired completions do not shift the next expected start, and
+                // neither does a check-in to a monitor whose stored schedule
+                // cannot be evaluated: missed-run detection defers it until
+                // the schedule is updated.
+                let next = config.next_after(now).ok();
+                tx.execute(sql("UPDATE cron_monitors SET last_check_in_at=$2,next_expected_at=CASE WHEN $4 AND $3::timestamptz IS NOT NULL THEN $3 ELSE next_expected_at END WHERE id=$1",vec![monitor.id.into(),now.into(),next.into(),(run.is_none()||(!monitor.managed_config && item.config.is_some())).into()])).await?;
                 Self::reschedule(&tx, monitor.id, config).await?;
             } else {
                 tx.execute(sql(
@@ -763,10 +771,48 @@ impl CronMonitorService {
         tx.execute(sql("UPDATE cron_monitors SET next_check_at=LEAST(next_expected_at + $2::int * INTERVAL '1 minute',(SELECT min(COALESCE(deadline_at,started_at)) FROM cron_monitor_runs WHERE monitor_id=$1 AND status='in_progress')) WHERE id=$1",vec![id.into(),(config.checkin_margin as i32).into()])).await?;
         Ok(())
     }
+    /// Log that `monitor`'s stored configuration cannot be evaluated and look
+    /// at it again in [`UNEVALUABLE_MONITOR_RETRY_MINUTES`], or at its
+    /// earliest started run's deadline if that comes first, so timeouts are
+    /// still enforced on time. Its stored configuration is not touched; it is
+    /// evaluated again once its schedule is updated, from the console or the
+    /// API, or by a check-in carrying a new schedule for a monitor its SDK
+    /// configures.
+    async fn defer_unevaluable(
+        tx: &DatabaseTransaction,
+        monitor: &CronMonitor,
+        error: &CronMonitorError,
+        now: DateTime<Utc>,
+    ) -> Result<(), CronMonitorError> {
+        tracing::warn!(
+            monitor_id = monitor.id,
+            project_id = monitor.project_id,
+            error = %error,
+            retry_in_minutes = UNEVALUABLE_MONITOR_RETRY_MINUTES,
+            "cron monitor's stored schedule cannot be evaluated; its missed starts are not \
+             detected until the schedule is updated (started runs still time out)"
+        );
+        tx.execute(sql(
+            "UPDATE cron_monitors SET next_check_at=LEAST($2,(SELECT min(COALESCE(deadline_at,started_at)) FROM cron_monitor_runs WHERE monitor_id=$1 AND status='in_progress')) WHERE id=$1",
+            vec![
+                monitor.id.into(),
+                (now + Duration::minutes(UNEVALUABLE_MONITOR_RETRY_MINUTES)).into(),
+            ],
+        ))
+        .await?;
+        Ok(())
+    }
+    /// Time out the monitor's started runs whose deadline passed, then, when
+    /// its next start was due and is not here, record a missed run and move
+    /// the expected start to `next`, the schedule's next occurrence after
+    /// `now`. Timing out needs no schedule; recording a missed start does,
+    /// so with `next` of `None` (a stored schedule this build cannot
+    /// evaluate) the runs are still timed out and only that part is skipped.
     async fn evaluate_deadlines(
         tx: &DatabaseTransaction,
         monitor: &CronMonitor,
         config: &MonitorConfig,
+        next: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), CronMonitorError> {
         let timed_out=tx.execute(sql("UPDATE cron_monitor_runs SET status='timeout',finished_at=$2,deadline_at=NULL WHERE id IN (SELECT id FROM cron_monitor_runs WHERE monitor_id=$1 AND status='in_progress' AND deadline_at <= $2 ORDER BY deadline_at LIMIT 100)",vec![monitor.id.into(),now.into()])).await?.rows_affected();
@@ -774,6 +820,9 @@ impl CronMonitorService {
             Self::record_result(tx, monitor.id, false, config, timed_out.min(1000000) as i32)
                 .await?;
         }
+        let Some(next) = next else {
+            return Ok(());
+        };
         if monitor.next_expected_at + Duration::minutes(i64::from(config.checkin_margin)) <= now {
             Self::reserve_run_slot(tx, monitor.id).await?;
             let missed_id = format!("missed:{}", monitor.next_expected_at.timestamp());
@@ -781,7 +830,7 @@ impl CronMonitorService {
             Self::record_result(tx, monitor.id, false, config, 1).await?;
             tx.execute(sql(
                 "UPDATE cron_monitors SET next_expected_at=$2 WHERE id=$1",
-                vec![monitor.id.into(), config.next_after(now)?.into()],
+                vec![monitor.id.into(), next.into()],
             ))
             .await?;
         }
@@ -804,45 +853,32 @@ impl CronMonitorService {
                 tx.execute(sql("UPDATE cron_monitors SET next_check_at='9999-12-31 00:00:00+00',alarm_pending=false WHERE id=$1",vec![monitor.id.into()])).await?;
                 continue;
             }
-            // A stored configuration this build cannot evaluate (a schedule
-            // an earlier cron parser accepted, such as `5, * * * *`) skips
-            // this monitor only: failing here would roll back missed-run
-            // detection for every other monitor in the batch. It is checked
-            // before any of the monitor's writes, and with the same `now`
-            // the evaluation below repeats, so it cannot fail half-way.
-            // The stored configuration is left as it is; the monitor is
-            // looked at again in an hour, so it does not hold a batch slot
-            // every tick, and resumes once its schedule is updated.
-            let config = match serde_json::from_value::<MonitorConfig>(monitor.config.clone())
-                .map_err(|_| CronMonitorError::StoredConfiguration {
-                    monitor_id: monitor.id,
-                })
-                .and_then(|config| config.next_after(now).map(|_| config))
-            {
+            // A stored configuration this build cannot read skips this
+            // monitor only: failing here would roll back missed-run detection
+            // for every other monitor in the batch. It is left as stored and
+            // looked at again later, so it does not hold a batch slot every
+            // tick.
+            let config = match serde_json::from_value::<MonitorConfig>(monitor.config.clone()) {
                 Ok(config) => config,
-                Err(error) => {
-                    tracing::warn!(
-                        monitor_id = monitor.id,
-                        project_id = monitor.project_id,
-                        error = %error,
-                        retry_in_minutes = UNEVALUABLE_MONITOR_RETRY_MINUTES,
-                        "cron monitor's stored schedule cannot be evaluated; skipping its \
-                         missed-run detection until the schedule is updated"
-                    );
-                    tx.execute(sql(
-                        "UPDATE cron_monitors SET next_check_at=$2 WHERE id=$1",
-                        vec![
-                            monitor.id.into(),
-                            (now + Duration::minutes(UNEVALUABLE_MONITOR_RETRY_MINUTES)).into(),
-                        ],
-                    ))
-                    .await?;
+                Err(_) => {
+                    let error = CronMonitorError::StoredConfiguration {
+                        monitor_id: monitor.id,
+                    };
+                    Self::defer_unevaluable(&tx, monitor, &error, now).await?;
                     continue;
                 }
             };
             Self::initialize_deadlines(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
-            Self::evaluate_deadlines(&tx, monitor, &config, now).await.map_err(|error| error.with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
-            Self::reschedule(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
+            // A schedule an earlier cron parser accepted (such as
+            // `5, * * * *`) may no longer parse. Started runs are still timed
+            // out, since that needs no schedule; only recording a missed start
+            // is skipped, until the schedule is updated.
+            let next = config.next_after(now);
+            Self::evaluate_deadlines(&tx, monitor, &config, next.as_ref().ok().copied(), now).await.map_err(|error| error.with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
+            match next {
+                Ok(_) => Self::reschedule(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?,
+                Err(error) => Self::defer_unevaluable(&tx, monitor, &error, now).await?,
+            }
         }
         tx.commit().await?;
         // Retention holds no monitor locks, so pruning another monitor's rows
@@ -1187,6 +1223,229 @@ mod tests {
                 "{value}: {reason}"
             );
         }
+    }
+
+    /// A migrated database and a project in it, or `None` when no container
+    /// runtime is available.
+    async fn database_with_project() -> Option<(
+        temps_test_utils::TestDatabase,
+        temps_entities::projects::Model,
+    )> {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Cron DB integration unavailable: {e}");
+                return None;
+            }
+            Err(e) => panic!("Cron DB setup failed: {e}"),
+        };
+        let project = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic monitors".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap();
+        Some((db, project))
+    }
+
+    /// A check-in to `slug`, carrying `schedule` as its monitor's crontab
+    /// when given.
+    fn sdk_check_in(slug: &str, id: char, status: &str, schedule: Option<&str>) -> MonitorCheckIn {
+        MonitorCheckIn {
+            id: id.to_string().repeat(32),
+            slug: slug.into(),
+            status: status.into(),
+            duration: None,
+            config: schedule.map(|value| {
+                serde_json::from_value(serde_json::json!({
+                    "schedule": {"type": "crontab", "value": value},
+                    "max_runtime": 5,
+                }))
+                .unwrap()
+            }),
+            release: None,
+            environment: None,
+            trace_id: None,
+            span_id: None,
+        }
+    }
+
+    /// Store `value` as monitor `id`'s crontab, as an earlier cron parser
+    /// accepted it, and return the stored configuration.
+    async fn store_legacy_schedule(
+        db: &temps_test_utils::TestDatabase,
+        id: i32,
+        value: &str,
+    ) -> serde_json::Value {
+        let config = serde_json::json!({
+            "schedule": {"type": "crontab", "value": value},
+            "timezone": "UTC", "checkin_margin": 1, "max_runtime": 5,
+            "failure_issue_threshold": 1, "recovery_threshold": 1
+        });
+        db.connection()
+            .execute(sql(
+                "UPDATE cron_monitors SET config=$2 WHERE id=$1",
+                vec![id.into(), config.clone().into()],
+            ))
+            .await
+            .unwrap();
+        config
+    }
+
+    /// A started run still times out on a monitor whose stored schedule no
+    /// longer parses: timing out needs no schedule, so only the missed-start
+    /// check is skipped. The failure is recorded for alarm sync, and the
+    /// monitor is looked at again by its next started run's deadline rather
+    /// than an hour later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unparsable_stored_schedule_still_times_out_started_runs() {
+        let Some((db, project)) = database_with_project().await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let start = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hung = sdk_check_in("legacy-job", '1', "in_progress", Some("5 * * * *"));
+        service
+            .ingest_at(project.id, None, None, vec![hung], start)
+            .await
+            .unwrap();
+        let running = sdk_check_in("legacy-job", '2', "in_progress", Some("5 * * * *"));
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![running],
+                start + Duration::minutes(3),
+            )
+            .await
+            .unwrap();
+        let id = service.list(project.id, 100, 0).await.unwrap()[0].id;
+        store_legacy_schedule(&db, id, "5, * * * *").await;
+
+        // The first run's deadline (00:05) and the expected start (00:05,
+        // one minute's margin) have passed; the second run's (00:08) has not.
+        let now = start + Duration::minutes(6);
+        assert_eq!(service.detect_due(now).await.unwrap(), 1);
+
+        let runs = service.runs(project.id, id, 100, 0).await.unwrap();
+        let status_of = |check_in: char| {
+            runs.iter()
+                .find(|run| run.check_in_id == check_in.to_string().repeat(32))
+                .map(|run| run.status.clone())
+                .unwrap()
+        };
+        assert_eq!(status_of('1'), "timeout");
+        assert_eq!(status_of('2'), "in_progress");
+        assert!(runs.iter().all(|run| run.status != "missed"), "{runs:?}");
+        let row = db
+            .connection()
+            .query_one(sql(
+                "SELECT status, alarm_pending, next_check_at FROM cron_monitors WHERE id=$1",
+                vec![id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get::<String>("", "status").unwrap(), "failing");
+        assert!(row.try_get::<bool>("", "alarm_pending").unwrap());
+        assert_eq!(
+            row.try_get::<DateTime<Utc>>("", "next_check_at").unwrap(),
+            start + Duration::minutes(8),
+            "looked at again by the running run's deadline"
+        );
+    }
+
+    /// A monitor its SDK configures can be repaired by the SDK: once it is
+    /// overdue with a stored schedule that no longer parses, a check-in
+    /// without a schedule is still stored, and one carrying a new schedule
+    /// replaces the stored one. Before, both were refused with the old
+    /// schedule's parse error, and only an edit in Temps recovered it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_sdk_check_in_repairs_an_unparsable_stored_schedule() {
+        let Some((db, project)) = database_with_project().await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let start = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![sdk_check_in("legacy-job", '1', "ok", Some("5 * * * *"))],
+                start,
+            )
+            .await
+            .unwrap();
+        let id = service.list(project.id, 100, 0).await.unwrap()[0].id;
+        let legacy = store_legacy_schedule(&db, id, "5, * * * *").await;
+        let overdue = start + Duration::hours(2);
+
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![sdk_check_in("legacy-job", '2', "ok", None)],
+                overdue,
+            )
+            .await
+            .expect("a check-in without a schedule is stored");
+        async fn read(
+            db: &temps_test_utils::TestDatabase,
+            id: i32,
+        ) -> (serde_json::Value, DateTime<Utc>) {
+            let row = db
+                .connection()
+                .query_one(sql(
+                    "SELECT config, next_expected_at FROM cron_monitors WHERE id=$1",
+                    vec![id.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            (
+                row.try_get("", "config").unwrap(),
+                row.try_get("", "next_expected_at").unwrap(),
+            )
+        }
+        assert_eq!(read(&db, id).await.0, legacy, "left as stored");
+
+        let repaired = overdue + Duration::minutes(1);
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![sdk_check_in("legacy-job", '3', "ok", Some("5 * * * *"))],
+                repaired,
+            )
+            .await
+            .expect("a check-in carrying a new schedule is stored");
+        let (config, next_expected_at) = read(&db, id).await;
+        assert_eq!(config["schedule"]["value"], "5 * * * *");
+        assert_eq!(
+            next_expected_at,
+            DateTime::parse_from_rfc3339("2026-10-19T02:05:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        let runs = service.runs(project.id, id, 100, 0).await.unwrap();
+        assert_eq!(runs.iter().filter(|run| run.status == "ok").count(), 3);
     }
 
     /// One monitor whose stored schedule no longer parses (a trailing comma

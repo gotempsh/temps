@@ -111,6 +111,20 @@ pub enum MicrosandboxUnavailable {
         expected: String,
     },
 
+    /// [`Self::RuntimeVersionMismatch`] for a runtime the operator selected
+    /// outside the Temps runtime home (`MSB_PATH`, the SDK configuration or an
+    /// explicit installer source). The setup command only installs into that
+    /// home, so it cannot fix this one and is not offered.
+    #[error(
+        "the microsandbox runtime at {msb_path} is {installed}, but this build of Temps needs v{expected} (msb + libkrunfw). It is selected through {origin} rather than the Temps runtime home, which `{SETUP_COMMAND}` does not change: point that override at a v{expected} runtime or remove it"
+    )]
+    OverriddenRuntimeVersionMismatch {
+        msb_path: String,
+        installed: String,
+        expected: String,
+        origin: String,
+    },
+
     #[error("microsandbox configuration under {home} could not be loaded: {detail}")]
     InvalidConfiguration { home: String, detail: String },
 
@@ -129,7 +143,9 @@ impl MicrosandboxUnavailable {
     /// this as a warning; a host that never used microsandbox stays quiet.
     pub fn was_set_up(&self) -> bool {
         match self {
-            Self::RuntimeVersionMismatch { .. } | Self::InvalidConfiguration { .. } => true,
+            Self::RuntimeVersionMismatch { .. }
+            | Self::OverriddenRuntimeVersionMismatch { .. }
+            | Self::InvalidConfiguration { .. } => true,
             Self::UnsupportedPlatform { .. }
             | Self::HypervisorUnavailable { .. }
             | Self::RuntimeNotInstalled { .. }
@@ -184,9 +200,12 @@ impl MicrosandboxCapability {
                 terminal,
             },
             Err(error) => {
-                // Only a missing or outdated runtime is fixed by the setup
-                // command; a host without a hypervisor needs a different
-                // machine or BIOS/VM setting, which the reason explains.
+                // Only a missing or outdated runtime under the Temps runtime
+                // home is fixed by the setup command. A host without a
+                // hypervisor needs a different machine or BIOS/VM setting, and
+                // an outdated runtime the operator selected through an
+                // override needs that override changed; the reason explains
+                // both (ADR-050: only advertise a fix that works).
                 let setup_command = matches!(
                     error,
                     MicrosandboxUnavailable::RuntimeNotInstalled { .. }
@@ -617,6 +636,31 @@ mod tests {
                 || reason.contains("not supported"),
             "{reason}"
         );
+    }
+
+    /// An outdated runtime selected through an override is not fixed by the
+    /// setup command, which installs only into the Temps runtime home and
+    /// leaves an override untouched: the capability offers no command and
+    /// says to change the override instead.
+    #[test]
+    fn an_outdated_overridden_runtime_is_not_offered_the_setup_command() {
+        let cap = MicrosandboxCapability::from_probe(
+            Err(MicrosandboxUnavailable::OverriddenRuntimeVersionMismatch {
+                msb_path: "/opt/msb/bin/msb".into(),
+                installed: "v0.8.4".into(),
+                expected: MICROSANDBOX_VERSION.into(),
+                origin: "Environment".into(),
+            }),
+            "temps microsandbox setup --data-dir /d",
+            TerminalCapability::supported(),
+        );
+        assert!(!cap.configured);
+        assert_eq!(cap.setup_command, None);
+        assert_eq!(cap.setup_path.as_deref(), Some(SETUP_PATH));
+        let reason = cap.reason.unwrap();
+        assert!(reason.contains("/opt/msb/bin/msb"), "{reason}");
+        assert!(reason.contains("selected through Environment"), "{reason}");
+        assert!(reason.contains("remove it"), "{reason}");
     }
 
     #[test]
