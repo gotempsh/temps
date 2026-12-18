@@ -180,9 +180,10 @@ fn backfill_interrupt_notice(use_json: bool) -> Option<&'static str> {
 
 /// The error for an access consumer backfill stopped by Ctrl+C, once its
 /// batch under way has returned. A batch that returned an error may still
-/// have committed (a failed `COMMIT` reply), so it says the outcome is
-/// unknown; a rerun is safe either way, since only rows still missing their
-/// reference are filled.
+/// have committed (a failed `COMMIT` reply), and after a lost connection the
+/// server may still be running it until its statement timeout, so it says
+/// both are unknown; a rerun is safe either way, since only rows still
+/// missing their reference are filled.
 fn interrupted_backfill_error<E: std::fmt::Display>(
     result: Result<temps_schema::AccessConsumerBackfillSummary, E>,
 ) -> anyhow::Error {
@@ -196,8 +197,9 @@ fn interrupted_backfill_error<E: std::fmt::Display>(
         ),
         Err(error) => anyhow::anyhow!(
             "access consumer backfill was interrupted and its batch under way returned an \
-             error, so whether that batch committed is unknown; no statement is left running: \
-             {error}. Re-running is safe, since only rows still missing their consumer \
+             error: {error}. Whether that batch committed is unknown, and if the connection \
+             was lost PostgreSQL may still be running it until its 60-second statement \
+             timeout. Re-running is safe, since only rows still missing their consumer \
              reference are filled: re-run `temps migrate`, or start `temps serve`, to resume it."
         ),
     }
@@ -1582,9 +1584,10 @@ mod tests {
                 .to_string();
         assert!(!failed.contains("rolled back"), "{failed}");
         assert!(
-            failed.contains("whether that batch committed is unknown"),
+            failed.contains("Whether that batch committed is unknown"),
             "{failed}"
         );
+        assert!(!failed.contains("no statement is left running"), "{failed}");
         assert!(
             failed.contains("connection reset during COMMIT"),
             "{failed}"
