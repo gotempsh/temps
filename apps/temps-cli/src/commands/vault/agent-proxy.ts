@@ -24,9 +24,15 @@ export const MAX_HEAD_BYTES = 16 * 1024
 export const HEAD_TIMEOUT_MS = 10_000
 /** Time a tunnel to the Temps listener has to connect. */
 export const CONNECT_TIMEOUT_MS = 15_000
+/**
+ * Connections to Temps still in their handshake at once. Temps keeps 8
+ * places per source address for connections it has not yet authorized and
+ * closes any more, so a burst of parallel requests waits here instead.
+ */
+export const MAX_PARALLEL_HANDSHAKES = 8
 /** Connection attempts to Temps after the first, before answering 502. */
-export const CONNECT_RETRIES = 3
-/** The wait before the first retry; it doubles each time. */
+export const CONNECT_RETRIES = 4
+/** The wait before the first retry; it doubles each time, with jitter. */
 export const CONNECT_RETRY_MS = 100
 /** How long a tunnel Temps ended cleanly waits for the agent to close its side. */
 export const CLOSE_LINGER_MS = 5_000
@@ -60,10 +66,11 @@ export async function startLocalProxy(
   password = randomBytes(24).toString('base64url'),
 ): Promise<LocalProxy> {
   const sockets = new Set<net.Socket>()
+  const handshakes = new Slots(MAX_PARALLEL_HANDSHAKES)
   const server = net.createServer((socket) => {
     sockets.add(socket)
     socket.once('close', () => sockets.delete(socket))
-    acceptHead(socket, password, target)
+    acceptHead(socket, password, target, handshakes)
   })
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
@@ -89,10 +96,37 @@ export async function startLocalProxy(
   }
 }
 
+/** A fixed number of places, handed out in arrival order. */
+class Slots {
+  private readonly waiting: (() => void)[] = []
+  private free: number
+
+  constructor(places: number) {
+    this.free = places
+  }
+
+  /** Runs `start` once a place is free; it must call `release` exactly once. */
+  acquire(start: () => void): void {
+    if (this.free > 0) {
+      this.free -= 1
+      start()
+    } else {
+      this.waiting.push(start)
+    }
+  }
+
+  release(): void {
+    const next = this.waiting.shift()
+    if (next) next()
+    else this.free += 1
+  }
+}
+
 function acceptHead(
   socket: net.Socket,
   password: string,
   target: () => RelayTarget | undefined,
+  handshakes: Slots,
 ): void {
   let buffered = Buffer.alloc(0)
   const timer = setTimeout(() => socket.destroy(), HEAD_TIMEOUT_MS)
@@ -119,7 +153,7 @@ function acceptHead(
       reply(socket, 503, 'Service Unavailable', 'The vault session has ended.')
       return
     }
-    relay(socket, forwardedHead(decision.lines, current.token), rest, current)
+    relay(socket, forwardedHead(decision.lines, current.token), rest, current, handshakes)
   }
   const finish = () => {
     clearTimeout(timer)
@@ -194,7 +228,13 @@ export function forwardedHead(lines: string[], token: string): string {
   return [...kept, `Proxy-Authorization: Bearer ${token}`, '', ''].join('\r\n')
 }
 
-function relay(socket: net.Socket, head: string, rest: Buffer, target: RelayTarget): void {
+function relay(
+  socket: net.Socket,
+  head: string,
+  rest: Buffer,
+  target: RelayTarget,
+  handshakes: Slots,
+): void {
   let upstream: tls.TLSSocket
   let connected = false
   let attempts = 0
@@ -203,13 +243,25 @@ function relay(socket: net.Socket, head: string, rest: Buffer, target: RelayTarg
   // can meet. Nothing was sent before the handshake, so trying again is safe.
   const retry = (): boolean => {
     if (attempts >= CONNECT_RETRIES || socket.destroyed) return false
-    const delay = CONNECT_RETRY_MS * 2 ** attempts
+    // Jitter, so agents sharing an address do not all come back at once.
+    const base = CONNECT_RETRY_MS * 2 ** attempts
     attempts += 1
-    setTimeout(open, delay)
+    setTimeout(() => handshakes.acquire(open), base + Math.random() * base)
     return true
   }
   const open = () => {
-    if (socket.destroyed) return
+    // Temps holds a place for this connection until it has read and
+    // authorized the head, which its first reply byte follows.
+    let held = true
+    const release = () => {
+      if (!held) return
+      held = false
+      handshakes.release()
+    }
+    if (socket.destroyed) {
+      release()
+      return
+    }
     const attempt = tls.connect({
       host: target.host,
       port: target.port,
@@ -218,6 +270,8 @@ function relay(socket: net.Socket, head: string, rest: Buffer, target: RelayTarg
       minVersion: 'TLSv1.3',
     })
     upstream = attempt
+    attempt.once('data', release)
+    attempt.once('close', release)
     let timedOut = false
     attempt.setTimeout(CONNECT_TIMEOUT_MS, () => {
       if (connected) return
@@ -266,7 +320,7 @@ function relay(socket: net.Socket, head: string, rest: Buffer, target: RelayTarg
     })
   }
   socket.on('close', () => upstream?.destroy())
-  open()
+  handshakes.acquire(open)
 }
 
 function reply(

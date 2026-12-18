@@ -207,6 +207,69 @@ describe('the relay connect', () => {
   )
 })
 
+describe('a burst of parallel requests', () => {
+  test.skipIf(certificate === undefined)(
+    'all get through a listener that keeps 8 unauthorized places per address',
+    async () => {
+      const { cert, key } = certificate!
+      // Like Temps: at most 8 connections not yet authorized, any more is
+      // closed at accept; a place is freed once the head is answered.
+      let pending = 0
+      let closedAtAccept = 0
+      const counted = new WeakSet<net.Socket>()
+      const free = (raw: net.Socket) => {
+        if (counted.delete(raw)) pending -= 1
+      }
+      const temps = tls.createServer({ cert, key, minVersion: 'TLSv1.3' }, (socket) => {
+        socket.once('data', () => {
+          setTimeout(() => {
+            free((socket as unknown as { _parent?: net.Socket })._parent ?? socket)
+            socket.end('HTTP/1.1 200 OK\r\n\r\n')
+          }, 150)
+        })
+        socket.on('error', () => socket.destroy())
+      })
+      temps.on('connection', (raw: net.Socket) => {
+        if (pending >= 8) {
+          closedAtAccept += 1
+          raw.destroy()
+          return
+        }
+        pending += 1
+        counted.add(raw)
+        raw.once('close', () => free(raw))
+      })
+      await new Promise<void>((resolve) => temps.listen(0, '127.0.0.1', resolve))
+      const port = (temps.address() as net.AddressInfo).port
+      const proxy = await startLocalProxy(
+        () => ({ host: '127.0.0.1', port, serverName: SERVER_NAME, certificatePem: cert, token: 'tvs_test' }),
+        PASSWORD,
+      )
+      const tunnel = () =>
+        new Promise<string>((resolve, reject) => {
+          const client = net.connect(proxy.port, '127.0.0.1', () => {
+            client.write(`CONNECT api.example.com:443 HTTP/1.1\r\n${basic(PASSWORD)}\r\n\r\n`)
+          })
+          let text = ''
+          client.on('data', (chunk: Buffer) => {
+            text += chunk.toString('latin1')
+          })
+          client.on('close', () => resolve(text.split('\r\n')[0] ?? ''))
+          client.on('error', reject)
+        })
+      try {
+        const replies = await Promise.all(Array.from({ length: 40 }, tunnel))
+        expect(replies.filter((line) => !line.startsWith('HTTP/1.1 200'))).toEqual([])
+        expect(closedAtAccept).toBe(0)
+      } finally {
+        await proxy.close()
+        temps.close()
+      }
+    },
+    20_000,
+  )
+})
+
 /** Node runs the published CLI; it loads this TypeScript module directly. */
 const node = spawnSync('node', ['-e', 'process.exit(0)']).status === 0 ? 'node' : undefined
 
