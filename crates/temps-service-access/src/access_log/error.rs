@@ -11,6 +11,12 @@ pub enum AccessLogError {
         #[source]
         source: sea_orm::DbErr,
     },
+    #[error("Cannot look up which of {count} sandboxes have a vault linked to them directly: database query failed")]
+    SandboxLinks {
+        count: usize,
+        #[source]
+        source: sea_orm::DbErr,
+    },
     #[error("Cannot store {rows} vault access log rows: database insert failed")]
     Insert {
         rows: usize,

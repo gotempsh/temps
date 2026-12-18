@@ -62,7 +62,9 @@ impl From<AccessLogError> for Problem {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Vault access log could not be read",
             ),
-            AccessLogError::ResolveGrants { .. } | AccessLogError::Insert { .. } => (
+            AccessLogError::ResolveGrants { .. }
+            | AccessLogError::SandboxLinks { .. }
+            | AccessLogError::Insert { .. } => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Vault access log could not be written",
             ),

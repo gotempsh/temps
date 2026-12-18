@@ -43,7 +43,7 @@ use super::{
         ALERT_WINDOW_SECS,
     },
     event::AccessEvent,
-    resolve::{GrantCache, GrantResolution},
+    resolve::{sandboxes_with_own_vault, GrantCache, GrantResolution},
     store::{gap_marker, insert_rows, StoredEvent},
 };
 
@@ -678,10 +678,11 @@ impl Writer {
                 self.resolve_from_cache(&events)
             }
         };
-        let stored: Vec<StoredEvent> = events
+        let mut stored: Vec<StoredEvent> = events
             .into_iter()
             .map(|event| StoredEvent::resolve(event, &grants))
             .collect();
+        self.scope_refusals(&mut stored).await;
         let now = Utc::now();
         let actions = self.count_by_window(&stored, now);
         self.queue_alarms(actions);
@@ -708,6 +709,48 @@ impl Writer {
         }
         self.dropped.add(lost);
         self.dropped.restore_unreported(unreported);
+    }
+
+    /// Marks the refusals of sandboxes that have a vault linked to them
+    /// directly, so their alarms are system alarms whether or not a refusal
+    /// names a grant (most do not), and all of one sandbox's refusals count
+    /// together. If that cannot be looked up, every refusal in the batch is
+    /// treated as such: an alarm only an administrator sees, rather than one
+    /// that may show a project what it cannot see.
+    async fn scope_refusals(&self, stored: &mut [StoredEvent]) {
+        let sandboxes: HashSet<i32> = stored
+            .iter()
+            .filter(|e| e.event.is_refusal())
+            .filter_map(|e| e.sandbox_id)
+            .collect();
+        if sandboxes.is_empty() {
+            return;
+        }
+        let count = sandboxes.len();
+        let linked = match with_deadline(sandboxes_with_own_vault(
+            self.db.as_ref(),
+            sandboxes.into_iter().collect(),
+        ))
+        .await
+        {
+            Ok(Ok(linked)) => Some(linked),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, sandboxes = count, "Vault access refusals of this batch raise system alarms: their sandboxes' vault links could not be read");
+                None
+            }
+            Err(TimedOut) => {
+                tracing::warn!(sandboxes = count, deadline_secs = DB_DEADLINE.as_secs(), "Vault access refusals of this batch raise system alarms: reading their sandboxes' vault links timed out");
+                None
+            }
+        };
+        for event in stored.iter_mut().filter(|e| e.event.is_refusal()) {
+            let own_vault = match (&linked, event.sandbox_id) {
+                (Some(linked), Some(id)) => linked.contains(&id),
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            event.sandbox_link |= own_vault;
+        }
     }
 
     /// When the grant lookup fails: the grants already cached still resolve,

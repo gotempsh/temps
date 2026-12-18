@@ -32,7 +32,8 @@ pub struct StoredEvent {
     pub service_name: Option<String>,
     pub vault_id: Option<String>,
     /// Through a vault linked to the sandbox itself
-    /// ([`GrantResolution::sandbox_link`]): its alarms are system alarms.
+    /// ([`GrantResolution::sandbox_link`]), or a refusal by a sandbox that
+    /// has one: its alarms are system alarms.
     pub sandbox_link: bool,
 }
 

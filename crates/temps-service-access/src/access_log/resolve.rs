@@ -45,6 +45,35 @@ const RESOLVE_GRANTS: &str = "SELECT DISTINCT ON (g.id) g.id AS grant_id, g.sand
      WHERE g.id = ANY($1) \
      ORDER BY g.id, s.created_at DESC NULLS LAST";
 
+#[derive(FromQueryResult)]
+struct LinkedSandbox {
+    sandbox_id: i32,
+}
+
+/// Which of `sandbox_ids` have a vault linked to the sandbox itself (a live
+/// link, not one to its project). Their refusals raise system alarms: most
+/// refusals name no grant, so the grant cannot say how the vault is linked.
+pub async fn sandboxes_with_own_vault<C: ConnectionTrait>(
+    db: &C,
+    sandbox_ids: Vec<i32>,
+) -> Result<HashSet<i32>, AccessLogError> {
+    let count = sandbox_ids.len();
+    Ok(
+        LinkedSandbox::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT sandbox_id FROM access_vault_links \
+         WHERE sandbox_id = ANY($1) AND revoked_at IS NULL",
+            [sandbox_ids.into()],
+        ))
+        .all(db)
+        .await
+        .map_err(|source| AccessLogError::SandboxLinks { count, source })?
+        .into_iter()
+        .map(|row| row.sandbox_id)
+        .collect(),
+    )
+}
+
 #[derive(Default)]
 pub struct GrantCache {
     entries: HashMap<String, GrantResolution>,

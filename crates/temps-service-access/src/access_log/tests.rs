@@ -2055,6 +2055,17 @@ fn grant_row() -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
     ])
 }
 
+fn no_rows() -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    Vec::new()
+}
+
+fn linked_sandbox(id: i32) -> Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>> {
+    vec![std::collections::BTreeMap::from([(
+        "sandbox_id",
+        sea_orm::Value::from(id),
+    )])]
+}
+
 fn inserted(rows: u64) -> sea_orm::MockExecResult {
     sea_orm::MockExecResult {
         last_insert_id: 0,
@@ -2078,10 +2089,10 @@ async fn rejections_stored_while_grants_cannot_be_looked_up_still_raise_their_al
     let db = Arc::new(
         sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             // The batch's lookup fails, then the first retry; the next works.
-            .append_query_errors([
-                sea_orm::DbErr::Custom("database unavailable".into()),
-                sea_orm::DbErr::Custom("database unavailable".into()),
-            ])
+            // The later refusal's sandbox has no vault linked to it.
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_query_results([no_rows()])
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
             .append_query_results([vec![grant_row()]])
             .append_exec_results([inserted(REJECTED_THRESHOLD as u64), inserted(1)])
             .into_connection(),
@@ -2675,4 +2686,86 @@ async fn hung_alarm_changes_are_capped_and_given_up_after_a_deadline() {
     assert_eq!(alarms.in_flight.load(SeqCst), 0, "none left hanging");
     assert_eq!(alarms.peak.load(SeqCst), MAX_ALARM_CHANGES);
     loop_task.await.unwrap();
+}
+
+/// Most refusals name no grant (no rule matched, a grant expired or was
+/// removed), so whether the sandbox has a vault linked to it directly is
+/// looked up by sandbox. Then every refusal of it, with or without a grant,
+/// counts toward one system alarm.
+#[tokio::test]
+async fn refusals_of_a_sandbox_with_its_own_vault_raise_a_system_alarm() {
+    let raised = |links: Result<Vec<_>, ()>, with_grant: bool| async move {
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        if with_grant {
+            db = db.append_query_results([vec![grant_row()]]);
+        }
+        db = match links {
+            Ok(rows) => db.append_query_results([rows]),
+            Err(()) => {
+                db.append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            }
+        };
+        let db = Arc::new(
+            db.append_exec_results([inserted(DENIED_THRESHOLD as u64)])
+                .into_connection(),
+        );
+        let (mut writer, _, mut alarm_rx) = writer(db);
+        // Half name the grant they were refused under, half name none.
+        let mut batch: Vec<AccessEvent> = (0..DENIED_THRESHOLD)
+            .map(|n| {
+                let refused = proxy_event("proxy.deny", AuditOutcome::Denied);
+                let refused = if with_grant && n % 2 == 0 {
+                    refused.target(format!("rule:{RULE}"))
+                } else {
+                    refused
+                };
+                AccessEvent::from_audit(&refused)
+            })
+            .collect();
+        writer.flush(&mut batch).await;
+        let Ok(AlertAction::Fire(fire)) = alarm_rx.try_recv() else {
+            panic!("all {DENIED_THRESHOLD} refusals count toward one alarm");
+        };
+        assert!(alarm_rx.try_recv().is_err());
+        fire.request().project_id
+    };
+
+    assert_eq!(
+        raised(Ok(linked_sandbox(42)), false).await,
+        None,
+        "refusals naming no grant, from a sandbox with its own vault"
+    );
+    assert_eq!(raised(Ok(linked_sandbox(42)), true).await, None);
+    assert_eq!(
+        raised(Err(()), false).await,
+        None,
+        "links unknown: only an administrator sees the alarm"
+    );
+    assert_eq!(
+        raised(Ok(no_rows()), false).await,
+        Some(7),
+        "a sandbox whose vaults are linked to its project alarms the project"
+    );
+}
+
+#[tokio::test]
+async fn a_sandbox_with_a_live_vault_link_of_its_own_is_found() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    // `seed` links the vault to sandbox 42, not 43.
+    seed(db.as_ref()).await;
+    let linked = super::resolve::sandboxes_with_own_vault(db.as_ref(), vec![42, 43])
+        .await
+        .unwrap();
+    assert_eq!(linked, std::collections::HashSet::from([42]));
+    db.execute_unprepared("UPDATE access_vault_links SET revoked_at = now() WHERE id = 'link_1'")
+        .await
+        .unwrap();
+    let linked = super::resolve::sandboxes_with_own_vault(db.as_ref(), vec![42, 43])
+        .await
+        .unwrap();
+    assert!(linked.is_empty(), "a revoked link no longer counts");
+    test.cleanup().await;
 }
