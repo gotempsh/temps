@@ -187,21 +187,7 @@ async function upload(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<
       }
     }
 
-    const wd = sbx.cwd
-    const script = [
-      'set -e',
-      `mkdir -p ${shq(wd)}`,
-      // -P: GNU tar otherwise writes a mode-000 placeholder for each symlink
-      // whose target contains `..` and swaps the link in at the end, which
-      // fails on some bind mounts. The archive is ours, built from
-      // `git ls-files`, so member names are relative and never contain `..`.
-      `cat ${staging}/tree.* | tar -xzPf - -C ${shq(wd)}`,
-      bundle.gitDir
-        ? `cat ${staging}/git.* | tar -xzPf - -C ${shq(wd)} && git -C ${shq(wd)} reset -q`
-        : 'true',
-      `rm -rf ${staging}`,
-      baselineScript(wd),
-    ].join('\n')
+    const script = unpackScript(staging, sbx.cwd, bundle.gitDir !== null)
     const res = await exec(a, sbx.id, script)
     if (res.exit_code !== 0) {
       throw new Error(`Unpacking the workspace in ${sbx.id} failed (exit ${res.exit_code}): ${res.stderr.trim()}`)
@@ -210,6 +196,35 @@ async function upload(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity): Promise<
   } finally {
     bundle.dispose()
   }
+}
+
+/**
+ * Shell that unpacks an upload staged in `staging` into `wd` and records the
+ * first sync point. Every step is fatal on its own (`set -e` ignores the
+ * left side of `&&`), and a checkout uploaded with its `.git` must end up
+ * a repository: otherwise the baseline would take it for a plain directory
+ * and the sandbox could never sync.
+ */
+export function unpackScript(staging: string, wd: string, withGit: boolean): string {
+  const dir = shq(wd)
+  return [
+    'set -e',
+    `mkdir -p ${dir}`,
+    // -P: GNU tar otherwise writes a mode-000 placeholder for each symlink
+    // whose target contains `..` and swaps the link in at the end, which
+    // fails on some bind mounts. The archive is ours, built from
+    // `git ls-files`, so member names are relative and never contain `..`.
+    `cat ${staging}/tree.* | tar -xzPf - -C ${dir}`,
+    ...(withGit
+      ? [
+          `cat ${staging}/git.* | tar -xzPf - -C ${dir}`,
+          `test -d ${dir}/.git || { echo "the upload's .git did not unpack" >&2; exit 7; }`,
+          `git -C ${dir} reset -q`,
+        ]
+      : []),
+    `rm -rf ${staging}`,
+    baselineScript(wd),
+  ].join('\n')
 }
 
 /** Find this directory's sandbox, or create and seed one. */

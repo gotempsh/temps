@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws'
 
@@ -220,6 +221,55 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     const r = await run
     expect(r.stdout).toBe('first;second;')
     expect(r.result.code).toBe(0)
+  })
+
+  test('a stop signal while connecting abandons the connection before anything starts', async () => {
+    // A server that accepts the TCP connection but never answers the upgrade.
+    const upgrades: string[] = []
+    const held = createServer()
+    held.on('upgrade', (req) => upgrades.push(req.url ?? ''))
+    await new Promise<void>((r) => held.listen(0, '127.0.0.1', r))
+    servers.push(() => held.close())
+    const url = `http://127.0.0.1:${(held.address() as AddressInfo).port}`
+    let stopped = 0
+    setTimeout(() => process.emit('SIGTERM'), 100)
+    const logs: string[] = []
+    const result = await runAgentSession({
+      baseUrl: url,
+      apiKey: 'tk_test',
+      sandboxId: 'sbx_test',
+      tab: 'run-test',
+      cmd: 'agent',
+      env: {},
+      log: (m) => logs.push(m),
+      readyMarker: READY_MARKER,
+      stopRemote: async () => {
+        stopped++
+      },
+    })
+    expect(result.code).toBe(143)
+    expect(result.lost).toBe(false)
+    expect(stopped).toBe(0)
+    expect(upgrades.length).toBe(1)
+    held.closeAllConnections()
+  })
+
+  test('a stop signal while the tab is starting keeps asking until the agent can be stopped', async () => {
+    let stops = 0
+    const r = await session(
+      () => {
+        // The tab is open but the agent has not written its pid yet.
+        setTimeout(() => process.emit('SIGTERM'), 50)
+      },
+      {
+        stopGraceMs: 600,
+        stopRemote: async () => {
+          stops++
+        },
+      },
+    )
+    expect(r.result.code).toBe(143)
+    expect(stops).toBeGreaterThan(1)
   })
 
   test('a stop signal leaves after the grace period even if the stop request never returns', async () => {

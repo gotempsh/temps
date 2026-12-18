@@ -578,8 +578,16 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
   }
 }
 
-/** Largest piece sent in one `/fs/write` (base64 grows it by a third; the route caps bodies at 64 MiB). */
-export const UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024
+/**
+ * Largest piece sent in one `/fs/write`. Two encodings must fit 64 MiB with
+ * room for their envelopes: the HTTP body (base64, +1/3; the route caps
+ * bodies at 64 MiB) and, on Firecracker, the VM agent's RPC frame (hex, x2;
+ * `MAX_FRAME_BYTES` is 64 MiB). 16 MiB is 32 MiB of hex.
+ */
+export const UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
+
+/** The smaller of the two 64 MiB limits a piece passes through. */
+export const UPLOAD_TRANSPORT_LIMIT_BYTES = 64 * 1024 * 1024
 
 /**
  * A file's contents in pieces of at most `size`, read as they are needed so
@@ -604,21 +612,6 @@ export function* filePieces(path: string, size = UPLOAD_CHUNK_BYTES): Generator<
 }
 
 /**
- * Shell that snapshots the sandbox's working tree into a temporary index
- * and sets `$now` to its tree id. Any failure (an unreadable file, a full
- * disk) stops the script with exit 4 and git's own message on stderr: a
- * snapshot that silently left files out would produce a patch that reverts
- * them locally.
- */
-const SNAPSHOT_TREE = [
-  'idx=$(mktemp) || exit 4',
-  'cp .git/index "$idx" 2>/dev/null || true',
-  'GIT_INDEX_FILE="$idx" git add -A >/dev/null || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git add failed)" >&2; exit 4; }',
-  'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
-  'rm -f "$idx"',
-]
-
-/**
  * The sync point: a commit holding the tree last synced, under a ref of its
  * own. A ref, not a file holding the tree id, because only refs keep
  * objects alive: the tree usually includes uncommitted changes, so nothing
@@ -626,6 +619,34 @@ const SNAPSHOT_TREE = [
  * It shows up in `git log --all` as "temps run sync point".
  */
 export const BASELINE_REF = 'refs/temps-run/baseline'
+
+
+/**
+ * Shell that snapshots the sandbox's working tree into a temporary index
+ * and sets `$now` to its tree id. Any failure (an unreadable file, a full
+ * disk) stops the script with exit 4 and git's own message on stderr: a
+ * snapshot that silently left files out would produce a patch that reverts
+ * them locally.
+ *
+ * The index starts from the last sync point, not the sandbox's own index:
+ * a file synced before stays in the snapshot until it is really deleted,
+ * even if the agent's `.gitignore` now ignores it (otherwise the patch would
+ * delete the local copy). Files the sandbox's index tracks although ignored
+ * (`git add -f`) are added too.
+ */
+const SNAPSHOT_TREE = [
+  'idx=$(mktemp) || exit 4',
+  'rm -f "$idx"',
+  `if b=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}'); then`,
+  '  GIT_INDEX_FILE="$idx" git read-tree "$b" || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git read-tree failed)" >&2; exit 4; }',
+  'else',
+  '  cp .git/index "$idx" 2>/dev/null || true',
+  'fi',
+  'GIT_INDEX_FILE="$idx" git add -A >/dev/null || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git add failed)" >&2; exit 4; }',
+  'git ls-files -z --cached --ignored --exclude-standard | GIT_INDEX_FILE="$idx" git update-index -z --add --remove --stdin || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git update-index failed)" >&2; exit 4; }',
+  'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
+  'rm -f "$idx"',
+]
 
 /** Shell that records the tree in `$now` as the sync point. */
 const RECORD_BASELINE = [

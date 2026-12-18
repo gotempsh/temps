@@ -12,7 +12,7 @@
 export const DEFAULT_REQUEST_TIMEOUT_MS = 2 * 60 * 1000
 /** Creating a sandbox can pull or build its image first. */
 export const CREATE_TIMEOUT_MS = 15 * 60 * 1000
-/** Unpacking an upload, snapshotting a big tree, moving a 32 MiB piece. */
+/** Unpacking an upload, snapshotting a big tree, moving a 16 MiB piece. */
 export const TRANSFER_TIMEOUT_MS = 10 * 60 * 1000
 
 /**

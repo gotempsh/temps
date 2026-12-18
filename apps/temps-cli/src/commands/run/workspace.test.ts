@@ -39,6 +39,8 @@ import {
   shq,
   takeOverStale,
   updateState,
+  UPLOAD_CHUNK_BYTES,
+  UPLOAD_TRANSPORT_LIMIT_BYTES,
   withFileLock,
   workspaceKey,
   writeState,
@@ -334,6 +336,38 @@ describe('upload and pull round trip', () => {
     expect(readFileSync(join(box, 'src', 'b.txt'), 'utf8')).toBe('two\n')
   })
 
+  test('a synced file the agent starts ignoring is not deleted locally', () => {
+    const root = gitRepo()
+    writeFileSync(join(root, 'notes.txt'), 'mine\n')
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+
+    writeFileSync(join(box, '.gitignore'), 'node_modules/\nnotes.txt\nforced.txt\n')
+    let out = pullFrom(box)
+    expect(out.code).toBe(0)
+    expect(out.patch.toString()).not.toContain('diff --git a/notes.txt')
+    expect(applyPatch(root, out.patch).ok).toBe(true)
+    expect(sh(box, advanceScript(box, out.tree)).code).toBe(0)
+
+    // Still followed: an edit comes back, and so does a deletion.
+    writeFileSync(join(box, 'notes.txt'), 'mine\nedited\n')
+    out = pullFrom(box)
+    expect(applyPatch(root, out.patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toBe('mine\nedited\n')
+    expect(sh(box, advanceScript(box, out.tree)).code).toBe(0)
+
+    // An ignored file the agent adds with `git add -f` comes back too.
+    writeFileSync(join(box, 'forced.txt'), 'forced\n')
+    execFileSync('git', ['-C', box, 'add', '-f', 'forced.txt'])
+    rmSync(join(box, 'notes.txt'))
+    out = pullFrom(box)
+    expect(applyPatch(root, out.patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'forced.txt'), 'utf8')).toBe('forced\n')
+    expect(existsSync(join(root, 'notes.txt'))).toBe(false)
+  })
+
   test("brings the agent's edits, new files and deletions back, once", () => {
     const root = gitRepo()
     writeFileSync(join(root, 'a.txt'), 'local edit before upload\n')
@@ -552,6 +586,20 @@ test('sanitizeRemoteUrl removes credentials and keeps everything else', () => {
   expect(sanitizeRemoteUrl('git@host.test:o/r.git')).toBe('git@host.test:o/r.git')
   expect(sanitizeRemoteUrl('/srv/repos/r.git')).toBe('/srv/repos/r.git')
   expect(sanitizeRemoteUrl('https://us er:tok@[bad/o/r.git')).toBeNull()
+})
+
+test('a full upload piece fits both transports with room for the envelope', () => {
+  const piece = Buffer.alloc(UPLOAD_CHUNK_BYTES, 0xab)
+  const httpBody = JSON.stringify({
+    path: '/home/temps/.cache/temps-run/upload/tree.0000',
+    contents_b64: piece.toString('base64'),
+    mode: 0o600,
+  })
+  // The Firecracker request carries the contents as hex inside a JSON frame.
+  const vmFrame = JSON.stringify({ WriteFile: { path: '/home/temps/workspace/x', data_hex: piece.toString('hex') } })
+  const room = 1024 * 1024
+  expect(httpBody.length + room).toBeLessThan(UPLOAD_TRANSPORT_LIMIT_BYTES)
+  expect(vmFrame.length + room).toBeLessThan(UPLOAD_TRANSPORT_LIMIT_BYTES)
 })
 
 test('filePieces reads a file in pieces and never yields nothing', () => {

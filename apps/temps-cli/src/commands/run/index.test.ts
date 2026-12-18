@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { parseSyncEvery, resolveSandbox, runAction } from './index.js'
-import { explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile, writeState } from './workspace.js'
+import { parseSyncEvery, resolveSandbox, runAction, unpackScript } from './index.js'
+import { buildUploadBundle, explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile, writeState } from './workspace.js'
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
@@ -215,5 +215,36 @@ test('a connection error during the session still runs the final sync, then repo
     process.env.TEMPS_TOKEN = saved.token
     if (saved.url === undefined) delete process.env.TEMPS_API_URL
     if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+})
+
+test('setting up a workspace fails when its .git does not unpack, and works when it does', () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'add', '-A'])
+  execFileSync('git', ['-C', repo, '-c', 'user.email=d@example.test', '-c', 'user.name=D', 'commit', '-qm', 'init'])
+  const bundle = buildUploadBundle(identifyWorkspace(repo, api.baseUrl))
+  try {
+    const stage = (name: string, gitArchive: (to: string) => void) => {
+      const staging = join(home, `${name}-staging`)
+      mkdirSync(staging)
+      copyFileSync(bundle.tree, join(staging, 'tree.0000'))
+      gitArchive(join(staging, 'git.0000'))
+      return { staging, wd: join(home, `${name}-wd`) }
+    }
+    const sh = (script: string) => spawnSync('sh', ['-c', script], { encoding: 'utf8' })
+
+    const bad = stage('bad', (to) => writeFileSync(to, 'not a gzip archive'))
+    const failed = sh(unpackScript(bad.staging, bad.wd, true))
+    expect(failed.status).not.toBe(0)
+    expect(existsSync(join(bad.wd, '.git'))).toBe(false)
+
+    const good = stage('good', (to) => copyFileSync(bundle.gitDir as string, to))
+    const ok = sh(unpackScript(good.staging, good.wd, true))
+    expect(ok.status).toBe(0)
+    expect(execFileSync('git', ['-C', good.wd, 'rev-parse', '-q', '--verify', 'refs/temps-run/baseline']).length).toBeGreaterThan(0)
+  } finally {
+    bundle.dispose()
   }
 })

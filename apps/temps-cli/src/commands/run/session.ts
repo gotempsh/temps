@@ -86,6 +86,9 @@ export class DetachDetector {
  */
 export const READY_TIMEOUT_MS = 2 * 60 * 1000
 
+/** How often a stop request is repeated while the session winds down. */
+const STOP_RETRY_MS = 1000
+
 /** Output before the ready marker kept for an error report; past this it is dropped. */
 const MAX_PRE_READY_BYTES = 64 * 1024
 
@@ -250,6 +253,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       socket.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows }))
     }
     let stopTimer: ReturnType<typeof setTimeout> | undefined
+    let stopRetry: ReturnType<typeof setInterval> | undefined
+    let cancelledBeforeStart = false
     const onSignal = (signal: NodeJS.Signals) => {
       if (stopping) {
         // A second signal: stop waiting.
@@ -258,10 +263,22 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       }
       stopping = true
       code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
+      if (socket.readyState === WebSocket.CONNECTING) {
+        // Nothing runs remotely yet: the tab opens only after the env frame
+        // that `open` sends. Abandoning the connection is the whole stop.
+        cancelledBeforeStart = true
+        socket.terminate()
+        return
+      }
       // The deadline starts now, not when the stop request returns: a server
       // that stopped answering must not keep us here.
-      stopTimer = setTimeout(() => socket.terminate(), opts.stopGraceMs ?? STOP_GRACE_MS)
-      void opts.stopRemote().catch(() => undefined)
+      const grace = opts.stopGraceMs ?? STOP_GRACE_MS
+      stopTimer = setTimeout(() => socket.terminate(), grace)
+      // The tab may still be starting, before the remote command has written
+      // the pid the stop request kills by; ask again until we leave.
+      const stop = () => void opts.stopRemote().catch(() => undefined)
+      stop()
+      stopRetry = setInterval(stop, Math.max(50, Math.min(STOP_RETRY_MS, grace / 3)))
     }
     const signals: NodeJS.Signals[] = tty ? ['SIGTERM', 'SIGHUP'] : ['SIGINT', 'SIGTERM', 'SIGHUP']
 
@@ -274,6 +291,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       process.stdout.removeListener('resize', onResize)
       for (const s of signals) process.removeListener(s, onSignal)
       if (stopTimer) clearTimeout(stopTimer)
+      if (stopRetry) clearInterval(stopRetry)
       if (readyTimer) clearTimeout(readyTimer)
     }
     const finish = async (err?: Error) => {
@@ -301,6 +319,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     for (const s of signals) process.on(s, onSignal)
 
     socket.on('open', () => {
+      if (cancelledBeforeStart) return
       // The credential goes first, before the server opens the tab.
       socket.send(JSON.stringify({ type: 'env', vars: opts.env }))
       if (tty) {
@@ -408,6 +427,10 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       })
     })
     socket.on('error', (err: Error) => {
+      if (cancelledBeforeStart) {
+        void finish()
+        return
+      }
       void finish(new Error(`Could not reach sandbox ${opts.sandboxId}: ${err.message}`))
     })
     socket.on('close', () => void finish())
