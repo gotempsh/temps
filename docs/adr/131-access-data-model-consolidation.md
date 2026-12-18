@@ -158,7 +158,10 @@ against writes first, so nothing changes between a check and the drop. It
 locks every table it reads, alters or drops in the strongest mode any step
 needs (`ACCESS EXCLUSIVE`), all at once or not at all, retrying for up to 30
 seconds, so it never waits holding one and cannot deadlock with a write
-under way, even one that locked a row before writing it. Its stamp sorts
+under way, even one that locked a row before writing it. `up` does the
+same before its first step, because it runs while the previous binary
+still serves and dropping a trigger takes its table in `ACCESS EXCLUSIVE`
+mode. Its stamp sorts
 after every migration on `main`: Sea-ORM rolls back in registry order, so a
 one-step rollback must find it last. `scripts/check_migration_order.py`
 checks that for every pull request into `main` against `main` as it is
