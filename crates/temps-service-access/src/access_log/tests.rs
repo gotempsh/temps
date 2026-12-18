@@ -1456,3 +1456,29 @@ async fn a_resolution_closes_only_alarms_fired_before_it_was_carried_out() {
     assert_eq!(cutoffs.len(), 1);
     assert!(before <= cutoffs[0] && cutoffs[0] <= after);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_held_alarm_whose_condition_ended_is_never_raised() {
+    let key = (VaultAlarm::AccessDenied, Some(7));
+    let (mut writer, _, mut alarm_rx, _feedback) = writer_with_queue(mock_db(), 4);
+    writer.alarms = Arc::new(FailingAlarms);
+    writer.start_open_alarms_read();
+    writer.queue_alarms(vec![fire(key.0, key.1)]);
+    assert_eq!(writer.open_alarms.held.len(), 1);
+    // A quiet window resolves it before the hold runs out.
+    writer.queue_alarms(vec![AlertAction::Resolve {
+        alarm: key.0,
+        project_id: key.1,
+    }]);
+    assert!(matches!(
+        alarm_rx.try_recv(),
+        Ok(AlertAction::Resolve { .. })
+    ));
+    tokio::time::advance(super::writer::OPEN_ALARMS_HOLD).await;
+    settle().await;
+    writer.retry_open_alarms().await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "the ended condition is not raised"
+    );
+}

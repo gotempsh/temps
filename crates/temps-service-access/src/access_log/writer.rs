@@ -585,6 +585,11 @@ impl Writer {
                     continue;
                 }
                 AlertAction::Resolve { alarm, project_id } => {
+                    // Its condition ended before a held raise of it went
+                    // out: raising it now would open an alarm nothing closes.
+                    self.open_alarms
+                        .held
+                        .retain(|fire| fire.key() != (alarm, project_id));
                     if self.open_alarms.running.is_some() {
                         self.open_alarms
                             .resolved_meanwhile
