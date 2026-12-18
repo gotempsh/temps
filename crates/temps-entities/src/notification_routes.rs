@@ -35,6 +35,11 @@ pub struct Model {
     /// Lowercase `NotificationSource` names the route forwards; `None` for
     /// every source.
     pub sources: Option<Vec<String>>,
+    /// Whether a route with a project or source filter is enabled. Such a
+    /// route keeps `enabled` false, so a binary that predates the filters
+    /// (and would ignore them) never delivers through it; a route is
+    /// enabled when either column is set.
+    pub filtered_enabled: bool,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

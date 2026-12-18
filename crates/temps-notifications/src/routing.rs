@@ -548,6 +548,33 @@ impl NotificationRoutingService {
             .unwrap_or_default()
     }
 
+    /// Whether a stored route is enabled: `enabled` for a route without
+    /// filters, `filtered_enabled` for one with them (or `enabled`, when a
+    /// binary that predates the filters re-enabled it).
+    fn route_enabled(route: &notification_routes::Model) -> bool {
+        route.enabled || route.filtered_enabled
+    }
+
+    /// The `(enabled, filtered_enabled)` columns to store for a route. A
+    /// filtered route keeps `enabled` false, so a binary that predates the
+    /// filters, which reads only `enabled` and would ignore them, never
+    /// sends other projects' or kinds' notifications through it after a
+    /// binary-only rollback.
+    fn stored_enabled(enabled: bool, filtered: bool) -> (bool, bool) {
+        if filtered {
+            (false, enabled)
+        } else {
+            (enabled, false)
+        }
+    }
+
+    /// Routes enabled in either column.
+    fn enabled_condition() -> sea_orm::Condition {
+        sea_orm::Condition::any()
+            .add(notification_routes::Column::Enabled.eq(true))
+            .add(notification_routes::Column::FilteredEnabled.eq(true))
+    }
+
     /// Sorts and deduplicates, and sets apart the environment rows of a
     /// project the route already forwards whole: they are not stored, but
     /// they are still validated, so a foreign environment is refused rather
@@ -790,8 +817,8 @@ impl NotificationRoutingService {
             sources: Self::stored_sources(route.sources.as_ref()),
             projects: projects.remove(&route.id).unwrap_or_default(),
             project_filter: route.project_filter,
+            enabled: Self::route_enabled(&route),
             name: route.name,
-            enabled: route.enabled,
             min_severity: route.min_severity,
             max_severity: route.max_severity,
             provider_ids: provider_ids.remove(&route.id).unwrap_or_default(),
@@ -881,10 +908,13 @@ impl NotificationRoutingService {
         Self::validate_providers(&transaction, &provider_ids, None).await?;
         Self::validate_projects(&transaction, &normalized_projects.requested(), None).await?;
         let projects = normalized_projects.kept;
+        let (enabled, filtered_enabled) =
+            Self::stored_enabled(input.enabled, !projects.is_empty() || sources.is_some());
         let now = Utc::now();
         let route = notification_routes::ActiveModel {
             name: Set(name.clone()),
-            enabled: Set(input.enabled),
+            enabled: Set(enabled),
+            filtered_enabled: Set(filtered_enabled),
             min_severity: Set(min_severity),
             max_severity: Set(max_severity),
             project_filter: Set(!projects.is_empty()),
@@ -937,8 +967,8 @@ impl NotificationRoutingService {
             sources: Self::stored_sources(route.sources.as_ref()),
             projects,
             project_filter: route.project_filter,
+            enabled: Self::route_enabled(&route),
             name: route.name,
-            enabled: route.enabled,
             min_severity: route.min_severity,
             max_severity: route.max_severity,
             provider_ids,
@@ -996,13 +1026,22 @@ impl NotificationRoutingService {
             Self::validate_projects(&transaction, &normalized.requested(), Some(route_id)).await?;
         }
         let projects = normalized_projects.map(|normalized| normalized.kept);
+        let filtered = projects
+            .as_ref()
+            .map_or(route.project_filter, |projects| !projects.is_empty())
+            || sources
+                .as_ref()
+                .map_or(route.sources.is_some(), |sources| sources.is_some());
+        let (enabled, filtered_enabled) = Self::stored_enabled(
+            input.enabled.unwrap_or_else(|| Self::route_enabled(&route)),
+            filtered,
+        );
         let mut active: notification_routes::ActiveModel = route.into();
         if let Some(name) = name.clone() {
             active.name = Set(name);
         }
-        if let Some(enabled) = input.enabled {
-            active.enabled = Set(enabled);
-        }
+        active.enabled = Set(enabled);
+        active.filtered_enabled = Set(filtered_enabled);
         if let Some(min_severity) = min_severity {
             active.min_severity = Set(min_severity);
         }
@@ -1085,8 +1124,8 @@ impl NotificationRoutingService {
             sources: Self::stored_sources(route.sources.as_ref()),
             projects,
             project_filter: route.project_filter,
+            enabled: Self::route_enabled(&route),
             name: route.name,
-            enabled: route.enabled,
             min_severity: route.min_severity,
             max_severity: route.max_severity,
             provider_ids,
@@ -1150,7 +1189,7 @@ impl NotificationRoutingService {
                 source,
             })?;
         let routes = notification_routes::Entity::find()
-            .filter(notification_routes::Column::Enabled.eq(true))
+            .filter(Self::enabled_condition())
             .order_by_asc(notification_routes::Column::Id)
             .all(&snapshot)
             .await
@@ -1298,7 +1337,7 @@ impl NotificationRoutingService {
 
     pub async fn has_routable_provider(&self) -> Result<bool, NotificationRouteError> {
         let route_ids: Vec<i32> = notification_routes::Entity::find()
-            .filter(notification_routes::Column::Enabled.eq(true))
+            .filter(Self::enabled_condition())
             .all(self.db.as_ref())
             .await
             .map_err(|source| NotificationRouteError::Database {
@@ -2775,6 +2814,180 @@ pub(crate) mod tests {
             .expect("soft delete test data should clean up");
     }
 
+    async fn stored_enabled_columns(db: &DatabaseConnection, route_id: i32) -> (bool, bool) {
+        let route = notification_routes::Entity::find_by_id(route_id)
+            .one(db)
+            .await
+            .expect("route should load")
+            .expect("route exists");
+        (route.enabled, route.filtered_enabled)
+    }
+
+    /// What a binary from before the route filters delivers through: it reads
+    /// only `enabled` and ignores the filters.
+    async fn routes_an_older_binary_delivers_through(db: &DatabaseConnection) -> Vec<i32> {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM notification_routes WHERE enabled ORDER BY id".to_string(),
+        ))
+        .await
+        .expect("routes should list")
+        .into_iter()
+        .map(|row| row.try_get::<i32>("", "id").expect("an id"))
+        .collect()
+    }
+
+    /// A binary-only rollback leaves this schema under a binary that ignores
+    /// the filters: it must see a filtered route as disabled rather than
+    /// forward every project's notifications through it.
+    #[tokio::test]
+    async fn an_older_binary_never_delivers_through_a_filtered_route() {
+        let mut test_db = routing_test_database_or_skip!();
+        let db = test_db.db.as_ref();
+        let now = Utc::now();
+        let provider = notification_providers::ActiveModel {
+            name: Set("Rollback Slack".to_string()),
+            provider_type: Set("slack".to_string()),
+            config: Set("test-config".to_string()),
+            enabled: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("provider should insert");
+        let (project_id, _) = insert_project(db, "binary-rollback").await;
+        let service = NotificationRoutingService::new(test_db.connection_arc());
+        let create = |name: &str, projects: Vec<NotificationRouteProject>, sources: Vec<String>| {
+            CreateNotificationRoute {
+                name: name.to_string(),
+                enabled: true,
+                min_severity: "debug".to_string(),
+                max_severity: "emergency".to_string(),
+                provider_ids: vec![provider.id],
+                projects,
+                sources,
+            }
+        };
+        let by_project = service
+            .create(create("By project", vec![row(project_id, None)], vec![]))
+            .await
+            .expect("project route should create");
+        let by_source = service
+            .create(create("By source", vec![], vec!["uptime".to_string()]))
+            .await
+            .expect("source route should create");
+        let everything = service
+            .create(create("Everything", vec![], vec![]))
+            .await
+            .expect("unfiltered route should create");
+        // The catch-all route of the provider was not created here; leave it out.
+        let ours = [by_project.id, by_source.id, everything.id];
+
+        assert!(by_project.enabled && by_source.enabled && everything.enabled);
+        assert_eq!(
+            stored_enabled_columns(db, by_project.id).await,
+            (false, true)
+        );
+        assert_eq!(
+            stored_enabled_columns(db, by_source.id).await,
+            (false, true)
+        );
+        assert_eq!(
+            stored_enabled_columns(db, everything.id).await,
+            (true, false)
+        );
+        let older: Vec<i32> = routes_an_older_binary_delivers_through(db)
+            .await
+            .into_iter()
+            .filter(|id| ours.contains(id))
+            .collect();
+        assert_eq!(older, vec![everything.id], "only the unfiltered route");
+
+        // This binary still delivers through the filtered routes.
+        let reached = service
+            .coverage(
+                NotificationSeverity::Error,
+                &RouteQuery::partial(Some(project_id), None, Some(NotificationSource::Uptime)),
+            )
+            .await
+            .expect("coverage should resolve")
+            .route_ids;
+        for id in ours {
+            assert!(reached.contains(&id), "{id} in {reached:?}");
+        }
+
+        // Lifting the filter moves the state back to `enabled`; adding one moves it away.
+        let lifted = service
+            .update(
+                by_source.id,
+                UpdateNotificationRoute {
+                    sources: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("filter should lift");
+        assert!(lifted.enabled);
+        assert_eq!(
+            stored_enabled_columns(db, by_source.id).await,
+            (true, false)
+        );
+        let narrowed = service
+            .update(
+                everything.id,
+                UpdateNotificationRoute {
+                    projects: Some(vec![row(project_id, None)]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("filter should apply");
+        assert!(narrowed.enabled);
+        assert_eq!(
+            stored_enabled_columns(db, everything.id).await,
+            (false, true)
+        );
+
+        // Disabling a filtered route clears both columns.
+        let disabled = service
+            .update(
+                by_project.id,
+                UpdateNotificationRoute {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("route should disable");
+        assert!(!disabled.enabled);
+        assert_eq!(
+            stored_enabled_columns(db, by_project.id).await,
+            (false, false)
+        );
+
+        // An older binary re-enabled a filtered route: it stays filtered here.
+        db.execute_unprepared(&format!(
+            "UPDATE notification_routes SET enabled = TRUE WHERE id = {}",
+            by_project.id
+        ))
+        .await
+        .expect("older binary write");
+        let reenabled = service.get(by_project.id).await.expect("route loads");
+        assert!(reenabled.enabled && reenabled.project_filter);
+        let elsewhere = service
+            .coverage(
+                NotificationSeverity::Error,
+                &RouteQuery::partial(Some(project_id + 1_000), None, None),
+            )
+            .await
+            .expect("coverage should resolve");
+        assert!(!elsewhere.route_ids.contains(&by_project.id));
+
+        test_db.cleanup().await;
+    }
+
     #[tokio::test]
     async fn route_filters_migration_applies_and_reverts() {
         let mut test_db = routing_test_database_or_skip!();
@@ -2857,6 +3070,10 @@ pub(crate) mod tests {
         assert!(!columns.contains(&"sources".to_string()), "{columns:?}");
         assert!(
             !columns.contains(&"project_filter".to_string()),
+            "{columns:?}"
+        );
+        assert!(
+            !columns.contains(&"filtered_enabled".to_string()),
             "{columns:?}"
         );
         assert!(notification_route_projects::Entity::find()

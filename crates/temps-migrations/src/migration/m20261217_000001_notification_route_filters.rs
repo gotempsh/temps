@@ -14,15 +14,21 @@
 //! or environment, and a route whose last project is deleted must then match
 //! nothing rather than widen to every project: the flag keeps it narrowed.
 //!
-//! `down` first disables every route that had a project or source filter,
-//! then drops the table and the columns. Without the filters such a route
-//! would match on severity alone and send other projects' notifications to
-//! its destinations; disabled, it waits for an operator to re-enable it.
+//! `filtered_enabled` holds whether a route with a project or source filter
+//! is enabled; such a route always keeps `enabled = FALSE`. A binary from
+//! before this migration reads only `enabled` and ignores the filters, so on
+//! this schema (a binary-only rollback) it sees every filtered route as
+//! disabled and never forwards other projects' or kinds' notifications
+//! through it. A route without filters keeps using `enabled` exactly as
+//! before, so that binary keeps delivering through it. This binary treats a
+//! route as enabled when either column is set: a filtered route an older
+//! binary re-enabled keeps forwarding, narrowed again by its filters.
 //!
-//! A binary-only rollback (an older binary on this schema) cannot be made
-//! safe here: the older binary ignores the filters and treats a filtered,
-//! enabled route as one for every project. Roll back the schema with the
-//! binary, so `down` disables those routes.
+//! `down` disables every route an older binary re-enabled while it still had
+//! a project or source filter, then drops the table and the columns. Without
+//! the filters such a route would match on severity alone and send other
+//! projects' notifications to its destinations; disabled, it waits for an
+//! operator to re-enable it.
 
 use sea_orm_migration::prelude::*;
 
@@ -32,7 +38,8 @@ pub struct Migration;
 pub const UP_SQL: &str = r#"
 ALTER TABLE notification_routes
     ADD COLUMN IF NOT EXISTS project_filter BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN IF NOT EXISTS sources TEXT[] NULL;
+    ADD COLUMN IF NOT EXISTS sources TEXT[] NULL,
+    ADD COLUMN IF NOT EXISTS filtered_enabled BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE notification_routes DROP CONSTRAINT IF EXISTS notification_routes_sources_valid;
 ALTER TABLE notification_routes
     ADD CONSTRAINT notification_routes_sources_valid
@@ -70,6 +77,7 @@ UPDATE notification_routes
 DROP TABLE IF EXISTS notification_route_projects;
 ALTER TABLE notification_routes
     DROP CONSTRAINT IF EXISTS notification_routes_sources_valid,
+    DROP COLUMN IF EXISTS filtered_enabled,
     DROP COLUMN IF EXISTS sources,
     DROP COLUMN IF EXISTS project_filter;
 "#;
@@ -99,6 +107,7 @@ mod tests {
         for fragment in [
             "ADD COLUMN IF NOT EXISTS project_filter BOOLEAN NOT NULL DEFAULT FALSE",
             "ADD COLUMN IF NOT EXISTS sources TEXT[] NULL",
+            "ADD COLUMN IF NOT EXISTS filtered_enabled BOOLEAN NOT NULL DEFAULT FALSE",
             "REFERENCES notification_routes(id) ON DELETE CASCADE",
             "REFERENCES projects(id) ON DELETE CASCADE",
             "REFERENCES environments(id) ON DELETE CASCADE",
@@ -137,6 +146,7 @@ mod tests {
             "DROP TABLE IF EXISTS notification_route_projects",
             "DROP COLUMN IF EXISTS sources",
             "DROP COLUMN IF EXISTS project_filter",
+            "DROP COLUMN IF EXISTS filtered_enabled",
             "DROP CONSTRAINT IF EXISTS notification_routes_sources_valid",
         ] {
             assert!(DOWN_SQL.contains(fragment), "down is missing `{fragment}`");
