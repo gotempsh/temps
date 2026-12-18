@@ -45,9 +45,10 @@ import { useAnalyticsCheck } from './use-analytics-check'
 import { withCookielessTracker } from './analytics-tracker-snippets'
 import { useCookielessTracker } from './use-cookieless-tracker'
 import {
-  NEXT_PAGES_PROXY_ENV,
-  NEXT_PAGES_PROXY_ROUTE,
-} from './analytics-proxy-route'
+  sdkFrameworkSetups,
+  type SdkFrameworkId,
+  type SdkFrameworkSetup,
+} from './analytics-framework-setups'
 import { analyticsAiPrompt } from './analytics-ai-prompt'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
@@ -1432,6 +1433,12 @@ function MarkExternalNotice({ project }: ProjectAnalyticsProps) {
 /** The framework-agnostic option of the analytics setup. */
 const PLAIN_HTTP_OPTION = 'plain-http'
 
+/** A card of the analytics wizard's framework step. */
+type FrameworkOption = Omit<SdkFrameworkSetup, 'id'> & {
+  id: string
+  icon: () => React.JSX.Element
+}
+
 function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   // An app hosted elsewhere sends its data with an ingest key.
   const [selectedFramework, setSelectedFramework] = React.useState(
@@ -1476,149 +1483,19 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
     </svg>
   )
 
-  const frameworks = [
-    {
-      id: 'nextjs-app',
-      name: 'Next.js',
-      category: 'Next.js',
-      icon: NextJsIcon,
-      description: 'App Router (13+)',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// app/layout.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import type { Metadata } from "next";
+  const SDK_FRAMEWORK_ICONS: Record<SdkFrameworkId, () => React.JSX.Element> = {
+    'nextjs-app': NextJsIcon,
+    'nextjs-pages': NextJsIcon,
+    vite: ViteIcon,
+    react: ReactIcon,
+    remix: ReactIcon,
+  }
 
-export const metadata: Metadata = {
-  title: "Your app",
-  description: "Your app description",
-};
-
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
-  return (
-    <html lang="en">
-      <body>
-        <TempsAnalyticsProvider basePath="/api/_temps">
-          {children}
-        </TempsAnalyticsProvider>
-      </body>
-    </html>
-  );
-}`,
-      envExample: `# .env.local
-TEMPS_API_KEY=your_api_key_here # Get this from your Temps dashboard
-NEXT_PUBLIC_PROJECT_SLUG=${project.slug}
-NEXT_PUBLIC_TEMPS_API_URL=https://your-temps-instance.com`,
-    },
-    {
-      id: 'nextjs-pages',
-      name: 'Next.js',
-      category: 'Next.js',
-      icon: NextJsIcon,
-      description: 'Pages Router',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// pages/_app.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import type { AppProps } from 'next/app';
-
-function MyApp({ Component, pageProps }: AppProps) {
-  return (
-    <TempsAnalyticsProvider basePath="/api/_temps">
-      <Component {...pageProps} />
-    </TempsAnalyticsProvider>
-  );
-}
-
-export default MyApp;`,
-      apiRouteCode: NEXT_PAGES_PROXY_ROUTE,
-      envExample: NEXT_PAGES_PROXY_ENV,
-    },
-    {
-      id: 'vite',
-      name: 'Vite',
-      category: 'React',
-      icon: ViteIcon,
-      description: 'React + Vite',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// src/main.tsx
-import React from 'react'
-import ReactDOM from 'react-dom/client'
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics'
-import App from './App'
-
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <TempsAnalyticsProvider>
-      <App />
-    </TempsAnalyticsProvider>
-  </React.StrictMode>,
-)`,
-    },
-    {
-      id: 'react',
-      name: 'React',
-      category: 'React',
-      icon: ReactIcon,
-      description: 'Create React App',
-      packageName: '@temps-sdk/react-analytics',
-      setupCode: `// src/index.tsx
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import App from './App';
-
-const root = ReactDOM.createRoot(
-  document.getElementById('root') as HTMLElement
-);
-
-root.render(
-  <React.StrictMode>
-    <TempsAnalyticsProvider>
-      <App />
-    </TempsAnalyticsProvider>
-  </React.StrictMode>
-);`,
-    },
-    {
-      id: 'remix',
-      name: 'Remix',
-      category: 'React',
-      icon: ReactIcon,
-      description: 'Remix Framework',
-      installCommand: 'npm install @temps-sdk/react-analytics',
-      setupCode: `// app/root.tsx
-import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
-import {
-  Links,
-  Meta,
-  Outlet,
-  Scripts,
-  ScrollRestoration,
-} from "@remix-run/react";
-
-export default function App() {
-  return (
-    <html lang="en">
-      <head>
-        <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <Meta />
-        <Links />
-      </head>
-      <body>
-        <TempsAnalyticsProvider basePath="/api/_temps">
-          <Outlet />
-          <ScrollRestoration />
-          <Scripts />
-        </TempsAnalyticsProvider>
-      </body>
-    </html>
-  );
-}`,
-    },
+  const frameworks: FrameworkOption[] = [
+    ...sdkFrameworkSetups(project.slug).map((setup) => ({
+      ...setup,
+      icon: SDK_FRAMEWORK_ICONS[setup.id],
+    })),
     {
       id: 'external',
       name: 'Not hosted on Temps',

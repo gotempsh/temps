@@ -15,7 +15,6 @@ export type AnalyticsPromptFramework = {
   /** Already adjusted to the identity mode (`withCookielessTracker`). */
   setupCode: string
   envExample?: string
-  apiRouteCode?: string
 }
 
 /**
@@ -94,11 +93,12 @@ ${installCommand}
 
 Wrap the app with the TempsAnalyticsProvider. Here is the framework-specific setup:
 
+Temps answers the tracker's \`/api/_temps\` requests itself for an app it deploys. Do not add an API route, rewrite or other server-side proxy for them: Temps would see your server's address for every visitor instead of the visitor's own, and could no longer tell visitors apart.
+
 \`\`\`tsx
 ${fw.setupCode}
 \`\`\`
 ${fw.envExample ? `\n## Environment Variables\n\n\`\`\`bash\n${fw.envExample}\n\`\`\`` : ''}
-${fw.apiRouteCode ? `\n## API Route (for proxying analytics events)\n\n\`\`\`typescript\n${fw.apiRouteCode}\n\`\`\`` : ''}
 
 ## Provider Configuration
 
