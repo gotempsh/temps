@@ -127,8 +127,19 @@ machine:
 5. renews the session at three quarters of its lifetime, and ends it when the
    command exits or the CLI is interrupted.
 
-The agent process sees placeholders, never the key, the session token or a
-credential. The local proxy and its password stop with the command.
+The agent process is started with placeholders, never the key, the session
+token or a credential, in its environment or arguments. The local proxy and
+its password stop with the command.
+
+That is the whole guarantee: the CLI is not a security boundary against the
+agent. The CLI process holds the key for the run, and on most systems a
+process can read the environment and memory of another process of the same
+user (`/proc/<pid>/environ` on Linux), as it can read the CLI's stored
+credentials. Removing `TEMPS_API_KEY` keeps an ordinary agent from picking
+the key up by accident; an agent that must not be able to reach the key at
+all runs as another user, in a container, or in a Temps sandbox. The key's
+single bundle, required expiry and revocation bound what a key taken this
+way can do.
 
 **The proxy listener.** The data plane proxy must be reachable from outside
 the sandbox network. Temps adds a TLS listener on the control plane node:
@@ -175,10 +186,11 @@ hypertable, `vault_access_events`, for sandboxes and agents alike:
 
 | Column | From |
 |---|---|
-| `at`, `action`, `outcome`, `vault_id`, `target` | The event as emitted |
-| `session_id` | The event's session |
-| `consumer_kind`, `consumer_id` | The session: a sandbox ID or an API key ID |
-| `detail` | The event's details, with the request path redacted (below) |
+| `at`, `event_id`, `action`, `outcome` | The event as emitted |
+| `grant_id` | The event's `rule:<id>` target, which names the grant |
+| `session_id`, `consumer_id`, `sandbox_id`, `service_id`, `vault_id`, `project_id` | The grant, looked up by the shipper: the data plane does not set the vault, and its target is the rule, not the upstream host |
+| `method`, `host`, `path`, `status`, `duration_ms` | The event's details; the host is the upstream it reached, and the path is redacted (below) |
+| `detail` | An allowlist of the other details (the reason, request and credential IDs, rate-limit figures) |
 
 "Who accessed it" is the session's consumer. For an agent, that is the key,
 joined at read time to its name and to the user who issued it. Deleting an
@@ -193,8 +205,12 @@ deleted key still say whose they were.
   holds at least one letter or digit and at most 4 digits, and does not
   start with a common credential prefix (`sk-`, `ghp_`, `xox`, ...): `v1`,
   `messages`, `chat` and `completions` are kept. Every other segment is
-  stored as `*`, so identifiers and tokens never reach the table; a test
-  covers it.
+  stored as `*`, and tests cover each rule. Tokens, numeric and UUID
+  identifiers, and anything mixed-case or long never reach the table. A
+  short lower-case word is kept even when it names something (a model or
+  a resource slug): that is the price of a path an operator can read, and
+  the log is readable only by admins, like the vault itself. An allowlist
+  of known routes per provider would close that gap and is left for later.
 
 - The data plane already batches events. The shipper inserts each batch in
   one statement through a bounded channel, with `ON CONFLICT (event_id, at)
@@ -273,10 +289,12 @@ erDiagram
         text event_id
         text session_id
         text consumer_id
+        text grant_id
         text vault_id
         text action
         text outcome
-        text target
+        text host
+        text path "redacted"
         jsonb detail
     }
 ```
@@ -287,13 +305,21 @@ retention policy):
 ```sql
 at          timestamptz NOT NULL,
 event_id    text        NOT NULL,  -- AuditEvent.id, for idempotent retries
-session_id  text,                  -- null for events outside a session
-consumer_id text        NOT NULL,  -- access_consumers.id
-vault_id    text,
 action      text        NOT NULL,  -- e.g. proxy.inject
 outcome     text        NOT NULL,  -- success | denied | failure
-target      text,                  -- upstream host
-detail      jsonb       NOT NULL DEFAULT '{}'
+consumer_id text,                  -- access_consumers.id, from the grant
+project_id  int4,                  -- from the grant
+sandbox_id  int4,                  -- from the grant; null for an agent
+session_id  text,                  -- from the grant; null outside a session
+grant_id    text,                  -- from the event's rule:<id> target
+service_id  text,                  -- from the grant
+vault_id    text,                  -- from the grant
+method      text,
+host        text,                  -- the upstream host, from the event
+path        text,                  -- redacted, see §4
+status      int2,
+duration_ms int8,
+detail      jsonb       NOT NULL DEFAULT '{}'  -- allowlisted details
 -- indexes: (vault_id, at DESC), (consumer_id, at DESC)
 -- unique: (event_id, at); a hypertable's unique index includes its time column
 ```
@@ -358,7 +384,10 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
   injection and sessions are reused.
 - The agent's machine needs only the Temps CLI, which `bunx` runs without an
   install, and Temps controls both ends of the protocol.
-- Every brokered request is logged, for sandboxes too.
+- Brokered requests are logged, for sandboxes too. Logging is best effort:
+  when the shipper's channel is full it drops the batch (counted in a metric
+  and logged) rather than slow the proxy, so the log can miss requests under
+  saturation.
 
 **Negative**
 
@@ -410,7 +439,8 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
   - the bundle version is pinned.
 - **CLI:** `temps vault run` works end to end against Temps, with a streamed
   model response:
-  - the child process never sees the key or the session token;
+  - the child process is never given the key or the session token, in its
+    environment or arguments;
   - the session renews before expiry and ends when the command exits or is
     interrupted.
 - **Public listener:** it refuses requests without a live session token, and
