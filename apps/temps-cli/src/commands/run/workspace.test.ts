@@ -977,6 +977,8 @@ describe('syncOnce', () => {
     for (let i = 0; i < 3; i++) expect(await t.sync()).toBe(false)
     const saved = t.pendingFile.replace(/\.tree$/, '.conflict.patch')
     expect(readFileSync(saved, 'utf8')).toContain('+agent')
+    expect(lstatSync(saved).mode & 0o777).toBe(0o600)
+    expect(lstatSync(dirname(saved)).mode & 0o777).toBe(0o700)
     expect(t.logs.filter((l) => l.includes('Could not apply')).length).toBe(1)
 
     // The sandbox moves on: the saved copy is replaced, not added to.

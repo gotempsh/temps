@@ -24,6 +24,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash, type Hash, randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   closeSync,
   copyFileSync,
   existsSync,
@@ -952,6 +953,8 @@ export function applyPatchFile(
     mkdirSync(dirname(saved), { recursive: true, mode: 0o700 })
     const tmp = `${saved}.${process.pid}.tmp`
     copyFileSync(file, tmp)
+    // Owner only: a diff can hold private code or secrets.
+    chmodSync(tmp, 0o600)
     renameSync(tmp, saved)
   }
   return {
