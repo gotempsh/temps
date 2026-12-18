@@ -29,7 +29,7 @@ use crate::services::cron_jobs::{
     deployment_container_import, insert_running, job_dispatch_decision, job_spec, run_name,
     CronJobColumns, JobDispatch, CRON_OWNER_KIND, RECORD_RUN_FINALIZER,
 };
-use crate::services::deployment_token_service::DeploymentTokenService;
+use crate::services::deployment_token_service::{DeploymentTokenForDeploy, DeploymentTokenService};
 use crate::services::sensitive_envelope::{read_sealed, SensitiveEnvelopeError};
 use temps_core::CronConcurrencyPolicy;
 use temps_entities::{environments, nodes, projects};
@@ -1391,7 +1391,21 @@ impl DatabaseCronConfigService {
                 .get_or_create_deployment_token(cron.project_id, Some(cron.environment_id), None)
                 .await
             {
-                Ok(token) => request = request.bearer_auth(token),
+                Ok(DeploymentTokenForDeploy::Issued(issued)) => {
+                    request = request.bearer_auth(issued.token)
+                }
+                Ok(DeploymentTokenForDeploy::Withheld { token_id, reason }) => {
+                    info!(
+                        cron_id = cron.id,
+                        project_id = cron.project_id,
+                        environment_id = cron.environment_id,
+                        token_id,
+                        %reason,
+                        "The project's deployment token, which doubles as CRON_SECRET, is \
+                         withheld because {reason}; sending the cron request without an \
+                         Authorization header"
+                    );
+                }
                 Err(e) => {
                     warn!(
                         "Failed to get deployment token for cron {} (project {}, env {}): {}. \
@@ -2559,7 +2573,9 @@ mod tests {
         let token = token_service
             .get_or_create_deployment_token(project.id, Some(environment.id), None)
             .await
-            .expect("Should create deployment token");
+            .expect("Should create deployment token")
+            .into_token()
+            .expect("a token is issued");
 
         assert!(!token.is_empty(), "Token should not be empty");
 
@@ -2567,7 +2583,9 @@ mod tests {
         let token_again = token_service
             .get_or_create_deployment_token(project.id, Some(environment.id), None)
             .await
-            .expect("Should retrieve existing deployment token");
+            .expect("Should retrieve existing deployment token")
+            .into_token()
+            .expect("a token is issued");
 
         assert_eq!(
             token, token_again,
@@ -2601,12 +2619,16 @@ mod tests {
         let token_env1 = token_service
             .get_or_create_deployment_token(project.id, Some(env1.id), None)
             .await
-            .expect("Should create token for env1");
+            .expect("Should create token for env1")
+            .into_token()
+            .expect("a token is issued");
 
         let token_env2 = token_service
             .get_or_create_deployment_token(project.id, Some(env2.id), None)
             .await
-            .expect("Should create token for env2");
+            .expect("Should create token for env2")
+            .into_token()
+            .expect("a token is issued");
 
         assert_ne!(
             token_env1, token_env2,

@@ -402,6 +402,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             .into_connection();
@@ -443,6 +444,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             .into_connection();
@@ -483,6 +485,7 @@ mod tests {
             updated_at: now,
             created_by: Some(1),
             sandbox_id: None,
+            auto_injected: false,
             encrypted_token: None,
         };
 
@@ -533,6 +536,7 @@ mod tests {
             updated_at: now,
             created_by: Some(1),
             sandbox_id: None,
+            auto_injected: false,
             encrypted_token: None,
         };
 
@@ -598,6 +602,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             // For finding token again to update last_used_at
@@ -617,6 +622,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             // For the update
@@ -668,6 +674,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             // For finding token again to update last_used_at
@@ -687,6 +694,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             // For the update
@@ -737,6 +745,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             .append_query_results(vec![vec![temps_entities::deployment_tokens::Model {
@@ -755,6 +764,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             .append_exec_results(vec![MockExecResult {
@@ -804,6 +814,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             .append_query_results(vec![vec![temps_entities::deployment_tokens::Model {
@@ -822,6 +833,7 @@ mod tests {
                 updated_at: now,
                 created_by: Some(1),
                 sandbox_id: None,
+                auto_injected: false,
                 encrypted_token: None,
             }]])
             .append_exec_results(vec![MockExecResult {
