@@ -29,4 +29,7 @@ pub struct AppState {
     /// SDKs that send no referrer follow.
     pub referrer_excluded_page_views:
         Arc<temps_analytics_events::traffic_settings::ReferrerExcludedPageViews>,
+    /// A cookieless project's visitor and session, derived from the request
+    /// as event ingest derives them (ADR 109 D3).
+    pub cookieless_identity: Arc<temps_analytics::cookieless::CookielessIdentity>,
 }

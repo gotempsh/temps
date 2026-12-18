@@ -66,6 +66,8 @@ impl TempsPlugin for PerformancePlugin {
             referrer_excluded_page_views: context.require_service::<
                 temps_analytics_events::traffic_settings::ReferrerExcludedPageViews,
             >(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         }));
 
         Some(PluginRoutes::new(routes))
@@ -106,6 +108,8 @@ impl TempsPlugin for PerformancePlugin {
             referrer_excluded_page_views: context.require_service::<
                 temps_analytics_events::traffic_settings::ReferrerExcludedPageViews,
             >(),
+            cookieless_identity: context
+                .require_service::<temps_analytics::cookieless::CookielessIdentity>(),
         }));
 
         Some(PluginRoutes::new(routes))
