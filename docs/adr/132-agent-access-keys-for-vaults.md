@@ -205,10 +205,12 @@ deleted key still say whose they were.
   holds at least one letter or digit and at most 4 digits, and does not
   start with a common credential prefix (`sk-`, `ghp_`, `xox`, ...): `v1`,
   `messages`, `chat` and `completions` are kept. Every other segment is
-  stored as `*`, and tests cover each rule. Tokens, numeric and UUID
-  identifiers, and anything mixed-case or long never reach the table. A
-  short lower-case word is kept even when it names something (a model or
-  a resource slug): that is the price of a path an operator can read, and
+  stored as `*`, and tests cover each rule. UUIDs, numbers of more than
+  four digits, and anything mixed-case or longer than 24 characters never
+  reach the table. Anything else that fits the rule is kept as written,
+  whatever it means: a model name, a resource slug, a short number such as
+  `1234`, or a secret that happens to be at most 24 lower-case letters with
+  no known prefix. That is the price of a path an operator can read, and
   the log is readable only by admins, like the vault itself. An allowlist
   of known routes per provider would close that gap and is left for later.
 

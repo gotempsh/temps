@@ -116,7 +116,7 @@ rather than lose it. So the model changes in phases. Each phase is its own
 migration, compatible with the previous binary, with a guarded `down`.
 
 **Phase 1: the new tables, mirrored from the old ones (this ADR's
-migration, `m20261217_000001_access_data_model_foundation`).** Additive
+migration, `m20261221_000001_access_data_model_foundation`).** Additive
 only: no existing table is altered and no existing row is rewritten.
 
 - `access_consumers`:
@@ -147,10 +147,14 @@ recorded since the upgrade (a membership's `added_at` cannot be rebuilt); a
 recovered revision whose source grant or session has gone (a sandbox
 deletion cascades its grants away) or changed; or a vault whose membership
 rows no longer match its `service_ids`. It locks the tables its checks read
-against writes first, so nothing changes between a check and the drop.
+against writes first, so nothing changes between a check and the drop. It
+takes those locks all at once or not at all, retrying for up to 30 seconds,
+so it never waits holding one and cannot deadlock with a write under way.
+Its stamp sorts after every migration on `main`: Sea-ORM rolls back in
+registry order, so a one-step rollback must find it last.
 
 **Phase 2: the code reads and writes the new model
-(`m20261218_000001_access_data_model_references`).**
+(`m20261221_000002_access_data_model_references`).**
 - The service layer reads revisions, consumers and membership from the new
   tables:
   - a session approves the services, name and lifetime of the pinned bundle
@@ -198,6 +202,9 @@ against writes first, so nothing changes between a check and the drop.
 - ADR-132's API key consumers land here, as a second kind in
   `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
   issues one until ADR-132 phase 2. The downgrade refuses while one exists.
+  It takes every table it alters up front, all at once or not at all like
+  phase 1's, so an approval writing a session and then its grants cannot
+  deadlock with it.
   The table has a row per sandbox, so its new foreign key and checks are
   added `NOT VALID` and its `api_key_id` index is built concurrently, both
   by the post-migration maintenance. The column needs no unique index: the
@@ -261,6 +268,8 @@ against writes first, so nothing changes between a check and the drop.
     recovered revision's source grant or session is gone or a vault's
     membership rows disagree with its array;
   - a sandbox deletion that commits while `down` runs is seen by its checks;
+  - a writer holding one of the tables `down` locks finishes, and `down`
+    completes after it, instead of one of them failing on a deadlock;
   - the existing vault and access test suites pass unchanged with the
     triggers in place.
 - **Each later phase:** the previous binary runs against the new schema; a
@@ -271,7 +280,9 @@ against writes first, so nothing changes between a check and the drop.
   through them get their consumer; the batched backfill fills history and
   is idempotent; the revision references validate on existing history; a
   same-version content change is refused; a downgrade refuses while an API
-  key consumer exists and otherwise restores the previous schema. The
+  key consumer exists and otherwise restores the previous schema, and does
+  not deadlock with an approval under way. Starting from `main`'s schema,
+  upgrading and rolling back one step reverts this phase's migration. The
   previous release's access test suite also runs against the new schema;
   the only test it fails is one whose fixture edits a bundle with manual SQL
   without moving its version, which phase 2 refuses on purpose.
