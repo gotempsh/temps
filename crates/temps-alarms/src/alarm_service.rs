@@ -551,6 +551,16 @@ pub struct BulkAlarmOutcome {
     pub remaining: u64,
 }
 
+/// One page of [`AlarmService::open_environment_alarms_of_failed_nodes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailedNodeAlarmPage {
+    /// The page's alarms as `(project_id, environment_id, failed_node_id)`,
+    /// each once. A scope can appear again on a later page.
+    pub scopes: Vec<(i32, i32, i32)>,
+    /// Pass as `after` to read the next page; `None` when this one is the last.
+    pub next_after: Option<i32>,
+}
+
 pub struct AlarmService {
     db: Arc<DatabaseConnection>,
     notification_service: Arc<dyn NotificationService>,
@@ -1045,18 +1055,26 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
-    /// The open (firing or acknowledged) alarms of `alarm_type` about an
-    /// environment that a node's failure caused (`metadata.failed_node_id`),
-    /// as `(project_id, environment_id, failed_node_id)`, deduplicated. At
-    /// most `limit` alarms are read, oldest first. Lets a periodic pass close
-    /// each one once its gap is closed, retrying a close that failed.
+    /// One page of the open (firing or acknowledged) alarms of `alarm_type`
+    /// about an environment that a node's failure caused
+    /// (`metadata.failed_node_id`): at most `limit` alarms, in the order they
+    /// were raised, after the alarm `after` (from the start when `None`). Lets
+    /// a periodic pass walk every open alarm, a page at a time, and close each
+    /// one once its gap is closed, retrying a close that failed. Alarms that
+    /// stay open never hide the ones raised after them.
     pub async fn open_environment_alarms_of_failed_nodes(
         &self,
         alarm_type: AlarmType,
+        after: Option<i32>,
         limit: u64,
-    ) -> Result<Vec<(i32, i32, i32)>, AlarmError> {
+    ) -> Result<FailedNodeAlarmPage, AlarmError> {
         use sea_orm::QuerySelect;
-        let open = alarms::Entity::find()
+        let limit = limit.max(1);
+        let mut query = alarms::Entity::find();
+        if let Some(after) = after {
+            query = query.filter(alarms::Column::Id.gt(after));
+        }
+        let open = query
             .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
             .filter(alarms::Column::Status.is_in([
                 AlarmStatus::Firing.as_str(),
@@ -1067,10 +1085,17 @@ impl AlarmService {
             .filter(sea_orm::sea_query::Expr::cust(
                 "metadata->>'failed_node_id' IS NOT NULL",
             ))
-            .order_by_asc(alarms::Column::FiredAt)
+            // The id, not `fired_at`, so the cursor is unique and an alarm
+            // raised during the walk is read after the ones before it.
+            .order_by_asc(alarms::Column::Id)
             .limit(limit)
             .all(self.db.as_ref())
             .await?;
+        let next_after = if open.len() as u64 == limit {
+            open.last().map(|alarm| alarm.id)
+        } else {
+            None
+        };
         let mut scopes: Vec<(i32, i32, i32)> = open
             .iter()
             .filter_map(|alarm| {
@@ -1085,7 +1110,7 @@ impl AlarmService {
             .collect();
         scopes.sort_unstable();
         scopes.dedup();
-        Ok(scopes)
+        Ok(FailedNodeAlarmPage { scopes, next_after })
     }
 
     /// Whether a firing or acknowledged alarm of `alarm_type` is open about
@@ -4734,10 +4759,13 @@ mod tests {
         );
         assert_eq!(
             service
-                .open_environment_alarms_of_failed_nodes(AlarmType::NodeFailover, 50)
+                .open_environment_alarms_of_failed_nodes(AlarmType::NodeFailover, None, 50)
                 .await
                 .unwrap(),
-            vec![(1, 9, 2), (1, 9, 4)]
+            FailedNodeAlarmPage {
+                scopes: vec![(1, 9, 2), (1, 9, 4)],
+                next_after: None,
+            }
         );
         drop(service);
         let sql = format!(
@@ -4751,6 +4779,74 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("node_failover"), "{sql}");
+    }
+
+    /// A full page says where the next one starts, and the next page is read
+    /// from after it, so alarms that stay open never hide later ones.
+    #[tokio::test]
+    async fn open_capacity_alarms_are_read_a_page_at_a_time_past_those_that_stay_open() {
+        let alarm = |id: i32, environment_id: i32| {
+            let mut alarm = sample_alarm(id, "node_failover", "critical", "firing");
+            alarm.environment_id = Some(environment_id);
+            alarm.metadata = Some(serde_json::json!({"failed_node_id": 2}));
+            alarm
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![alarm(4, 9), alarm(7, 10)]])
+                .append_query_results([vec![alarm(11, 12)]])
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let first = service
+            .open_environment_alarms_of_failed_nodes(AlarmType::NodeFailover, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            first,
+            FailedNodeAlarmPage {
+                scopes: vec![(1, 9, 2), (1, 10, 2)],
+                next_after: Some(7),
+            }
+        );
+        let second = service
+            .open_environment_alarms_of_failed_nodes(AlarmType::NodeFailover, first.next_after, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            second,
+            FailedNodeAlarmPage {
+                scopes: vec![(1, 12, 2)],
+                next_after: None,
+            },
+            "a short page is the last"
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let first = &log[0].statements()[0];
+        assert!(!first.sql.contains(r#""alarms"."id" >"#), "{}", first.sql);
+        let second = &log[1].statements()[0];
+        assert!(
+            second.sql.contains(r#""alarms"."id" > $1"#),
+            "the next page starts after the last alarm read: {}",
+            second.sql
+        );
+        assert!(
+            format!("{:?}", second.values).contains("Int(Some(7))"),
+            "{:?}",
+            second.values
+        );
+        assert!(
+            second.sql.contains(r#"ORDER BY "alarms"."id" ASC"#),
+            "{}",
+            second.sql
+        );
     }
 
     #[test]

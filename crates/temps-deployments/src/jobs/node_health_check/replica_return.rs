@@ -7,15 +7,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use temps_monitoring::alarm_service::{AlarmError, AlarmService, AlarmType};
+use temps_monitoring::alarm_service::{AlarmError, AlarmService, AlarmType, FailedNodeAlarmPage};
 
 use super::{
     group_by_deployment, FailedOverReplica, NodeError, NodeService, MAX_REPLICA_RESTORES_PER_TICK,
     REPLICA_RESTORE_RETRY_SECS,
 };
 
-/// Most open capacity alarms one pass checks; the rest wait for the next.
-const MAX_CAPACITY_ALARMS_PER_PASS: u64 = 100;
+/// Open capacity alarms read at once. A pass reads every page, so memory
+/// stays bounded by one page however many alarms are open.
+const CAPACITY_ALARMS_PER_PAGE: u64 = 100;
 use crate::services::{CapacityRestore, DeploymentError, ReturnedReplica};
 use crate::DeploymentService;
 
@@ -58,9 +59,12 @@ pub(super) trait ReturnTargets: Send + Sync {
     async fn mark_recovery_queued(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn settle(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn defer(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
-    /// The open alarms that an environment was left below its replica count
-    /// by a node's failure, as `(project_id, environment_id, failed_node_id)`.
-    async fn open_capacity_alarms(&self) -> Result<Vec<(i32, i32, i32)>, AlarmError>;
+    /// One page of the open alarms that an environment was left below its
+    /// replica count by a node's failure, after the alarm `after`.
+    async fn open_capacity_alarms(
+        &self,
+        after: Option<i32>,
+    ) -> Result<FailedNodeAlarmPage, AlarmError>;
     /// Whether `failed_node_id` is back and none of its failed-over replicas
     /// of the deployment `environment_id` serves is pending any more.
     async fn gap_closed(&self, environment_id: i32, failed_node_id: i32)
@@ -144,14 +148,18 @@ impl ReturnTargets for LiveReturnTargets<'_> {
             .await
     }
 
-    async fn open_capacity_alarms(&self) -> Result<Vec<(i32, i32, i32)>, AlarmError> {
+    async fn open_capacity_alarms(
+        &self,
+        after: Option<i32>,
+    ) -> Result<FailedNodeAlarmPage, AlarmError> {
         let Some(alarm_service) = self.alarm_service else {
-            return Ok(Vec::new());
+            return Ok(FailedNodeAlarmPage::default());
         };
         alarm_service
             .open_environment_alarms_of_failed_nodes(
                 AlarmType::NodeFailover,
-                MAX_CAPACITY_ALARMS_PER_PASS,
+                after,
+                CAPACITY_ALARMS_PER_PAGE,
             )
             .await
     }
@@ -246,19 +254,36 @@ pub(super) async fn restore_with(
 /// Read from what is recorded, not from what this pass did, so a replica
 /// dropped by an earlier pass keeps the alarm open, and a close that failed
 /// is retried by the next pass even when no replica is pending any more.
+/// Every open capacity alarm is checked, a page at a time: alarms whose gap
+/// stays open never keep the pass from reaching the ones raised after them.
 async fn close_restored_capacity_alarms(targets: &dyn ReturnTargets) {
-    let open = match targets.open_capacity_alarms().await {
-        Ok(open) => open,
-        Err(e) => {
-            tracing::warn!(
-                "Could not list the open alarms of environments below their replica count; \
-                 checking them again next health check: {}",
-                e
-            );
-            return;
+    let mut after = None;
+    loop {
+        let page = match targets.open_capacity_alarms(after).await {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(
+                    "Could not list the open alarms of environments below their replica count; \
+                     checking them again next health check: {}",
+                    e
+                );
+                return;
+            }
+        };
+        close_restored_capacity_alarms_of(targets, page.scopes).await;
+        match page.next_after {
+            // The cursor only moves forward, so the walk ends.
+            Some(next) if after.is_none_or(|previous| next > previous) => after = Some(next),
+            _ => return,
         }
-    };
-    for (project_id, environment_id, failed_node_id) in open {
+    }
+}
+
+async fn close_restored_capacity_alarms_of(
+    targets: &dyn ReturnTargets,
+    scopes: Vec<(i32, i32, i32)>,
+) {
+    for (project_id, environment_id, failed_node_id) in scopes {
         match targets.gap_closed(environment_id, failed_node_id).await {
             Ok(true) => {}
             Ok(false) => continue,
@@ -515,6 +540,10 @@ mod tests {
         queued_rows: HashSet<i32>,
         /// Open capacity alarms, one per failed node of the environment.
         open_alarms: Vec<(i32, i32, i32)>,
+        /// Every alarm raised, in order: an alarm's id is its position + 1.
+        raised_alarms: Vec<(i32, i32, i32)>,
+        /// The `after` of each page of open alarms read.
+        alarm_pages: Vec<Option<i32>>,
         /// How many of the next alarm closes fail.
         close_failures: u32,
     }
@@ -542,6 +571,7 @@ mod tests {
             open_alarms.dedup();
             let recorded = Recorded {
                 pending: replicas.iter().map(|r| r.container_row_id).collect(),
+                raised_alarms: open_alarms.clone(),
                 open_alarms,
                 ..Recorded::default()
             };
@@ -664,8 +694,30 @@ mod tests {
             Ok(rows.len() as u64)
         }
 
-        async fn open_capacity_alarms(&self) -> Result<Vec<(i32, i32, i32)>, AlarmError> {
-            Ok(self.recorded().open_alarms.clone())
+        /// Paged like the real query: by id, after `after`, a page at most.
+        async fn open_capacity_alarms(
+            &self,
+            after: Option<i32>,
+        ) -> Result<FailedNodeAlarmPage, AlarmError> {
+            let mut recorded = self.recorded();
+            recorded.alarm_pages.push(after);
+            let page: Vec<(i32, (i32, i32, i32))> = recorded
+                .raised_alarms
+                .iter()
+                .enumerate()
+                .map(|(position, alarm)| (position as i32 + 1, *alarm))
+                .filter(|(id, alarm)| {
+                    after.is_none_or(|after| *id > after) && recorded.open_alarms.contains(alarm)
+                })
+                .take(CAPACITY_ALARMS_PER_PAGE as usize)
+                .collect();
+            let next_after = (page.len() as u64 == CAPACITY_ALARMS_PER_PAGE)
+                .then(|| page.last().map(|(id, _)| *id))
+                .flatten();
+            Ok(FailedNodeAlarmPage {
+                scopes: page.into_iter().map(|(_, alarm)| alarm).collect(),
+                next_after,
+            })
         }
 
         async fn gap_closed(
@@ -832,6 +884,48 @@ mod tests {
         let recorded = targets.recorded();
         assert_eq!(recorded.closed_alarms, vec![(5, 9, 3)]);
         assert!(recorded.open_alarms.is_empty());
+    }
+
+    /// More than a page of alarms stays open, their replicas still out. An
+    /// alarm raised after them, whose node's replicas are all back, must not
+    /// wait behind them: the pass reads every page and closes it.
+    #[tokio::test]
+    async fn an_alarm_beyond_a_page_of_alarms_that_stay_open_is_closed_once_its_gap_is() {
+        let still_out: Vec<FailedOverReplica> = (0..CAPACITY_ALARMS_PER_PAGE as i32 + 5)
+            .map(|n| FailedOverReplica {
+                container_row_id: 1_000 + n,
+                node_id: 3,
+                deployment_id: 12,
+                project_id: 5,
+                environment_id: 100 + n,
+                current_deployment_id: Some(12),
+            })
+            .collect();
+        let targets = FakeTargets::new(still_out, |_| Ok(ReturnedReplica::Postponed), true);
+        let recovered = (5, 9, 4);
+        {
+            let mut recorded = targets.recorded();
+            recorded.raised_alarms.push(recovered);
+            recorded.open_alarms.push(recovered);
+        }
+
+        restore_with(&targets, chrono::Utc::now()).await;
+
+        let recorded = targets.recorded();
+        assert_eq!(
+            recorded.closed_alarms,
+            vec![recovered],
+            "only the alarm whose replicas are back closes"
+        );
+        assert_eq!(
+            recorded.open_alarms.len(),
+            CAPACITY_ALARMS_PER_PAGE as usize + 5
+        );
+        assert_eq!(
+            recorded.alarm_pages,
+            vec![None, Some(CAPACITY_ALARMS_PER_PAGE as i32)],
+            "the second page starts after the first"
+        );
     }
 
     #[tokio::test]
