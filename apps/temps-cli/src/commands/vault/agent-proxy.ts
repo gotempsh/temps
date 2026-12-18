@@ -24,6 +24,12 @@ export const MAX_HEAD_BYTES = 16 * 1024
 export const HEAD_TIMEOUT_MS = 10_000
 /** Time a tunnel to the Temps listener has to connect. */
 export const CONNECT_TIMEOUT_MS = 15_000
+/** Connection attempts to Temps after the first, before answering 502. */
+export const CONNECT_RETRIES = 3
+/** The wait before the first retry; it doubles each time. */
+export const CONNECT_RETRY_MS = 100
+/** How long a tunnel Temps ended cleanly waits for the agent to close its side. */
+export const CLOSE_LINGER_MS = 5_000
 /** The user name in the proxy URL; only the password is checked. */
 export const PROXY_USER = 'temps'
 
@@ -40,6 +46,8 @@ export interface LocalProxy {
   port: number
   /** `http://temps:<password>@127.0.0.1:<port>`, for HTTPS_PROXY. */
   url: string
+  /** Agent connections still open. */
+  connections(): number
   close(): Promise<void>
 }
 
@@ -72,6 +80,7 @@ export async function startLocalProxy(
   return {
     port: address.port,
     url: `http://${PROXY_USER}:${encodeURIComponent(password)}@127.0.0.1:${address.port}`,
+    connections: () => sockets.size,
     close: () =>
       new Promise<void>((resolve) => {
         for (const socket of sockets) socket.destroy()
@@ -186,44 +195,78 @@ export function forwardedHead(lines: string[], token: string): string {
 }
 
 function relay(socket: net.Socket, head: string, rest: Buffer, target: RelayTarget): void {
+  let upstream: tls.TLSSocket
   let connected = false
-  const upstream = tls.connect({
-    host: target.host,
-    port: target.port,
-    servername: target.serverName,
-    ca: [target.certificatePem],
-    minVersion: 'TLSv1.3',
-  })
-  upstream.setTimeout(CONNECT_TIMEOUT_MS, () => {
-    if (!connected) upstream.destroy(new Error('timed out'))
-  })
-  upstream.once('secureConnect', () => {
-    connected = true
-    upstream.setTimeout(0)
-    upstream.write(head)
-    if (rest.length > 0) upstream.write(rest)
-    upstream.pipe(socket)
-    socket.pipe(upstream)
-    socket.resume()
-  })
-  upstream.on('error', (error) => {
-    if (!connected && !socket.destroyed) {
+  let attempts = 0
+  // Temps closes a connection it has no place for yet (it holds a few
+  // unauthenticated handshakes per address), as a burst of parallel requests
+  // can meet. Nothing was sent before the handshake, so trying again is safe.
+  const retry = (): boolean => {
+    if (attempts >= CONNECT_RETRIES || socket.destroyed) return false
+    const delay = CONNECT_RETRY_MS * 2 ** attempts
+    attempts += 1
+    setTimeout(open, delay)
+    return true
+  }
+  const open = () => {
+    if (socket.destroyed) return
+    const attempt = tls.connect({
+      host: target.host,
+      port: target.port,
+      servername: target.serverName,
+      ca: [target.certificatePem],
+      minVersion: 'TLSv1.3',
+    })
+    upstream = attempt
+    let timedOut = false
+    attempt.setTimeout(CONNECT_TIMEOUT_MS, () => {
+      if (connected) return
+      timedOut = true
+      attempt.destroy(new Error('timed out'))
+    })
+    attempt.once('secureConnect', () => {
+      connected = true
+      attempt.setTimeout(0)
+      attempt.write(head)
+      if (rest.length > 0) attempt.write(rest)
+      attempt.pipe(socket)
+      socket.pipe(attempt)
+      socket.resume()
+    })
+    attempt.on('error', (error) => {
+      if (connected) {
+        socket.destroy()
+        return
+      }
+      attempt.destroy()
+      // A timeout already waited long enough; anything else is retried.
+      if (socket.destroyed || (!timedOut && retry())) return
       reply(
         socket,
         502,
         'Bad Gateway',
         `Cannot reach the Temps agent proxy at ${target.host}:${target.port}: ${error.message}`,
       )
-    } else {
-      socket.destroy()
-    }
-  })
-  socket.on('close', () => upstream.destroy())
-  // After a clean end, `pipe` ends the socket once its queued bytes are
-  // written; destroying it here would drop the tail of the response.
-  upstream.on('close', () => {
-    if (!upstream.readableEnded) socket.destroy()
-  })
+    })
+    // After a clean end, `pipe` ends the socket once its queued bytes are
+    // written; destroying it here would drop the tail of the response. The
+    // agent may still send something (a TLS close_notify) before its own end:
+    // keep reading so that end arrives and the socket closes, and give up a
+    // bounded wait after the response is fully written.
+    attempt.on('close', () => {
+      if (!connected) return
+      if (!attempt.readableEnded) {
+        socket.destroy()
+        return
+      }
+      socket.resume()
+      const linger = () => setTimeout(() => socket.destroy(), CLOSE_LINGER_MS).unref()
+      if (socket.writableFinished) linger()
+      else socket.once('finish', linger)
+    })
+  }
+  socket.on('close', () => upstream?.destroy())
+  open()
 }
 
 function reply(

@@ -3,10 +3,11 @@
 
 import { afterAll, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import tls from 'node:tls'
 import { authorize, forwardedHead, startLocalProxy } from './agent-proxy'
 
@@ -154,6 +155,112 @@ describe('the relay', () => {
         await proxy.close()
         temps.close()
       }
+    },
+    20_000,
+  )
+})
+
+describe('the relay connect', () => {
+  test.skipIf(certificate === undefined)(
+    'tries again when Temps closes a connection before the handshake',
+    async () => {
+      const { cert, key } = certificate!
+      // Temps has no place for the first two connections (a burst from one
+      // address) and closes them at once; the third is served.
+      let refused = 0
+      const temps = tls.createServer({ cert, key, minVersion: 'TLSv1.3' }, (socket) => {
+        socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\n\r\n'))
+        socket.on('error', () => socket.destroy())
+      })
+      temps.on('connection', (raw: net.Socket) => {
+        if (refused < 2) {
+          refused += 1
+          raw.destroy()
+        }
+      })
+      await new Promise<void>((resolve) => temps.listen(0, '127.0.0.1', resolve))
+      const port = (temps.address() as net.AddressInfo).port
+      const proxy = await startLocalProxy(
+        () => ({ host: '127.0.0.1', port, serverName: SERVER_NAME, certificatePem: cert, token: 'tvs_test' }),
+        PASSWORD,
+      )
+      try {
+        const reply = await new Promise<string>((resolve, reject) => {
+          const client = net.connect(proxy.port, '127.0.0.1', () => {
+            client.write(`CONNECT api.example.com:443 HTTP/1.1\r\n${basic(PASSWORD)}\r\n\r\n`)
+          })
+          let text = ''
+          client.on('data', (chunk: Buffer) => {
+            text += chunk.toString('latin1')
+          })
+          client.on('close', () => resolve(text))
+          client.on('error', reject)
+        })
+        expect(refused).toBe(2)
+        expect(reply.startsWith('HTTP/1.1 200')).toBe(true)
+      } finally {
+        await proxy.close()
+        temps.close()
+      }
+    },
+    10_000,
+  )
+})
+
+/** Node runs the published CLI; it loads this TypeScript module directly. */
+const node = spawnSync('node', ['-e', 'process.exit(0)']).status === 0 ? 'node' : undefined
+
+describe('the relay under Node', () => {
+  test.skipIf(certificate === undefined || node === undefined)(
+    'closes the agent side of a tunnel Temps ended, once the agent closes too',
+    () => {
+      const { cert, key } = certificate!
+      writeFileSync(join(scratch, 'node.pem'), cert)
+      writeFileSync(join(scratch, 'node.key'), key)
+      const script = join(scratch, 'linger.mjs')
+      writeFileSync(
+        script,
+        `
+import net from 'node:net'
+import tls from 'node:tls'
+import { readFileSync } from 'node:fs'
+const { startLocalProxy } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dir, 'agent-proxy.ts')).href)})
+const cert = readFileSync(${JSON.stringify(join(scratch, 'node.pem'))}, 'utf8')
+const key = readFileSync(${JSON.stringify(join(scratch, 'node.key'))}, 'utf8')
+// Temps answers the CONNECT and ends the tunnel cleanly.
+const temps = tls.createServer({ cert, key, minVersion: 'TLSv1.3' }, (socket) => {
+  socket.once('data', () => socket.end('HTTP/1.1 200 OK\\r\\n\\r\\n'))
+  socket.on('error', () => socket.destroy())
+})
+await new Promise((resolve) => temps.listen(0, '127.0.0.1', resolve))
+const port = temps.address().port
+const proxy = await startLocalProxy(
+  () => ({ host: '127.0.0.1', port, serverName: ${JSON.stringify(SERVER_NAME)}, certificatePem: cert, token: 'tvs_test' }),
+  ${JSON.stringify(PASSWORD)},
+)
+const auth = 'Basic ' + Buffer.from('temps:${PASSWORD}').toString('base64')
+// The agent sees the end, still sends something (as a TLS close_notify
+// would), then closes its side.
+const tunnel = () => new Promise((resolve, reject) => {
+  const client = net.connect({ port: proxy.port, host: '127.0.0.1', allowHalfOpen: true }, () => {
+    client.write('CONNECT api.example.com:443 HTTP/1.1\\r\\nProxy-Authorization: ' + auth + '\\r\\n\\r\\n')
+  })
+  client.on('data', () => {})
+  client.on('end', () => client.end(Buffer.alloc(31, 0x15)))
+  client.on('close', resolve)
+  client.on('error', reject)
+})
+for (let i = 0; i < 10; i += 1) await tunnel()
+await new Promise((resolve) => setTimeout(resolve, 1000))
+console.log(JSON.stringify({ open: proxy.connections() }))
+await proxy.close()
+temps.close()
+`,
+      )
+      const run = spawnSync(node!, [script], { encoding: 'utf8', timeout: 15_000 })
+      expect(run.status, run.stderr).toBe(0)
+      const result = JSON.parse(run.stdout.trim().split('\n').pop() ?? '{}') as { open: number }
+      expect(result.open).toBe(0)
     },
     20_000,
   )
