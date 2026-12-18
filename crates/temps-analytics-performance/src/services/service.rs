@@ -336,13 +336,55 @@ pub struct GroupedPageMetricsResponse {
     pub grouped_by: String,
 }
 
+/// How long a sample stored before its visitor row existed stays findable
+/// by a late update: about the life of the page that measured it.
+const UNLINKED_SAMPLE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// At most this many such samples are remembered, about 2 MB, so a burst of
+/// first visits cannot grow the map without bound; the oldest go first.
+const UNLINKED_SAMPLE_CAPACITY: u64 = 20_000;
+
 pub struct PerformanceService {
     db: Arc<DatabaseConnection>,
+    /// (project, visitor id) -> the newest sample of that visitor stored
+    /// without a visitor or session row. A first page's sample can be stored
+    /// before the page view's ingest creates those rows, leaving its foreign
+    /// keys NULL; the late CLS/INP update then finds it here by the same
+    /// visitor id (derived from the request for a cookieless project).
+    unlinked_samples: moka::future::Cache<(i32, String), i32>,
 }
 
 impl PerformanceService {
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+        Self {
+            db,
+            unlinked_samples: moka::future::Cache::builder()
+                .max_capacity(UNLINKED_SAMPLE_CAPACITY)
+                .time_to_live(UNLINKED_SAMPLE_TTL)
+                .build(),
+        }
+    }
+
+    /// The metrics of the project, environment and deployment an update is
+    /// scoped to, newest first.
+    fn metrics_in_scope(
+        project_id: i32,
+        environment_id: Option<i32>,
+        deployment_id: Option<i32>,
+    ) -> sea_orm::Select<performance_metrics::Entity> {
+        performance_metrics::Entity::find()
+            .filter(performance_metrics::Column::ProjectId.eq(project_id))
+            // `= NULL` matches nothing in SQL, so an unscoped metric has to be
+            // located with `IS NULL` or the late CLS/INP update silently finds
+            // no row and errors out.
+            .filter(match environment_id {
+                Some(env_id) => performance_metrics::Column::EnvironmentId.eq(env_id),
+                None => performance_metrics::Column::EnvironmentId.is_null(),
+            })
+            .filter(match deployment_id {
+                Some(dep_id) => performance_metrics::Column::DeploymentId.eq(dep_id),
+                None => performance_metrics::Column::DeploymentId.is_null(),
+            })
+            .order_by_desc(performance_metrics::Column::RecordedAt)
     }
 
     /// Translate frontend device type filter values ("desktop", "mobile") to the
@@ -1090,6 +1132,7 @@ impl PerformanceService {
         // so an unscoped lookup would match (and, on the record path,
         // update the `last_seen`/attribution of) another project's visitor
         // row for any client-supplied visitor_id on the keyed ingest path.
+        let visitor_key = config.visitor_id.clone();
         let visitor_row = if let Some(vis_id) = config.visitor_id {
             visitor::Entity::find()
                 .filter(visitor::Column::VisitorId.eq(&vis_id))
@@ -1137,7 +1180,15 @@ impl PerformanceService {
             language: Set(config.language),
         };
 
-        metric.insert(self.db.as_ref()).await?;
+        let inserted = metric.insert(self.db.as_ref()).await?;
+
+        // Stored before the page view created the visitor's row: remember it
+        // under the visitor id, so the late update can still find it.
+        if let (None, Some(key)) = (visitor_id_i32, visitor_key) {
+            self.unlinked_samples
+                .insert((config.project_id, key), inserted.id)
+                .await;
+        }
 
         Ok(())
     }
@@ -1180,47 +1231,62 @@ impl PerformanceService {
             None
         };
 
-        // Neither id identifies a sample: refuse rather than update the
-        // newest row in scope, which belongs to whoever measured last,
-        // usually another visitor on another page.
-        if session_id_i32.is_none() && visitor_id_i32.is_none() {
-            return Err(PerformanceError::UnattributableUpdate {
-                project_id: config.project_id,
-                session_id: config.session_id,
-                visitor_id: config.visitor_id,
-            });
-        }
+        // The newest sample linked to this session or visitor.
+        let linked = if session_id_i32.is_some() || visitor_id_i32.is_some() {
+            let mut query = Self::metrics_in_scope(
+                config.project_id,
+                config.environment_id,
+                config.deployment_id,
+            );
+            if let Some(sess_id) = session_id_i32 {
+                query = query.filter(performance_metrics::Column::SessionId.eq(sess_id));
+            }
+            if let Some(vis_id) = visitor_id_i32 {
+                query = query.filter(performance_metrics::Column::VisitorId.eq(vis_id));
+            }
+            query.one(self.db.as_ref()).await?
+        } else {
+            None
+        };
 
-        // Find the most recent metric for this session/visitor
-        let mut query = performance_metrics::Entity::find()
-            .filter(performance_metrics::Column::ProjectId.eq(config.project_id))
-            // `= NULL` matches nothing in SQL, so an unscoped metric has to be
-            // located with `IS NULL` or the late CLS/INP update silently finds
-            // no row and errors out.
-            .filter(match config.environment_id {
-                Some(env_id) => performance_metrics::Column::EnvironmentId.eq(env_id),
-                None => performance_metrics::Column::EnvironmentId.is_null(),
-            })
-            .filter(match config.deployment_id {
-                Some(dep_id) => performance_metrics::Column::DeploymentId.eq(dep_id),
-                None => performance_metrics::Column::DeploymentId.is_null(),
-            })
-            .order_by_desc(performance_metrics::Column::RecordedAt);
+        // The visitor's newest sample stored before its rows existed.
+        let unlinked_id = match config.visitor_id.as_deref() {
+            Some(key) => {
+                self.unlinked_samples
+                    .get(&(config.project_id, key.to_string()))
+                    .await
+            }
+            None => None,
+        };
+        let unlinked = match unlinked_id {
+            Some(sample_id) => {
+                Self::metrics_in_scope(
+                    config.project_id,
+                    config.environment_id,
+                    config.deployment_id,
+                )
+                .filter(performance_metrics::Column::Id.eq(sample_id))
+                .one(self.db.as_ref())
+                .await?
+            }
+            None => None,
+        };
 
-        if let Some(sess_id) = session_id_i32 {
-            query = query.filter(performance_metrics::Column::SessionId.eq(sess_id));
-        }
-
-        if let Some(vis_id) = visitor_id_i32 {
-            query = query.filter(performance_metrics::Column::VisitorId.eq(vis_id));
-        }
-
-        let metric = query
-            .one(self.db.as_ref())
-            .await?
-            .ok_or(PerformanceError::Other(
-                "Metric not found for update".to_string(),
-            ))?;
+        // Neither identifies a sample: refuse rather than update the newest
+        // row in scope, which belongs to whoever measured last, usually
+        // another visitor on another page.
+        let metric = match (linked, unlinked) {
+            (Some(linked), Some(unlinked)) if unlinked.recorded_at > linked.recorded_at => unlinked,
+            (Some(linked), _) => linked,
+            (None, Some(unlinked)) => unlinked,
+            (None, None) => {
+                return Err(PerformanceError::UnattributableUpdate {
+                    project_id: config.project_id,
+                    session_id: config.session_id,
+                    visitor_id: config.visitor_id,
+                })
+            }
+        };
 
         let mut metric: performance_metrics::ActiveModel = metric.into();
 

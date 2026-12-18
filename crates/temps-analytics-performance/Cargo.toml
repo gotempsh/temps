@@ -13,6 +13,7 @@ homepage.workspace = true
 
 [dependencies]
 temps-core = { path = "../temps-core" }
+moka = { workspace = true }
 temps-entities = { path = "../temps-entities" }
 temps-routes = { path = "../temps-routes" }
 temps-geo = { path = "../temps-geo" }

@@ -2347,6 +2347,100 @@ mod tests {
         test_db.cleanup().await;
     }
 
+    /// A first page's sample can be stored before the page view's ingest
+    /// creates the visitor row, leaving its foreign keys NULL. The late
+    /// CLS/INP update, sent once that row exists, still lands on it instead
+    /// of failing; a later sample of the visitor's next page, stored with its
+    /// row, then takes the following update.
+    #[tokio::test]
+    async fn cookieless_late_update_finds_a_sample_stored_before_its_page_view() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        let state = build_state(db.clone());
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+        let client_ip = "203.0.113.40";
+        let send = |uri: &'static str, body: serde_json::Value| {
+            setup_public_app(state.clone()).oneshot(cookieless_speed_request(
+                uri,
+                &key.public_key,
+                client_ip,
+                body,
+            ))
+        };
+
+        // The sample wins the race: no visitor row exists yet.
+        let response = send(
+            "/_temps/speed",
+            serde_json::json!({ "ttfb": 120.0, "pathname": "/first-page" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(stored_metrics(db.as_ref()).await[0].visitor_id, None);
+
+        // The page view's ingest lands and creates the visitor row.
+        let visitor_id = state
+            .cookieless_identity
+            .visitor_id(project.id, client_ip, "Mozilla/5.0 (cookieless speed test)")
+            .await
+            .expect("deriving the cookieless visitor must succeed");
+        insert_visitor(db.as_ref(), project.id, &visitor_id).await;
+
+        let response = send(
+            "/_temps/speed/update",
+            serde_json::json!({ "cls": 0.12, "inp": 210.0 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // The next page's sample is stored with the visitor row.
+        let response = send(
+            "/_temps/speed",
+            serde_json::json!({ "ttfb": 90.0, "pathname": "/second-page" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = send(
+            "/_temps/speed/update",
+            serde_json::json!({ "cls": 0.02, "inp": 40.0 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let metrics = stored_metrics(db.as_ref()).await;
+        let late = |pathname: &str| {
+            metrics
+                .iter()
+                .find(|m| m.pathname.as_deref() == Some(pathname))
+                .map(|m| (m.cls, m.inp))
+        };
+        assert_eq!(
+            late("/first-page"),
+            Some((Some(0.12), Some(210.0))),
+            "the late update finds the sample stored before the page view"
+        );
+        assert_eq!(
+            late("/second-page"),
+            Some((Some(0.02), Some(40.0))),
+            "the newest sample takes the next update"
+        );
+        test_db.cleanup().await;
+    }
+
     #[tokio::test]
     async fn invalid_speed_key_returns_401_and_never_falls_back_to_host() {
         let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
