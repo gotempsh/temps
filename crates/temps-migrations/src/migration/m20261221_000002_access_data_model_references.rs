@@ -456,11 +456,25 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         let unfilled = "SELECT id FROM access_grants WHERE access_consumer_id IS NULL \
              UNION ALL SELECT id FROM access_sessions WHERE access_consumer_id IS NULL ORDER BY 1";
         assert_eq!(strings(&db, unfilled).await.len(), 4);
-        let summary = crate::access_consumer_backfill::backfill_in_batches(&db, 1)
+        // Asked to stop after one batch, it commits that batch and returns
+        // before starting another.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let after_one = || checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
+        let summary = crate::access_consumer_backfill::backfill_in_batches(&db, 1, &after_one)
             .await
             .unwrap();
-        assert_eq!((summary.sessions, summary.grants), (1, 3));
-        assert_eq!(summary.batches, 4);
+        assert_eq!(
+            (summary.sessions, summary.grants, summary.batches, summary.stopped),
+            (1, 0, 1, true)
+        );
+        assert_eq!(strings(&db, unfilled).await.len(), 3);
+        let summary = crate::access_consumer_backfill::backfill_in_batches(&db, 1, &|| false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (summary.sessions, summary.grants, summary.batches, summary.stopped),
+            (0, 3, 3, false)
+        );
         assert!(strings(&db, unfilled).await.is_empty());
         assert_eq!(
             strings(&db, "SELECT id || ' ' || access_consumer_id FROM access_grants ORDER BY 1").await,
@@ -472,7 +486,7 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         );
         // A second run finds nothing to do, and walks no batch of the
         // history already filled.
-        let again = crate::access_consumer_backfill::backfill_in_batches(&db, 1000)
+        let again = crate::access_consumer_backfill::backfill_in_batches(&db, 1000, &|| false)
             .await
             .unwrap();
         assert_eq!((again.sessions, again.grants, again.batches), (0, 0, 0));

@@ -34,6 +34,8 @@ pub struct AccessConsumerBackfillSummary {
     pub sessions: i64,
     /// Grants given their consumer reference by this run.
     pub grants: i64,
+    /// The run stopped early because its caller asked it to, between batches.
+    pub stopped: bool,
 }
 
 /// The two tables, each with the statement that fills one batch after a key.
@@ -75,12 +77,24 @@ SELECT (SELECT max(id) FROM batch) AS last_id, (SELECT count(*) FROM filled) AS 
 pub async fn backfill_access_consumer_references(
     db: &DatabaseConnection,
 ) -> Result<AccessConsumerBackfillSummary, DbErr> {
-    backfill_in_batches(db, BATCH_SIZE).await
+    backfill_in_batches(db, BATCH_SIZE, &|| false).await
+}
+
+/// Like [`backfill_access_consumer_references`], but checks `stop` before
+/// each batch and returns early, with `stopped` set, once it says so. A batch
+/// already started always commits or rolls back first, so a caller that
+/// waits for this to return knows no write of it is still in flight.
+pub async fn backfill_access_consumer_references_until(
+    db: &DatabaseConnection,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<AccessConsumerBackfillSummary, DbErr> {
+    backfill_in_batches(db, BATCH_SIZE, stop).await
 }
 
 pub(crate) async fn backfill_in_batches(
     db: &DatabaseConnection,
     batch_size: i64,
+    stop: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<AccessConsumerBackfillSummary, DbErr> {
     let mut summary = AccessConsumerBackfillSummary::default();
     if !references_present(db).await? {
@@ -89,6 +103,10 @@ pub(crate) async fn backfill_in_batches(
     for (table, sql) in TABLES {
         let mut after = String::new();
         loop {
+            if stop() {
+                summary.stopped = true;
+                return Ok(summary);
+            }
             let tx = db.begin().await?;
             tx.execute_unprepared("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='60s'")
                 .await?;
