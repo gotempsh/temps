@@ -1717,6 +1717,13 @@ WHERE project_id = $1
                                 sea_orm::ActiveValue::Set(Some(c.clone()));
                         }
                     }
+                    // A Speed sample that arrived before the first page view
+                    // can create the row with no location (its address had no
+                    // geolocation yet); the first event that has one fills it.
+                    // Like the first-touch columns, a stored value is kept.
+                    if v.ip_address_id.is_none() && ip_geolocation_id.is_some() {
+                        active_visitor.ip_address_id = sea_orm::ActiveValue::Set(ip_geolocation_id);
+                    }
                     // The retention sweep can delete a visitor between the
                     // read above and this write; see `touch_visitor`.
                     let touched = self
@@ -8679,5 +8686,114 @@ pub(crate) mod tests {
             Some("search.example.com")
         );
         assert!(stored.has_activity);
+    }
+
+    /// A Speed sample that beats the first page view creates the visitor row
+    /// with no location when its address had none yet. The first event with
+    /// a location fills it; a location already stored is kept.
+    #[tokio::test]
+    async fn record_event_fills_a_missing_visitor_location_and_keeps_a_stored_one() {
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use temps_entities::{projects, visitor};
+        use temps_geo::{GeoIpService, IpAddressService};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("visitor-location".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("visitor-location".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let ips = IpAddressService::new(
+            db.clone(),
+            Arc::new(GeoIpService::Mock(temps_geo::MockGeoIpService::new())),
+        );
+        let first_ip = ips.get_or_create_ip("127.0.0.1").await.expect("first ip");
+        let later_ip = ips.get_or_create_ip("127.0.0.2").await.expect("later ip");
+        assert_ne!(first_ip.id, later_ip.id);
+
+        let insert_visitor = |visitor_id: &'static str, ip_address_id: Option<i32>| {
+            let db = db.clone();
+            async move {
+                visitor::ActiveModel {
+                    visitor_id: Set(visitor_id.to_string()),
+                    project_id: Set(project.id),
+                    ip_address_id: Set(ip_address_id),
+                    first_seen: Set(Utc::now()),
+                    last_seen: Set(Utc::now()),
+                    is_crawler: Set(false),
+                    has_activity: Set(false),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await
+                .expect("visitor")
+            }
+        };
+        let unlocated = insert_visitor("visitor-without-location", None).await;
+        let located = insert_visitor("visitor-with-location", Some(first_ip.id)).await;
+
+        let service = AnalyticsEventsService::new(db.clone());
+        for visitor_id in ["visitor-without-location", "visitor-with-location"] {
+            service
+                .record_event(
+                    project.id,
+                    None,
+                    None,
+                    Some(format!("{visitor_id}-session")),
+                    Some(visitor_id.to_string()),
+                    "page_view",
+                    serde_json::json!({}),
+                    "/",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(later_ip.id),
+                    None,
+                    Some("Mozilla/5.0".to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("record_event");
+        }
+
+        let stored = |id: i32| {
+            let db = db.clone();
+            async move {
+                visitor::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("visitor row")
+            }
+        };
+        assert_eq!(stored(unlocated.id).await.ip_address_id, Some(later_ip.id));
+        assert_eq!(stored(located.id).await.ip_address_id, Some(first_ip.id));
     }
 }
