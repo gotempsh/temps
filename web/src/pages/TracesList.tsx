@@ -4,6 +4,11 @@
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { Callout } from '@temps-sdk/ds'
+import {
+  readFailureExplanation,
+  readFailureServerDetail,
+} from '@/lib/read-failure'
 
 import { TimeRangeFilter } from '@/components/ui/time-range-filter'
 
@@ -747,7 +752,7 @@ export default function TracesList({ project }: TracesListProps) {
   const debouncedSearch = useDebounce(search, 300)
   const debouncedNamePattern = useDebounce(namePattern, 300)
   // The project bar picks the environment (and owns `?env=`).
-  const [environmentFilter] = useEnvironmentFilter()
+  const [environmentFilter, setEnvironmentFilter] = useEnvironmentFilter()
   const environmentId =
     environmentFilter === undefined ? 'all' : String(environmentFilter)
   const [deploymentId, setDeploymentId] = useState(
@@ -928,7 +933,7 @@ export default function TracesList({ project }: TracesListProps) {
   })
 
   // Fetch trace summaries (one row per trace, server-side aggregation)
-  const { data, isLoading, isFetching, refetch } = useQuery({
+  const { data, error, isError, isLoading, isFetching, refetch } = useQuery({
     ...queryTraceSummariesOptions({
       query: {
         project_id: project.id,
@@ -1223,7 +1228,29 @@ export default function TracesList({ project }: TracesListProps) {
           {attribute.notice}
 
           {/* Table */}
-          {isLoading ? (
+          {isError ? (
+            // A refused query (an environment filter on a window Temps Cloud
+            // serves, say) is not an empty one: show the server's reason.
+            <Callout tone="error" title="Could not load traces">
+              {readFailureServerDetail(error) ?? readFailureExplanation(error)}
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" onClick={() => refetch()}>
+                  Retry
+                </Button>
+                {environmentId !== 'all' && (
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setEnvironmentFilter(undefined)
+                      setPage(1)
+                    }}
+                  >
+                    All environments
+                  </Button>
+                )}
+              </div>
+            </Callout>
+          ) : isLoading ? (
             <div className="space-y-2">
               {Array.from({ length: 8 }).map((_, i) => (
                 <Skeleton key={`skel-${i}`} className="h-12 w-full" />

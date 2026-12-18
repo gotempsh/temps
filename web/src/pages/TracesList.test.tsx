@@ -27,6 +27,7 @@ import {
 } from '@/test/console-shell'
 import { installBrowserWindow } from '@/test/dom'
 import { installFakeScrollLayout } from '@/test/fake-scroll-layout'
+import { ALL_ENVIRONMENTS } from '@/lib/project-environment-selection'
 import TracesList from './TracesList'
 
 installBrowserWindow()
@@ -185,3 +186,72 @@ test.each([
     expect(within(setup as HTMLElement).queryByRole('combobox')).toBeNull()
   }
 )
+
+// A window Temps Cloud serves refuses an environment filter with a 400. The
+// page must say so, not render the refusal as an empty list.
+test('a refused trace query shows the server reason instead of "No traces found"', async () => {
+  const reason =
+    'Traces of project 17 in this time window are stored in Temps Cloud, which cannot filter them by environment 5.'
+  client.setConfig({
+    baseUrl: 'https://console.example.test/api',
+    fetch: Object.assign(
+      (input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.pathname.endsWith('/otel/has-traces/17'))
+          return Promise.resolve(Response.json({ has_traces: true }))
+        if (url.pathname.endsWith('/otel/trace-summaries'))
+          return Promise.resolve(
+            Response.json(
+              {
+                type: 'about:blank',
+                title: 'Trace Filter Unavailable for Cloud Traces',
+                status: 400,
+                detail: reason,
+              },
+              {
+                status: 400,
+                headers: { 'content-type': 'application/problem+json' },
+              }
+            )
+          )
+        return new Promise<Response>(() => {})
+      },
+      { preconnect: fetch.preconnect }
+    ),
+  })
+  const staging = {
+    id: 5,
+    name: 'staging',
+    slug: 'staging',
+  } as EnvironmentResponse
+  const selected: string[] = []
+  const bar = {
+    environments: [staging],
+    selection: { environment: staging, all: false, source: 'url' },
+    select: (slug: string) => selected.push(slug),
+  } as unknown as ProjectEnvironmentContextValue
+  const view = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter initialEntries={['/traces?env=staging']}>
+        <BreadcrumbProvider>
+          <ProjectEnvironmentContext.Provider value={bar}>
+            <TracesList
+              project={{ id: 17, slug: 'synthetic' } as ProjectResponse}
+            />
+          </ProjectEnvironmentContext.Provider>
+        </BreadcrumbProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+
+  expect(await view.findByText('Could not load traces')).toBeTruthy()
+  expect(view.container.textContent).toContain(reason)
+  expect(view.container.textContent).not.toContain('No traces found')
+  // Clearing the environment filter is one click away.
+  fireEvent.click(view.getByRole('button', { name: 'All environments' }))
+  expect(selected).toEqual([ALL_ENVIRONMENTS])
+})
