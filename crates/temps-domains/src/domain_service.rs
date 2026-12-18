@@ -2603,15 +2603,20 @@ impl DomainService {
     /// `domains` row state (if any) plus the most recent audit attempt (if any).
     /// Backs `GET /domains/by-host/{hostname}/cert-status` and
     /// `temps domain cert-status` (ADR-018 §5).
+    ///
+    /// `hostname` is resolved like every other by-name lookup
+    /// ([`find_domain_row_by_name`]), so `App.Example.com` finds the
+    /// `app.example.com` row `create_domain` stored. Attempts are recorded
+    /// under the lowercased SNI name, so they are looked up by the canonical
+    /// form of `hostname`.
     pub async fn on_demand_cert_status(
         &self,
         hostname: &str,
     ) -> Result<OnDemandCertStatus, DomainServiceError> {
-        let domain = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(hostname))
-            .one(self.db.as_ref())
+        let domain = find_domain_row_by_name(self.db.as_ref(), hostname).await?;
+        let latest_attempt = self
+            .latest_on_demand_attempt(&normalize_domain_name(hostname))
             .await?;
-        let latest_attempt = self.latest_on_demand_attempt(hostname).await?;
         Ok(OnDemandCertStatus {
             domain,
             latest_attempt,
@@ -5665,6 +5670,52 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// `cert-status` for a name typed with capitals finds the row
+    /// `create_domain` stored lowercase, and the attempt the proxy recorded
+    /// under the lowercased SNI name.
+    #[tokio::test]
+    async fn test_on_demand_cert_status_finds_a_domain_by_any_spelling() {
+        let Some((test_db, service)) = normalization_test_service("cert-status by spelling").await
+        else {
+            return;
+        };
+        let created = service
+            .create_domain("App.Example.TEST", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "app.example.test");
+        on_demand_cert_attempts::ActiveModel {
+            hostname: Set("app.example.test".to_string()),
+            trigger: Set("tls_callback".to_string()),
+            outcome: Set("failed".to_string()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .unwrap();
+
+        for spelling in ["App.Example.TEST", "app.example.test", "APP.EXAMPLE.TEST."] {
+            let status = service.on_demand_cert_status(spelling).await.unwrap();
+            assert_eq!(
+                status.domain.map(|row| row.id),
+                Some(created.id),
+                "cert-status({spelling:?}) finds the stored row"
+            );
+            assert_eq!(
+                status.latest_attempt.map(|a| a.outcome).as_deref(),
+                Some("failed"),
+                "cert-status({spelling:?}) finds the recorded attempt"
+            );
+        }
+
+        let absent = service
+            .on_demand_cert_status("Absent.Example.TEST")
+            .await
+            .unwrap();
+        assert!(absent.domain.is_none());
+        assert!(absent.latest_attempt.is_none());
     }
 
     /// Two concurrent creates of one canonical name can both pass the
