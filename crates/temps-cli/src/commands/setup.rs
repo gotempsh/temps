@@ -1317,11 +1317,13 @@ async fn import_external_certificate(
         .encrypt_string(private_key_pem)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
-    // Check if domain already exists
-    let existing = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(domain))
-        .one(db)
-        .await?;
+    // Check if domain already exists under any spelling: a row an earlier
+    // version stored with capitals (`*.Example.com`) is the same DNS name,
+    // and inserting the lowercase name next to it would start a second
+    // certificate lifecycle for it.
+    let existing = temps_domains::find_domain_row_by_name(db, domain)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to look up domain {}: {}", domain, e))?;
 
     if let Some(existing_domain) = existing {
         // Update existing domain
@@ -2564,35 +2566,35 @@ impl SetupCommand {
 
         // Step 3: Create or get existing domain
         print_step(3, 8, "Creating domain record");
-        let domain = match rt.block_on(domain_service.create_domain(&wildcard_domain, "dns-01")) {
-            Ok(d) => {
-                print_substep(&format!(
-                    "{} Domain '{}' registered",
-                    "✓".bright_green(),
-                    wildcard_domain
-                ));
-                d
-            }
-            Err(e) => {
-                // Domain might already exist
-                if e.to_string().contains("already exists") {
+        // The row stored under any spelling of the name (one an earlier
+        // version stored with capitals included) is reused, never duplicated.
+        let domain =
+            match rt.block_on(domain_service.find_or_create_domain(&wildcard_domain, "dns-01")) {
+                Ok(temps_domains::FoundOrCreatedDomain::Created(d)) => {
                     print_substep(&format!(
-                        "{} Domain already exists, using existing record",
-                        "ℹ".bright_blue()
+                        "{} Domain '{}' registered",
+                        "✓".bright_green(),
+                        wildcard_domain
                     ));
-                    rt.block_on(async {
-                        domains::Entity::find()
-                            .filter(domains::Column::Domain.eq(&wildcard_domain))
-                            .one(db.as_ref())
-                            .await
-                    })?
-                    .ok_or_else(|| anyhow::anyhow!("Domain not found after creation error"))?
-                } else {
-                    println!();
-                    return Err(anyhow::anyhow!("Failed to create domain: {}", e));
+                    d
                 }
-            }
-        };
+                Ok(temps_domains::FoundOrCreatedDomain::Found(d)) => {
+                    print_substep(&format!(
+                        "{} Domain already exists, using existing record '{}'",
+                        "ℹ".bright_blue(),
+                        d.domain
+                    ));
+                    d
+                }
+                Err(e) => {
+                    println!();
+                    return Err(anyhow::anyhow!(
+                        "Failed to create domain {}: {}",
+                        wildcard_domain,
+                        e
+                    ));
+                }
+            };
         println!();
 
         let Some(acme_email) = issuance_contact(
@@ -3441,6 +3443,56 @@ mod tests {
         assert_eq!(imported.on_demand_backoff_until, None);
         assert_eq!(imported.on_demand_failure_streak, 0);
         assert_eq!(imported.on_demand_last_failure_at, None);
+    }
+
+    /// Re-running setup with a wildcard name an earlier version stored with
+    /// capitals imports onto that row instead of adding a lowercase twin.
+    #[tokio::test]
+    async fn importing_a_certificate_reuses_a_legacy_mixed_case_row() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let legacy = domains::ActiveModel {
+            domain: Set("*.Example.com".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(true),
+            verification_method: Set("dns-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("legacy domain inserted");
+        let encryption = EncryptionService::new(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .expect("test key");
+
+        let imported = import_external_certificate(
+            db,
+            &encryption,
+            &temps_domains::normalize_domain_name("*.Example.com"),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
+            chrono::Utc::now() + chrono::Duration::days(90),
+        )
+        .await
+        .expect("import succeeds");
+
+        assert_eq!(imported.id, legacy.id);
+        assert_eq!(imported.status, "active");
+        assert_eq!(
+            domains::Entity::find().all(db).await.unwrap().len(),
+            1,
+            "no second row for the same DNS name"
+        );
     }
 
     fn parse_setup(extra_args: &[&str]) -> Box<SetupCommand> {
