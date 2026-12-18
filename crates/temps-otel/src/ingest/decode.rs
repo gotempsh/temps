@@ -150,10 +150,27 @@ pub fn decode_traces_request(
 }
 
 /// Decode an OTLP logs export request from protobuf bytes.
+/// The log attribute ingest sets to the id of the environment the request
+/// authenticated for (an environment-scoped token, or the environment in
+/// the ingest path). The logs environment filter trusts it before any
+/// label the sender chose.
+pub const INGEST_ENVIRONMENT_ATTRIBUTE: &str = "temps.otel.environment_id";
+
+/// The log attribute Sentry ingest sets to the id of the environment its
+/// DSN was created for.
+pub const SENTRY_ENVIRONMENT_ATTRIBUTE: &str = "temps.sentry.environment_id";
+
+/// Decodes an OTLP logs request into records of `project_id`.
+///
+/// Each record carries `environment_id`, the environment the request
+/// authenticated for, as [`INGEST_ENVIRONMENT_ATTRIBUTE`]. A payload's own
+/// copy of that attribute, or of [`SENTRY_ENVIRONMENT_ATTRIBUTE`], is
+/// dropped: only ingest says which environment a log came through.
 pub fn decode_logs_request(
     data: &[u8],
     project_id: i32,
     deployment_id: Option<i32>,
+    environment_id: Option<i32>,
 ) -> Result<Vec<LogRecord>, OtelError> {
     let request =
         proto::collector::logs::v1::ExportLogsServiceRequest::decode(data).map_err(|e| {
@@ -169,9 +186,10 @@ pub fn decode_logs_request(
 
         for sl in &rl.scope_logs {
             for log_record in &sl.log_records {
-                if let Some(record) =
+                if let Some(mut record) =
                     extract_log_record(log_record, &resource, project_id, deployment_id)
                 {
+                    stamp_ingest_environment(&mut record, environment_id);
                     records.push(record);
                 }
             }
@@ -182,6 +200,25 @@ pub fn decode_logs_request(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
+
+/// Replaces whatever environment attributes the sender put on `record` with
+/// the environment the request authenticated for, if any.
+fn stamp_ingest_environment(record: &mut LogRecord, environment_id: Option<i32>) {
+    for key in [INGEST_ENVIRONMENT_ATTRIBUTE, SENTRY_ENVIRONMENT_ATTRIBUTE] {
+        record.attributes.remove(key);
+        record.attribute_types.remove(key);
+    }
+    if let Some(environment_id) = environment_id {
+        record.attributes.insert(
+            INGEST_ENVIRONMENT_ATTRIBUTE.to_string(),
+            environment_id.to_string(),
+        );
+        record.attribute_types.insert(
+            INGEST_ENVIRONMENT_ATTRIBUTE.to_string(),
+            LogAttributeType::Integer,
+        );
+    }
+}
 
 fn extract_resource_info(resource: Option<&proto::resource::v1::Resource>) -> ResourceInfo {
     let Some(resource) = resource else {
@@ -1261,6 +1298,65 @@ mod tests {
 
     // ── Logs decode tests ───────────────────────────────────────────
 
+    /// One OTLP log whose payload claims environments 99 (as the ingest
+    /// attribute) and 98 (as the Sentry one).
+    fn log_claiming_environments() -> Vec<u8> {
+        use prost::Message;
+        proto::collector::logs::v1::ExportLogsServiceRequest {
+            resource_logs: vec![proto::logs::v1::ResourceLogs {
+                resource: Some(test_support::resource("log-producer")),
+                scope_logs: vec![proto::logs::v1::ScopeLogs {
+                    scope: None,
+                    log_records: vec![proto::logs::v1::LogRecord {
+                        time_unix_nano: 1_700_000_000_000_000_000,
+                        severity_number: 9,
+                        attributes: vec![
+                            test_support::kv(INGEST_ENVIRONMENT_ATTRIBUTE, "99"),
+                            test_support::kv(SENTRY_ENVIRONMENT_ATTRIBUTE, "98"),
+                            test_support::kv("component", "worker"),
+                        ],
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        }
+        .encode_to_vec()
+    }
+
+    /// A log is stamped with the environment its request authenticated for,
+    /// whatever environment the payload claims.
+    #[test]
+    fn logs_carry_the_authenticated_environment() {
+        let records = decode_logs_request(&log_claiming_environments(), 3, None, Some(7)).unwrap();
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.attributes[INGEST_ENVIRONMENT_ATTRIBUTE], "7");
+        assert_eq!(
+            record.attribute_types[INGEST_ENVIRONMENT_ATTRIBUTE],
+            LogAttributeType::Integer
+        );
+        assert!(!record.attributes.contains_key(SENTRY_ENVIRONMENT_ATTRIBUTE));
+        assert!(!record
+            .attribute_types
+            .contains_key(SENTRY_ENVIRONMENT_ATTRIBUTE));
+        assert_eq!(record.attributes["component"], "worker");
+    }
+
+    /// Without an authenticated environment, a payload cannot claim one.
+    #[test]
+    fn logs_without_an_authenticated_environment_claim_none() {
+        let records = decode_logs_request(&log_claiming_environments(), 3, None, None).unwrap();
+        let record = &records[0];
+        assert!(!record.attributes.contains_key(INGEST_ENVIRONMENT_ATTRIBUTE));
+        assert!(!record.attributes.contains_key(SENTRY_ENVIRONMENT_ATTRIBUTE));
+        assert!(!record
+            .attribute_types
+            .contains_key(INGEST_ENVIRONMENT_ATTRIBUTE));
+        assert_eq!(record.attributes["component"], "worker");
+    }
+
     #[test]
     fn test_decode_log_record() {
         use prost::Message;
@@ -1313,7 +1409,7 @@ mod tests {
         };
 
         let encoded = request.encode_to_vec();
-        let records = decode_logs_request(&encoded, 10, None).unwrap();
+        let records = decode_logs_request(&encoded, 10, None, None).unwrap();
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].severity, LogSeverity::Error);
@@ -1385,7 +1481,7 @@ mod tests {
             };
 
             let encoded = request.encode_to_vec();
-            let records = decode_logs_request(&encoded, 1, None).unwrap();
+            let records = decode_logs_request(&encoded, 1, None, None).unwrap();
             assert_eq!(
                 records[0].severity, expected,
                 "Severity number {} should map to {:?}",

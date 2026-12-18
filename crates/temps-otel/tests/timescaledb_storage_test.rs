@@ -631,6 +631,81 @@ async fn environment_filter_follows_the_environment_of_the_sentry_dsn() {
         .is_empty());
 }
 
+/// A log sent with an OTLP token scoped to an environment belongs to that
+/// environment, whatever label it sent, or none, and before a Sentry DSN's.
+#[tokio::test]
+async fn environment_filter_follows_the_environment_of_the_ingest_token() {
+    use temps_otel::ingest::decode::{INGEST_ENVIRONMENT_ATTRIBUTE, SENTRY_ENVIRONMENT_ATTRIBUTE};
+    let Some((test_db, storage)) = setup_storage().await else {
+        return;
+    };
+    let (project_id, production_id, staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "token-app").await;
+    let (_, _, other_staging_id) =
+        insert_external_project_with_environments(test_db.db.as_ref(), "token-other-app").await;
+
+    let through_token = |body: &str, token_environment: i32, label: Option<&str>| {
+        let mut log = sample_log(project_id, LogSeverity::Info, body, None);
+        log.resource.deployment_environment = label.map(String::from);
+        log.attributes.insert(
+            INGEST_ENVIRONMENT_ATTRIBUTE.into(),
+            token_environment.to_string(),
+        );
+        log
+    };
+    let mut both = through_token("staging token, production dsn", staging_id, None);
+    both.attributes.insert(
+        SENTRY_ENVIRONMENT_ATTRIBUTE.into(),
+        production_id.to_string(),
+    );
+    storage
+        .store_logs(vec![
+            through_token("staging token, no label", staging_id, None),
+            // The sender says production; the token is scoped to staging.
+            through_token(
+                "staging token, production label",
+                staging_id,
+                Some("production"),
+            ),
+            both,
+            through_token("production token", production_id, Some("staging")),
+            // Another project's environment never moves a log here.
+            through_token("foreign token", other_staging_id, Some("staging")),
+        ])
+        .await
+        .unwrap();
+
+    let query = |environment_id: i32| LogQuery {
+        project_id,
+        environment_id: Some(environment_id),
+        ..Default::default()
+    };
+    let bodies = |logs: Vec<LogRecord>| {
+        let mut bodies: Vec<String> = logs.into_iter().map(|l| l.body).collect();
+        bodies.sort();
+        bodies
+    };
+
+    assert_eq!(
+        bodies(storage.query_logs(query(staging_id)).await.unwrap()),
+        vec![
+            "staging token, no label",
+            "staging token, production dsn",
+            "staging token, production label"
+        ]
+    );
+    assert_eq!(storage.count_logs(query(staging_id)).await.unwrap(), 3);
+    assert_eq!(
+        bodies(storage.query_logs(query(production_id)).await.unwrap()),
+        vec!["production token"]
+    );
+    assert!(storage
+        .query_logs(query(other_staging_id))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 /// A log's deployment selects an environment only when the deployment is
 /// in the log's own project.
 #[tokio::test]

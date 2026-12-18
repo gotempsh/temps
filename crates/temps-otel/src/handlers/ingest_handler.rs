@@ -864,7 +864,8 @@ async fn do_ingest_logs(
     state.otel_service.check_quota(ctx.project_id).await?;
 
     let data = decode::decompress(body, content_encoding(headers))?;
-    let records = decode::decode_logs_request(&data, ctx.project_id, ctx.deployment_id)?;
+    let records =
+        decode::decode_logs_request(&data, ctx.project_id, ctx.deployment_id, ctx.environment_id)?;
     let count = records.len();
 
     // Fire decoded batch at the relay extension point (non-blocking).

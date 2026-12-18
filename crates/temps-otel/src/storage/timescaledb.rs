@@ -29,6 +29,7 @@ use super::{
     OtelStorage, StorageResult, INGEST_ERROR_WINDOW_DAYS,
 };
 use crate::error::{OtelError, StorageErrorKind};
+use crate::ingest::decode::{INGEST_ENVIRONMENT_ATTRIBUTE, SENTRY_ENVIRONMENT_ATTRIBUTE};
 use crate::types::*;
 
 /// The SQL predicate selecting rows of one environment, for a span or trace
@@ -58,12 +59,15 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
 ///
 /// - A log Temps deployed matches through its deployment, and only a
 ///   deployment of the log's own project.
-/// - A log sent with a Sentry DSN created for an environment carries that
-///   environment's id (`temps.sentry.environment_id`, which Sentry ingest
-///   writes from the DSN and refuses from the SDK). The DSN decides: such a
-///   log belongs to that environment whatever the SDK put in
-///   `deployment_environment`. The environment must be in the log's
-///   project, so the attribute can name no more than the label could.
+/// - A log sent with credentials bound to an environment carries that
+///   environment's id, written by ingest (never taken from the sender):
+///   an OTLP token scoped to an environment, or the environment in the
+///   ingest path ([`INGEST_ENVIRONMENT_ATTRIBUTE`]), else a Sentry DSN
+///   created for one ([`SENTRY_ENVIRONMENT_ATTRIBUTE`]). The credentials
+///   decide, in that order: such a log belongs to that environment whatever
+///   the sender put in `deployment_environment`. The environment must be in
+///   the log's project, so the attribute can name no more than the label
+///   could.
 /// - Any other log with no deployment (an External project's OTLP export)
 ///   matches when its `deployment_environment` equals the environment's
 ///   name or slug, ignoring case, as [`environment_filter_sql`] does for
@@ -81,7 +85,9 @@ fn log_environment_filter_sql(param_idx: u32) -> String {
          (SELECT project_id, id FROM deployments WHERE environment_id = ${param_idx}) \
          OR (otel_log_events.deployment_id IS NULL \
          AND otel_log_events.project_id = (SELECT project_id {environment}) \
-         AND COALESCE(otel_log_events.attributes ->> '{SENTRY_ENVIRONMENT_ATTRIBUTE}' \
+         AND COALESCE(COALESCE(\
+         otel_log_events.attributes ->> '{INGEST_ENVIRONMENT_ATTRIBUTE}', \
+         otel_log_events.attributes ->> '{SENTRY_ENVIRONMENT_ATTRIBUTE}') \
          = (SELECT id::text {environment}), \
          lower(otel_log_events.deployment_environment) IN \
          (SELECT lower(name) {environment} UNION ALL SELECT lower(slug) {environment}))) \
@@ -90,10 +96,6 @@ fn log_environment_filter_sql(param_idx: u32) -> String {
          AND otel_log_events.workload_id = ${param_idx}))"
     )
 }
-
-/// The log attribute Sentry ingest sets to the id of the environment the
-/// DSN was created for.
-const SENTRY_ENVIRONMENT_ATTRIBUTE: &str = "temps.sentry.environment_id";
 
 // ── Interval / aggregation helpers ─────────────────────────────────────────
 //
