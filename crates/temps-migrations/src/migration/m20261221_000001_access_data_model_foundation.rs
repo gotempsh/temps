@@ -714,6 +714,10 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .unwrap();
         let db = test.connection_arc();
         let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
         Migration.up(&manager).await.unwrap();

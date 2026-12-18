@@ -149,8 +149,8 @@ CREATE TRIGGER sandbox_access_grant_revision AFTER UPDATE OF {GRANT_CHANGE_COLUM
 -- A recorded revision never changes: new content needs a new version.
 CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds)
-  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds)
+ INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds, NEW.updated_at)
   ON CONFLICT (service_id, revision) DO NOTHING;
  IF NOT FOUND AND EXISTS (
   SELECT 1 FROM access_service_revisions r
@@ -165,8 +165,8 @@ END $$;
 
 CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds)
-  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds)
+ INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds, NEW.updated_at)
   ON CONFLICT (bundle_id, revision) DO NOTHING;
  IF FOUND THEN
   INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
@@ -252,21 +252,22 @@ END $$;
 -- Phase 1's amending revision triggers.
 CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds)
-  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds)
+ INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds, NEW.updated_at)
   ON CONFLICT (service_id, revision) DO UPDATE
-   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false
+   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false,
+       recorded_at = EXCLUDED.recorded_at
    WHERE access_service_revisions.policy IS DISTINCT FROM EXCLUDED.policy
       OR access_service_revisions.max_ttl_seconds IS DISTINCT FROM EXCLUDED.max_ttl_seconds;
  RETURN NULL;
 END $$;
 CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds)
-  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds)
+ INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds, NEW.updated_at)
   ON CONFLICT (bundle_id, revision) DO UPDATE
    SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name,
-       ttl_seconds = EXCLUDED.ttl_seconds, recovered = false;
+       ttl_seconds = EXCLUDED.ttl_seconds, recovered = false, recorded_at = EXCLUDED.recorded_at;
  DELETE FROM access_bundle_revision_services
   WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (NEW.service_ids);
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
@@ -597,6 +598,68 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         Migration.up(&manager).await.unwrap();
         assert_eq!(relkind(&db, "sandbox_access_services").await, "v");
 
+        test.cleanup().await;
+    }
+
+    /// Both the strict revision triggers and the amending ones the downgrade
+    /// restores date a revision by its row's save, the date the foundation's
+    /// backfill gives it, so a rollback through the foundation keeps it.
+    #[tokio::test]
+    async fn revisions_are_dated_by_their_row_save_before_and_after_the_downgrade() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model revision dates: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        const DATES: &str = "SELECT service_id || ' ' || recorded_at::text FROM access_service_revisions \
+             WHERE service_id LIKE 'svc_dated%' \
+             UNION ALL SELECT bundle_id || ' ' || recorded_at::text FROM access_bundle_revisions \
+             WHERE bundle_id LIKE 'bundle_dated%' ORDER BY 1";
+        // Saved with their own `updated_at`, well before the transaction.
+        db.execute_unprepared(
+            r#"INSERT INTO access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version,updated_at)
+                 VALUES ('svc_dated',9951,'Dated','{"v":1}',60,true,'encrypted-fixture',1,'2026-01-02T03:04:05Z');
+               INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version,updated_at)
+                 VALUES ('bundle_dated','vault_refs','Dated',ARRAY['svc_refs'],60,1,'2026-01-02T03:04:06Z')"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            strings(&db, DATES).await,
+            [
+                "bundle_dated 2026-01-02 03:04:06+00",
+                "svc_dated 2026-01-02 03:04:05+00"
+            ]
+        );
+
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(
+            r#"UPDATE sandbox_access_services SET policy='{"v":2}', version=2,
+                 updated_at='2026-01-03T03:04:05Z' WHERE id='svc_dated';
+               UPDATE access_bundles SET name='Dated again', version=2,
+                 updated_at='2026-01-03T03:04:06Z' WHERE id='bundle_dated'"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            strings(&db, DATES).await,
+            [
+                "bundle_dated 2026-01-02 03:04:06+00",
+                "bundle_dated 2026-01-03 03:04:06+00",
+                "svc_dated 2026-01-02 03:04:05+00",
+                "svc_dated 2026-01-03 03:04:05+00"
+            ]
+        );
         test.cleanup().await;
     }
 
