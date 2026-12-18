@@ -73,6 +73,11 @@ pub struct RecordPerformanceMetricsConfig {
     /// visitor's state describes an earlier visit, and may be cleared by an
     /// event that has not arrived yet.
     pub referrer_checked: bool,
+    /// The request came from a hosting-provider network and the project
+    /// excludes datacenter traffic. The sample is stored as usual (Speed
+    /// applies that exclusion when read, so turning it off shows the sample
+    /// again) but creates no visitor row, as no excluded sample does.
+    pub datacenter_excluded: bool,
 }
 
 /// Whether a traffic filter (not a bot user agent) hid this visitor, in a
@@ -1207,12 +1212,13 @@ impl PerformanceService {
             || (!config.referrer_checked && visitor_row.is_some_and(|v| filter_hidden(&v)));
         // Measured before the page view created the visitor's row: create it,
         // so the sample is linked and its late update can find it anywhere.
-        // Excluded traffic gets no visitor row from a Speed sample.
+        // Excluded traffic, datacenter traffic the project excludes included,
+        // gets no visitor row from a Speed sample.
         // A new row counts against the project's visitor-creation budget,
         // shared with event ingest; over it, the sample records unlinked.
         let visitor_id_i32 = match (visitor_found, config.visitor_id.as_deref()) {
             (Some(found), _) => Some(found),
-            (None, Some(vis_id)) if !excluded => {
+            (None, Some(vis_id)) if !excluded && !config.datacenter_excluded => {
                 if self.visitor_creation_cap.allow(config.project_id).await {
                     Some(
                         self.ensure_visitor_row(
@@ -1237,10 +1243,14 @@ impl PerformanceService {
         };
         // The session's row does not exist yet: keep the session the request
         // named, so the page's late update can tell this sample from the
-        // visitor's samples of earlier sessions.
-        let session_key = match session_id_i32 {
-            Some(_) => None,
-            None => config.session_id.clone(),
+        // visitor's samples of earlier sessions. Only on a sample linked to
+        // its visitor: erasing the person deletes it through that link, so
+        // the session id is never kept where an erasure cannot reach it. A
+        // sample with no visitor (excluded, or over the creation cap) keeps
+        // no session id and takes no late update.
+        let session_key = match (session_id_i32, visitor_id_i32) {
+            (None, Some(_)) => config.session_id.clone(),
+            _ => None,
         };
 
         let metric = performance_metrics::ActiveModel {
@@ -1554,6 +1564,7 @@ mod tests {
             language: None,
             excluded: false,
             referrer_checked: true,
+            datacenter_excluded: false,
         }
     }
 

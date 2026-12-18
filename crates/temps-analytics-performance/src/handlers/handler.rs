@@ -819,6 +819,16 @@ pub async fn record_speed_metrics(
                 .exclude_spam_referrers(scope.project_id)
                 .await);
 
+    // Datacenter exclusion is applied when Speed is read; here it only
+    // keeps the sample from creating a visitor row. A settings read only for
+    // a hosting-provider address (an in-memory cache).
+    let datacenter_excluded = ip_info.as_ref().and_then(|info| info.is_hosting_provider)
+        == Some(true)
+        && state
+            .traffic_settings
+            .exclude_datacenter_traffic(scope.project_id)
+            .await;
+
     // Extract User-Agent header
     let user_agent = headers
         .get("user-agent")
@@ -884,6 +894,7 @@ pub async fn record_speed_metrics(
             language: payload.language,
             excluded,
             referrer_checked: payload.referrer.is_some(),
+            datacenter_excluded,
         })
         .await
     {
@@ -1719,6 +1730,93 @@ mod tests {
             excluded("/counted"),
             Some(false),
             "other visitors still count"
+        );
+        test_db.cleanup().await;
+    }
+
+    /// A Speed sample from a hosting-provider address, on a project that
+    /// excludes datacenter traffic, creates no visitor row; the same sample
+    /// from a home address does.
+    #[tokio::test]
+    async fn excluded_datacenter_speed_traffic_creates_no_visitor_row() {
+        let mut test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = insert_cookieless_project(db.as_ref()).await;
+        // The address's stored verdict: a hosting provider, classified by
+        // the current rules, so the lookup keeps it.
+        let now = chrono::Utc::now();
+        temps_entities::ip_geolocations::ActiveModel {
+            ip_address: Set("203.0.113.50".to_string()),
+            country: Set("Testland".to_string()),
+            is_eu: Set(false),
+            is_hosting_provider: Set(Some(true)),
+            hosting_classifier_version: Set(Some(temps_geo::HOSTING_CLASSIFIER_VERSION)),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("inserting the hosting-provider address must succeed");
+        let state = build_state(db.clone());
+        assert!(
+            state
+                .traffic_settings
+                .exclude_datacenter_traffic(project.id)
+                .await,
+            "datacenter traffic is excluded by default"
+        );
+        let key = state
+            .ingest_key_service
+            .create(project.id, None, None, None, None, None)
+            .await
+            .expect("minting an ingest key must succeed");
+
+        // A cookieless sample is what creates its visitor's row when the
+        // sample arrives first; a datacenter address must not get one.
+        let app = setup_public_app(state.clone());
+        for client_ip in ["203.0.113.50", "198.51.100.4"] {
+            let response = app
+                .clone()
+                .oneshot(cookieless_speed_request(
+                    "/_temps/speed",
+                    &key.public_key,
+                    client_ip,
+                    serde_json::json!({ "ttfb": 120.0, "pathname": "/" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{client_ip}");
+        }
+
+        let home_visitor = state
+            .cookieless_identity
+            .visitor_id(
+                project.id,
+                "198.51.100.4",
+                "Mozilla/5.0 (cookieless speed test)",
+            )
+            .await
+            .expect("deriving the cookieless visitor must succeed");
+        let visitors: Vec<String> = temps_entities::visitor::Entity::find()
+            .filter(temps_entities::visitor::Column::ProjectId.eq(project.id))
+            .all(db.as_ref())
+            .await
+            .expect("visitors")
+            .into_iter()
+            .map(|v| v.visitor_id)
+            .collect();
+        assert_eq!(visitors, vec![home_visitor]);
+        assert_eq!(
+            stored_metrics(db.as_ref()).await.len(),
+            2,
+            "both samples are stored; reports drop the datacenter one at read time"
         );
         test_db.cleanup().await;
     }

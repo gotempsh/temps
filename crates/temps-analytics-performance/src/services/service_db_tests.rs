@@ -113,6 +113,7 @@ fn sample(
         language: None,
         excluded: false,
         referrer_checked: true,
+        datacenter_excluded: false,
     }
 }
 
@@ -153,7 +154,12 @@ async fn a_sample_never_links_to_another_projects_session() {
         .await
         .expect("owner sample");
     service
-        .record_performance_metrics(sample(other, Some("shared-session"), None, "/other"))
+        .record_performance_metrics(sample(
+            other,
+            Some("shared-session"),
+            Some("other-visitor"),
+            "/other",
+        ))
         .await
         .expect("other sample");
     service
@@ -186,7 +192,7 @@ async fn a_sample_never_links_to_another_projects_session() {
             environment_id: None,
             deployment_id: None,
             session_id: Some("shared-session".to_string()),
-            visitor_id: None,
+            visitor_id: Some("other-visitor".to_string()),
             cls: Some(0.4),
             inp: None,
         })
@@ -285,4 +291,85 @@ async fn a_visitor_created_by_a_speed_sample_has_its_location() {
     };
     assert_eq!(row("located").await.ip_address_id, Some(location));
     assert_eq!(row("no-geoip").await.ip_address_id, None);
+}
+
+/// A sample keeps the session id it named only when it is linked to its
+/// visitor, so erasing the person (which deletes through that link) reaches
+/// it. An excluded sample, or one over the visitor-creation cap, has no
+/// visitor and keeps no session id.
+#[tokio::test]
+async fn only_a_sample_linked_to_its_visitor_keeps_its_session_id() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let p = project(&db, "speed-session-key").await;
+    let cap = Arc::new(VisitorCreationCap::new());
+    let service = PerformanceService::new(db.clone(), cap.clone());
+
+    service
+        .record_performance_metrics(sample(p, Some("linked-session"), Some("linked"), "/linked"))
+        .await
+        .expect("linked sample");
+    let mut excluded = sample(p, Some("excluded-session"), Some("excluded"), "/excluded");
+    excluded.excluded = true;
+    service
+        .record_performance_metrics(excluded)
+        .await
+        .expect("excluded sample");
+    let events_side = (*cap).clone();
+    while events_side.allow(p).await {}
+    service
+        .record_performance_metrics(sample(p, Some("capped-session"), Some("capped"), "/capped"))
+        .await
+        .expect("capped sample");
+
+    let linked = stored(&db, p, "/linked").await;
+    assert!(linked.visitor_id.is_some());
+    assert_eq!(linked.session_key.as_deref(), Some("linked-session"));
+    for path in ["/excluded", "/capped"] {
+        let unlinked = stored(&db, p, path).await;
+        assert_eq!(
+            (
+                unlinked.visitor_id,
+                unlinked.session_id,
+                unlinked.session_key
+            ),
+            (None, None, None),
+            "{path}: no visitor, so no session id is kept"
+        );
+    }
+}
+
+/// Datacenter traffic the project excludes is counted out when Speed is
+/// read, and creates no visitor row: none that event ingest would have had
+/// to flag, and no slot of the shared creation budget spent on it.
+#[tokio::test]
+async fn excluded_datacenter_traffic_creates_no_visitor_row() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let p = project(&db, "speed-datacenter").await;
+    let service = PerformanceService::new(db.clone(), Arc::default());
+
+    let mut datacenter = sample(p, None, Some("from-a-datacenter"), "/datacenter");
+    datacenter.datacenter_excluded = true;
+    service
+        .record_performance_metrics(datacenter)
+        .await
+        .expect("datacenter sample");
+
+    let sample = stored(&db, p, "/datacenter").await;
+    assert_eq!(sample.visitor_id, None);
+    assert!(
+        !sample.is_crawler,
+        "the exclusion stays a read-time check, so turning it off counts the sample"
+    );
+    let rows = visitor::Entity::find()
+        .filter(visitor::Column::ProjectId.eq(p))
+        .count(db.as_ref())
+        .await
+        .expect("count");
+    assert_eq!(rows, 0, "no visitor row for excluded datacenter traffic");
 }
