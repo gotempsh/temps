@@ -138,6 +138,7 @@ where
     for &(constraint, table) in CONSTRAINTS
         .iter()
         .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
+        .chain(temps_migrations::VAULT_AGENT_CONSTRAINTS)
     {
         sqlx::query(&format!(
             "ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
@@ -309,6 +310,7 @@ mod tests {
         let constraints: Vec<&str> = CONSTRAINTS
             .iter()
             .chain(temps_migrations::ACCESS_REFERENCE_CONSTRAINTS)
+            .chain(temps_migrations::VAULT_AGENT_CONSTRAINTS)
             .map(|c| c.0)
             .collect();
         let unvalidated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND NOT c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();

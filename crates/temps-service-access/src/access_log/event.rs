@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use temps_service_access_runtime::{AuditEvent, AuditOutcome};
 use uuid::Uuid;
 
-use crate::tokenless::SANDBOX_LABEL;
+use crate::tokenless::{AGENT_KEY_LABEL, SANDBOX_LABEL};
 
 /// The only details copied from an event. Everything else is dropped.
 pub const DETAIL_ALLOWLIST: &[&str] = &[
@@ -55,6 +55,9 @@ pub struct AccessEvent {
     pub grant_id: Option<String>,
     /// From the binding's `sandbox_id` label, or a projectless scope.
     pub sandbox_id: Option<i32>,
+    /// An agent binding's key (ADR-130), from its `api_key_id` label or a
+    /// projectless scope.
+    pub api_key_id: Option<i32>,
     /// From a `temps:project:<id>` scope.
     pub project_id: Option<i32>,
     pub method: Option<String>,
@@ -76,6 +79,13 @@ impl AccessEvent {
                     .and_then(|s| s.strip_prefix("temps:sandbox:"))
                     .and_then(positive_id)
             });
+        let api_key_id = detail(&format!("label.{AGENT_KEY_LABEL}"))
+            .and_then(positive_id)
+            .or_else(|| {
+                scope
+                    .and_then(|s| s.strip_prefix("temps:api_key:"))
+                    .and_then(positive_id)
+            });
         Self {
             at: event.at,
             event_id: event.id.to_string(),
@@ -83,6 +93,7 @@ impl AccessEvent {
             outcome: event.outcome,
             grant_id: event.target.as_deref().and_then(grant_id_of_target),
             sandbox_id,
+            api_key_id,
             project_id: scope
                 .and_then(|s| s.strip_prefix("temps:project:"))
                 .and_then(positive_id),
@@ -121,6 +132,11 @@ pub fn grant_id_of_target(target: &str) -> Option<String> {
 /// says who made the request after the sandbox is gone.
 pub fn sandbox_consumer_id(sandbox_id: i32) -> String {
     format!("consumer_sandbox_{sandbox_id}")
+}
+
+/// The deterministic consumer ID of an agent's API key.
+pub fn api_key_consumer_id(api_key_id: i32) -> String {
+    format!("consumer_api_key_{api_key_id}")
 }
 
 fn positive_id(value: &str) -> Option<i32> {

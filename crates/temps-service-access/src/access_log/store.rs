@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     error::AccessLogError,
-    event::{sandbox_consumer_id, AccessEvent, DROPPED_ACTION},
+    event::{api_key_consumer_id, sandbox_consumer_id, AccessEvent, DROPPED_ACTION},
     resolve::GrantResolution,
 };
 
@@ -36,9 +36,16 @@ pub struct StoredEvent {
 impl StoredEvent {
     pub fn resolve(event: AccessEvent, grants: &HashMap<String, GrantResolution>) -> Self {
         let grant = event.grant_id.as_ref().and_then(|id| grants.get(id));
-        let sandbox_id = grant.map(|g| g.sandbox_id).or(event.sandbox_id);
+        let sandbox_id = grant.map_or(event.sandbox_id, |g| g.sandbox_id);
+        let consumer_id = match grant {
+            Some(grant) => grant.consumer_id.clone(),
+            None => event
+                .sandbox_id
+                .map(sandbox_consumer_id)
+                .or_else(|| event.api_key_id.map(api_key_consumer_id)),
+        };
         Self {
-            consumer_id: sandbox_id.map(sandbox_consumer_id),
+            consumer_id,
             project_id: grant.map_or(event.project_id, |g| g.project_id),
             sandbox_id,
             session_id: grant.and_then(|g| g.session_id.clone()),

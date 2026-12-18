@@ -5,7 +5,9 @@
 //! activate saved intents. A future control-plane coordinator must reauthorize
 //! fresh consent and resolve the current node/incarnation before calling it.
 mod binding;
-pub use binding::{PreparedBinding, MAX_BINDING_GRANTS, RUNTIME_LABEL, SANDBOX_LABEL};
+pub use binding::{
+    PreparedBinding, AGENT_KEY_LABEL, MAX_BINDING_GRANTS, RUNTIME_LABEL, SANDBOX_LABEL,
+};
 mod policy;
 pub use policy::compile_policy;
 pub mod delivery;
@@ -52,9 +54,34 @@ pub const BLOCKERS: &[IntegrationBlocker] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingTarget {
     pub project_id: Option<i32>,
-    pub sandbox_id: i32,
+    pub consumer: BindingConsumer,
     pub incarnation_id: Uuid,
     pub node_id: Uuid,
+}
+
+/// Who a binding serves: a sandbox, or an agent's bundle-scoped API key
+/// (ADR-130), whose sessions reach the data plane through the agent proxy
+/// listener instead of a sandbox mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingConsumer {
+    Sandbox(i32),
+    ApiKey(i32),
+}
+
+impl BindingConsumer {
+    fn id(self) -> i32 {
+        match self {
+            Self::Sandbox(id) | Self::ApiKey(id) => id,
+        }
+    }
+
+    /// The scope of a projectless binding: one consumer never shares it.
+    fn isolated_scope(self) -> String {
+        match self {
+            Self::Sandbox(id) => format!("temps:sandbox:{id}"),
+            Self::ApiKey(id) => format!("temps:api_key:{id}"),
+        }
+    }
 }
 
 /// Inputs from a freshly authorized request. This is not an HTTP DTO and is
@@ -119,11 +146,11 @@ impl PreparedSession {
             reason,
         };
         if request.target.project_id.is_some_and(|id| id <= 0)
-            || request.target.sandbox_id <= 0
+            || request.target.consumer.id() <= 0
             || request.service_version <= 0
         {
             return Err(invalid(
-                "sandbox ID, service version and any project ID must be positive",
+                "consumer ID, service version and any project ID must be positive",
             ));
         }
         if [request.target.incarnation_id, request.target.node_id]
@@ -168,7 +195,7 @@ impl PreparedSession {
         };
         let scope_name = match request.target.project_id {
             Some(id) => format!("temps:project:{id}"),
-            None => format!("temps:sandbox:{}", request.target.sandbox_id),
+            None => request.target.consumer.isolated_scope(),
         };
         let scope = Scope::parse(&scope_name).map_err(|source| sdk("scope compilation", source))?;
         let binding_id = request.target.incarnation_id.to_string();

@@ -269,6 +269,18 @@ impl AuthContext {
         }
     }
 
+    /// The key ID and bundle of an agent key (`tkv_`), if this is one.
+    pub fn agent_key(&self) -> Option<(i32, &str)> {
+        match &self.source {
+            AuthSource::ApiKey {
+                key_id,
+                bundle_id: Some(bundle_id),
+                ..
+            } => Some((*key_id, bundle_id.as_str())),
+            _ => None,
+        }
+    }
+
     pub fn api_key_scope(&self) -> Option<&ApiKeyScope> {
         match &self.source {
             AuthSource::ApiKey { scope, .. } => scope.as_ref(),

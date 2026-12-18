@@ -26,7 +26,9 @@ pub use alerts::{
     AlarmSink, VaultAlarm, ALERT_WINDOW_SECS, DENIED_THRESHOLD, MAX_ALERT_KEYS, REJECTED_THRESHOLD,
 };
 pub use error::AccessLogError;
-pub use event::{sandbox_consumer_id, AccessEvent, DETAIL_ALLOWLIST, DROPPED_ACTION};
+pub use event::{
+    api_key_consumer_id, sandbox_consumer_id, AccessEvent, DETAIL_ALLOWLIST, DROPPED_ACTION,
+};
 pub use query::{
     AccessLogService, VaultAccessEventList, VaultAccessEventQuery, VaultAccessEventResponse,
     DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE,

@@ -19,7 +19,10 @@ pub const GRANT_CACHE_CAPACITY: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
 pub struct GrantResolution {
     pub grant_id: String,
-    pub sandbox_id: i32,
+    /// The consumer holding the grant: a sandbox, or an agent's API key,
+    /// which has no sandbox (ADR-130).
+    pub consumer_id: Option<String>,
+    pub sandbox_id: Option<i32>,
     pub project_id: Option<i32>,
     pub service_id: String,
     pub service_name: Option<String>,
@@ -30,12 +33,13 @@ pub struct GrantResolution {
 /// One row per grant. `access_sessions.grant_ids` has no index, which is why
 /// the writer caches what this returns; a grant held by no session (a
 /// project assignment) still resolves, without a vault.
-const RESOLVE_GRANTS: &str = "SELECT DISTINCT ON (g.id) g.id AS grant_id, g.sandbox_id, \
-     COALESCE(g.project_id, s.project_id) AS project_id, g.service_id, svc.name AS service_name, \
-     s.id AS session_id, s.vault_id \
-     FROM sandbox_service_grants g \
+const RESOLVE_GRANTS: &str = "SELECT DISTINCT ON (g.id) g.id AS grant_id, \
+     COALESCE(g.access_consumer_id, 'consumer_sandbox_' || g.sandbox_id) AS consumer_id, \
+     g.sandbox_id, COALESCE(g.project_id, s.project_id) AS project_id, g.service_id, \
+     svc.name AS service_name, s.id AS session_id, s.vault_id \
+     FROM access_grants g \
      LEFT JOIN access_sessions s ON g.id = ANY(s.grant_ids) \
-     LEFT JOIN sandbox_access_services svc ON svc.id = g.service_id \
+     LEFT JOIN access_services svc ON svc.id = g.service_id \
      WHERE g.id = ANY($1) \
      ORDER BY g.id, s.created_at DESC NULLS LAST";
 

@@ -68,7 +68,8 @@ pub use plugin::AuthPlugin;
 
 // Export services
 pub use apikey_service::{
-    cap_api_key_grant, current_owner_role, ApiKeyService, CreateApiKeyRequest, CreateApiKeyResponse,
+    cap_api_key_grant, current_owner_role, ApiKeyService, ApiKeyServiceError, CreateApiKeyRequest,
+    CreateApiKeyResponse, AGENT_KEY_MAX_DAYS, AGENT_KEY_PREFIX,
 };
 pub use auth_service::{validate_password_complexity, AuthService, VerifiedSession};
 pub use deployment_token_service::{

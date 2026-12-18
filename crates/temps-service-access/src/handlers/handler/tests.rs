@@ -15,6 +15,7 @@ use temps_authz::{
 };
 use temps_entities::users;
 use tower::ServiceExt;
+mod agent_access;
 mod session_success;
 #[derive(Default)]
 struct Audit(Mutex<Vec<String>>);
@@ -72,6 +73,19 @@ fn state(db: MockDatabase, audit: Arc<Audit>) -> Arc<AccessAppState> {
 fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc<AccessAppState> {
     let encryption = Arc::new(temps_core::EncryptionService::new(&"ab".repeat(32)).unwrap());
     let db_for_log = db.clone();
+    let agent = Arc::new(crate::agent::AgentAccessService::new(
+        db.clone(),
+        crate::agent::test_config(db.clone()),
+        Arc::new(
+            crate::agent::AgentGateway::new(
+                db.clone(),
+                encryption.clone(),
+                audit.clone(),
+                Arc::new(temps_service_access_runtime::AuditSlot::default()),
+            )
+            .unwrap(),
+        ),
+    ));
     let service = Arc::new(ServiceAccessService::new(
         db.clone(),
         encryption.clone(),
@@ -91,6 +105,7 @@ fn state_with_db(db: Arc<sea_orm::DatabaseConnection>, audit: Arc<Audit>) -> Arc
     Arc::new(AccessAppState {
         coordinator,
         access_log: Arc::new(crate::access_log::AccessLogService::new(db_for_log)),
+        agent,
         service,
         audit_service: audit,
         project_access_checker: None,

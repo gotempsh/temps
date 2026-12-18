@@ -92,8 +92,16 @@ async fn plugin_registers_the_coordinator_starts_once_and_aborts_owned_tasks_on_
     context.register_service(audit);
     let provider: Arc<dyn temps_sandbox_providers::SandboxProvider> = Provider::new();
     context.register_service(provider);
+    context.register_service(crate::plugin::tests::alarms(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
+    context.register_service(crate::agent::test_config(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
     let plugin = crate::ServiceAccessPlugin::new();
-    plugin.register_with_credentials(&context, Arc::new(crate::github::NoGithub));
+    plugin
+        .register_with_credentials(&context, Arc::new(crate::github::NoGithub))
+        .unwrap();
     let binding = context.require_service::<crate::planner::ProjectAccessBinding>();
     assert!(binding.0.get().is_none());
     // Extension plugins register after built-ins, before phase two begins.
@@ -584,8 +592,16 @@ async fn late_extension_checker_revokes_background_policy_permissions() {
     context.register_service::<dyn AuditLogger>(Arc::new(NoopAuditLogger));
     let provider = Provider::new();
     context.register_service::<dyn temps_sandbox_providers::SandboxProvider>(provider.clone());
+    context.register_service(crate::plugin::tests::alarms(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
+    context.register_service(crate::agent::test_config(
+        context.require_service::<sea_orm::DatabaseConnection>(),
+    ));
     let plugin = crate::ServiceAccessPlugin::new();
-    plugin.register_with_credentials(&context, Arc::new(crate::github::NoGithub));
+    plugin
+        .register_with_credentials(&context, Arc::new(crate::github::NoGithub))
+        .unwrap();
     let checker = Arc::new(Checker(AtomicBool::new(true)));
     context.register_service::<dyn ProjectAccessChecker>(checker.clone());
     let coordinator = context.require_service::<ServiceAccessCoordinator>();

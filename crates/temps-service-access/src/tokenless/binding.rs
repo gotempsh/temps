@@ -20,13 +20,19 @@ pub struct PreparedBinding {
 /// Labels the data plane copies into every audit event of this binding as
 /// `label.<key>`. A refused request that matched no rule carries no grant, and
 /// its scope names only the project, so these are what tell the access log
-/// which sandbox, and which run of it, made the request.
+/// which sandbox or agent key, and which run or session of it, made the
+/// request.
 pub const SANDBOX_LABEL: &str = "sandbox_id";
+pub const AGENT_KEY_LABEL: &str = "api_key_id";
 pub const RUNTIME_LABEL: &str = "runtime_id";
 
 fn binding_labels(target: &BindingTarget) -> BTreeMap<String, String> {
+    let consumer = match target.consumer {
+        BindingConsumer::Sandbox(id) => (SANDBOX_LABEL.to_owned(), id.to_string()),
+        BindingConsumer::ApiKey(id) => (AGENT_KEY_LABEL.to_owned(), id.to_string()),
+    };
     BTreeMap::from([
-        (SANDBOX_LABEL.to_owned(), target.sandbox_id.to_string()),
+        consumer,
         (RUNTIME_LABEL.to_owned(), target.incarnation_id.to_string()),
     ])
 }
@@ -61,7 +67,7 @@ impl PreparedBinding {
         for grant in &grants {
             if grant.target != target {
                 return Err(invalid(
-                    "all grants must address the same project, sandbox, node and incarnation",
+                    "all grants must address the same project, consumer, node and incarnation",
                 ));
             }
             if !ids.insert(grant.grant_id.clone()) {

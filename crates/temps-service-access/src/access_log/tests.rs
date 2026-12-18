@@ -133,7 +133,8 @@ fn identity_comes_from_trusted_labels_and_scope_and_ignores_garbage() {
 fn resolution() -> GrantResolution {
     GrantResolution {
         grant_id: grant_of_rule(),
-        sandbox_id: 42,
+        consumer_id: Some("consumer_sandbox_42".into()),
+        sandbox_id: Some(42),
         project_id: Some(7),
         service_id: "svc_model".into(),
         service_name: Some("Model API".into()),
@@ -160,6 +161,45 @@ fn a_grant_resolves_who_and_what_and_unmatched_events_keep_their_labels() {
     assert_eq!(refused.consumer_id.as_deref(), Some("consumer_sandbox_42"));
     assert_eq!(refused.project_id, Some(7));
     assert_eq!((refused.vault_id, refused.service_id), (None, None));
+}
+
+#[test]
+fn an_agent_keys_events_name_its_consumer_without_a_sandbox() {
+    // A grant held by an agent's key resolves to the key's consumer.
+    let mut agent = resolution();
+    agent.consumer_id = Some("consumer_api_key_5".into());
+    agent.sandbox_id = None;
+    let grants = HashMap::from([(grant_of_rule(), agent)]);
+    let event = AuditEvent::new("node:x", "proxy.inject", AuditOutcome::Success)
+        .target(format!("rule:{RULE}"))
+        .detail("label.api_key_id", "5")
+        .detail("scope", "temps:project:7");
+    let stored = StoredEvent::resolve(AccessEvent::from_audit(&event), &grants);
+    assert_eq!(stored.consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(stored.sandbox_id, None);
+
+    // A refusal that matched no rule takes the key from the binding's label,
+    // or from a projectless binding's scope.
+    for event in [
+        AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.api_key_id", "5")
+            .detail("scope", "temps:project:7"),
+        AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("scope", "temps:api_key:5"),
+    ] {
+        let converted = AccessEvent::from_audit(&event);
+        assert_eq!(
+            (converted.api_key_id, converted.sandbox_id),
+            (Some(5), None)
+        );
+        let refused = StoredEvent::resolve(converted, &HashMap::new());
+        assert_eq!(refused.consumer_id.as_deref(), Some("consumer_api_key_5"));
+    }
+    for bad in ["0", "-1", "x"] {
+        let event = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+            .detail("label.api_key_id", bad);
+        assert_eq!(AccessEvent::from_audit(&event).api_key_id, None);
+    }
 }
 
 fn stored(event: AuditEvent) -> StoredEvent {
@@ -1060,6 +1100,53 @@ async fn the_writer_stores_resolved_secret_free_rows_once_and_records_gaps() {
         .expect("a gap row");
     assert_eq!(gap.outcome, "failure");
     assert_eq!(gap.detail["dropped_events"], 128);
+    test.cleanup().await;
+}
+
+/// An agent's grant has no sandbox; its rows name the key's consumer, and
+/// the grant is found in the table, not the sandbox-only compatibility view.
+#[tokio::test]
+async fn agent_requests_are_logged_under_the_keys_consumer() {
+    let Some(mut test) = database().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    seed(db.as_ref()).await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO api_keys(id,name,key_hash,key_prefix,user_id,role_type,is_active,created_at,updated_at,bundle_id,expires_at) \
+           VALUES(5,'Agent','hash-agent-log','tkv_abcd',9701,'vault_launcher',true,now(),now(),'bundle_1',now()+interval '30 days'); \
+         INSERT INTO access_consumers(id,kind,api_key_id) VALUES('consumer_api_key_5','api_key',5); \
+         INSERT INTO access_vault_links(id,vault_id,access_consumer_id) VALUES('link_agent','vault_1','consumer_api_key_5'); \
+         UPDATE access_grants SET sandbox_id=NULL, access_consumer_id='consumer_api_key_5' WHERE id='{grant}'; \
+         UPDATE access_sessions SET consumer_kind='api_key', consumer_id='consumer_api_key_5', sandbox_id=NULL, \
+           link_id='link_agent', access_consumer_id='consumer_api_key_5', agent_token_hash=repeat('a',64) WHERE id='session_1'",
+        grant = grant_of_rule()
+    ))
+    .await
+    .unwrap();
+    let (mut writer, _dropped, _alarms) = writer(db.clone());
+    let inject = AuditEvent::new("node:x", "proxy.inject", AuditOutcome::Success)
+        .target(format!("rule:{RULE}"))
+        .detail("label.api_key_id", "5")
+        .detail("scope", "temps:project:7");
+    let mut refused = AuditEvent::new("node:x", "proxy.deny", AuditOutcome::Denied)
+        .detail("label.api_key_id", "5")
+        .detail("scope", "temps:project:7");
+    refused.at = inject.at + Duration::milliseconds(5);
+    writer
+        .flush(&mut vec![
+            AccessEvent::from_audit(&inject),
+            AccessEvent::from_audit(&refused),
+        ])
+        .await;
+    let rows = stored_rows(db.as_ref()).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].consumer_id.as_deref(), Some("consumer_api_key_5"));
+    assert_eq!(rows[0].sandbox_id, None);
+    assert_eq!(rows[0].session_id.as_deref(), Some("session_1"));
+    assert_eq!(rows[0].vault_id.as_deref(), Some("vault_1"));
+    assert_eq!(rows[0].service_id.as_deref(), Some("svc_model"));
+    assert_eq!(rows[1].consumer_id.as_deref(), Some("consumer_api_key_5"));
     test.cleanup().await;
 }
 
