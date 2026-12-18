@@ -70,9 +70,52 @@ const RENAMED_IN_FUNCTIONS: &str = "'access_vault_link_revoked','sandbox_access_
 const GRANT_CHANGE_COLUMNS: &str = "project_id, service_id, sandbox_id, service_version, \
      policy_snapshot, created_by, version, created_at, expires_at, revoked_at, assignment_id";
 
-fn up_sql() -> String {
+/// Every relation `up_sql` alters, renames or replaces, or points a new
+/// foreign key at, under the names it may have when the upgrade starts (a
+/// first run finds the old tables, a rerun the new ones and the views).
+const UP_RELATIONS: &str = "'access_consumers','api_keys','access_sessions',\
+     'access_service_revisions','access_bundle_revisions','sandbox_service_grants',\
+     'sandbox_access_services','access_grants','access_services'";
+
+/// The upgrade's locks, taken before any of its steps. The upgrade runs while
+/// the previous binary still serves: an approval there locks a service, then
+/// reads and writes grants. An upgrade that renamed the grants table and then
+/// waited for the services one would deadlock with it, and Postgres would
+/// fail one of the two. So every relation is taken at once or not at all,
+/// and a failed attempt rolls back to the savepoint, releasing what it took,
+/// and is retried.
+fn up_locks() -> String {
     format!(
         r#"
+DO $$
+DECLARE
+ attempts integer := 0;
+ relations text;
+BEGIN
+ SELECT string_agg(quote_ident(name), ', ') INTO relations
+  FROM unnest(ARRAY[{UP_RELATIONS}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ LOOP
+  BEGIN
+   EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+   RETURN;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'cannot upgrade the access data model references: access consumers, sessions, grants, services or API keys were still in use after 30 seconds; run the upgrade again when the previous Temps process is idle or stopped';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
+END $$;
+"#
+    )
+}
+
+fn up_sql() -> String {
+    let up_locks = up_locks();
+    format!(
+        r#"
+{up_locks}
 ALTER TABLE access_consumers ADD COLUMN IF NOT EXISTS api_key_id integer;
 ALTER TABLE access_consumers DROP CONSTRAINT IF EXISTS access_consumers_api_key_id_fkey;
 ALTER TABLE access_consumers ADD CONSTRAINT access_consumers_api_key_id_fkey
@@ -288,6 +331,8 @@ ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_consumer_m
 ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_consumer_matches;
 DROP INDEX IF EXISTS access_sessions_consumer;
 DROP INDEX IF EXISTS access_grants_consumer;
+DROP INDEX IF EXISTS access_sessions_consumer_unfilled;
+DROP INDEX IF EXISTS access_grants_consumer_unfilled;
 ALTER TABLE access_sessions DROP COLUMN IF EXISTS access_consumer_id;
 ALTER TABLE access_grants DROP COLUMN IF EXISTS access_consumer_id;
 
@@ -425,11 +470,12 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
                 "grant_refs_c consumer_sandbox_9952",
             ]
         );
-        // A second run finds nothing to do.
+        // A second run finds nothing to do, and walks no batch of the
+        // history already filled.
         let again = crate::access_consumer_backfill::backfill_in_batches(&db, 1000)
             .await
             .unwrap();
-        assert_eq!((again.sessions, again.grants), (0, 0));
+        assert_eq!((again.sessions, again.grants, again.batches), (0, 0, 0));
 
         // The consumer table is not scanned under the migration's locks: its
         // new key and checks wait for the maintenance, like the references.
@@ -660,6 +706,117 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
                 "svc_dated 2026-01-03 03:04:05+00"
             ]
         );
+        test.cleanup().await;
+    }
+
+    /// The upgrade runs while the previous binary serves. An approval there
+    /// locks its service, then reads the grants; the upgrade renames the grants
+    /// table before the services one.
+    #[tokio::test]
+    async fn the_upgrade_never_deadlocks_with_an_approval_in_the_previous_binary() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model references upgrade lock order: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+
+        let approval = db.begin().await.unwrap();
+        approval
+            .execute_unprepared("SELECT id FROM sandbox_access_services WHERE id = 'svc_refs' FOR UPDATE")
+            .await
+            .unwrap();
+        let upgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.up(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!upgrade.is_finished(), "the upgrade waits for the approval");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            approval.execute_unprepared(
+                "SELECT count(*) FROM sandbox_service_grants WHERE service_id = 'svc_refs'",
+            ),
+        )
+        .await
+        .expect("the approval is not held up by a lock the upgrade took")
+        .unwrap();
+        approval.commit().await.unwrap();
+
+        upgrade.await.unwrap().unwrap();
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "v");
+        test.cleanup().await;
+    }
+
+    /// Before its first step the upgrade holds every relation it touches, under
+    /// the names they have on a first run and on a rerun.
+    #[tokio::test]
+    async fn the_upgrade_locks_every_relation_it_touches_before_any_step() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model references upgrade lock list: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let held = |tx: sea_orm::DatabaseTransaction| async move {
+            tx.execute_unprepared(&up_locks()).await.unwrap();
+            let names = tx
+                .query_all(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT c.relname::text AS name FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                     WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND l.granted",
+                ))
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get::<String>("", "name").unwrap())
+                .collect::<Vec<_>>();
+            tx.rollback().await.unwrap();
+            names
+        };
+        let common = [
+            "access_consumers",
+            "api_keys",
+            "access_sessions",
+            "access_service_revisions",
+            "access_bundle_revisions",
+            "sandbox_service_grants",
+            "sandbox_access_services",
+        ];
+
+        // A rerun: the renamed tables and the views over them.
+        let rerun = held(db.begin().await.unwrap()).await;
+        let missing: Vec<&str> = common
+            .iter()
+            .chain(["access_grants", "access_services"].iter())
+            .copied()
+            .filter(|name| !rerun.iter().any(|held| held == name))
+            .collect();
+        assert!(missing.is_empty(), "not locked on a rerun: {missing:?}");
+
+        // A first run: the old tables, before the rename.
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+        let first = held(db.begin().await.unwrap()).await;
+        let missing: Vec<&str> = common
+            .iter()
+            .copied()
+            .filter(|name| !first.iter().any(|held| held == name))
+            .collect();
+        assert!(missing.is_empty(), "not locked on a first run: {missing:?}");
         test.cleanup().await;
     }
 
