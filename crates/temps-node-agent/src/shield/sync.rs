@@ -9,14 +9,6 @@
 //! that revision differs from the loaded one, decodes it off the request
 //! threads, swaps it in, and keeps the response in the data dir so a
 //! restart without the control plane starts with the same lists and keys.
-//! A 403 or 404 is a control plane or worker without Shield: nothing is fetched
-//! again until the route snapshot names a revision.
-//! A 404 is a control plane without Shield on workers, and a 403 a node
-//! that takes no public traffic, so the control plane gives it no Shield:
-//! either way nothing is fetched again until the route snapshot names a
-//! revision, which it does once the node serves public traffic. A 403 while
-//! the routes already name a revision raced a change of the node's traffic
-//! and is retried with backoff.
 //! A 404 means the control plane serves this node no Shield: the node takes
 //! no public traffic, or the control plane does not run Shield on workers.
 //! (Control planes before that answer refused a node without public
@@ -258,11 +250,6 @@ pub async fn fetch_once(
             }
             return Ok(Fetched::Unchanged);
         }
-        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => return Ok(Fetched::Unsupported),
-        StatusCode::NOT_FOUND => return Ok(Fetched::Unsupported),
-        // Asked before the route snapshot said this node serves no public
-        // traffic: not an error to retry every minute.
-        StatusCode::FORBIDDEN => return Ok(Fetched::NotServed),
         // No Shield for this node: it takes no public traffic (asked before
         // the route snapshot said so), or the control plane does not run
         // Shield on workers. Control planes before the 404 answered a node
@@ -594,7 +581,7 @@ mod tests {
         *plane.answer.lock().unwrap() = Answer::Forbidden;
         assert_eq!(
             fetch_once(&config, &shield, None).await.unwrap(),
-            Fetched::Unsupported
+            Fetched::NotServed
         );
         *plane.answer.lock().unwrap() = Answer::Failing;
         assert!(fetch_once(&config, &shield, None).await.is_err());
