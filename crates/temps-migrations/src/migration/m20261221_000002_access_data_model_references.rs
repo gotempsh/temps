@@ -851,6 +851,72 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         test.cleanup().await;
     }
 
+    /// `temps serve` applies every pending migration in one transaction (here
+    /// all three of this series). A request of the previous binary that has read the grants and then reads
+    /// a service must finish, not hold the grants while it waits on the
+    /// foundation's lock until this migration gives up on them.
+    #[tokio::test]
+    async fn a_batched_upgrade_lets_a_previous_binary_request_finish() {
+        use sea_orm::TransactionTrait;
+        use super::super::m20261221_000001_access_data_model_foundation as foundation;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model batched upgrade: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
+        foundation::Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+
+        let request = db.begin().await.unwrap();
+        request
+            .execute_unprepared("SELECT count(*) FROM sandbox_service_grants")
+            .await
+            .unwrap();
+        let upgrade = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let tx = db.begin().await?;
+                let manager = SchemaManager::new(&tx);
+                foundation::Migration.up(&manager).await?;
+                Migration.up(&manager).await?;
+                super::super::m20261221_000003_vault_agent_keys::Migration
+                    .up(&manager)
+                    .await?;
+                tx.commit().await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!upgrade.is_finished(), "the upgrade waits for the request");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request.execute_unprepared("SELECT count(*) FROM sandbox_access_services"),
+        )
+        .await
+        .expect("the request is not held up by a lock the upgrade took")
+        .unwrap();
+        request.commit().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(60), upgrade)
+            .await
+            .expect("the upgrade completes once the request has finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(relkind(&db, "sandbox_service_grants").await, "v");
+        test.cleanup().await;
+    }
+
     #[tokio::test]
     async fn the_downgrade_never_deadlocks_with_an_approval_under_way() {
         use sea_orm::TransactionTrait;

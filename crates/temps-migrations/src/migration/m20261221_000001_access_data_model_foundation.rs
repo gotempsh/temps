@@ -41,9 +41,20 @@ pub struct Migration;
 
 /// Every relation `UP` creates a trigger on, drops one from, or points a new
 /// foreign key at, and the tables it creates (present on a rerun).
+///
+/// Plus the existing tables the next migrations of this series alter
+/// (`sandbox_service_grants`, `access_sessions`, `api_keys`,
+/// `access_vault_links`; ADR-131 phase 2 and ADR-132 phase 2). An upgrade
+/// applies every pending migration in one transaction, so those would
+/// otherwise be locked while this migration's locks are still held: a
+/// request of the previous binary holding one of them and waiting on one of
+/// these could never let them go, and the later migration would give up
+/// after its retries and roll the whole upgrade back. Taking them here, with
+/// the rest, keeps the upgrade's locks all at once or none.
 const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundles','access_vaults',\
      'access_consumers','access_service_revisions','access_bundle_revisions',\
-     'access_bundle_revision_services','access_vault_services'";
+     'access_bundle_revision_services','access_vault_services',\
+     'sandbox_service_grants','access_sessions','api_keys','access_vault_links'";
 
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while
 /// the previous binary still serves; `DROP TRIGGER` takes each table in
@@ -898,7 +909,16 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             tx.rollback().await.unwrap();
             names
         };
-        let existing = ["sandboxes", "sandbox_access_services", "access_bundles", "access_vaults"];
+        let existing = [
+            "sandboxes",
+            "sandbox_access_services",
+            "access_bundles",
+            "access_vaults",
+            "sandbox_service_grants",
+            "access_sessions",
+            "api_keys",
+            "access_vault_links",
+        ];
         let created = [
             "access_consumers",
             "access_service_revisions",
