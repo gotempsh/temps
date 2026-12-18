@@ -1285,3 +1285,184 @@ async fn get_trace_spans_reads_only_the_first_spans_of_a_trace() {
         .expect("whole trace");
     assert_eq!(all.len(), 5);
 }
+
+/// The Postgres row `environment_project` reads: the environment's project.
+fn environment_project_row(project_id: i32) -> Vec<BTreeMap<&'static str, sea_orm::Value>> {
+    vec![BTreeMap::from([(
+        "project_id",
+        sea_orm::Value::from(project_id),
+    )])]
+}
+
+/// A span of `trace` for the Operations report: `GET /checkout` of `web`,
+/// failing when `failed`, with `deployment_id` and the `label` its
+/// exporter set as `deployment.environment`.
+fn operation_span(
+    trace: &str,
+    deployment_id: Option<i32>,
+    label: &str,
+    failed: bool,
+    duration_ms: f64,
+) -> SpanRecord {
+    let mut record = span(
+        PROJECT,
+        trace,
+        &format!("{trace}-root"),
+        None,
+        "GET /checkout",
+        "web",
+        if failed {
+            SpanStatusCode::Error
+        } else {
+            SpanStatusCode::Ok
+        },
+        5,
+        duration_ms,
+        deployment_id,
+        &[],
+    );
+    record.resource.deployment_environment = Some(label.into());
+    record
+}
+
+/// The Operations report filtered by an environment counts that
+/// environment's spans only, by the rule the span list uses: spans of its
+/// deployments, and spans with no deployment labelled with its name or
+/// slug. Before, ClickHouse ignored the filter and logged a warning, so
+/// production's error rate and latency included staging's spans. The list
+/// and its total apply the same filter.
+#[tokio::test]
+async fn span_stats_filtered_by_environment_count_only_that_environments_spans() {
+    const PRODUCTION: i32 = 1;
+    const PRODUCTION_DEPLOYMENT: i32 = 7;
+    const STAGING_DEPLOYMENT: i32 = 8;
+    let mut postgres = MockDatabase::new(DatabaseBackend::Postgres);
+    // The list, then the count: the environment's project, its deployments,
+    // its name and slug.
+    for _ in 0..2 {
+        postgres = postgres.append_query_results([environment_project_row(PROJECT)]);
+        postgres = postgres.append_query_results(environment_rows(
+            &[PRODUCTION_DEPLOYMENT],
+            "Production",
+            "prod",
+        ));
+    }
+    let Some((storage, _probe, _c)) = setup_with_postgres(postgres).await else {
+        return;
+    };
+    storage
+        .store_spans(vec![
+            operation_span(
+                "f1000001",
+                Some(PRODUCTION_DEPLOYMENT),
+                "whatever",
+                false,
+                10.0,
+            ),
+            operation_span("f1000002", None, "Production", false, 20.0),
+            // Staging: a failing, slow deployment span that claims
+            // production, and an unlabelled-by-deployment staging span.
+            operation_span(
+                "f1000003",
+                Some(STAGING_DEPLOYMENT),
+                "production",
+                true,
+                900.0,
+            ),
+            operation_span("f1000004", None, "staging", true, 800.0),
+        ])
+        .await
+        .expect("store spans");
+
+    let query = SpanStatsQuery {
+        environment_id: Some(PRODUCTION),
+        ..stats_query(vec![PROJECT], 60)
+    };
+    let stats = storage
+        .query_span_stats(query.clone())
+        .await
+        .expect("span stats");
+    assert_eq!(stats.len(), 1, "{stats:?}");
+    assert_eq!(stats[0].count, 2, "production's two spans only");
+    assert_eq!(
+        stats[0].error_count, 0,
+        "staging's failures are not counted"
+    );
+    assert!(
+        stats[0].max_duration_ms < 100.0,
+        "staging's latency is not counted: {stats:?}"
+    );
+    assert_eq!(
+        storage
+            .count_span_stats(query)
+            .await
+            .expect("span stats total"),
+        1
+    );
+}
+
+/// An environment of a project the report does not cover selects nothing,
+/// in the list and in its total, without reading its deployments.
+#[tokio::test]
+async fn span_stats_for_another_projects_environment_are_empty() {
+    let mut postgres = MockDatabase::new(DatabaseBackend::Postgres);
+    for _ in 0..2 {
+        postgres = postgres.append_query_results([environment_project_row(OTHER_PROJECT)]);
+    }
+    let Some((storage, _probe, _c)) = setup_with_postgres(postgres).await else {
+        return;
+    };
+    storage
+        .store_spans(vec![operation_span(
+            "f2000001",
+            None,
+            "production",
+            false,
+            10.0,
+        )])
+        .await
+        .expect("store spans");
+    let query = SpanStatsQuery {
+        environment_id: Some(5),
+        ..stats_query(vec![PROJECT], 60)
+    };
+    assert!(storage
+        .query_span_stats(query.clone())
+        .await
+        .expect("span stats")
+        .is_empty());
+    assert_eq!(storage.count_span_stats(query).await.expect("total"), 0);
+}
+
+/// A span with no deployment matches its environment's name ignoring case
+/// beyond ASCII too, as on Postgres, whose `lower()` produced the label:
+/// ClickHouse's `lower` would leave the `É` of `ÉTAPE` upper case.
+#[tokio::test]
+async fn an_environment_label_matches_ignoring_non_ascii_case() {
+    let postgres = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results(environment_rows(&[], "Étape", "etape"));
+    let Some((storage, _probe, _c)) = setup_with_postgres(postgres).await else {
+        return;
+    };
+    storage
+        .store_spans(vec![
+            operation_span("f3000001", None, "ÉTAPE", false, 10.0),
+            operation_span("f3000002", None, "staging", false, 10.0),
+        ])
+        .await
+        .expect("store spans");
+    let spans: Vec<String> = storage
+        .query_spans(TraceQuery {
+            project_id: PROJECT,
+            environment_id: Some(1),
+            start_time: Some(Utc::now() - Duration::hours(1)),
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .expect("span list")
+        .into_iter()
+        .map(|span| span.trace_id)
+        .collect();
+    assert_eq!(spans, ["f3000001"]);
+}

@@ -3868,6 +3868,25 @@ impl TimescaleDbStorage {
         })
     }
 
+    /// The project environment `environment_id` belongs to, or `None` when
+    /// there is no such environment.
+    pub(crate) async fn environment_project(
+        &self,
+        environment_id: i32,
+    ) -> StorageResult<Option<i32>> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT project_id FROM environments WHERE id = $1",
+                [environment_id.into()],
+            ))
+            .await?;
+        Ok(row
+            .map(|row| row.try_get::<i32>("", "project_id"))
+            .transpose()?)
+    }
+
     /// What selects environment `environment_id`'s spans in project
     /// `project_id`, for a backend that cannot join the Postgres
     /// `deployments` and `environments` tables (ClickHouse): the ids of the

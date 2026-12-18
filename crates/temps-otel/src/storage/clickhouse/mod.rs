@@ -1017,9 +1017,11 @@ impl ChSpanStatsRow {
 /// ingest once stored) whose `deployment_environment` is the environment's
 /// name or slug, ignoring case. Qualified with the table, because the
 /// trace-summary queries alias aggregates under the column names.
+/// `lowerUTF8`, not `lower`: the labels come from Postgres `lower()`, which
+/// folds non-ASCII letters too, and ClickHouse `lower` only folds ASCII.
 const ENVIRONMENT_SPAN_FILTER_SQL: &str = "(has(?, spans.deployment_id) \
      OR ((spans.deployment_id IS NULL OR spans.deployment_id = 0) \
-     AND has(?, lower(spans.deployment_environment))))";
+     AND has(?, lowerUTF8(spans.deployment_environment))))";
 
 /// A value bound into a ClickHouse query, in placeholder order.
 #[derive(Clone, Debug)]
@@ -1028,6 +1030,8 @@ pub(crate) enum ChBind {
     I64(i64),
     F64(f64),
     Str(String),
+    I32s(Vec<i32>),
+    Strs(Vec<String>),
 }
 
 /// Apply an ordered bind list to a query builder.
@@ -1041,6 +1045,8 @@ pub(crate) fn bind_all(
             ChBind::I64(v) => q.bind(v),
             ChBind::F64(v) => q.bind(v),
             ChBind::Str(v) => q.bind(v),
+            ChBind::I32s(v) => q.bind(v),
+            ChBind::Strs(v) => q.bind(v),
         };
     }
     q
@@ -1052,11 +1058,15 @@ pub(crate) fn bind_all(
 /// The list and count queries MUST share this builder: a filter applied to one
 /// but not the other yields a total that disagrees with the rows.
 ///
-/// `environment_id` is **not** applied here. Resolving an environment to its
-/// deployments requires the Postgres `deployments` table, which ClickHouse
-/// cannot join against — the same limitation `query_trace_summaries` has. The
-/// caller is warned rather than silently given unfiltered numbers.
-fn build_ch_span_stats_filters(query: &SpanStatsQuery) -> (String, Vec<ChBind>) {
+/// `environment` is the query's `environment_id` resolved from Postgres
+/// ([`ClickHouseOtelStorage::span_stats_environment`]): the environment's
+/// project and what selects its spans there. It is applied as
+/// [`ENVIRONMENT_SPAN_FILTER_SQL`], the predicate the span list and trace
+/// summaries use, limited to the environment's own project.
+fn build_ch_span_stats_filters(
+    query: &SpanStatsQuery,
+    environment: Option<&(i32, crate::storage::timescaledb::EnvironmentSpanScope)>,
+) -> (String, Vec<ChBind>) {
     let mut where_parts: Vec<String> = Vec::new();
     let mut binds: Vec<ChBind> = Vec::new();
 
@@ -1104,11 +1114,13 @@ fn build_ch_span_stats_filters(query: &SpanStatsQuery) -> (String, Vec<ChBind>) 
         where_parts.push("deployment_id = ?".to_owned());
         binds.push(ChBind::I32(did));
     }
-    if query.environment_id.is_some() {
-        tracing::warn!(
-            "span-stats environment_id filter ignored: the ClickHouse backend cannot join \
-             the Postgres deployments table. Filter by deployment_id instead."
-        );
+    if let Some((project_id, scope)) = environment {
+        where_parts.push(format!(
+            "spans.project_id = ? AND {ENVIRONMENT_SPAN_FILTER_SQL}"
+        ));
+        binds.push(ChBind::I32(*project_id));
+        binds.push(ChBind::I32s(scope.deployment_ids.clone()));
+        binds.push(ChBind::Strs(scope.labels.clone()));
     }
     if let Some(ref attrs) = query.attributes {
         for (key, value) in attrs {
@@ -1571,6 +1583,41 @@ impl ClickHouseOtelStorage {
             None => Ok(None),
         }
     }
+
+    /// The span-stats `environment_id` filter resolved from Postgres. A
+    /// span-stats query may cover several projects; an environment belongs
+    /// to one, so its spans are looked for there only, and an environment
+    /// that does not exist or whose project the query does not cover
+    /// selects nothing.
+    async fn span_stats_environment(
+        &self,
+        query: &SpanStatsQuery,
+    ) -> StorageResult<SpanStatsEnvironment> {
+        let Some(environment_id) = query.environment_id else {
+            return Ok(SpanStatsEnvironment::Unfiltered);
+        };
+        let Some(project_id) = self.inner.environment_project(environment_id).await? else {
+            return Ok(SpanStatsEnvironment::Nothing);
+        };
+        if !query.project_ids.contains(&project_id) {
+            return Ok(SpanStatsEnvironment::Nothing);
+        }
+        let scope = self
+            .inner
+            .environment_span_scope(project_id, environment_id)
+            .await?;
+        Ok(SpanStatsEnvironment::Selects((project_id, scope)))
+    }
+}
+
+/// What a span-stats `environment_id` filter selects in ClickHouse.
+enum SpanStatsEnvironment {
+    /// No environment filter.
+    Unfiltered,
+    /// The environment's project, and what selects its spans there.
+    Selects((i32, crate::storage::timescaledb::EnvironmentSpanScope)),
+    /// An environment outside the queried projects, or none at all.
+    Nothing,
 }
 
 impl ClickHouseOtelStorage {
@@ -2699,7 +2746,12 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// `percentile_cont`, so the two can disagree in the last digit or two —
     /// they never disagree about which operation is the outlier.
     async fn query_span_stats(&self, query: SpanStatsQuery) -> StorageResult<Vec<SpanStats>> {
-        let (where_sql, binds) = build_ch_span_stats_filters(&query);
+        let environment = match self.span_stats_environment(&query).await? {
+            SpanStatsEnvironment::Unfiltered => None,
+            SpanStatsEnvironment::Selects(scope) => Some(scope),
+            SpanStatsEnvironment::Nothing => return Ok(Vec::new()),
+        };
+        let (where_sql, binds) = build_ch_span_stats_filters(&query, environment.as_ref());
         let limit = query.effective_limit();
         let offset = query.effective_offset();
 
@@ -2773,7 +2825,12 @@ impl OtelStorage for ClickHouseOtelStorage {
     }
 
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64> {
-        let (where_sql, binds) = build_ch_span_stats_filters(&query);
+        let environment = match self.span_stats_environment(&query).await? {
+            SpanStatsEnvironment::Unfiltered => None,
+            SpanStatsEnvironment::Selects(scope) => Some(scope),
+            SpanStatsEnvironment::Nothing => return Ok(0),
+        };
+        let (where_sql, binds) = build_ch_span_stats_filters(&query, environment.as_ref());
 
         // Mirrors the list query's GROUP BY/HAVING exactly so the total agrees
         // with the rows. `uniqExact` over the grouping tuple would be cheaper
