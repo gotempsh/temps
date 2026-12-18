@@ -36,7 +36,7 @@ use std::sync::Arc;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
 use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
-use temps_entities::{alarms, deployments, environments, projects};
+use temps_entities::{alarms, deployments, projects};
 use temps_monitoring::alarm_service::{
     AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
 };
@@ -127,7 +127,8 @@ pub enum DeploymentFailureAlarmOutcome {
     /// again, so the alarm would only stay open with nothing to fix. Its
     /// success may have been handled before this failure was published. A
     /// newer deployment that is only promoted (still waiting for its routes
-    /// to be confirmed) does not count: it can still fail and roll back.
+    /// to be confirmed) does not count on its own: it can still fail and
+    /// roll back.
     Superseded,
 }
 
@@ -413,29 +414,24 @@ impl DeploymentFailureAlarms {
 
         // The success of a newer deployment can be published, and handled,
         // before this failure is: the environment then already runs again.
-        // Promotion makes a deployment current before the proxy confirms its
-        // routes, and it can still fail and roll back then, so only a newer
-        // current deployment that completed supersedes this failure.
-        let current_deployment_id = environments::Entity::find_by_id(deployment.environment_id)
+        // Any newer deployment of the environment that completed counts, not
+        // only the current one: promotion makes a still newer deployment
+        // current before the proxy confirms its routes, and if that one rolls
+        // back, the completed one runs again without publishing another
+        // success. A newer deployment that is only promoted does not count on
+        // its own: it can still fail and roll back.
+        let completed_newer = deployments::Entity::find()
+            .filter(deployments::Column::EnvironmentId.eq(deployment.environment_id))
+            .filter(deployments::Column::Id.gt(deployment.id))
+            .filter(deployments::Column::State.is_in(SUCCEEDED_STATES))
             .one(self.db.as_ref())
             .await
-            .map_err(database("the environment"))?
-            .and_then(|environment| environment.current_deployment_id);
-        let completed_newer = match current_deployment_id.filter(|current| *current > deployment.id)
-        {
-            Some(current) => deployments::Entity::find_by_id(current)
-                .filter(deployments::Column::State.is_in(SUCCEEDED_STATES))
-                .one(self.db.as_ref())
-                .await
-                .map_err(database("the environment's current deployment"))?
-                .is_some(),
-            None => false,
-        };
-        if completed_newer {
+            .map_err(database("a newer completed deployment of the environment"))?;
+        if let Some(newer) = completed_newer {
             info!(
                 deployment_id,
                 environment_id = deployment.environment_id,
-                current_deployment_id,
+                newer_deployment_id = newer.id,
                 "Deployment failed after a newer deployment of the environment succeeded; no alarm raised"
             );
             return Ok(DeploymentFailureAlarmOutcome::Superseded);
@@ -692,7 +688,7 @@ mod tests {
     /// the cooldown check, the insert, then the project and environment the
     /// notification names.
     fn raising(mock: MockDatabase) -> MockDatabase {
-        mock.append_query_results([Vec::<temps_entities::environments::Model>::new()])
+        mock.append_query_results([Vec::<deployments::Model>::new()])
             .append_query_results([vec![project()]])
             .append_query_results([Vec::<alarms::Model>::new()])
             .append_query_results([vec![inserted_alarm(5)]])
@@ -1397,6 +1393,61 @@ mod tests {
         assert_eq!(notifications.0.lock().expect("lock").len(), 1);
     }
 
+    /// A newer deployment succeeded, then a still newer one was promoted and
+    /// waits for its routes: an older failure handled now is still
+    /// superseded, since a rollback of the promoted one restores the
+    /// succeeded one without publishing another success.
+    #[tokio::test]
+    async fn a_failure_after_a_newer_success_stays_superseded_while_another_is_promoted() {
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+
+        let Some(test_db) = database_or_skip().await else {
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment, failed) = failed_deployment_in(&db).await;
+        let now = chrono::Utc::now();
+        deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set("shop-succeeded".to_string()),
+            state: Set("completed".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("succeeded deployment");
+        current_deployment(&db, &environment, "shop-promoted", "running").await;
+
+        let notifications = Arc::new(RecordingNotifications::default());
+        let outcome = listener(
+            db.clone(),
+            notifications.clone(),
+            Arc::new(RecordingQueue::default()),
+        )
+        .on_deployment_failed(&DeploymentFailedJob {
+            deployment_id: failed.id,
+            project_id: project.id,
+            environment_id: environment.id,
+            environment_name: environment.name.clone(),
+            error_message: Some(IMAGE_PULL_FAILURE.to_string()),
+        })
+        .await
+        .expect("handled");
+
+        assert_eq!(outcome, DeploymentFailureAlarmOutcome::Superseded);
+        let raised = alarms::Entity::find()
+            .filter(alarms::Column::DeploymentId.eq(failed.id))
+            .all(db.as_ref())
+            .await
+            .expect("alarm query");
+        assert!(raised.is_empty(), "{raised:?}");
+        assert!(notifications.0.lock().expect("lock").is_empty());
+    }
+
     /// A success closes the alarms of its own and older deployments' failures,
     /// not that of a newer deployment that failed after it: the environment
     /// still runs the succeeded deployment, and the newer one needs fixing.
@@ -1424,7 +1475,9 @@ mod tests {
             }
             .insert(db.as_ref())
         };
-        let succeeded = insert("shop-succeeded", "completed")
+        // Still deploying while the failures are handled; it completes
+        // before its success is published.
+        let succeeded = insert("shop-succeeded", "running")
             .await
             .expect("succeeded deployment");
         let newer = insert("shop-newer-failed", "failed")
@@ -1447,6 +1500,14 @@ mod tests {
                 }))
                 .await;
         }
+        deployments::ActiveModel {
+            id: Set(succeeded.id),
+            state: Set("completed".to_string()),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .expect("complete the succeeded deployment");
 
         listener
             .on_job(&Job::DeploymentSucceeded(DeploymentSucceededJob {
