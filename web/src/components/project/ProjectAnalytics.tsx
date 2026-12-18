@@ -37,11 +37,13 @@ import {
   getVisitorsQueryKey,
   listAnalyticsIngestKeysOptions,
   getAnalyticsIngestKeyEndpointOptions,
+  getAnalyticsIdentitySettingsOptions,
   getProjectIngestSetupQueryKey,
   revokeAnalyticsIngestKeyMutation,
   rotateAnalyticsIngestKeyMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { useAnalyticsCheck } from './use-analytics-check'
+import { withCookielessTracker } from './analytics-tracker-snippets'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
 import { VisitorGlobePage } from '@/components/analytics/VisitorGlobe'
@@ -1045,8 +1047,20 @@ function renderBaseUrlNote(source: IngestBaseUrlSource, readFailed: boolean) {
   return null
 }
 
+/**
+ * Whether the project's tracker snippets must tell the tracker to store
+ * nothing on the device. New projects start cookieless.
+ */
+function useCookielessTracker(projectId: number): boolean {
+  const identity = useQuery(
+    getAnalyticsIdentitySettingsOptions({ path: { project_id: projectId } })
+  )
+  return identity.data?.mode === 'cookieless'
+}
+
 function IngestKeySetup({ project }: ProjectAnalyticsProps) {
   const queryClient = useQueryClient()
+  const cookieless = useCookielessTracker(project.id)
   const [revokeTarget, setRevokeTarget] =
     React.useState<AnalyticsIngestKey | null>(null)
   // The public address comes from the project's own analytics endpoint, not
@@ -1330,14 +1344,17 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
             <CodeBlock
               title="layout.tsx"
               language="tsx"
-              code={`import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
+              code={withCookielessTracker(
+                `import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
 
 <TempsAnalyticsProvider
   basePath="${baseUrl}"
   ingestKey="${keySnippetValue}"
 >
   {children}
-</TempsAnalyticsProvider>`}
+</TempsAnalyticsProvider>`,
+                cookieless
+              )}
               showCopy
             />
           </TabsContent>
@@ -1345,12 +1362,15 @@ function IngestKeySetup({ project }: ProjectAnalyticsProps) {
             <CodeBlock
               title="index.html"
               language="html"
-              code={`<script
+              code={withCookielessTracker(
+                `<script
   defer
   data-base-path="${baseUrl}"
   data-ingest-key="${keySnippetValue}"
   src="https://cdn.jsdelivr.net/npm/@temps-sdk/analytics-browser@latest/dist/temps.min.js">
-</script>`}
+</script>`,
+                cookieless
+              )}
               showCopy
             />
           </TabsContent>
@@ -1425,6 +1445,7 @@ function AnalyticsSetup({ project }: ProjectAnalyticsProps) {
   )
   const [selectedPackageManager, setSelectedPackageManager] =
     React.useState('npm')
+  const cookieless = useCookielessTracker(project.id)
 
   // Package manager commands
   const getInstallCommand = (basePackage: string) => {
@@ -1655,8 +1676,12 @@ export default function App() {
     },
   ]
 
-  const selectedFrameworkData =
+  const chosenFramework =
     frameworks.find((f) => f.id === selectedFramework) || frameworks[0]
+  const selectedFrameworkData = {
+    ...chosenFramework,
+    setupCode: withCookielessTracker(chosenFramework.setupCode, cookieless),
+  }
   const isExternal = selectedFramework === 'external'
   const isPlainHttp = selectedFramework === PLAIN_HTTP_OPTION
 
