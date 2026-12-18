@@ -120979,7 +120979,14 @@
             "description": "Invalid request, or the model is not served by Anthropic"
           },
           "401": {
-            "description": "Unauthorized"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details"
           },
           "403": {
             "content": {
@@ -120987,9 +120994,14 @@
                 "schema": {
                   "$ref": "#/components/schemas/AnthropicErrorResponse"
                 }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
               }
             },
-            "description": "Missing ai_gateway:execute, or model not allowed"
+            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape"
           },
           "404": {
             "content": {
@@ -121023,6 +121035,16 @@
               }
             },
             "description": "Internal error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Anthropic refused the shared key's credentials, or could not be reached"
           },
           "529": {
             "content": {
@@ -121119,7 +121141,14 @@
             "description": "Invalid request, or the model is not served by Anthropic"
           },
           "401": {
-            "description": "Unauthorized"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details"
           },
           "403": {
             "content": {
@@ -121127,9 +121156,14 @@
                 "schema": {
                   "$ref": "#/components/schemas/AnthropicErrorResponse"
                 }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
               }
             },
-            "description": "Missing ai_gateway:execute, or model not allowed"
+            "description": "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape"
           },
           "404": {
             "content": {
@@ -121152,7 +121186,7 @@
                 }
               }
             },
-            "description": "Project rate limit reached"
+            "description": "Project rate limit reached (a spent budget does not refuse a count)"
           },
           "500": {
             "content": {
@@ -121163,6 +121197,16 @@
               }
             },
             "description": "Internal error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicErrorResponse"
+                }
+              }
+            },
+            "description": "Anthropic refused the shared key's credentials, or could not be reached"
           }
         },
         "security": [

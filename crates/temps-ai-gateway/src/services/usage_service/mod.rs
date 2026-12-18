@@ -605,6 +605,66 @@ impl UsageService {
         .await
     }
 
+    /// What one request is recorded as costing, and whether a known price
+    /// gave it: the figure its usage row would carry.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the token counts and their context a usage row is priced from"
+    )]
+    async fn price<C: sea_orm::ConnectionTrait>(
+        &self,
+        connection: &C,
+        provider: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache: PromptTokensDetails,
+        count: UsageCount,
+    ) -> (i64, bool) {
+        let catalogue = self
+            .estimate_cost_microcents(
+                connection,
+                provider,
+                model,
+                input_tokens,
+                output_tokens,
+                cache,
+            )
+            .await;
+        recorded_cost_microcents(
+            provider,
+            model,
+            catalogue,
+            input_tokens,
+            output_tokens,
+            cache,
+            count,
+        )
+    }
+
+    /// The cost one request's usage row would record, for a request whose row
+    /// could not be written but whose spend must still count.
+    pub(crate) async fn request_cost_microcents(
+        &self,
+        provider: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache: PromptTokensDetails,
+    ) -> i64 {
+        self.price(
+            self.db.as_ref(),
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            cache,
+            UsageCount::OneRequest,
+        )
+        .await
+        .0
+    }
+
     /// Estimate a request's cost from the model catalogue's published price,
     /// read from entries of the serving `provider`'s keys only.
     /// `None` when the catalogue publishes no price for the model. A failed
@@ -686,25 +746,16 @@ impl UsageService {
         let (estimated_cost_microcents, price_known) = if estimated_cost_microcents > 0 {
             (estimated_cost_microcents, true)
         } else {
-            let catalogue = self
-                .estimate_cost_microcents(
-                    connection,
-                    provider,
-                    model,
-                    input_tokens,
-                    output_tokens,
-                    cache,
-                )
-                .await;
-            recorded_cost_microcents(
+            self.price(
+                connection,
                 provider,
                 model,
-                catalogue,
                 input_tokens,
                 output_tokens,
                 cache,
                 count,
             )
+            .await
         };
         let record = ai_usage_logs::ActiveModel {
             timestamp: Set(chrono::Utc::now()),

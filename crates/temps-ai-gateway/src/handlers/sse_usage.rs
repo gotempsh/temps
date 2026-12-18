@@ -27,6 +27,8 @@ enum AnthropicEvent {
     Other,
     MessageStart,
     MessageDelta,
+    /// An `error` event: the stream failed after its 200 status was sent.
+    Error,
 }
 
 /// Bits of the Anthropic usage fields a line set to a number.
@@ -278,6 +280,7 @@ impl JsonUsage {
                     self.event = match value.as_ref().and_then(|v| v.as_str()) {
                         Some("message_start") => AnthropicEvent::MessageStart,
                         Some("message_delta") => AnthropicEvent::MessageDelta,
+                        Some("error") => AnthropicEvent::Error,
                         _ => AnthropicEvent::Other,
                     };
                 }
@@ -559,6 +562,8 @@ pub(super) struct SseUsage {
     cache: PromptTokensDetails,
     /// Anthropic only: the usage accumulated over the stream's events.
     anthropic: AnthropicTotals,
+    /// Anthropic only: the stream carried an `error` event.
+    errored: bool,
 }
 
 impl SseUsage {
@@ -569,7 +574,14 @@ impl SseUsage {
             ignored: false,
             cache: PromptTokensDetails::default(),
             anthropic: AnthropicTotals::default(),
+            errored: false,
         }
+    }
+
+    /// Whether the stream reported a failure in an event of its own, after
+    /// a successful status: Anthropic sends `overloaded_error` and others so.
+    pub(super) fn errored(&self) -> bool {
+        self.errored
     }
 
     /// The cached share of the usage the last `finish_line` returned.
@@ -615,6 +627,9 @@ impl SseUsage {
         };
         if usage.is_some() && !self.json.anthropic() {
             self.cache = self.json.cache;
+        }
+        if data && self.json.complete() && self.json.event == AnthropicEvent::Error {
+            self.errored = true;
         }
         let kind = self.json.kind;
         // Reuse the bounded stack allocation across data lines.
@@ -946,6 +961,47 @@ mod tests {
         ] {
             assert_eq!(anthropic(&format!("{line}\n"), 3).0, None, "{line}");
         }
+    }
+
+    #[test]
+    fn an_anthropic_error_event_marks_the_stream_failed() {
+        let errored = |stream: &str, kind: UsageKind| {
+            let mut parser = SseUsage::new(kind);
+            for chunk in stream.as_bytes().chunks(3) {
+                parser.push(chunk, |_, _, _| {});
+            }
+            parser.finish_line();
+            parser.errored()
+        };
+        let failed = concat!(
+            "event: message_start\n",
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            "\n\nevent: error\n",
+            r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            "\n\n",
+        );
+        assert!(errored(failed, UsageKind::AnthropicMessages));
+        // Without the final line feed too.
+        assert!(errored(failed.trim_end(), UsageKind::AnthropicMessages));
+        for fine in [
+            // "error" as content, or a nested type, is no error event.
+            r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"type\":\"error\"}"}}"#,
+            r#"data: {"type":"content_block_start","content_block":{"type":"error"}}"#,
+            // A later type replaces the first, like serde.
+            r#"data: {"type":"error","type":"ping"}"#,
+            // Malformed JSON.
+            r#"data: {"type":"error""#,
+        ] {
+            assert!(
+                !errored(&format!("{fine}\n"), UsageKind::AnthropicMessages),
+                "{fine}"
+            );
+        }
+        // Another provider's stream has no such event.
+        assert!(!errored(
+            "data: {\"type\":\"error\"}\n",
+            UsageKind::ChatCompletions
+        ));
     }
 
     #[test]

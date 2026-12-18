@@ -30,6 +30,92 @@ use crate::types::*;
 /// How long a stream whose caller disconnected is read for its token counts.
 const MAX_DRAIN: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Attempts at writing a reply's usage row, and the wait before the first
+/// retry (doubled for each next one). A short outage of the database is
+/// ridden out; a longer one is logged and its spend kept in the ledger.
+const USAGE_WRITE_ATTEMPTS: u32 = 4;
+const USAGE_WRITE_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One reply's usage, as its row records it.
+pub(crate) struct UsageEntry {
+    pub user_id: Option<i32>,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub latency_ms: i32,
+    pub status: i16,
+    pub is_streaming: bool,
+    pub is_byok: bool,
+    pub cache: PromptTokensDetails,
+    pub ai_context: AiRequestContext,
+}
+
+/// Write a reply's usage row and settle its budget hold at what it cost.
+///
+/// The reply is already paid for, so its spend must count even when the row
+/// cannot be written: the write is retried with backoff, and if every attempt
+/// fails the cost is priced without the row and kept in the ledger as spent,
+/// never released, so the project cannot spend past its budget.
+pub(crate) async fn record_usage(
+    usage_service: &UsageService,
+    reservation: Option<BudgetReservation>,
+    entry: UsageEntry,
+) {
+    let retry = temps_core::retry::RetryConfig::new(USAGE_WRITE_ATTEMPTS)
+        .with_base_delay(USAGE_WRITE_FIRST_RETRY)
+        .with_max_delay(USAGE_WRITE_FIRST_RETRY * 8);
+    let written = retry
+        .retry(|| {
+            usage_service.log_usage_with_context(
+                entry.user_id,
+                &entry.provider,
+                &entry.model,
+                entry.input_tokens,
+                entry.output_tokens,
+                entry.latency_ms,
+                0,
+                entry.status,
+                entry.is_streaming,
+                entry.is_byok,
+                entry.cache,
+                &entry.ai_context,
+            )
+        })
+        .await;
+    match written {
+        Ok(cost) => settle(reservation, cost),
+        Err(write_error) => {
+            let cost = usage_service
+                .request_cost_microcents(
+                    &entry.provider,
+                    &entry.model,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    entry.cache,
+                )
+                .await;
+            error!(
+                project_id = ?entry.ai_context.project_id,
+                token_id = ?entry.ai_context.token_id,
+                user_id = ?entry.user_id,
+                request_id = ?entry.ai_context.request_id,
+                provider = entry.provider,
+                model = entry.model,
+                input_tokens = entry.input_tokens,
+                output_tokens = entry.output_tokens,
+                cost_microcents = cost,
+                attempts = USAGE_WRITE_ATTEMPTS,
+                error = %write_error,
+                "Could not record AI usage; its cost stays counted against the project's budget"
+            );
+            if let Some(reservation) = reservation {
+                reservation.keep_unrecorded(cost);
+            }
+        }
+    }
+}
+
 /// Extract BYOK overrides from request headers.
 pub(crate) fn extract_byok(headers: &HeaderMap) -> ByokOverride {
     ByokOverride {
@@ -179,7 +265,7 @@ pub(crate) fn wrap_stream_with_usage_tracking(
                     cw.store(cache.cache_write_tokens, std::sync::atomic::Ordering::Relaxed);
                 });
             }
-            if result.is_err() {
+            if result.is_err() || parser.errored() {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             yield result;
@@ -192,6 +278,9 @@ pub(crate) fn wrap_stream_with_usage_tracking(
             ct.store(output, std::sync::atomic::Ordering::Relaxed);
             cr.store(cache.cached_tokens, std::sync::atomic::Ordering::Relaxed);
             cw.store(cache.cache_write_tokens, std::sync::atomic::Ordering::Relaxed);
+        }
+        if parser.errored() {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     };
 
@@ -231,26 +320,24 @@ pub(crate) fn wrap_stream_with_usage_tracking(
                 );
             }
             tokio::spawn(async move {
-                match usage_service
-                    .log_usage_with_context(
+                record_usage(
+                    &usage_service,
+                    reservation,
+                    UsageEntry {
                         user_id,
-                        &provider,
-                        &model,
-                        input,
-                        output,
+                        provider,
+                        model,
+                        input_tokens: input,
+                        output_tokens: output,
                         latency_ms,
-                        0,
                         status,
-                        true, // streaming
+                        is_streaming: true,
                         is_byok,
                         cache,
-                        &ai_context,
-                    )
-                    .await
-                {
-                    Ok(cost) => settle(reservation, cost),
-                    Err(e) => error!(error = %e, "Failed to log streaming AI usage"),
-                }
+                        ai_context,
+                    },
+                )
+                .await;
             });
         })),
     };
@@ -642,6 +729,17 @@ pub(crate) async fn enforce_project_limits(
             .map(|_| ()),
         None => Ok(()),
     }
+}
+
+/// The rate limit alone, for a deployment token's request that spends nothing
+/// (a token count): a spent or fully held budget does not refuse it.
+pub(crate) async fn enforce_rate_limit(
+    app_state: &AiGatewayAppState,
+    auth: &temps_authz::AuthContext,
+) -> Result<(), AiGatewayError> {
+    // A request that costs the operator nothing is the caller-funded case:
+    // the budget does not apply, the rate limit does.
+    enforce_project_limits(app_state, auth, true).await
 }
 
 /// [`enforce_project_limits`] for a request sent to a model, whose estimated
@@ -1202,6 +1300,106 @@ async fn embeddings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usage_entry() -> UsageEntry {
+        UsageEntry {
+            user_id: None,
+            provider: "anthropic".to_string(),
+            model: "claude-opus-5-5".to_string(),
+            input_tokens: 1_000,
+            output_tokens: 500,
+            latency_ms: 10,
+            status: 200,
+            is_streaming: false,
+            is_byok: false,
+            cache: PromptTokensDetails::default(),
+            ai_context: AiRequestContext {
+                project_id: Some(7),
+                token_id: Some(11),
+                ..AiRequestContext::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paid_reply_whose_usage_cannot_be_written_stays_spent() {
+        let failing = || sea_orm::DbErr::Custom("connection reset".to_string());
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors((0..32).map(|_| failing()))
+                .append_exec_errors((0..32).map(|_| failing()))
+                .into_connection(),
+        );
+        let usage_service = UsageService::new(db.clone());
+        let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
+        ledger.finish_read(7, 0, 0);
+        let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
+
+        record_usage(&usage_service, Some(reservation), usage_entry()).await;
+
+        // Every write was tried, and the hold was not just released: the
+        // reply's cost stays counted for the rest of the month.
+        drop(usage_service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        let inserts = log
+            .iter()
+            .filter(|entry| format!("{entry:?}").contains("INSERT INTO"))
+            .count();
+        assert_eq!(inserts, USAGE_WRITE_ATTEMPTS as usize);
+        assert_eq!(ledger.spend_of(7).1, 0);
+        let kept = ledger.unrecorded_of(7);
+        assert!(kept > 0, "the cost was lost");
+        assert_eq!(
+            ledger.reserve(7, kept, 10).unwrap_err(),
+            crate::services::budget_reservation::Refused::Spent { used: kept }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_usage_write_that_succeeds_on_a_retry_settles_normally() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // Price lookup, then a failed insert; price lookup, then the row.
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_query_results([Vec::<temps_entities::ai_provider_models::Model>::new()])
+                .append_query_results([vec![temps_entities::ai_usage_logs::Model {
+                    id: 1,
+                    timestamp: chrono::Utc::now(),
+                    user_id: None,
+                    provider: "anthropic".to_string(),
+                    model: "claude-opus-5-5".to_string(),
+                    input_tokens: 1_000,
+                    output_tokens: 500,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    latency_ms: 10,
+                    estimated_cost_microcents: 0,
+                    status: 200,
+                    is_streaming: false,
+                    is_byok: false,
+                    conversation_id: None,
+                    tags: Vec::new(),
+                    request_id: None,
+                    trace_id: None,
+                    project_id: Some(7),
+                    token_id: Some(11),
+                    price_known: Some(true),
+                }]])
+                .into_connection(),
+        );
+        let usage_service = UsageService::new(db);
+        let ledger = Arc::new(crate::services::budget_reservation::SpendLedger::default());
+        ledger.finish_read(7, 0, 0);
+        let reservation = ledger.reserve(7, 1_000_000_000, 10).unwrap();
+
+        record_usage(&usage_service, Some(reservation), usage_entry()).await;
+
+        let (_, reserved, settled) = ledger.spend_of(7);
+        assert_eq!(reserved, 0);
+        assert!(settled > 0);
+        assert_eq!(ledger.unrecorded_of(7), 0);
+    }
 
     // Helper to build a chat completion request
     fn sample_chat_request() -> ChatCompletionRequest {
@@ -2033,7 +2231,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_that_reports_no_usage_still_logs_one_row() {
         use sea_orm::{DatabaseBackend, MockDatabase};
-        use temps_entities::{ai_provider_models, ai_usage_logs};
+        use temps_entities::ai_usage_logs;
         use tokio_stream::StreamExt;
 
         for (fails, status) in [(false, 200), (true, 502)] {
@@ -2048,9 +2246,9 @@ mod tests {
             } else {
                 vec![Ok(Bytes::from_static(b"data: {}\n\n"))]
             };
+            // No tokens means no price lookup: the row is the only query.
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([Vec::<ai_provider_models::Model>::new()])
                     .append_query_results([vec![ai_usage_logs::Model {
                         cache_read_tokens: 0,
                         cache_write_tokens: 0,

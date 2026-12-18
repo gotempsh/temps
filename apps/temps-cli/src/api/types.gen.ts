@@ -57799,11 +57799,11 @@ export type CountTokensErrors = {
      */
     400: AnthropicErrorResponse;
     /**
-     * Unauthorized
+     * No valid Temps credential, answered before the request is read: RFC 7807 Problem Details
      */
-    401: unknown;
+    401: ProblemDetails;
     /**
-     * Missing ai_gateway:execute, or model not allowed
+     * Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape
      */
     403: AnthropicErrorResponse;
     /**
@@ -57815,13 +57815,17 @@ export type CountTokensErrors = {
      */
     413: unknown;
     /**
-     * Project rate limit reached
+     * Project rate limit reached (a spent budget does not refuse a count)
      */
     429: AnthropicErrorResponse;
     /**
      * Internal error
      */
     500: AnthropicErrorResponse;
+    /**
+     * Anthropic refused the shared key's credentials, or could not be reached
+     */
+    502: AnthropicErrorResponse;
 };
 
 export type CountTokensError = CountTokensErrors[keyof CountTokensErrors];

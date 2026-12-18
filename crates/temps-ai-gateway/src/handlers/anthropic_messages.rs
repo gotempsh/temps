@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
 };
 use temps_authz::{permission_guard, AuthContext, RequireAuth};
-use temps_core::problemdetails::Problem;
+use temps_core::problemdetails::{Problem, ProblemDetails};
 use tracing::{error, info};
 use utoipa::OpenApi;
 
@@ -32,9 +32,9 @@ use super::sse_usage::UsageKind;
 use crate::anthropic_types::*;
 use crate::error::AiGatewayError;
 use crate::handlers::gateway::{
-    credential_type_str, enforce_project_limits, error_parts, extract_ai_context, extract_byok,
-    log_failed_request, reject_deployment_token_base_url, reserve_sized_project_budget, settle,
-    wrap_stream_with_usage_tracking, FailedRequest,
+    credential_type_str, enforce_rate_limit, error_parts, extract_ai_context, extract_byok,
+    log_failed_request, record_usage, reject_deployment_token_base_url,
+    reserve_sized_project_budget, wrap_stream_with_usage_tracking, FailedRequest, UsageEntry,
 };
 use crate::handlers::types::AiGatewayAppState;
 use crate::providers::anthropic_native::ReplyHeaders;
@@ -42,8 +42,9 @@ use crate::providers::openai_native::UpstreamReply;
 use crate::services::anthropic_messages::{
     anthropic_headers, MessagesOutcome, MessagesRequest, MAX_MESSAGES_BODY_BYTES,
 };
-use crate::services::budget_reservation::ExpectedTokens;
+use crate::services::budget_reservation::{BudgetReservation, ExpectedTokens};
 use crate::services::gateway_service::{ByokOverride, CredentialType};
+use crate::services::usage_service::AiRequestContext;
 use crate::types::PromptTokensDetails;
 
 #[derive(OpenApi)]
@@ -131,12 +132,25 @@ fn prepare(
 
 /// Forward a complete provider reply: its status and bytes, as JSON that is
 /// never sniffed or cached, with the reply headers the SDKs read.
+///
+/// Anthropic refusing the shared key's credentials (401 or 403) is the
+/// exception: its body could echo the operator's key, so the caller gets the
+/// gateway's fixed message instead, as on the other routes.
 fn reply_response(
     reply: UpstreamReply,
     forwarded: ReplyHeaders,
+    model: &str,
     provider_id: &'static str,
     credential_type: CredentialType,
 ) -> Response {
+    let upstream = reply.status.as_u16();
+    if credential_type == CredentialType::System && matches!(upstream, 401 | 403) {
+        return anthropic_error(AiGatewayError::UpstreamError {
+            model: model.to_string(),
+            status: upstream,
+            message: String::new(),
+        });
+    }
     let status = StatusCode::from_u16(reply.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder()
         .status(status)
@@ -179,12 +193,13 @@ fn reply_response(
     responses(
         (status = 200, description = "A message when stream is false; Anthropic's server-sent events when stream is true", content((AnthropicMessage = "application/json"), (AnthropicStreamEvent = "text/event-stream"))),
         (status = 400, description = "Invalid request, or the model is not served by Anthropic", body = AnthropicErrorResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Missing ai_gateway:execute, or model not allowed", body = AnthropicErrorResponse),
+        (status = 401, description = "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details", content((ProblemDetails = "application/problem+json"))),
+        (status = 403, description = "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape", content((ProblemDetails = "application/problem+json"), (AnthropicErrorResponse = "application/json"))),
         (status = 404, description = "Model or provider not configured", body = AnthropicErrorResponse),
         (status = 413, description = "Request body larger than 32 MiB"),
         (status = 429, description = "Project rate limit or budget reached, or Anthropic rate limited the request", body = AnthropicErrorResponse),
         (status = 500, description = "Internal error", body = AnthropicErrorResponse),
+        (status = 502, description = "Anthropic refused the shared key's credentials, or could not be reached", body = AnthropicErrorResponse),
         (status = 529, description = "Anthropic is overloaded", body = AnthropicErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -201,6 +216,13 @@ async fn create_message(
         Ok(prepared) => prepared,
         Err(error) => return Ok(anthropic_error(error)),
     };
+    if let Err(error) = app_state
+        .provider_model_service
+        .ensure_model_allowed(auth.project_id(), &request.model)
+        .await
+    {
+        return Ok(anthropic_error(error));
+    }
     // Sized from the body only when a budget applies, by reading its bytes:
     // a large body is never built into a tree. It was parsed as JSON above,
     // so the fallback is not expected; it holds the most a request may.
@@ -213,148 +235,178 @@ async fn create_message(
             Ok(reservation) => reservation,
             Err(limit_error) => return Ok(anthropic_error(limit_error)),
         };
-    let ai_context = extract_ai_context(&headers).attributed_to(&auth);
-    let start = Instant::now();
-    let user_id = auth.user_id_opt();
-    let model = request.model.clone();
-
-    let (outcome, served_by) = match app_state
-        .anthropic_messages_service
-        .create_message(&request, &byok)
-        .await
-    {
-        Ok(result) => result,
-        Err(call_error) => {
-            error!(model, error = %call_error, "AI gateway Anthropic Messages request failed");
-            log_failed_request(
-                &app_state,
-                FailedRequest {
-                    user_id,
-                    model: &model,
-                    byok: &byok,
-                    start,
-                    is_streaming: request.stream,
-                    ai_context: &ai_context,
-                },
-                &call_error,
-            );
-            return Ok(anthropic_error(call_error));
-        }
+    let call = MessageCall {
+        app_state,
+        request,
+        byok,
+        reservation,
+        ai_context: extract_ai_context(&headers).attributed_to(&auth),
+        user_id: auth.user_id_opt(),
     };
-    let credential_type = served_by.credential_type;
-    let provider_id = served_by.provider_id;
-    let is_byok = credential_type == CredentialType::Byok;
+    // Sent from a task of its own: a caller that disconnects drops this
+    // handler, but Anthropic still bills the reply, so it is read, recorded
+    // and settled against the budget all the same.
+    match tokio::spawn(call.send()).await {
+        Ok(response) => Ok(response),
+        Err(join_error) => {
+            error!(error = %join_error, "AI gateway Anthropic Messages task failed");
+            Ok(anthropic_error(AiGatewayError::Internal {
+                message: "The Messages request failed unexpectedly".to_string(),
+            }))
+        }
+    }
+}
 
-    app_state.telemetry.report_once(
-        "ai_gateway_first_request",
-        temps_core::telemetry::TelemetryEvent::new(
-            temps_core::telemetry::TelemetryEventKind::AiGatewayFirstRequest,
-        )
-        .with("provider", provider_id),
-    );
+/// A Messages request admitted by the handler, with all it needs to be sent,
+/// recorded and settled without the handler.
+struct MessageCall {
+    app_state: Arc<AiGatewayAppState>,
+    request: MessagesRequest,
+    byok: ByokOverride,
+    reservation: Option<BudgetReservation>,
+    ai_context: AiRequestContext,
+    user_id: Option<i32>,
+}
 
-    match outcome {
-        MessagesOutcome::Reply {
-            reply,
-            headers: forwarded,
-            usage,
-        } => {
-            let latency_ms = start.elapsed().as_millis() as i32;
-            // A reply with no usage still happened: it's logged with zero
-            // tokens, never an estimate.
-            let (input_tokens, output_tokens, cache) =
-                usage.map_or((0, 0, PromptTokensDetails::default()), |usage| {
-                    (
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
-                        usage.prompt_tokens_details.unwrap_or_default(),
-                    )
-                });
-            let status = reply.status.as_u16() as i16;
-            let usage_service = app_state.usage_service.clone();
-            let logged_model = model.clone();
-            tokio::spawn(async move {
-                match usage_service
-                    .log_usage_with_context(
+impl MessageCall {
+    async fn send(self) -> Response {
+        let MessageCall {
+            app_state,
+            request,
+            byok,
+            reservation,
+            ai_context,
+            user_id,
+        } = self;
+        let start = Instant::now();
+        let model = request.model.clone();
+
+        let (outcome, served_by) = match app_state
+            .anthropic_messages_service
+            .create_message(&request, &byok)
+            .await
+        {
+            Ok(result) => result,
+            Err(call_error) => {
+                error!(model, error = %call_error, "AI gateway Anthropic Messages request failed");
+                log_failed_request(
+                    &app_state,
+                    FailedRequest {
                         user_id,
-                        provider_id,
-                        &logged_model,
+                        model: &model,
+                        byok: &byok,
+                        start,
+                        is_streaming: request.stream,
+                        ai_context: &ai_context,
+                    },
+                    &call_error,
+                );
+                return anthropic_error(call_error);
+            }
+        };
+        let credential_type = served_by.credential_type;
+        let provider_id = served_by.provider_id;
+        let is_byok = credential_type == CredentialType::Byok;
+
+        app_state.telemetry.report_once(
+            "ai_gateway_first_request",
+            temps_core::telemetry::TelemetryEvent::new(
+                temps_core::telemetry::TelemetryEventKind::AiGatewayFirstRequest,
+            )
+            .with("provider", provider_id),
+        );
+
+        match outcome {
+            MessagesOutcome::Reply {
+                reply,
+                headers: forwarded,
+                usage,
+            } => {
+                let latency_ms = start.elapsed().as_millis() as i32;
+                // A reply with no usage still happened: it's logged with zero
+                // tokens, never an estimate.
+                let (input_tokens, output_tokens, cache) =
+                    usage.map_or((0, 0, PromptTokensDetails::default()), |usage| {
+                        (
+                            usage.prompt_tokens,
+                            usage.completion_tokens,
+                            usage.prompt_tokens_details.unwrap_or_default(),
+                        )
+                    });
+                let status = reply.status.as_u16();
+                tokio::spawn({
+                    let usage_service = app_state.usage_service.clone();
+                    let entry = UsageEntry {
+                        user_id,
+                        provider: provider_id.to_string(),
+                        model: model.clone(),
                         input_tokens,
                         output_tokens,
                         latency_ms,
-                        0,
-                        status,
-                        false,
+                        status: status as i16,
+                        // A streamed request Anthropic refused with an HTTP
+                        // error was still asked for as a stream.
+                        is_streaming: request.stream,
                         is_byok,
                         cache,
-                        &ai_context,
-                    )
-                    .await
-                {
-                    Ok(cost) => settle(reservation, cost),
-                    Err(log_error) => {
-                        error!(error = %log_error, "Failed to log AI Anthropic Messages usage");
-                    }
-                }
-            });
-            info!(
-                model,
-                user_id = ?user_id,
-                status = reply.status.as_u16(),
-                latency_ms,
-                credential_type = credential_type_str(credential_type),
-                "AI gateway Anthropic Messages request completed"
-            );
-            Ok(reply_response(
-                reply,
-                forwarded,
-                provider_id,
-                credential_type,
-            ))
-        }
-        MessagesOutcome::Stream {
-            stream,
-            headers: forwarded,
-        } => {
-            info!(
-                model,
-                user_id = ?user_id,
-                streaming = true,
-                credential_type = credential_type_str(credential_type),
-                "AI gateway Anthropic Messages streaming request started"
-            );
-            let wrapped = wrap_stream_with_usage_tracking(
-                stream,
-                app_state.usage_service.clone(),
-                user_id,
-                provider_id.to_string(),
-                model,
-                start,
-                is_byok,
-                ai_context,
-                UsageKind::AnthropicMessages,
-                reservation,
-            );
-            let mut builder = Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/event-stream")
-                .header("cache-control", "no-store")
-                .header("x-content-type-options", "nosniff")
-                .header("x-temps-provider", provider_id)
-                .header(
-                    "x-temps-credential-type",
-                    credential_type_str(credential_type),
+                        ai_context,
+                    };
+                    async move { record_usage(&usage_service, reservation, entry).await }
+                });
+                info!(
+                    model,
+                    user_id = ?user_id,
+                    status,
+                    latency_ms,
+                    credential_type = credential_type_str(credential_type),
+                    "AI gateway Anthropic Messages request completed"
                 );
-            for (name, value) in forwarded {
-                builder = builder.header(name, value);
+                reply_response(reply, forwarded, &model, provider_id, credential_type)
             }
-            match builder.body(Body::from_stream(wrapped)) {
-                Ok(response) => Ok(response),
-                Err(build_error) => {
-                    error!(error = %build_error, "Failed to build Anthropic streaming response");
-                    Ok(anthropic_error(AiGatewayError::Internal {
-                        message: "Failed to build streaming response".to_string(),
-                    }))
+            MessagesOutcome::Stream {
+                stream,
+                headers: forwarded,
+            } => {
+                info!(
+                    model,
+                    user_id = ?user_id,
+                    streaming = true,
+                    credential_type = credential_type_str(credential_type),
+                    "AI gateway Anthropic Messages streaming request started"
+                );
+                let wrapped = wrap_stream_with_usage_tracking(
+                    stream,
+                    app_state.usage_service.clone(),
+                    user_id,
+                    provider_id.to_string(),
+                    model,
+                    start,
+                    is_byok,
+                    ai_context,
+                    UsageKind::AnthropicMessages,
+                    reservation,
+                );
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .header("cache-control", "no-store")
+                    .header("x-content-type-options", "nosniff")
+                    .header("x-temps-provider", provider_id)
+                    .header(
+                        "x-temps-credential-type",
+                        credential_type_str(credential_type),
+                    );
+                for (name, value) in forwarded {
+                    builder = builder.header(name, value);
+                }
+                match builder.body(Body::from_stream(wrapped)) {
+                    Ok(response) => response,
+                    Err(build_error) => {
+                        error!(error = %build_error, "Failed to build Anthropic streaming response");
+                        anthropic_error(AiGatewayError::Internal {
+                            message: "Failed to build streaming response".to_string(),
+                        })
+                    }
                 }
             }
         }
@@ -374,12 +426,13 @@ async fn create_message(
     responses(
         (status = 200, description = "Input tokens the request would use", body = AnthropicTokenCount),
         (status = 400, description = "Invalid request, or the model is not served by Anthropic", body = AnthropicErrorResponse),
-        (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Missing ai_gateway:execute, or model not allowed", body = AnthropicErrorResponse),
+        (status = 401, description = "No valid Temps credential, answered before the request is read: RFC 7807 Problem Details", content((ProblemDetails = "application/problem+json"))),
+        (status = 403, description = "Missing ai_gateway:execute, answered as RFC 7807 Problem Details; or the project's model policy does not allow the model, or Anthropic refused a caller's own key, in Anthropic's error shape", content((ProblemDetails = "application/problem+json"), (AnthropicErrorResponse = "application/json"))),
         (status = 404, description = "Model or provider not configured", body = AnthropicErrorResponse),
         (status = 413, description = "Request body larger than 32 MiB"),
-        (status = 429, description = "Project rate limit reached", body = AnthropicErrorResponse),
-        (status = 500, description = "Internal error", body = AnthropicErrorResponse)
+        (status = 429, description = "Project rate limit reached (a spent budget does not refuse a count)", body = AnthropicErrorResponse),
+        (status = 500, description = "Internal error", body = AnthropicErrorResponse),
+        (status = 502, description = "Anthropic refused the shared key's credentials, or could not be reached", body = AnthropicErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -395,11 +448,16 @@ async fn count_tokens(
         Ok(prepared) => prepared,
         Err(error) => return Ok(anthropic_error(error)),
     };
-    // Counting is free: it counts toward the rate limit but holds no budget
-    // and records no usage.
-    if let Err(limit_error) =
-        enforce_project_limits(&app_state, &auth, byok.is_caller_funded()).await
+    if let Err(error) = app_state
+        .provider_model_service
+        .ensure_model_allowed(auth.project_id(), &request.model)
+        .await
     {
+        return Ok(anthropic_error(error));
+    }
+    // Counting is free: it counts toward the rate limit, but a spent budget
+    // does not refuse it, and it holds no budget and records no usage.
+    if let Err(limit_error) = enforce_rate_limit(&app_state, &auth).await {
         return Ok(anthropic_error(limit_error));
     }
     match app_state
@@ -410,6 +468,7 @@ async fn count_tokens(
         Ok((reply, forwarded, served_by)) => Ok(reply_response(
             reply,
             forwarded,
+            &request.model,
             served_by.provider_id,
             served_by.credential_type,
         )),
@@ -468,9 +527,13 @@ mod tests {
         headers: &[(&str, &str)],
         body: impl Into<Body>,
     ) -> (StatusCode, HeaderMap, serde_json::Value) {
-        // No query is expected: every request here is decided before the
-        // gateway looks up a key.
-        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        // The only query expected is the project's model policy, and none is
+        // set: every request here is decided before the gateway looks up a key.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<temps_entities::ai_gateway_config::Model>::new()])
+                .into_connection(),
+        );
         let state =
             crate::handlers::types::test_app_state(db, Arc::new(temps_core::NoopAuditLogger));
         let (status, headers, bytes) = call(state, auth, path, headers, body).await;
@@ -527,7 +590,7 @@ mod tests {
     #[tokio::test]
     async fn a_deployment_token_without_gateway_access_is_forbidden() {
         for path in ["/ai/v1/messages", "/ai/v1/messages/count_tokens"] {
-            let (status, _, _) = send(
+            let (status, headers, body) = send(
                 Some(token(vec![DeploymentTokenPermission::AnalyticsRead])),
                 path,
                 &[],
@@ -535,7 +598,35 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            // The permission guard answers as the rest of the API does, which
+            // is what the docs and the OpenAPI document say.
+            assert_eq!(
+                headers["content-type"], "application/problem+json",
+                "{path}"
+            );
+            assert!(body["title"].is_string(), "{body}");
         }
+    }
+
+    #[test]
+    fn auth_and_permission_failures_are_documented_as_problem_details() {
+        let document = serde_json::to_value(AiGatewayAnthropicApiDoc::openapi()).unwrap();
+        for path in ["/ai/v1/messages", "/ai/v1/messages/count_tokens"] {
+            let responses = &document["paths"][path]["post"]["responses"];
+            for status in ["401", "403"] {
+                let schema =
+                    &responses[status]["content"]["application/problem+json"]["schema"]["$ref"];
+                assert_eq!(
+                    schema, "#/components/schemas/ProblemDetails",
+                    "{path} {status}"
+                );
+            }
+            // A model the project's policy refuses is the gateway's own
+            // Anthropic-shaped error.
+            assert!(responses["403"]["content"]["application/json"].is_object());
+            assert!(responses["502"].is_object(), "{path}");
+        }
+        assert!(document["components"]["schemas"]["ProblemDetails"].is_object());
     }
 
     #[tokio::test]
@@ -865,12 +956,46 @@ mod tests {
 
             /// The project's monthly budget, in microcents.
             async fn budget(&self, microcents: i64) {
+                self.configure(None, Some(microcents)).await;
+            }
+
+            /// The only models the project may use.
+            async fn allow_only(&self, models: &[&str]) {
+                self.configure(Some(serde_json::json!(models)), None).await;
+            }
+
+            /// The budget already spent this month, as one usage row.
+            async fn spent(&self, microcents: i64) {
+                ai_usage_logs::ActiveModel {
+                    timestamp: Set(chrono::Utc::now()),
+                    provider: Set("anthropic".to_string()),
+                    model: Set("claude-sonnet-5-5".to_string()),
+                    input_tokens: Set(10),
+                    output_tokens: Set(10),
+                    cache_read_tokens: Set(0),
+                    cache_write_tokens: Set(0),
+                    latency_ms: Set(10),
+                    estimated_cost_microcents: Set(microcents),
+                    status: Set(200),
+                    is_streaming: Set(false),
+                    is_byok: Set(false),
+                    tags: Set(Vec::new()),
+                    project_id: Set(Some(PROJECT)),
+                    price_known: Set(Some(true)),
+                    ..Default::default()
+                }
+                .insert(self.state.db.as_ref())
+                .await
+                .unwrap();
+            }
+
+            async fn configure(&self, allowed: Option<serde_json::Value>, budget: Option<i64>) {
                 let now = chrono::Utc::now();
                 ai_gateway_config::ActiveModel {
                     scope: Set(format!("project:{PROJECT}")),
-                    allowed_models: Set(None),
+                    allowed_models: Set(allowed),
                     max_requests_per_minute: Set(Some(0)),
-                    max_cost_per_month_microcents: Set(Some(microcents)),
+                    max_cost_per_month_microcents: Set(budget),
                     created_at: Set(now),
                     updated_at: Set(now),
                     provider_type: Set("gateway".to_string()),
@@ -1048,27 +1173,7 @@ mod tests {
             live.budget(1_000).await;
             live.answer(ResponseTemplate::new(200).set_body_raw(REPLY, "application/json"))
                 .await;
-            ai_usage_logs::ActiveModel {
-                timestamp: Set(chrono::Utc::now()),
-                provider: Set("anthropic".to_string()),
-                model: Set("claude-sonnet-5-5".to_string()),
-                input_tokens: Set(10),
-                output_tokens: Set(10),
-                cache_read_tokens: Set(0),
-                cache_write_tokens: Set(0),
-                latency_ms: Set(10),
-                estimated_cost_microcents: Set(1_000),
-                status: Set(200),
-                is_streaming: Set(false),
-                is_byok: Set(false),
-                tags: Set(Vec::new()),
-                project_id: Set(Some(PROJECT)),
-                price_known: Set(Some(true)),
-                ..Default::default()
-            }
-            .insert(live.state.db.as_ref())
-            .await
-            .unwrap();
+            live.spent(1_000).await;
 
             let (status, _, body) = live
                 .message(
@@ -1128,6 +1233,161 @@ mod tests {
             let rows = live.usage(3).await;
             let cost: i64 = rows.iter().map(|row| row.estimated_cost_microcents).sum();
             assert_eq!(live.released().await, (0, cost));
+        }
+
+        fn executor() -> AuthContext {
+            token(vec![DeploymentTokenPermission::AiGatewayExecute])
+        }
+
+        async fn count(live: &Live, auth: AuthContext) -> (StatusCode, HeaderMap, Bytes) {
+            call(
+                live.state.clone(),
+                Some(auth),
+                "/ai/v1/messages/count_tokens",
+                &[],
+                CLAUDE,
+            )
+            .await
+        }
+
+        fn error_body(body: &Bytes) -> serde_json::Value {
+            serde_json::from_slice(body).unwrap_or(serde_json::Value::Null)
+        }
+
+        #[tokio::test]
+        async fn a_model_the_projects_policy_leaves_out_is_refused_before_anthropic_is_called() {
+            let Some(live) = live().await else { return };
+            live.allow_only(&["claude-sonnet-5-5"]).await;
+            live.answer(ResponseTemplate::new(200).set_body_raw(REPLY, "application/json"))
+                .await;
+
+            let (status, _, body) = live.message(executor(), CLAUDE).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_anthropic_error(&error_body(&body), "permission_error", MODEL);
+            let (status, _, body) = count(&live, executor()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_anthropic_error(&error_body(&body), "permission_error", MODEL);
+            assert_eq!(live.requests_sent().await, 0);
+
+            // An allowed model goes through.
+            let allowed = CLAUDE.replace(MODEL, "claude-sonnet-5-5");
+            let (status, _, body) = live.message(executor(), &allowed).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+        }
+
+        #[tokio::test]
+        async fn anthropic_refusing_the_shared_key_never_shows_the_caller_its_reply() {
+            let Some(live) = live().await else { return };
+            // A body that echoes the key it refused.
+            let echo = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key: operator-key"}}"#;
+            for (status, route) in [(401, "/v1/messages"), (403, "/v1/messages/count_tokens")] {
+                Mock::given(method("POST"))
+                    .and(path(route))
+                    .respond_with(
+                        ResponseTemplate::new(status).set_body_raw(echo, "application/json"),
+                    )
+                    .mount(&live.anthropic)
+                    .await;
+            }
+
+            for (status, _, body) in [
+                live.message(admin(), CLAUDE).await,
+                count(&live, admin()).await,
+            ] {
+                assert_eq!(status, StatusCode::BAD_GATEWAY);
+                assert!(
+                    !String::from_utf8_lossy(&body).contains("operator-key"),
+                    "{body:?}"
+                );
+                assert_anthropic_error(&error_body(&body), "api_error", "refused its credentials");
+            }
+        }
+
+        #[tokio::test]
+        async fn counting_tokens_is_not_refused_by_a_spent_budget() {
+            let Some(live) = live().await else { return };
+            live.budget(1_000).await;
+            live.spent(1_000).await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages/count_tokens"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(r#"{"input_tokens":12}"#, "application/json"),
+                )
+                .mount(&live.anthropic)
+                .await;
+
+            let (status, _, body) = count(&live, executor()).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(body, r#"{"input_tokens":12}"#.as_bytes());
+            // Creating a message is still refused.
+            let (status, _, _) = live.message(executor(), CLAUDE).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        #[tokio::test]
+        async fn a_stream_that_reports_an_error_event_is_recorded_as_failed() {
+            let Some(live) = live().await else { return };
+            let failed = concat!(
+                "event: message_start\n",
+                r#"data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":12,"output_tokens":1}}}"#,
+                "\n\nevent: error\n",
+                r#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                "\n\n",
+            );
+            live.answer(ResponseTemplate::new(200).set_body_raw(failed, "text/event-stream"))
+                .await;
+            let streamed = CLAUDE.replace(r#""max_tokens":16"#, r#""max_tokens":16,"stream":true"#);
+
+            let (status, _, body) = live.message(admin(), &streamed).await;
+
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, failed.as_bytes());
+            let row = live.usage(1).await.remove(0);
+            assert_eq!((row.status, row.is_streaming), (502, true));
+            assert_eq!(row.input_tokens, 12);
+        }
+
+        #[tokio::test]
+        async fn a_streamed_request_anthropic_refuses_is_recorded_as_streamed() {
+            let Some(live) = live().await else { return };
+            let refused = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: too large"}}"#;
+            live.answer(ResponseTemplate::new(400).set_body_raw(refused, "application/json"))
+                .await;
+            let streamed = CLAUDE.replace(r#""max_tokens":16"#, r#""max_tokens":16,"stream":true"#);
+
+            let (status, _, body) = live.message(admin(), &streamed).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, refused.as_bytes());
+            let row = live.usage(1).await.remove(0);
+            assert_eq!((row.status, row.is_streaming), (400, true));
+        }
+
+        #[tokio::test]
+        async fn a_caller_that_disconnects_mid_reply_still_has_it_recorded_and_settled() {
+            let gate = Gate::start().await;
+            let Some(live) = live_at(Some(&gate.url)).await else {
+                return;
+            };
+            live.budget(1_000_000_000).await;
+            let request = tokio::spawn(call(
+                live.state.clone(),
+                Some(executor()),
+                "/ai/v1/messages",
+                &[],
+                CLAUDE,
+            ));
+            gate.until("the request reaching Anthropic", |gate| gate.arrived() == 1)
+                .await;
+            // The caller goes away while Anthropic is still answering.
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+
+            gate.release();
+            let row = live.usage(1).await.remove(0);
+            assert_eq!((row.status, row.project_id), (200, Some(PROJECT)));
+            assert_eq!(live.released().await, (0, row.estimated_cost_microcents));
         }
     }
 }

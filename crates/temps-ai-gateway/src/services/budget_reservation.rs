@@ -437,6 +437,30 @@ struct ProjectSpend {
     reserved: i64,
     /// Actual cost of requests that ended since `recorded` was read.
     settled: i64,
+    /// Cost of requests whose usage row could not be written, in
+    /// `unrecorded_month`. No read of the rows will include it, so it is
+    /// counted as spent until that month ends.
+    unrecorded: i64,
+    unrecorded_month: i32,
+}
+
+impl ProjectSpend {
+    /// The unrecorded spend that still counts this month.
+    fn unrecorded_now(&self) -> i64 {
+        if self.unrecorded_month == month_index(chrono::Utc::now()) {
+            self.unrecorded
+        } else {
+            0
+        }
+    }
+}
+
+/// Months since year 0, to tell one UTC month from another.
+fn month_index(now: chrono::DateTime<chrono::Utc>) -> i32 {
+    use chrono::Datelike;
+    now.year()
+        .saturating_mul(12)
+        .saturating_add(now.month0() as i32)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -491,7 +515,7 @@ impl SpendLedger {
         let estimate = estimate.max(0);
         let mut projects = self.lock();
         let spend = projects.entry(project_id).or_default();
-        let used = spend.recorded;
+        let used = spend.recorded.saturating_add(spend.unrecorded_now());
         if used >= budget {
             return Err(Refused::Spent { used });
         }
@@ -510,6 +534,13 @@ impl SpendLedger {
 
 #[cfg(test)]
 impl SpendLedger {
+    /// A project's spend that no usage row records, in microcents.
+    pub(crate) fn unrecorded_of(&self, project_id: i32) -> i64 {
+        self.lock()
+            .get(&project_id)
+            .map_or(0, ProjectSpend::unrecorded_now)
+    }
+
     /// A project's `(recorded, reserved, settled)` spend, in microcents.
     pub(crate) fn spend_of(&self, project_id: i32) -> (i64, i64, i64) {
         self.lock().get(&project_id).map_or((0, 0, 0), |spend| {
@@ -535,6 +566,20 @@ impl BudgetReservation {
         spend.settled = spend.settled.saturating_add(cost_microcents.max(0));
         // The lock is released here, before `self` drops and takes it again.
     }
+
+    /// The request cost `cost_microcents` but its usage row could not be
+    /// written. Unlike a settled cost, no later read of the rows will include
+    /// it, so it stays counted as spent for the rest of the month: losing it
+    /// would let the project spend past its budget.
+    pub(crate) fn keep_unrecorded(self, cost_microcents: i64) {
+        let month = month_index(chrono::Utc::now());
+        let mut projects = self.ledger.lock();
+        let spend = projects.entry(self.project_id).or_default();
+        spend.unrecorded = spend
+            .unrecorded_now()
+            .saturating_add(cost_microcents.max(0));
+        spend.unrecorded_month = month;
+    }
 }
 
 impl Drop for BudgetReservation {
@@ -550,6 +595,38 @@ impl Drop for BudgetReservation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn spend_that_no_row_records_survives_every_read_of_the_rows() {
+        let ledger = Arc::new(SpendLedger::default());
+        ledger.finish_read(1, 0, 0);
+        ledger.reserve(1, 100, 10).unwrap().keep_unrecorded(100);
+        assert_eq!(ledger.spend_of(1), (0, 0, 0), "the hold is released");
+        assert_eq!(ledger.unrecorded_of(1), 100);
+        // A read of the rows cannot include it, so it stays spent.
+        let included = ledger.begin_read(1);
+        ledger.finish_read(1, 0, included);
+        assert_eq!(
+            ledger.reserve(1, 100, 10).unwrap_err(),
+            Refused::Spent { used: 100 }
+        );
+        // Another project is untouched.
+        assert!(ledger.reserve(2, 100, 10).is_ok());
+    }
+
+    #[test]
+    fn unrecorded_spend_of_an_earlier_month_no_longer_counts() {
+        let ledger = Arc::new(SpendLedger::default());
+        ledger.lock().insert(
+            1,
+            ProjectSpend {
+                unrecorded: 100,
+                unrecorded_month: month_index(chrono::Utc::now()) - 1,
+                ..ProjectSpend::default()
+            },
+        );
+        assert!(ledger.reserve(1, 100, 10).is_ok());
+    }
 
     #[test]
     fn concurrent_requests_cannot_hold_more_than_the_budget_and_one_request() {
