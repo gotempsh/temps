@@ -39,6 +39,46 @@ use sea_orm_migration::prelude::*;
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
+/// Every relation `UP` creates a trigger on, drops one from, or points a new
+/// foreign key at, and the tables it creates (present on a rerun).
+const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundles','access_vaults',\
+     'access_consumers','access_service_revisions','access_bundle_revisions',\
+     'access_bundle_revision_services','access_vault_services'";
+
+/// The upgrade's locks, taken before any of its steps. The upgrade runs while
+/// the previous binary still serves; `DROP TRIGGER` takes each table in
+/// `ACCESS EXCLUSIVE` mode, and one taken while it waited for the next could
+/// deadlock with a write that holds the next and then touches the first.
+/// Postgres would fail one of the two. So every relation is taken at once
+/// or not at all, and a failed attempt rolls back to the savepoint,
+/// releasing what it took, and is retried.
+fn up_locks() -> String {
+    format!(
+        r#"
+DO $$
+DECLARE
+ attempts integer := 0;
+ relations text;
+BEGIN
+ SELECT string_agg(quote_ident(name), ', ') INTO relations
+  FROM unnest(ARRAY[{UP_RELATIONS}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ LOOP
+  BEGIN
+   EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+   RETURN;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'cannot upgrade to the access data model foundation: sandboxes, access services, bundles or vaults were still in use after 30 seconds; run the upgrade again when the previous Temps process is idle or stopped';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
+END $$;
+"#
+    )
+}
+
 const UP: &str = r#"
 CREATE TABLE IF NOT EXISTS access_consumers (
  id text PRIMARY KEY,
@@ -314,7 +354,8 @@ DROP TABLE IF EXISTS access_consumers;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager.get_connection().execute_unprepared(UP).await?;
+        let sql = format!("{}{UP}", up_locks());
+        manager.get_connection().execute_unprepared(&sql).await?;
         Ok(())
     }
 
@@ -745,6 +786,120 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         Migration.down(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
         assert_eq!(rows(&db, DATES).await, recorded);
+        test.cleanup().await;
+    }
+
+    /// The upgrade runs while the previous binary serves. A write there holds
+    /// a vault, the last table the upgrade takes, and then touches a sandbox,
+    /// the first.
+    #[tokio::test]
+    async fn the_upgrade_never_deadlocks_with_a_write_in_the_previous_binary() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model upgrade lock order: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+
+        let writer = db.begin().await.unwrap();
+        writer
+            .execute_unprepared("UPDATE access_vaults SET name = name WHERE id = 'vault_a'")
+            .await
+            .unwrap();
+        let upgrade = tokio::spawn({
+            let db = db.clone();
+            async move { Migration.up(&SchemaManager::new(db.as_ref())).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!upgrade.is_finished(), "the upgrade waits for the writer");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.execute_unprepared("UPDATE sandboxes SET name = name WHERE id = 9941"),
+        )
+        .await
+        .expect("the writer is not held up by a lock the upgrade took")
+        .unwrap();
+        writer.commit().await.unwrap();
+
+        upgrade.await.unwrap().unwrap();
+        assert_eq!(rows(&db, CONSUMERS).await.len(), 2);
+        test.cleanup().await;
+    }
+
+    /// Before its first step the upgrade holds every relation it touches, on a
+    /// first run and on a rerun.
+    #[tokio::test]
+    async fn the_upgrade_locks_every_relation_it_touches_before_any_step() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model upgrade lock list: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let held = |tx: sea_orm::DatabaseTransaction| async move {
+            tx.execute_unprepared(&up_locks()).await.unwrap();
+            let names = tx
+                .query_all(Statement::from_string(
+                    DbBackend::Postgres,
+                    "SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                     WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND l.granted",
+                ))
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get_by_index::<String>(0).unwrap())
+                .collect::<Vec<_>>();
+            tx.rollback().await.unwrap();
+            names
+        };
+        let existing = ["sandboxes", "sandbox_access_services", "access_bundles", "access_vaults"];
+        let created = [
+            "access_consumers",
+            "access_service_revisions",
+            "access_bundle_revisions",
+            "access_bundle_revision_services",
+            "access_vault_services",
+        ];
+
+        let rerun = held(db.begin().await.unwrap()).await;
+        let missing: Vec<&str> = existing
+            .iter()
+            .chain(created.iter())
+            .copied()
+            .filter(|name| !rerun.iter().any(|held| held == name))
+            .collect();
+        assert!(missing.is_empty(), "not locked on a rerun: {missing:?}");
+
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+        let first = held(db.begin().await.unwrap()).await;
+        let missing: Vec<&str> = existing
+            .iter()
+            .copied()
+            .filter(|name| !first.iter().any(|held| held == name))
+            .collect();
+        assert!(missing.is_empty(), "not locked on a first run: {missing:?}");
         test.cleanup().await;
     }
 
