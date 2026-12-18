@@ -649,12 +649,14 @@ impl CompactorService {
         // The index must cover the replacement before the sources leave it,
         // or every line of this window vanishes from facets, histograms and
         // attribute search until the reindexer catches up. If the index
-        // rejects the rows, abandon this run atomically and leave the
-        // sources — and their index rows — exactly as they were for the
-        // next pass. The replacement is removed outright (row, then
-        // object), not tombstoned: its storage key is deterministic, and a
-        // tombstoned row under that key would absorb the retry's insert
-        // via `ON CONFLICT DO NOTHING` and hide the merged chunk forever.
+        // rejects the rows, abandon this run and leave the sources — and
+        // their index rows — exactly as they were for the next pass. The
+        // replacement is withdrawn, not deleted: an error does not prove the
+        // index holds none of its rows (a write that committed and lost its
+        // reply, or the reindexer indexing it first), so its forget is
+        // queued in the same transaction as its tombstone, and GC removes
+        // the row and the object after the grace period. Its key is its
+        // own, so the tombstone stands in no later merge's way.
         let segments = [Arc::new(log_lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
             Ok(IndexOutcome::Indexed) => {
@@ -674,13 +676,9 @@ impl CompactorService {
             Ok(IndexOutcome::Withdrawn) => {}
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
-                self.manifests.mark_deleted(&[meta.id]).await?;
-                self.manifests.hard_delete(&[meta.id]).await?;
-                if let Err(del) = self.storage.delete_chunk(&storage_key).await {
-                    // Reconcile treats a manifest-less object as an orphan
-                    // and removes it later.
-                    warn!(storage_key, error = %del, "could not remove abandoned compacted object");
-                }
+                // A failed withdrawal is logged there; the index error is
+                // the one reported.
+                let _ = self.withdraw_replacement(id, seq, &storage_key).await;
                 return Err(e);
             }
         }
@@ -718,13 +716,15 @@ impl CompactorService {
                 container_id = identity.container_id,
                 seq, storage_key, "compaction lock lost before retiring the sources; keeping them"
             );
-            let lost = LogAggregatorError::CompactionLockLost {
+            let merged_chunk = match self.withdraw_replacement(id, seq, &storage_key).await {
+                Ok(()) => "was withdrawn",
+                Err(_) => "is still live next to them: withdrawing it failed",
+            };
+            return Err(LogAggregatorError::CompactionLockLost {
                 container_id: identity.container_id.clone(),
                 seq,
-            };
-            return self
-                .settle_unretired(Retirement::NotApplied(lost), id, seq, &storage_key)
-                .await;
+                merged_chunk,
+            });
         }
         let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
         let retirement = self.manifests.retire_if_all_live(&ids).await;

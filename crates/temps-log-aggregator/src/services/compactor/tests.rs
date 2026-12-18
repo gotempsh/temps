@@ -149,13 +149,24 @@ async fn compaction_indexes_replacement_before_forgetting_sources() {
         source_seqs,
         "sources stay live when the index rejects the merged chunk"
     );
+    let events = std::mem::take(&mut *sink.events.lock().unwrap());
+    assert_eq!(
+        events.len(),
+        1,
+        "only the withdrawn replacement is forgotten on rejection: {events:?}"
+    );
     assert!(
-        sink.events.lock().unwrap().is_empty(),
-        "nothing forgotten on rejection: {:?}",
-        sink.events.lock().unwrap()
+        source_seqs
+            .iter()
+            .all(|seq| events[0] != format!("forget [{seq}]")),
+        "no source is forgotten on rejection: {events:?}"
     );
     let (live, indexed) = manifests.index_coverage().await.unwrap();
-    assert_eq!((live, indexed), (6, 6), "the abandoned replacement is gone");
+    assert_eq!(
+        (live, indexed),
+        (6, 6),
+        "the abandoned replacement is withdrawn"
+    );
 
     // A search result's key from a source chunk, taken before compaction.
     let store = crate::store::chunk_store::ChunkStore::new(
@@ -702,6 +713,70 @@ async fn an_index_rejection_leaves_an_earlier_merged_chunk_in_place() {
     let mut expected: HashSet<uuid::Uuid> = fx.source_ids().into_iter().collect();
     expected.insert(merged.id);
     assert_eq!(live_ids, expected, "nothing was retired or removed");
+}
+
+/// Fails the merged chunk's index write after the rows may have landed
+/// (a write that committed and lost its reply), and fails every forget,
+/// so only the durable forget queue can clear those rows.
+#[derive(Default)]
+struct LostReplySink {
+    merged: Mutex<Option<i64>>,
+}
+
+#[async_trait::async_trait]
+impl LineIndexSink for LostReplySink {
+    async fn index_chunk(
+        &self,
+        seq: i64,
+        _labels: &ChunkLabels,
+        _segments: &[Arc<Vec<LogLine>>],
+    ) -> Result<IndexOutcome, LogAggregatorError> {
+        *self.merged.lock().unwrap() = Some(seq);
+        Err(LogAggregatorError::LineIndex {
+            reason: "test: the index write's reply was lost".into(),
+        })
+    }
+
+    async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+        Err(LogAggregatorError::LineIndex {
+            reason: "test: the index is unreachable".into(),
+        })
+    }
+}
+
+/// An index error does not prove the index holds none of the merged
+/// chunk's rows. The abandoned merged chunk's forget is queued durably,
+/// so its rows are removed once the index answers again instead of
+/// double-counting its sources' lines and escaping a project purge.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_index_error_queues_the_forget_of_the_abandoned_merged_chunk() {
+    let Some(fx) = SwapFixture::new("swap-lost-reply-00000023").await else {
+        return;
+    };
+    let sink = Arc::new(LostReplySink::default());
+    let (start, end) = fx.window;
+    let report = fx
+        .compactor()
+        .with_line_index(sink.clone())
+        .compact_window(start, end)
+        .await;
+    assert_eq!((report.chunks_out, report.failed), (0, 1), "{report:?}");
+    let merged = sink.merged.lock().unwrap().expect("the merge was indexed");
+    assert!(fx.sources.iter().all(|m| m.seq != merged));
+
+    let queued = fx.manifests.pending_forgets(100).await.unwrap();
+    assert_eq!(
+        queued,
+        vec![merged],
+        "the abandoned merged chunk's forget is queued, and no source's"
+    );
+    let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+    assert_eq!(
+        live_ids,
+        fx.source_ids().into_iter().collect::<HashSet<_>>(),
+        "the sources stay and the merged chunk is not live"
+    );
 }
 
 /// Purges every chunk of the fixture's project (the merged chunk
@@ -1319,6 +1394,88 @@ async fn a_pass_that_lost_its_lock_retires_nothing() {
         fx.source_ids().into_iter().collect::<HashSet<_>>(),
         "the sources stay and the merged chunk is withdrawn"
     );
+}
+
+/// Ends the compaction lock's connection, as [`DropLockSink`] does, and
+/// makes the database refuse to tombstone the merged chunk.
+struct DropLockAndBlockWithdrawalSink {
+    drop_lock: DropLockSink,
+}
+
+#[async_trait::async_trait]
+impl LineIndexSink for DropLockAndBlockWithdrawalSink {
+    async fn index_chunk(
+        &self,
+        seq: i64,
+        labels: &ChunkLabels,
+        segments: &[Arc<Vec<LogLine>>],
+    ) -> Result<IndexOutcome, LogAggregatorError> {
+        let db = &self.drop_lock.db;
+        db.execute(Statement::from_string(
+            DbBackend::Postgres,
+            "CREATE OR REPLACE FUNCTION block_withdrawal() RETURNS trigger \
+             LANGUAGE plpgsql AS $$ BEGIN \
+             RAISE EXCEPTION 'tombstoning chunk % is blocked', OLD.seq; END $$",
+        ))
+        .await?;
+        db.execute(Statement::from_string(
+            DbBackend::Postgres,
+            format!(
+                "CREATE TRIGGER block_withdrawal BEFORE UPDATE ON log_chunks \
+                 FOR EACH ROW WHEN (OLD.seq = {seq} AND NEW.deleted_at IS NOT NULL) \
+                 EXECUTE FUNCTION block_withdrawal()"
+            ),
+        ))
+        .await?;
+        self.drop_lock.index_chunk(seq, labels, segments).await
+    }
+
+    async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+        Ok(())
+    }
+}
+
+/// When the lock is lost and withdrawing the merged chunk fails too, the
+/// error says the merged chunk is still live instead of claiming it was
+/// withdrawn.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_lost_lock_reports_a_merged_chunk_it_could_not_withdraw() {
+    let Some(fx) = SwapFixture::new("swap-lock-lost-stuck-024").await else {
+        return;
+    };
+    let container_id = fx.sources[0].labels.container_id.clone();
+    let sink = Arc::new(DropLockAndBlockWithdrawalSink {
+        drop_lock: DropLockSink {
+            db: fx.db.connection_arc(),
+            container_id: container_id.clone(),
+        },
+    });
+    let mut lease = fx
+        .manifests
+        .try_lock_compaction(&container_id)
+        .await
+        .unwrap()
+        .expect("no other pass holds the lock");
+    let result = fx
+        .compactor()
+        .with_line_index(sink)
+        .merge_group_under(fx.group().await, &mut lease)
+        .await;
+    let Err(error @ LogAggregatorError::CompactionLockLost { .. }) = result else {
+        panic!("expected the lost lock to be reported: {result:?}");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("still live") && !message.contains("withdrawn"),
+        "{message}"
+    );
+    let live = fx.live().await;
+    assert_eq!(live.len(), 5, "the sources and the merged chunk: {live:?}");
+    assert!(fx
+        .source_ids()
+        .iter()
+        .all(|id| live.iter().any(|m| m.id == *id)));
 }
 
 /// A server that accepts the lock's connection and then stops answering
