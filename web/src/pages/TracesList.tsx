@@ -962,8 +962,43 @@ export default function TracesList({ project }: TracesListProps) {
     }),
   })
 
-  const traces = useMemo<TraceSummary[]>(() => data?.data ?? [], [data?.data])
-  const totalCount = data?.total ?? 0
+  // The last page this list loaded, kept so a failed refresh leaves its rows
+  // visible under the reason. Refresh re-anchors a relative range on "now",
+  // which is a new query with no data of its own, so the identity leaves the
+  // window out: the same filters, range preset, sort and page.
+  const listIdentity = JSON.stringify([
+    timeRange,
+    serviceName,
+    status,
+    debouncedSearch,
+    debouncedNamePattern,
+    environmentId,
+    deploymentId,
+    attrKey,
+    debouncedAttrValue,
+    sortBy,
+    sortOrder,
+    page,
+  ])
+  const [lastLoaded, setLastLoaded] = useState<{
+    identity: string
+    data: NonNullable<typeof data>
+  }>()
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (data) setLastLoaded({ identity: listIdentity, data })
+  }, [data, listIdentity])
+  const listData =
+    data ??
+    (isError && lastLoaded?.identity === listIdentity
+      ? lastLoaded.data
+      : undefined)
+
+  const traces = useMemo<TraceSummary[]>(
+    () => listData?.data ?? [],
+    [listData?.data]
+  )
+  const totalCount = listData?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE))
 
   // "Has this project EVER received a trace?" — a window/filter-independent
@@ -1254,8 +1289,8 @@ export default function TracesList({ project }: TracesListProps) {
           {/* Table */}
           {/* A failed refresh keeps the rows it already has, under the
               reason; only a query that never answered shows the reason alone. */}
-          {isError && data ? queryFailure : null}
-          {isError && !data ? (
+          {isError && listData ? queryFailure : null}
+          {isError && !listData ? (
             queryFailure
           ) : isLoading ? (
             <div className="space-y-2">
