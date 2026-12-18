@@ -92,6 +92,51 @@ pub struct CompactionLease {
 }
 
 impl CompactionLease {
+    /// A lease that locks nothing, for tests that drive one merge directly.
+    #[cfg(test)]
+    pub(crate) fn unlocked(container_id: &str) -> Self {
+        Self {
+            container_id: container_id.to_string(),
+            conn: None,
+        }
+    }
+
+    /// Whether the lock is still held: its connection still answers, within
+    /// [`COMPACTION_LOCK_QUERY_TIMEOUT`], and still holds an advisory lock.
+    /// A lock whose connection was lost may already belong to another pass,
+    /// so a pass checks this right before it retires anything. A lease
+    /// without a connection (no Postgres) is always held.
+    pub async fn still_held(&mut self) -> bool {
+        use sea_orm::sqlx;
+        let Some(conn) = self.conn.as_mut() else {
+            return true;
+        };
+        let held = tokio::time::timeout(
+            COMPACTION_LOCK_QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted)",
+            )
+            .fetch_one(conn),
+        )
+        .await;
+        match held {
+            Ok(Ok(held)) => held,
+            Ok(Err(e)) => {
+                tracing::warn!(container_id = self.container_id, error = %e, "log compaction lock connection failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    container_id = self.container_id,
+                    timeout = ?COMPACTION_LOCK_QUERY_TIMEOUT,
+                    "log compaction lock connection did not answer"
+                );
+                false
+            }
+        }
+    }
+
     pub async fn release(mut self) {
         use sea_orm::sqlx::Connection;
         let Some(conn) = self.conn.take() else {
@@ -109,6 +154,12 @@ impl CompactionLease {
 
 /// How long opening the connection for a compaction lock may take.
 const COMPACTION_LOCK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a query on the compaction lock's connection (taking the lock,
+/// checking it is still held) may take. A server that accepted the
+/// connection and then stopped answering would otherwise stall the whole
+/// compaction run.
+const COMPACTION_LOCK_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How [`ManifestRepo::retire_if_all_live`] ended.
 #[derive(Debug)]
@@ -800,10 +851,10 @@ impl ManifestRepo {
     }
 
     /// Claim `container_id` for compaction, or `None` when another process
-    /// holds it. Two passes over the same sources must never overlap: a
-    /// pass whose retirement is refused withdraws the merged chunk it
-    /// shares, and if another pass's retirement was what refused it, that
-    /// chunk is the only live copy of the lines.
+    /// holds it. Passes over the same sources should not overlap: they would
+    /// do the same work twice, and the slower one withdraws its merged
+    /// chunk. Overlap is still safe (a server of an older release takes no
+    /// lock), since each pass withdraws only the merged chunk it created.
     pub async fn try_lock_compaction(
         &self,
         container_id: &str,
@@ -836,12 +887,19 @@ impl ManifestRepo {
             )))
         })?
         .map_err(lock_error)?;
-        let locked: bool = sqlx::query_scalar(
-            "SELECT pg_try_advisory_lock(hashtextextended('log-chunk-compaction:' || $1, 0))",
+        let locked: bool = tokio::time::timeout(
+            COMPACTION_LOCK_QUERY_TIMEOUT,
+            sqlx::query_scalar(
+                "SELECT pg_try_advisory_lock(hashtextextended('log-chunk-compaction:' || $1, 0))",
+            )
+            .bind(container_id)
+            .fetch_one(&mut conn),
         )
-        .bind(container_id)
-        .fetch_one(&mut conn)
         .await
+        .map_err(|_| LogAggregatorError::OperationTimedOut {
+            operation: "take the log chunk compaction lock",
+            target: format!("container {container_id} (after {COMPACTION_LOCK_QUERY_TIMEOUT:?})"),
+        })?
         .map_err(lock_error)?;
         if !locked {
             conn.close().await.map_err(lock_error)?;

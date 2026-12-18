@@ -9,20 +9,20 @@
 //! compactor merges one container's chunks for one completed UTC day into as
 //! few objects as fit under [`MAX_COMPACTED_BYTES`], so the query planner's
 //! fan-out stays proportional to containers, not to flush ticks. The swap is:
-//! write the merged object (named by a hash of its content) → insert its
-//! manifest → index it → retire the originals in one transaction, and only
-//! if every one of them is still live. If a purge or retention tombstoned an
-//! original meanwhile, the merged chunk is withdrawn instead, so compaction
-//! never republishes deleted lines. If the retirement fails, the merged
-//! chunk is withdrawn as well once the database confirms it did not commit;
-//! a failed COMMIT is resolved by looking up its transaction's status, and
-//! while that stays unknown the merged chunk is kept, since it may be the
-//! only live copy. A crash, or an outcome left unknown, between inserting
-//! the manifest and retiring the originals leaves both readable: a
-//! duplicate, never a gap. A later pass
-//! over the same day re-tombstones the originals when they are merged alone
-//! again (the same content gets the same key), but when the merged chunk
-//! falls into their group the lines it holds are written twice.
+//! write the merged object (named after the manifest row this merge
+//! creates, so no other pass ever shares it) → insert its manifest → index
+//! it → retire the originals in one transaction, and only if every one of
+//! them is still live. If a purge or retention tombstoned an original
+//! meanwhile, the merged chunk is withdrawn instead, so compaction never
+//! republishes deleted lines. If the retirement fails, the merged chunk is
+//! withdrawn as well once the database confirms it did not commit; a failed
+//! COMMIT is resolved by looking up its transaction's status, and while that
+//! stays unknown the merged chunk is kept, since it may be the only live
+//! copy. A pass that lost its compaction lock stops before retiring
+//! anything. A crash, or an outcome left unknown, between inserting the
+//! manifest and retiring the originals leaves both readable: a duplicate,
+//! never a gap. A later pass over the same day merges the leftover merged
+//! chunk with its originals, so the lines it holds are written twice.
 //!
 //! **GC.** Nothing deletes an object while a reader might be mid-fetch.
 //! Retention and compaction only *tombstone* manifests (`deleted_at`); this
@@ -45,11 +45,10 @@ use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
-use crate::store::manifest::{Inserted, Retirement};
+use crate::store::manifest::{CompactionLease, Inserted, Retirement};
 use crate::store::manifest::{Manifest, ManifestRepo};
 use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
-use sha2::{Digest, Sha256};
 
 /// A tombstoned manifest must be at least this old before its object is
 /// deleted. Longer than any search budget by a wide margin.
@@ -295,19 +294,18 @@ impl CompactorService {
     }
 
     /// Finish a merge whose sources were not retired. The replacement is
-    /// withdrawn whenever the sources are known to be untouched by this
-    /// pass, whichever pass stored it (one stored by an earlier, interrupted
-    /// pass is a copy of these same sources), whether a source had already gone (a purge or retention got
-    /// there first: the replacement holds deleted lines) or the transaction
-    /// did not commit (the replacement is a duplicate, or holds lines a
-    /// purge removed meanwhile). Withdrawing also forgets its index rows,
-    /// even when a purge already tombstoned it. When the commit's outcome
-    /// is unknown the replacement stays: if the sources were retired it is
-    /// the only live copy of their lines.
-    ///
-    /// This holds only while no other pass merges the same sources at the
-    /// same time; [`Self::compact_window`] takes a per-container lock for
-    /// that.
+    /// the row this pass created, under a key named after that row, so no
+    /// other pass can have retired its sources in favour of it: not a pass
+    /// of an older release that takes no compaction lock, and not one whose
+    /// lock connection was lost. It is withdrawn whenever the sources are
+    /// known to be untouched by this pass, whether a source had already gone
+    /// (a purge, retention or another pass's retirement got there first:
+    /// the replacement holds deleted lines, or duplicates that pass's
+    /// merged chunk) or the transaction did not commit (the replacement is
+    /// a duplicate, or holds lines a purge removed meanwhile). Withdrawing
+    /// also forgets its index rows, even when a purge already tombstoned it.
+    /// When the commit's outcome is unknown the replacement stays: if the
+    /// sources were retired it is the only live copy of their lines.
     async fn settle_unretired(
         &self,
         retirement: Retirement,
@@ -430,7 +428,7 @@ impl CompactorService {
         for container_id in containers {
             // One pass per container at a time, across processes too (two
             // servers on one database during a replacement).
-            let lease = match self.manifests.try_lock_compaction(&container_id).await {
+            let mut lease = match self.manifests.try_lock_compaction(&container_id).await {
                 Ok(Some(lease)) => lease,
                 Ok(None) => {
                     info!(
@@ -445,7 +443,9 @@ impl CompactorService {
                     continue;
                 }
             };
-            let compacted = self.compact_container(&container_id, start, end).await;
+            let compacted = self
+                .compact_container(&container_id, start, end, &mut lease)
+                .await;
             lease.release().await;
             match compacted {
                 Ok(r) => {
@@ -480,6 +480,7 @@ impl CompactorService {
         container_id: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        lease: &mut CompactionLease,
     ) -> Result<CompactionReport, LogAggregatorError> {
         let chunks = self
             .manifests
@@ -500,7 +501,7 @@ impl CompactorService {
             let identity = identity_of(&m);
             let resident: usize = lines.iter().map(|l| resident_bytes(l, &identity)).sum();
             if let Some(g) = group.take_if(|g| g.resident + resident > self.max_merge_bytes) {
-                report.add(&self.merge_group(g).await?);
+                report.add(&self.merge_group_under(g, lease).await?);
             }
             let g = group.get_or_insert_with(|| MergeGroup {
                 identity,
@@ -513,7 +514,7 @@ impl CompactorService {
             g.sources.push(m);
         }
         if let Some(g) = group {
-            report.add(&self.merge_group(g).await?);
+            report.add(&self.merge_group_under(g, lease).await?);
         }
         Ok(report)
     }
@@ -523,9 +524,21 @@ impl CompactorService {
         read_all_lines(self.storage.as_ref(), m).await
     }
 
-    /// Merge one group into a single chunk. A group of one chunk is left as
-    /// it is: there is nothing to merge it with.
+    /// [`Self::merge_group_under`] without a compaction lock, for tests that
+    /// drive one merge directly.
+    #[cfg(test)]
     async fn merge_group(&self, group: MergeGroup) -> Result<CompactionReport, LogAggregatorError> {
+        let mut lease = CompactionLease::unlocked(&group.identity.container_id);
+        self.merge_group_under(group, &mut lease).await
+    }
+
+    /// Merge one group into a single chunk, under `lease`. A group of one
+    /// chunk is left as it is: there is nothing to merge it with.
+    async fn merge_group_under(
+        &self,
+        group: MergeGroup,
+        lease: &mut CompactionLease,
+    ) -> Result<CompactionReport, LogAggregatorError> {
         let MergeGroup {
             identity,
             sources: run,
@@ -565,14 +578,16 @@ impl CompactorService {
         let encoded = encoder.finish(true)?;
         let labels = &encoded.footer.labels;
 
-        // Name the merged object by its content, as the writer names its
-        // chunks. Two different merges can start at the same instant (a
-        // second pass over a day already compacted starts its first merge
-        // where an existing compacted chunk starts), and a key built from the
-        // first timestamp alone would overwrite that chunk's object and then
-        // retire its manifest as a source. A retry of the same merge still
-        // lands on the same key.
-        let content_hash = hex::encode(Sha256::digest(&encoded.bytes));
+        // Name the merged object after the manifest row this merge creates,
+        // so it belongs to this pass alone. Merged chunks used to be named by
+        // a hash of their content, and two passes over the same sources (a
+        // server of an older release next to this one, which takes no
+        // compaction lock, or a pass whose lock connection was lost) then
+        // shared one row: one retired the sources in favour of it, and the
+        // other, refused, withdrew it, leaving no live copy of the lines. A
+        // unique key also means a merge never lands on a tombstoned row that
+        // GC is deleting, or on one of its own sources.
+        let id = uuid::Uuid::new_v4();
         let storage_key = build_storage_key_v2(
             identity.project_id,
             identity.external_service_id,
@@ -580,39 +595,8 @@ impl CompactorService {
             &identity.service,
             labels.started_at,
             &identity.container_id,
-            Some(&format!("c-{content_hash}")),
+            Some(&format!("c-{}", id.simple())),
         );
-        if let Some(source) = run.iter().find(|m| m.storage_key == storage_key) {
-            // The merge reproduced one of its own sources byte for byte, so
-            // the others added nothing. Writing it and retiring the sources
-            // would retire the only manifest of that object.
-            warn!(
-                container_id = identity.container_id,
-                seq = source.seq,
-                storage_key,
-                "compacted chunk equals one of its sources; leaving the group as it is"
-            );
-            return Ok(CompactionReport::default());
-        }
-        // A tombstoned row under this key is an earlier pass's withdrawal of
-        // this exact merge, and GC deletes the object behind it (the object
-        // first, then the row). Writing the object again could land between
-        // those two deletes, leaving the next insert a live row with no
-        // object; so stop before writing anything. Once GC has removed the
-        // row it has already deleted the object, and a later pass publishes
-        // afresh.
-        if let Some(Inserted::Existing {
-            seq, live: false, ..
-        }) = self.manifests.stored_under(&storage_key).await?
-        {
-            warn!(
-                container_id = identity.container_id,
-                seq,
-                storage_key,
-                "compacted chunk's key belongs to a tombstoned manifest awaiting GC; keeping sources"
-            );
-            return Ok(CompactionReport::default());
-        }
         let size = self
             .storage
             .write_chunk(&storage_key, &encoded.bytes)
@@ -620,7 +604,7 @@ impl CompactorService {
 
         let trailer = &encoded.trailer;
         let meta = ChunkMeta {
-            id: uuid::Uuid::new_v4(),
+            id,
             project_id: identity.project_id,
             external_service_id: identity.external_service_id,
             env: identity.env.clone(),
@@ -646,28 +630,17 @@ impl CompactorService {
             footer_len: Some(trailer.footer_len() as u32),
             bloom_len: trailer.bloom_len,
         };
-        // The insert absorbs a conflict on the storage key and reports the
-        // row already there. That row holds this exact content (the key is
-        // its hash), but the sources may only be retired for a live one: a
-        // tombstoned row would hide the merged chunk, and its object is due
-        // for deletion.
-        // `row_id` is the row now standing for this content: the one just
-        // inserted, or the one an earlier pass stored under the same key.
-        let (row_id, seq, created) = match self.manifests.insert_reporting(&meta).await? {
-            Inserted::Created(seq) => (meta.id, seq, true),
-            Inserted::Existing {
-                id,
-                seq,
-                live: true,
-            } => (id, seq, false),
-            Inserted::Existing {
-                seq, live: false, ..
-            } => {
+        // The key is new, so the insert creates the row. A row already under
+        // it is not this pass's: nothing is retired or withdrawn for it.
+        let seq = match self.manifests.insert_reporting(&meta).await? {
+            Inserted::Created(seq) => seq,
+            Inserted::Existing { seq, live, .. } => {
                 warn!(
                     container_id = identity.container_id,
                     seq,
+                    live,
                     storage_key,
-                    "compacted chunk's key belongs to a tombstoned manifest; keeping sources"
+                    "compacted chunk's new key already has a manifest; keeping sources"
                 );
                 return Ok(CompactionReport::default());
             }
@@ -682,8 +655,6 @@ impl CompactorService {
         // object), not tombstoned: its storage key is deterministic, and a
         // tombstoned row under that key would absorb the retry's insert
         // via `ON CONFLICT DO NOTHING` and hide the merged chunk forever.
-        // Only a replacement this pass created is removed: a row that was
-        // already there, and its object, belong to an earlier pass.
         let segments = [Arc::new(log_lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
             Ok(IndexOutcome::Indexed) => {
@@ -692,7 +663,7 @@ impl CompactorService {
                     // chunk and its sources would both stay live.
                     drop(segments);
                     return self
-                        .settle_unretired(Retirement::NotApplied(e), row_id, seq, &storage_key)
+                        .settle_unretired(Retirement::NotApplied(e), id, seq, &storage_key)
                         .await;
                 }
             }
@@ -703,9 +674,6 @@ impl CompactorService {
             Ok(IndexOutcome::Withdrawn) => {}
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
-                if !created {
-                    return Err(e);
-                }
                 self.manifests.mark_deleted(&[meta.id]).await?;
                 self.manifests.hard_delete(&[meta.id]).await?;
                 if let Err(del) = self.storage.delete_chunk(&storage_key).await {
@@ -742,11 +710,27 @@ impl CompactorService {
         // them is still live. A purge or retention that tombstoned a source
         // while this merge ran means the replacement holds lines that were
         // deleted: withdraw it rather than publish them again.
+        // A pass that lost its lock may overlap another one over the same
+        // sources by now: stop before retiring anything, and take back the
+        // merged chunk, which is this pass's own.
+        if !lease.still_held().await {
+            warn!(
+                container_id = identity.container_id,
+                seq, storage_key, "compaction lock lost before retiring the sources; keeping them"
+            );
+            let lost = LogAggregatorError::CompactionLockLost {
+                container_id: identity.container_id.clone(),
+                seq,
+            };
+            return self
+                .settle_unretired(Retirement::NotApplied(lost), id, seq, &storage_key)
+                .await;
+        }
         let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
         let retirement = self.manifests.retire_if_all_live(&ids).await;
         if !matches!(retirement, Retirement::Retired) {
             return self
-                .settle_unretired(retirement, row_id, seq, &storage_key)
+                .settle_unretired(retirement, id, seq, &storage_key)
                 .await;
         }
         let seqs: Vec<i64> = run.iter().map(|m| m.seq).collect();

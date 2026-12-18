@@ -648,12 +648,13 @@ async fn a_source_purged_during_the_merge_withdraws_the_merged_chunk() {
     );
 }
 
-/// A pass that stopped before retiring its sources leaves the merged
-/// chunk live. Merging the same sources again lands on its key, and
-/// completes the swap without a second copy.
+/// A pass that stopped before retiring its sources leaves its merged chunk
+/// live. A later merge of the same sources publishes a chunk of its own
+/// and retires them; the earlier chunk is another pass's and stays, a
+/// duplicate rather than a gap.
 #[tokio::test]
 #[serial_test::serial]
-async fn merging_again_completes_an_interrupted_swap() {
+async fn merging_again_after_an_interrupted_swap_leaves_the_earlier_chunk_alone() {
     let Some(fx) = SwapFixture::new("swap-resume-00000000005").await else {
         return;
     };
@@ -661,11 +662,17 @@ async fn merging_again_completes_an_interrupted_swap() {
     let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
     assert_eq!(report.chunks_out, 1, "{report:?}");
     let live = fx.live().await;
-    assert_eq!(
-        live.iter().map(|m| m.id).collect::<Vec<_>>(),
-        [merged.id],
-        "only the merged chunk from the first pass is live"
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert!(live.iter().any(|m| m.id == merged.id), "{live:?}");
+    let again = live.iter().find(|m| m.id != merged.id).unwrap();
+    assert_ne!(
+        again.storage_key, merged.storage_key,
+        "each merge has its own key"
     );
+    assert!(fx
+        .source_ids()
+        .iter()
+        .all(|id| live.iter().all(|m| m.id != *id)));
 }
 
 /// When the index rejects a merged chunk that an earlier pass already
@@ -912,9 +919,12 @@ async fn a_transaction_status_tells_committed_from_aborted() {
 /// An earlier, interrupted pass left its merged chunk live. When a purge
 /// takes one of the sources while they are merged again, that chunk
 /// holds the purged lines too, and is withdrawn like one this pass made.
+/// A refused retirement withdraws only the merged chunk this pass created;
+/// one an earlier pass left is not its to take back, since another pass
+/// may have retired its sources in favour of it.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_refused_retirement_withdraws_an_earlier_merged_chunk() {
+async fn a_refused_retirement_withdraws_only_its_own_merged_chunk() {
     let Some(fx) = SwapFixture::new("swap-refused-old-0000013").await else {
         return;
     };
@@ -932,12 +942,18 @@ async fn a_refused_retirement_withdraws_an_earlier_merged_chunk() {
         .unwrap();
     assert_eq!(report.chunks_out, 0, "{report:?}");
     let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+    let mut expected: HashSet<uuid::Uuid> = fx.sources[1..].iter().map(|m| m.id).collect();
+    expected.insert(merged.id);
     assert_eq!(
-        live_ids,
-        fx.sources[1..].iter().map(|m| m.id).collect::<HashSet<_>>(),
-        "the earlier merged chunk is withdrawn; the sources the purge left stay"
+        live_ids, expected,
+        "this pass's merged chunk is withdrawn; the earlier one and the sources the purge left stay"
     );
-    assert_eq!(*sink.forgotten.lock().unwrap(), [merged.seq]);
+    let forgotten = sink.forgotten.lock().unwrap().clone();
+    assert_eq!(forgotten.len(), 1, "{forgotten:?}");
+    assert_ne!(
+        forgotten[0], merged.seq,
+        "the earlier chunk keeps its index rows"
+    );
 }
 
 /// Breaks the next `mark_indexed` (by renaming the column it writes)
@@ -1076,31 +1092,31 @@ async fn compaction_runs_on_a_pool_of_one_connection() {
     assert_eq!(fx.live().await.len(), 1);
 }
 
+/// A merged chunk an earlier pass withdrew does not stand in the way of a
+/// later merge of the same sources, nor is it brought back.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_tombstoned_merged_chunk_does_not_retire_its_sources() {
+async fn a_withdrawn_merged_chunk_does_not_block_a_later_merge() {
     let Some(fx) = SwapFixture::new("swap-tomb-0000000000007").await else {
         return;
     };
     let merged = fx.interrupted_swap().await;
     fx.set_live(&[merged.id], false).await;
     let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
-    assert_eq!(report.chunks_out, 0, "{report:?}");
-    let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
-    assert_eq!(
-        live_ids,
-        fx.source_ids().into_iter().collect::<HashSet<_>>(),
-        "every source is still live"
-    );
+    assert_eq!(report.chunks_out, 1, "{report:?}");
+    let live = fx.live().await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_ne!(live[0].id, merged.id, "the withdrawn chunk stays withdrawn");
+    assert_eq!(live[0].line_count, 200);
 }
 
 /// While GC is deleting a withdrawn merged chunk (object first, then
-/// row), merging the same sources again must not write that object
-/// back: once the row is gone the next insert would publish a live row
-/// whose object GC just deleted.
+/// row), merging the same sources again must not write that object back:
+/// once the row is gone, a row under that key would point at an object GC
+/// just deleted. Each merge writes under a key of its own.
 #[tokio::test]
 #[serial_test::serial]
-async fn a_merge_whose_key_awaits_gc_writes_nothing() {
+async fn a_merge_never_writes_under_a_key_awaiting_gc() {
     let Some(fx) = SwapFixture::new("swap-gc-key-00000000015").await else {
         return;
     };
@@ -1109,17 +1125,251 @@ async fn a_merge_whose_key_awaits_gc_writes_nothing() {
     // GC has deleted the object and not yet the row.
     fx.storage.delete_chunk(&merged.storage_key).await.unwrap();
     let report = fx.compactor().merge_group(fx.group().await).await.unwrap();
-    assert_eq!(report.chunks_out, 0, "{report:?}");
+    assert_eq!(report.chunks_out, 1, "{report:?}");
     assert!(
         !fx.storage.chunk_exists(&merged.storage_key).await.unwrap(),
         "the object under a tombstoned key is not written again"
     );
+    let live = fx.live().await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert!(fx.storage.chunk_exists(&live[0].storage_key).await.unwrap());
+}
+
+/// What a pass of the release before per-merge keys does when it runs
+/// next to this one, which takes no compaction lock: while this pass
+/// indexes its merged chunk, it merges the same sources under the key named
+/// by their content, inserts that row (absorbing a conflict) and retires the
+/// sources, whatever row stands under the key.
+struct OlderReleasePassSink {
+    manifests: Arc<ManifestRepo>,
+    storage: Arc<dyn LogStorage>,
+    db: Arc<DatabaseConnection>,
+    ran: Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl LineIndexSink for OlderReleasePassSink {
+    async fn index_chunk(
+        &self,
+        seq: i64,
+        _labels: &ChunkLabels,
+        _segments: &[Arc<Vec<LogLine>>],
+    ) -> Result<IndexOutcome, LogAggregatorError> {
+        if std::mem::replace(&mut *self.ran.lock().unwrap(), true) {
+            return Ok(IndexOutcome::Indexed);
+        }
+        let ours = self
+            .manifests
+            .by_seq(&LogAccessScope::All, seq)
+            .await?
+            .expect("this pass's merged chunk");
+        // The same merge, named by its content as the older release names it.
+        let bytes = self.storage.read_chunk(&ours.storage_key).await?;
+        let content_key = build_storage_key_v2(
+            ours.labels.project_id,
+            ours.labels.external_service_id,
+            &ours.labels.env,
+            &ours.labels.service,
+            ours.labels.started_at,
+            &ours.labels.container_id,
+            Some(&format!(
+                "c-{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes))
+            )),
+        );
+        if content_key != ours.storage_key {
+            self.storage.write_chunk(&content_key, &bytes).await?;
+        }
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO log_chunks \
+                    (id, project_id, external_service_id, env, service, container_id, \
+                     deploy_id, node_id, node_name, started_at, ended_at, storage_key, \
+                     line_count, compressed_size_bytes, has_errors, line_offsets, \
+                     format_version, level_mask, footer_offset, footer_len, bloom_len, \
+                     level_counts) \
+                 SELECT gen_random_uuid(), project_id, external_service_id, env, service, \
+                     container_id, deploy_id, node_id, node_name, started_at, ended_at, $2, \
+                     line_count, compressed_size_bytes, has_errors, line_offsets, \
+                     format_version, level_mask, footer_offset, footer_len, bloom_len, \
+                     level_counts \
+                 FROM log_chunks WHERE seq = $1 \
+                 ON CONFLICT (storage_key) WHERE format_version >= 2 DO NOTHING",
+                [seq.into(), content_key.clone().into()],
+            ))
+            .await?;
+        let (start, end) =
+            CompactorService::previous_day(ours.labels.ended_at + chrono::Duration::days(1));
+        let sources: Vec<uuid::Uuid> = self
+            .manifests
+            .for_container_window(&ours.labels.container_id, start, end)
+            .await?
+            .into_iter()
+            .filter(|m| m.seq != seq && m.storage_key != content_key)
+            .map(|m| m.id)
+            .collect();
+        self.manifests.mark_deleted(&sources).await?;
+        Ok(IndexOutcome::Indexed)
+    }
+
+    async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+        Ok(())
+    }
+}
+
+/// A pass of the older release, which takes no compaction lock, merges the
+/// same sources at the same time and retires them first. This pass's
+/// retirement is refused and it withdraws its own merged chunk, never the
+/// one the older pass retired the sources in favour of: every line stays
+/// live, once.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_pass_beside_an_older_release_never_withdraws_the_only_live_copy() {
+    let Some(fx) = SwapFixture::new("swap-older-release-00021").await else {
+        return;
+    };
+    let sink = Arc::new(OlderReleasePassSink {
+        manifests: fx.manifests.clone(),
+        storage: fx.storage.clone(),
+        db: fx.db.connection_arc(),
+        ran: Mutex::new(false),
+    });
+    let (start, end) = fx.window;
+    let report = fx
+        .compactor()
+        .with_line_index(sink)
+        .compact_window(start, end)
+        .await;
+    assert_eq!(report.chunks_out, 0, "this pass was refused: {report:?}");
+    let live = fx.live().await;
+    assert_eq!(
+        live.iter().map(|m| m.line_count).sum::<u32>(),
+        200,
+        "every line is live exactly once: {live:?}"
+    );
+    assert_eq!(live.len(), 1, "the older pass's merged chunk: {live:?}");
+    assert!(fx.storage.chunk_exists(&live[0].storage_key).await.unwrap());
+}
+
+/// Ends the compaction lock's connection, as a network failure would,
+/// while this pass indexes its merged chunk.
+struct DropLockSink {
+    db: Arc<DatabaseConnection>,
+    container_id: String,
+}
+
+#[async_trait::async_trait]
+impl LineIndexSink for DropLockSink {
+    async fn index_chunk(
+        &self,
+        _seq: i64,
+        _labels: &ChunkLabels,
+        _segments: &[Arc<Vec<LogLine>>],
+    ) -> Result<IndexOutcome, LogAggregatorError> {
+        let ended = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "WITH lock AS (SELECT hashtextextended('log-chunk-compaction:' || $1, 0) AS k) \
+                 SELECT count(pg_terminate_backend(l.pid)) AS ended \
+                 FROM pg_locks l, lock \
+                 WHERE l.locktype = 'advisory' AND l.granted \
+                   AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                   AND l.classid::bigint = ((lock.k >> 32) & 4294967295) \
+                   AND l.objid::bigint = (lock.k & 4294967295) \
+                   AND l.objsubid = 1",
+                [self.container_id.clone().into()],
+            ))
+            .await?
+            .map(|row| row.try_get::<i64>("", "ended"))
+            .transpose()?;
+        assert_eq!(ended, Some(1), "the lock's connection was ended");
+        Ok(IndexOutcome::Indexed)
+    }
+
+    async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+        Ok(())
+    }
+}
+
+/// A pass whose lock connection is lost mid-merge may already overlap
+/// another pass: it stops before retiring anything and takes back its
+/// merged chunk.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_pass_that_lost_its_lock_retires_nothing() {
+    let Some(fx) = SwapFixture::new("swap-lock-lost-000000022").await else {
+        return;
+    };
+    let sink = Arc::new(DropLockSink {
+        db: fx.db.connection_arc(),
+        container_id: fx.sources[0].labels.container_id.clone(),
+    });
+    let (start, end) = fx.window;
+    let report = fx
+        .compactor()
+        .with_line_index(sink)
+        .compact_window(start, end)
+        .await;
+    assert_eq!((report.chunks_out, report.failed), (0, 1), "{report:?}");
     let live_ids: HashSet<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
     assert_eq!(
         live_ids,
         fx.source_ids().into_iter().collect::<HashSet<_>>(),
-        "every source is still live"
+        "the sources stay and the merged chunk is withdrawn"
     );
+}
+
+/// A server that accepts the lock's connection and then stops answering
+/// does not stall compaction: taking the lock times out.
+#[tokio::test]
+async fn taking_the_compaction_lock_times_out_on_a_silent_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Completes the startup handshake, then reads and never answers.
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let mut len = [0u8; 4];
+            socket.read_exact(&mut len).await.unwrap();
+            let len = u32::from_be_bytes(len) as usize;
+            socket.read_exact(&mut buf[..len - 4]).await.unwrap();
+            if len == 8 && buf[..4] == 80_877_103u32.to_be_bytes() {
+                socket.write_all(b"N").await.unwrap();
+                continue;
+            }
+            let mut reply = Vec::new();
+            reply.extend_from_slice(b"R\0\0\0\x08\0\0\0\0");
+            reply.extend_from_slice(b"Z\0\0\0\x05I");
+            socket.write_all(&reply).await.unwrap();
+            break;
+        }
+        loop {
+            if socket.read(&mut buf).await.unwrap_or(0) == 0 {
+                return;
+            }
+        }
+    });
+    let mut options =
+        sea_orm::ConnectOptions::new(format!("postgres://user:secret@127.0.0.1:{port}/logs"));
+    options.connect_lazy(true);
+    let db = Arc::new(Database::connect(options).await.unwrap());
+    let manifests = ManifestRepo::new(db);
+    let taken = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        manifests.try_lock_compaction("silent-server-container"),
+    )
+    .await
+    .expect("taking the lock gives up instead of waiting forever");
+    assert!(
+        matches!(taken, Err(LogAggregatorError::OperationTimedOut { .. })),
+        "{:?}",
+        taken.map(|lease| lease.is_some())
+    );
+    server.abort();
 }
 
 /// Retiring the sources queues their index forget in the same
