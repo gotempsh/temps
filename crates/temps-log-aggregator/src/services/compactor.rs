@@ -47,7 +47,8 @@ use crate::chunk::format::{
 use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
-use crate::storage::{traits::build_storage_key_v2, LogStorage};
+use crate::storage::traits::{build_storage_key_v2, is_merged_chunk_key, MERGED_KEY_TAG};
+use crate::storage::LogStorage;
 use crate::store::manifest::{
     CompactionLease, Inserted, MergeState, MergeWithdrawal, Retirement, UnfinishedMerge,
 };
@@ -179,6 +180,9 @@ impl CompactionReport {
 #[derive(Debug, Default, Clone)]
 pub struct ReconcileReport {
     pub adopted: u64,
+    /// Merged chunks' objects with no manifest left unadopted, since live
+    /// chunks still cover their span.
+    pub unadopted_merges: u64,
     pub tombstoned: u64,
     pub failed: u64,
 }
@@ -334,8 +338,9 @@ impl CompactorService {
     /// back whole, indexing it first if the stopped pass did not; one with a
     /// source gone (a purge, retention, or a later merge retired it) is
     /// withdrawn, since it holds lines that were deleted or are already live
-    /// elsewhere, and so is one whose chunk is gone or cannot be decoded,
-    /// since its sources are the only readable copy. Any other failure stops
+    /// elsewhere, and so is one whose chunk cannot be decoded, or is gone
+    /// from a store that holds its sources, since they are the only
+    /// readable copy. Any other failure stops
     /// the container's pass, so nothing is merged over a duplicate.
     async fn settle_unfinished_merges(
         &self,
@@ -379,7 +384,8 @@ impl CompactorService {
         // their lines, and GC deletes theirs: read it back whole first, as
         // the merge read its sources, whether or not the index has its rows
         // (an index mark says nothing about the object).
-        let Some(decoded) = self.read_back_replacement(&m).await? else {
+        let source_keys: Vec<&str> = live.iter().map(|(_, _, key)| key.as_str()).collect();
+        let Some(decoded) = self.read_back_replacement(&m, &source_keys).await? else {
             self.withdraw_replacement(m.id, m.seq, &m.storage_key)
                 .await?;
             return Ok(CompactionReport::default());
@@ -405,7 +411,7 @@ impl CompactorService {
                 return Ok(CompactionReport::default());
             }
         }
-        let seqs: Vec<i64> = live.iter().map(|(_, seq)| *seq).collect();
+        let seqs: Vec<i64> = live.iter().map(|(_, seq, _)| *seq).collect();
         let retired = self
             .finish_swap(
                 &m.labels.container_id,
@@ -429,14 +435,20 @@ impl CompactorService {
     }
 
     /// Read an unfinished merge's chunk back whole before its swap is
-    /// finished. `None` when it can never serve its lines (its object is
-    /// gone, cannot be decoded, or holds a different number of lines than
-    /// its row says), so the merge is withdrawn and its healthy sources
-    /// stay. Any other read error is returned: nothing is retired, and the
-    /// next pass reads it again.
+    /// finished. `None` when it can never serve its lines (its object
+    /// cannot be decoded, holds a different number of lines than its row
+    /// says, or is gone from a store that still holds one of its sources'
+    /// objects, `source_keys`), so the merge is withdrawn and its healthy
+    /// sources stay. A store that holds none of them answers "not found"
+    /// for every key, as a missing bucket or a storage setting pointing
+    /// elsewhere does: withdrawing on that word would let GC delete what
+    /// may be the only copy of a lost source's lines once the setting is
+    /// fixed. That, and any other read error, is returned: nothing is
+    /// retired or withdrawn, and the next pass reads it again.
     async fn read_back_replacement(
         &self,
         m: &Manifest,
+        source_keys: &[&str],
     ) -> Result<Option<Vec<DecodedLine>>, LogAggregatorError> {
         let error = match self.read_all(m).await {
             Ok(lines) if i64::try_from(lines.len()).ok() == Some(i64::from(m.line_count)) => {
@@ -456,12 +468,15 @@ impl CompactorService {
             }
             Err(e) => e,
         };
+        let undecodable =
+            is_unservable(&error) && !matches!(error, LogAggregatorError::ChunkNotFound { .. });
         // A range read of a missing object fails as an I/O or storage
         // error, not as `ChunkNotFound`, so a failure that is not a decode
         // error asks the store whether the object is still there.
-        let gone = is_unservable(&error)
-            || matches!(self.storage.chunk_exists(&m.storage_key).await, Ok(false));
-        if gone {
+        let missing = !undecodable
+            && (matches!(error, LogAggregatorError::ChunkNotFound { .. })
+                || matches!(self.storage.chunk_exists(&m.storage_key).await, Ok(false)));
+        if undecodable || (missing && self.store_holds_any(source_keys).await) {
             warn!(
                 container_id = m.labels.container_id,
                 seq = m.seq,
@@ -472,6 +487,19 @@ impl CompactorService {
             );
             return Ok(None);
         }
+        if missing {
+            error!(
+                container_id = m.labels.container_id,
+                seq = m.seq,
+                storage_key = m.storage_key,
+                sources = source_keys.len(),
+                error = %error,
+                "the log store holds neither an unfinished merge's chunk nor any of its sources; \
+                 keeping them all, since the store may not be the one that held them. Check the \
+                 log storage settings"
+            );
+            return Err(error);
+        }
         warn!(
             container_id = m.labels.container_id,
             seq = m.seq,
@@ -481,6 +509,16 @@ impl CompactorService {
              later pass can"
         );
         Err(error)
+    }
+
+    /// Whether the store answers that it holds one of `keys`' objects.
+    async fn store_holds_any(&self, keys: &[&str]) -> bool {
+        for key in keys {
+            if matches!(self.storage.chunk_exists(key).await, Ok(true)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Hand a merged chunk's lines to the line index before its sources may
@@ -922,7 +960,7 @@ impl CompactorService {
             &identity.service,
             labels.started_at,
             &identity.container_id,
-            Some(&format!("c-{}", id.simple())),
+            Some(&format!("{MERGED_KEY_TAG}-{}", id.simple())),
         );
         let size = self
             .storage
@@ -1039,7 +1077,9 @@ impl CompactorService {
     /// Reconcile manifests with the bucket, in both directions (ADR-046
     /// §8a.3). Objects without a manifest — a crash between PUT and commit,
     /// or a restored/older Postgres — are re-adopted from their own footer
-    /// (the file is self-describing). Live manifests whose object no longer
+    /// (the file is self-describing). A merged chunk's object is adopted
+    /// only once no live chunk of its container covers any of its time
+    /// span ([`Self::adopt`]). Live manifests whose object no longer
     /// exists are tombstoned so searches skip them instead of failing, but
     /// only when the store's listing worked and holds an older live chunk.
     pub async fn reconcile_once(&self) -> ReconcileReport {
@@ -1069,7 +1109,8 @@ impl CompactorService {
                     };
                     for key in batch.iter().filter(|k| !known.contains(*k)) {
                         match self.adopt(key).await {
-                            Ok(()) => report.adopted += 1,
+                            Ok(true) => report.adopted += 1,
+                            Ok(false) => report.unadopted_merges += 1,
                             Err(e) => {
                                 warn!(storage_key = key, error = %e, "reconcile: could not adopt object");
                                 report.failed += 1;
@@ -1198,6 +1239,14 @@ impl CompactorService {
             );
             report.failed += 1;
         }
+        if report.unadopted_merges > 0 {
+            warn!(
+                objects = report.unadopted_merges,
+                "reconcile: the log store holds merged chunks with no manifest whose lines live \
+                 chunks still hold, from merges that stopped before recording them; left \
+                 unadopted until those chunks are gone"
+            );
+        }
         if report.adopted > 0 || report.tombstoned > 0 || report.failed > 0 {
             info!(
                 adopted = report.adopted,
@@ -1209,8 +1258,18 @@ impl CompactorService {
         report
     }
 
-    /// Insert a manifest for an object from its footer alone.
-    async fn adopt(&self, key: &str) -> Result<(), LogAggregatorError> {
+    /// Insert a manifest for an object from its footer alone, and return
+    /// whether it did. A merged chunk's object with no row is left alone
+    /// (`false`) while a live chunk of its container overlaps its time span:
+    /// a merge that stopped before its row committed (or is committing it
+    /// right now) never retired its sources, which hold every one of its
+    /// lines, and adopted, it would serve each line twice, and the next
+    /// compaction would store them twice. Its row alone records those
+    /// sources, so the span is the test. Once no live chunk covers it (a
+    /// Postgres restored from before the merge, whose sources' objects GC
+    /// has deleted since), it is the only copy and is adopted. It is never
+    /// deleted here.
+    async fn adopt(&self, key: &str) -> Result<bool, LogAggregatorError> {
         // Adoption is rare, so reading the whole object is fine.
         let bytes = self.storage.read_chunk(key).await?;
         let total = bytes.len();
@@ -1257,13 +1316,26 @@ impl CompactorService {
             footer_len: Some(trailer.footer_len() as u32),
             bloom_len: trailer.bloom_len,
         };
+        if is_merged_chunk_key(key)
+            && self
+                .manifests
+                .live_chunk_overlaps(&l.container_id, l.started_at, l.ended_at)
+                .await?
+        {
+            debug!(
+                storage_key = key,
+                container_id = l.container_id,
+                "reconcile: a merged chunk with no manifest overlaps live chunks; not adopted"
+            );
+            return Ok(false);
+        }
         self.manifests.insert(&meta).await?;
         debug!(
             storage_key = key,
             lines = l.line_count,
             "reconcile: adopted orphaned chunk"
         );
-        Ok(())
+        Ok(true)
     }
 
     /// Delete objects (then rows) of manifests tombstoned before `now - GC_GRACE`.

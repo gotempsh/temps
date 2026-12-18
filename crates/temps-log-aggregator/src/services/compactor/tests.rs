@@ -1005,10 +1005,17 @@ async fn a_lost_source_object_of_an_unfinished_merge_keeps_its_lines() {
 
 /// A store that answers "not found" for every object, as a missing or
 /// misnamed bucket does, and whose listing fails (`None`) or comes back
-/// empty.
+/// with `listing`.
 struct NothingThere {
     inner: Arc<dyn LogStorage>,
     listing: Option<Vec<String>>,
+}
+
+fn not_found(key: &str) -> LogAggregatorError {
+    LogAggregatorError::ChunkNotFound {
+        chunk_id: uuid::Uuid::nil(),
+        storage_key: key.to_string(),
+    }
 }
 
 #[async_trait::async_trait]
@@ -1018,16 +1025,16 @@ impl LogStorage for NothingThere {
     }
 
     async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
-        self.inner.read_chunk(key).await
+        Err(not_found(key))
     }
 
     async fn read_chunk_range(
         &self,
         key: &str,
-        start: u64,
-        end: Option<u64>,
+        _start: u64,
+        _end: Option<u64>,
     ) -> Result<Vec<u8>, LogAggregatorError> {
-        self.inner.read_chunk_range(key, start, end).await
+        Err(not_found(key))
     }
 
     async fn list_chunks(&self, _prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
@@ -1091,8 +1098,129 @@ async fn reconcile_tombstones_nothing_when_the_store_cannot_be_listed() {
     assert_eq!(fx.live().await, expected);
 }
 
+/// An unfinished merge is not withdrawn by a store that holds none of its
+/// objects, the merged chunk's or its sources', as a missing bucket or a
+/// storage setting pointing elsewhere does not: a source whose object is
+/// really lost may have its only copy in the merged chunk, which GC would
+/// delete. Nothing is retired or withdrawn, and once the store is the right
+/// one the swap is finished.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_is_kept_by_a_store_that_holds_none_of_it() {
+    let Some(fx) = SwapFixture::new("swap-wrong-store-0000039").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    let storage: Arc<dyn LogStorage> = Arc::new(NothingThere {
+        inner: fx.storage.clone(),
+        listing: Some(Vec::new()),
+    });
+    let (start, end) = fx.window;
+    let report = CompactorService::new(fx.manifests.clone(), storage, None)
+        .compact_window(start, end)
+        .await;
+    assert_eq!(
+        (report.chunks_in, report.failed),
+        (0, 1),
+        "the container is skipped: {report:?}"
+    );
+    let mut expected = fx.sources.clone();
+    expected.push(merged.clone());
+    assert_eq!(fx.live().await, expected, "nothing is retired or withdrawn");
+
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// A merge that stops after writing its merged chunk's object but before
+/// its row commits leaves an object no manifest names, while its sources
+/// stay live with every one of its lines. Reconciliation leaves that object
+/// unadopted while live chunks cover its span: adopted, it would serve each
+/// line twice, and the next compaction would merge the duplicates into one
+/// chunk for good. Once none do (a Postgres restored from before a merge
+/// whose sources' objects are gone), it is the only copy and is adopted.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_does_not_adopt_a_merged_chunk_whose_row_never_committed() {
+    let Some(fx) = SwapFixture::new("swap-orphan-merged-000040").await else {
+        return;
+    };
+    let conn = fx.db.connection_arc();
+    conn.execute_unprepared(
+        "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'test: the process stopped before the row'; END $$; \
+         CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+         FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+         EXECUTE FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    let merge = fx.compactor().merge_group(fx.group().await).await;
+    conn.execute_unprepared(
+        "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+         DROP FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    assert!(merge.is_err(), "{merge:?}");
+    let orphans: Vec<String> = fx
+        .storage
+        .list_chunks("logs/")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|key| fx.sources.iter().all(|m| &m.storage_key != key))
+        .collect();
+    assert_eq!(
+        orphans.len(),
+        1,
+        "the merged object was written: {orphans:?}"
+    );
+
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, fx.sources, "only the sources are live");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live_lines().await, 200, "merged once, every line once");
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (0, 1, 0),
+        "the new merged chunk covers the span: {report:?}"
+    );
+
+    let live: Vec<uuid::Uuid> = fx.live().await.iter().map(|m| m.id).collect();
+    fx.set_live(&live, false).await;
+    let report = fx.compactor().reconcile_once().await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (1, 0, 0),
+        "nothing else holds its lines: {report:?}"
+    );
+    assert_eq!(fx.live().await.len(), 1);
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
 /// Storage whose reads of one key fail as an outage would, while the object
-/// is still there./// Storage whose reads of one key fail as an outage would, while the object
 /// is still there.
 struct FailingReads {
     inner: Arc<dyn LogStorage>,

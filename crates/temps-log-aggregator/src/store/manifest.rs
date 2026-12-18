@@ -1301,21 +1301,30 @@ impl ManifestRepo {
         rows.iter().map(|row| Ok(row.try_get("", "id")?)).collect()
     }
 
-    /// The live rows among `ids`, as `(id, seq)`.
-    pub async fn live_among(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, i64)>, LogAggregatorError> {
+    /// The live rows among `ids`, as `(id, seq, storage_key)`.
+    pub async fn live_among(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, i64, String)>, LogAggregatorError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let rows = self
             .query_all(
-                "SELECT id, seq FROM log_chunks \
+                "SELECT id, seq, storage_key FROM log_chunks \
                  WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL ORDER BY seq"
                     .to_string(),
                 vec![Value::from(ids.to_vec())],
             )
             .await?;
         rows.iter()
-            .map(|row| Ok((row.try_get("", "id")?, row.try_get("", "seq")?)))
+            .map(|row| {
+                Ok((
+                    row.try_get("", "id")?,
+                    row.try_get("", "seq")?,
+                    row.try_get("", "storage_key")?,
+                ))
+            })
             .collect()
     }
 
@@ -1501,6 +1510,26 @@ impl ManifestRepo {
             .transpose()?
             .unwrap_or_default();
         Ok((total.max(0) as u64, seqs))
+    }
+
+    /// Whether a live chunk of `container_id` overlaps `[start, end]`.
+    pub async fn live_chunk_overlaps(
+        &self,
+        container_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<bool, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT 1 AS one FROM log_chunks \
+                 WHERE deleted_at IS NULL AND container_id = $1 \
+                   AND started_at <= $3 AND ended_at >= $2 \
+                 LIMIT 1"
+                    .to_string(),
+                vec![container_id.into(), start.into(), end.into()],
+            )
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     /// Which of `keys` already have a manifest row (live or tombstoned).
