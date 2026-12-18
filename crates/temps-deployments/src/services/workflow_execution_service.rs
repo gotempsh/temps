@@ -4386,6 +4386,16 @@ pub(crate) mod tests {
         ))
     }
 
+    /// A service without Docker that publishes its events on `queue`, for
+    /// tests that check what a status change publishes.
+    pub(crate) async fn service_publishing_to(
+        db: Arc<DbConnection>,
+        queue: Arc<dyn temps_core::JobQueue>,
+    ) -> Result<WorkflowExecutionService, Box<dyn std::error::Error>> {
+        let service = service_with_docker_handle(db, disabled_docker_handle()).await?;
+        Ok(WorkflowExecutionService { queue, ..service })
+    }
+
     pub(crate) fn disabled_docker_handle() -> Arc<DockerHandle> {
         Arc::new(DockerHandle::disabled(
             temps_core::PROFILE_CONTROL_PLANE,

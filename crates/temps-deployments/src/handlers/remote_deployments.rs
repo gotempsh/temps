@@ -30,7 +30,7 @@ use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use temps_auth::{
     permission_guard, project_access_guard, project_permission_guard, project_scope_guard,
-    RequireAuth,
+    AuthContext, RequireAuth,
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, DeploymentCreatedJob, Job, RequestMetadata, UtcDateTime};
@@ -402,10 +402,8 @@ pub async fn deploy_from_uploaded_source(
                 deployment_id = existing.id,
                 "Source upload retried with a known upload_request_id; returning its deployment"
             );
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(uploaded_source_response(existing)),
-            ));
+            let replay = replayed_source_upload(&state, &auth, existing, upload_request_id).await?;
+            return Ok((StatusCode::ACCEPTED, Json(replay)));
         }
     }
 
@@ -618,7 +616,9 @@ pub async fn deploy_from_uploaded_source(
                     deployment_id = winner.id,
                     "Source upload lost the insert race for its upload_request_id; returning the winner"
                 );
-                return Ok((StatusCode::ACCEPTED, Json(uploaded_source_response(winner))));
+                let replay =
+                    replayed_source_upload(&state, &auth, winner, upload_request_id).await?;
+                return Ok((StatusCode::ACCEPTED, Json(replay)));
             }
             return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Deployment Creation Failed")
@@ -641,6 +641,7 @@ pub async fn deploy_from_uploaded_source(
         abandon_uploaded_source(
             &state.db,
             &state.log_service,
+            &state.workflow_executor,
             &deployment,
             bundle.id,
             &absolute_path,
@@ -665,6 +666,7 @@ pub async fn deploy_from_uploaded_source(
         abandon_uploaded_source(
             &state.db,
             &state.log_service,
+            &state.workflow_executor,
             &deployment,
             bundle.id,
             &absolute_path,
@@ -724,6 +726,55 @@ fn uploaded_source_response(deployment: deployments::Model) -> RemoteDeploymentR
         source_type: "uploaded_source".to_string(),
         created_at: deployment.created_at,
     }
+}
+
+/// The answer to a source upload whose `upload_request_id` already started
+/// `existing`. It describes that deployment, so the caller must also be
+/// allowed to read deployments of its project, as the lookup GET requires:
+/// otherwise a key that may only create deployments could send another
+/// caller's ID and read that deployment. Such a caller gets a 409 that says
+/// nothing about it.
+async fn replayed_source_upload(
+    state: &AppState,
+    auth: &AuthContext,
+    existing: deployments::Model,
+    upload_request_id: &str,
+) -> Result<RemoteDeploymentResponse, Problem> {
+    match may_read_deployments(state, auth, existing.project_id).await {
+        Ok(()) => Ok(uploaded_source_response(existing)),
+        Err(refusal) if refusal.status_code == StatusCode::FORBIDDEN => {
+            warn!(
+                project_id = existing.project_id,
+                environment_id = existing.environment_id,
+                upload_request_id,
+                "Source upload reused an upload_request_id by a caller that may not read deployments; refusing without the deployment"
+            );
+            Err(problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Upload Request ID Already Used")
+                .with_detail(format!(
+                    "upload_request_id {upload_request_id} already started a deployment in environment {} of project {}, and this credential may not read deployments of that project. Generate a new ID for each upload.",
+                    existing.environment_id, existing.project_id
+                )))
+        }
+        Err(problem) => Err(problem),
+    }
+}
+
+/// `Ok` when the caller may read deployments of `project_id`: the checks of
+/// the source upload lookup GET.
+async fn may_read_deployments(
+    state: &AppState,
+    auth: &AuthContext,
+    project_id: i32,
+) -> Result<(), Problem> {
+    project_permission_guard!(
+        auth,
+        DeploymentsRead,
+        project_id,
+        state.project_access_checker
+    );
+    project_scope_guard!(auth, project_id);
+    Ok(())
 }
 
 /// The source deployment `upload_request_id` already started in this
@@ -851,9 +902,13 @@ pub async fn get_source_deployment_by_upload_request_id(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id, upload_request_id)): Path<(i32, i32, String)>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, DeploymentsRead);
+    project_permission_guard!(
+        auth,
+        DeploymentsRead,
+        project_id,
+        state.project_access_checker
+    );
     project_scope_guard!(auth, project_id);
-    project_access_guard!(auth, project_id, state.project_access_checker);
     validate_upload_request_id(&upload_request_id)?;
 
     let not_found = || {
@@ -3145,6 +3200,8 @@ fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static))
 
 #[cfg(test)]
 mod tests {
+    mod upload_request_access;
+
     /// CodeRabbit on #2287: a deploy refused because a linked service's node
     /// is lost answers 409 with the planner's message, not 500.
     #[test]

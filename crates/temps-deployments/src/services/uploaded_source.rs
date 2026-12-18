@@ -7,16 +7,28 @@
 
 use std::sync::Arc;
 
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
 use temps_deployment_logs::LogService;
-use temps_entities::types::PipelineStatus;
 use temps_entities::{deployments, source_bundles};
 use tracing::error;
 
-use super::job_processor::{JobProcessorError, JobProcessorService};
+use super::workflow_execution_service::{WorkflowExecutionError, WorkflowExecutionService};
 use super::DeploymentJobTracker;
 use crate::workflow::WorkflowError;
 use crate::workflow_executor::JobTracker;
+
+/// `context_vars` key marking a deployment that never started: a source
+/// upload kept as failed under its `upload_request_id` because it could not
+/// be planned or queued. Its value is `true`.
+pub(crate) const NEVER_STARTED_CONTEXT_KEY: &str = "never_started";
+
+/// SQL condition that holds for every deployment except one marked
+/// [`NEVER_STARTED_CONTEXT_KEY`]. NULL-safe like
+/// [`super::job_processor::not_refused_for_instance_admin_sql`].
+pub(crate) fn not_never_started_sql() -> String {
+    format!("COALESCE(deployments.context_vars->>'{NEVER_STARTED_CONTEXT_KEY}', '') <> 'true'")
+}
 
 /// Remove what a source upload registered: the deployment (its job rows go
 /// with it), the bundle row and the archive. Best-effort, each step logged.
@@ -75,22 +87,32 @@ enum KeptSourceUploadError {
         deployment_id: i32,
         source: WorkflowError,
     },
+    #[error("could not mark source deployment {deployment_id} as never started: {source}")]
+    MarkNeverStarted { deployment_id: i32, source: DbErr },
     #[error("could not mark source deployment {deployment_id} failed: {source}")]
     MarkFailed {
         deployment_id: i32,
-        source: JobProcessorError,
+        source: WorkflowExecutionError,
     },
 }
 
 /// Settle a kept source upload as failed: close every job row planning left
 /// `Pending` (nothing will ever run them, and the stages view polls until
-/// they end), then mark the deployment failed with `reason`.
+/// they end), mark it as never started, then record it failed with `reason`
+/// through the normal failure path, which publishes `DeploymentFailed`
+/// (webhooks, notifications).
+///
+/// The marker keeps it from superseding an earlier deployment that is
+/// still building: route promotion ignores a newer deployment that never
+/// started, so that one still takes the route when it finishes.
 async fn fail_kept_source_upload(
     db: &Arc<DatabaseConnection>,
     log_service: &Arc<LogService>,
-    deployment_id: i32,
+    workflow_executor: &WorkflowExecutionService,
+    deployment: &deployments::Model,
     reason: String,
 ) -> Result<(), KeptSourceUploadError> {
+    let deployment_id = deployment.id;
     DeploymentJobTracker::new(db.clone(), deployment_id, log_service.clone())
         .cancel_pending_jobs(&format!("deployment-{deployment_id}"), reason.clone())
         .await
@@ -98,17 +120,38 @@ async fn fail_kept_source_upload(
             deployment_id,
             source,
         })?;
-    JobProcessorService::update_deployment_status_with_message(
-        db,
-        deployment_id,
-        PipelineStatus::Failed,
-        Some(reason),
-    )
-    .await
-    .map_err(|source| KeptSourceUploadError::MarkFailed {
-        deployment_id,
-        source,
-    })
+    deployments::Entity::update_many()
+        .col_expr(
+            deployments::Column::ContextVars,
+            Expr::value(never_started_context(deployment.context_vars.clone())),
+        )
+        .filter(deployments::Column::Id.eq(deployment_id))
+        .exec(db.as_ref())
+        .await
+        .map_err(|source| KeptSourceUploadError::MarkNeverStarted {
+            deployment_id,
+            source,
+        })?;
+    workflow_executor
+        .mark_deployment_failed(deployment_id, reason)
+        .await
+        .map_err(|source| KeptSourceUploadError::MarkFailed {
+            deployment_id,
+            source,
+        })
+}
+
+/// `context_vars` with the [`NEVER_STARTED_CONTEXT_KEY`] marker added.
+fn never_started_context(context_vars: Option<serde_json::Value>) -> serde_json::Value {
+    let mut vars = match context_vars {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    vars.insert(
+        NEVER_STARTED_CONTEXT_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    serde_json::Value::Object(vars)
 }
 
 /// Undo or settle a source upload whose deployment was committed but could
@@ -118,13 +161,15 @@ async fn fail_kept_source_upload(
 pub(crate) async fn abandon_uploaded_source(
     db: &Arc<DatabaseConnection>,
     log_service: &Arc<LogService>,
+    workflow_executor: &WorkflowExecutionService,
     deployment: &deployments::Model,
     bundle_id: i32,
     archive_path: &std::path::Path,
     reason: String,
 ) {
     if abandoned_source_upload(deployment) == AbandonedSourceUpload::KeptAsFailed {
-        match fail_kept_source_upload(db, log_service, deployment.id, reason).await {
+        match fail_kept_source_upload(db, log_service, workflow_executor, deployment, reason).await
+        {
             Ok(()) => return,
             Err(error) => error!(
                 deployment_id = deployment.id,
@@ -157,6 +202,9 @@ mod tests {
         temp_dir: std::path::PathBuf,
         db: Arc<DatabaseConnection>,
         log_service: Arc<LogService>,
+        workflow_executor: WorkflowExecutionService,
+        /// What the workflow executor publishes.
+        events: Box<dyn temps_core::JobReceiver>,
         deployment: deployments::Model,
         /// Another deployment of the same environment with its own
         /// pending job, which settling this one must not touch.
@@ -264,11 +312,23 @@ mod tests {
             .await
             .expect("insert the neighbour deployment");
         let neighbour_job = insert_job(&db, neighbour.id, "build", 0).await;
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+        let events = queue.subscribe();
+        let workflow_executor =
+            crate::services::workflow_execution_service::tests::service_publishing_to(
+                db.clone(),
+                queue,
+            )
+            .await
+            .expect("workflow executor");
         Some(Fixture {
             _test_db: test_db,
             temp_dir,
             db,
             log_service,
+            workflow_executor,
+            events,
             deployment,
             neighbour_job_id: neighbour_job.id,
         })
@@ -277,12 +337,14 @@ mod tests {
     /// Abandon the fixture's upload with `reason` and check what is left:
     /// the deployment kept and failed, every job planning wrote cancelled
     /// with the reason, the neighbour's pending job untouched.
-    async fn abandon_and_assert_settled(fixture: &Fixture, reason: &str) {
-        let db = fixture.db.as_ref();
+    async fn abandon_and_assert_settled(fixture: &mut Fixture, reason: &str) {
+        let db = fixture.db.clone();
+        let db = db.as_ref();
         let deployment_id = fixture.deployment.id;
         abandon_uploaded_source(
             &fixture.db,
             &fixture.log_service,
+            &fixture.workflow_executor,
             &fixture.deployment,
             0,
             &fixture.temp_dir.join("never-written.tar.gz"),
@@ -298,6 +360,26 @@ mod tests {
         assert_eq!(kept.state, "failed");
         assert_eq!(kept.cancelled_reason.as_deref(), Some(reason));
         assert_eq!(kept.upload_request_id.as_deref(), Some("attempt-1"));
+        // It never started, and says so, so it supersedes nothing.
+        let vars = kept.context_vars.as_ref().expect("context vars");
+        assert_eq!(
+            vars[NEVER_STARTED_CONTEXT_KEY],
+            serde_json::Value::Bool(true)
+        );
+        // Failed like any other deployment: webhooks and notifications
+        // hear of it through `DeploymentFailed`.
+        let failed = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), fixture.events.recv())
+                .await
+                .expect("an event within 5s")
+                .expect("the queue is open")
+            {
+                temps_core::Job::DeploymentFailed(event) => break event,
+                _ => continue,
+            }
+        };
+        assert_eq!(failed.deployment_id, deployment_id);
+        assert_eq!(failed.error_message.as_deref(), Some(reason));
 
         let jobs = deployment_jobs::Entity::find()
             .filter(deployment_jobs::Column::DeploymentId.eq(deployment_id))
@@ -329,7 +411,7 @@ mod tests {
     /// kept deployment's stages must end instead of polling forever.
     #[tokio::test]
     async fn a_queue_send_failure_cancels_every_planned_job() {
-        let Some(fixture) = fixture().await else {
+        let Some(mut fixture) = fixture().await else {
             return;
         };
         for (order, job_id) in ["download_repo", "build_image", "deploy_container"]
@@ -338,19 +420,20 @@ mod tests {
         {
             insert_job(&fixture.db, fixture.deployment.id, job_id, order as i32).await;
         }
-        abandon_and_assert_settled(&fixture, "Queueing the deployment failed: queue closed").await;
+        abandon_and_assert_settled(&mut fixture, "Queueing the deployment failed: queue closed")
+            .await;
     }
 
     /// Planning wrote its first job row and then failed: the row it left
     /// is cancelled with the planning error.
     #[tokio::test]
     async fn a_planning_failure_partway_cancels_the_jobs_it_wrote() {
-        let Some(fixture) = fixture().await else {
+        let Some(mut fixture) = fixture().await else {
             return;
         };
         insert_job(&fixture.db, fixture.deployment.id, "download_repo", 0).await;
         abandon_and_assert_settled(
-            &fixture,
+            &mut fixture,
             "Planning the deployment failed: linked service lookup failed",
         )
         .await;
