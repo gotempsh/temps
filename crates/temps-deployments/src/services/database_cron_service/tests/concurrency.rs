@@ -846,12 +846,9 @@ async fn an_http_occurrence_another_server_skipped_is_not_called() {
     let db = test_db.connection_arc();
     let endpoint = GatedEndpoint::start().await;
     let (_, _, cron) = cron_fixture_on_port(&db, endpoint.port).await;
-    set_next_run(
-        db.as_ref(),
-        cron.id,
-        Utc::now() - chrono::Duration::minutes(1),
-    )
-    .await;
+    // A whole minute well past, so the occurrences below do not depend on
+    // the second this runs at.
+    set_next_run(db.as_ref(), cron.id, whole_minute_ago(10)).await;
     let read = crons::Entity::find_by_id(cron.id)
         .one(db.as_ref())
         .await
@@ -890,4 +887,184 @@ async fn an_http_occurrence_another_server_skipped_is_not_called() {
     this_server.process_cron(&read, now).await.expect("run");
     other_server.process_cron(&read, now).await.expect("run");
     assert_eq!(endpoint.answered.load(Ordering::SeqCst), 1, "called once");
+}
+
+/// The start of the minute `minutes` before this one.
+fn whole_minute_ago(minutes: i64) -> UtcDateTime {
+    use chrono::Timelike;
+    (Utc::now() - chrono::Duration::minutes(minutes))
+        .with_second(0)
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("a whole minute")
+}
+
+/// The claim takes the cron's row lock, and another transaction can hold
+/// it (a redeploy, another server's claim). The starting deadline counts to
+/// when the lock was taken: the clock read before the claim made a run that
+/// waited past its deadline start anyway.
+#[tokio::test]
+async fn a_claim_that_waited_on_the_row_lock_past_the_starting_deadline_misses_it() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let cron = job_cron_fixture(&db, CronConcurrencyPolicy::Forbid).await;
+    crons::Entity::update_many()
+        .col_expr(crons::Column::StartingDeadlineSeconds, Expr::value(2))
+        .filter(crons::Column::Id.eq(cron.id))
+        .exec(db.as_ref())
+        .await
+        .expect("deadline update");
+    set_next_run(db.as_ref(), cron.id, Utc::now()).await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let service = cron_service(&db);
+    let plane = nodeless_plane(&db);
+    service.set_workload_plane(plane.clone());
+
+    // Another transaction holds the cron's row: reading it does not wait,
+    // claiming it does, until past the deadline.
+    let lock = db.begin().await.expect("lock transaction");
+    lock.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT id FROM crons WHERE id = $1 FOR UPDATE",
+        vec![cron.id.into()],
+    ))
+    .await
+    .expect("lock the cron row");
+    let run = tokio::spawn(run_task(Arc::new(service), read, Utc::now()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    lock.commit().await.expect("release lock");
+    assert!(run.await.expect("run task"), "the occurrence was claimed");
+
+    let owner = Owner::new(CRON_OWNER_KIND, i64::from(cron.id));
+    assert!(
+        plane.list_active(&owner).await.expect("active").is_empty(),
+        "no run started after its deadline"
+    );
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [missed] = history.as_slice() else {
+        panic!("one record of the missed occurrence: {history:?}");
+    };
+    assert_eq!(
+        missed.state.as_deref(),
+        Some(cron_executions::STATE_SKIPPED),
+        "{missed:?}"
+    );
+    assert!(
+        missed
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("MissedStartingDeadline")),
+        "{missed:?}"
+    );
+}
+
+/// Two Temps servers share a database. One calls an HTTP cron whose
+/// endpoint takes longer than the cron's interval; when the next occurrence
+/// comes due, the other server must not call it again, since `http` crons
+/// forbid overlap. Each server only knew its own calls, so it did. A call
+/// recorded as running for longer than any call can take (its server
+/// stopped) no longer holds the cron back.
+#[tokio::test]
+async fn an_http_cron_is_not_called_again_while_another_server_calls_it() {
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (project, environment, _) = cron_fixture_on_port(&db, endpoint.port).await;
+    let slow = crons::ActiveModel {
+        project_id: Set(project.id),
+        environment_id: Set(environment.id),
+        path: Set("/slow".to_string()),
+        schedule: Set("* * * * *".to_string()),
+        next_run: Set(Some(whole_minute_ago(2))),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("slow cron insert");
+    let read = |db: Arc<DatabaseConnection>| async move {
+        crons::Entity::find_by_id(slow.id)
+            .one(db.as_ref())
+            .await
+            .expect("cron lookup")
+            .expect("cron row")
+    };
+    let (this_server, other_server) = (Arc::new(cron_service(&db)), cron_service(&db));
+
+    let first = read(db.clone()).await;
+    let calling = this_server.clone();
+    let call = tokio::spawn(async move { calling.process_cron(&first, Utc::now()).await });
+    endpoint.slow_called().await;
+
+    // The next occurrence comes due while the first call is still going.
+    set_next_run(db.as_ref(), slow.id, whole_minute_ago(1)).await;
+    let second = read(db.clone()).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        other_server.process_cron(&second, Utc::now()),
+    )
+    .await
+    .expect("the other server did not wait on a second call of /slow")
+    .expect("run");
+    assert_eq!(endpoint.slow_calls.load(Ordering::SeqCst), 1, "called once");
+    let history = executions_of(db.as_ref(), slow.id).await;
+    let states: Vec<_> = history.iter().map(|row| row.state.as_deref()).collect();
+    assert!(
+        states.contains(&Some(cron_executions::STATE_RUNNING))
+            && states.contains(&Some(cron_executions::STATE_SKIPPED))
+            && history.len() == 2,
+        "the call running and the occurrence skipped: {history:?}"
+    );
+
+    endpoint.gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call ends")
+        .expect("call task")
+        .expect("run");
+    let history = executions_of(db.as_ref(), slow.id).await;
+    let answered: Vec<_> = history.iter().filter(|row| row.state.is_none()).collect();
+    let [answered] = answered.as_slice() else {
+        panic!("the running call is recorded with its answer: {history:?}");
+    };
+    assert_eq!(answered.status_code, 200, "{answered:?}");
+
+    // A call left running by a server that stopped, past any call's length,
+    // does not stop the next occurrence.
+    cron_executions::ActiveModel {
+        cron_id: Set(slow.id),
+        executed_at: Set(Utc::now()
+            - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("duration")
+            - chrono::Duration::minutes(1)),
+        url: Set("/slow".to_string()),
+        status_code: Set(0),
+        headers: Set("{}".to_string()),
+        response_time_ms: Set(0),
+        state: Set(Some(cron_executions::STATE_RUNNING.to_string())),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("stale call");
+    set_next_run(db.as_ref(), slow.id, whole_minute_ago(1)).await;
+    let third = read(db.clone()).await;
+    endpoint.gate.add_permits(1);
+    other_server
+        .process_cron(&third, Utc::now())
+        .await
+        .expect("run");
+    assert_eq!(
+        endpoint.slow_calls.load(Ordering::SeqCst),
+        2,
+        "called again"
+    );
 }
