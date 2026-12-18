@@ -85,6 +85,7 @@ syntax may have changed.
 - [`mcp`](mcp.md)
 - [`secrets`](secrets.md)
 - [`sandbox`](sandbox.md)
+- [`run`](run.md)
 - [`workflow`](workflow.md)
 - [`workflows`](workflows.md)
 - [`revenue`](revenue.md)

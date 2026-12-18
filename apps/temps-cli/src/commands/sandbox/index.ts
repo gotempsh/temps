@@ -676,6 +676,17 @@ export function registerSandboxCommands(program: Command): void {
   registerSandboxProjectCommand(sandbox)
   registerSandboxPublicAccessCommand(sandbox)
 
+  sandbox
+    .command('pull')
+    .description(
+      "Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout",
+    )
+    .option('--sandbox <id>', 'Pull from this sandbox instead of the one linked to this directory')
+    .action(async (options: { sandbox?: string }) => {
+      const { pullAction } = await import('../run/index.js')
+      await pullAction(options)
+    })
+
   // ── Filesystem subgroup ──
   const fs = sandbox.command('fs').description('Filesystem operations inside a sandbox')
 

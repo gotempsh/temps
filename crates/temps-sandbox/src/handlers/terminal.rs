@@ -59,6 +59,7 @@ use tokio_util::io::StreamReader;
 use utoipa::ToSchema;
 
 use super::sandboxes::sandbox_permission_guard;
+use super::terminal_session_env as session_env;
 use super::SandboxAppState;
 
 /// How often an attached terminal reports activity. Comfortably inside the
@@ -232,6 +233,13 @@ pub struct TerminalParams {
     /// Initial terminal height in rows. Defaults to 24.
     #[serde(default)]
     pub rows: Option<u16>,
+    /// When true, the server waits for one text frame
+    /// `{"type":"env","vars":{"NAME":"value",…}}` before opening the tab, and
+    /// hands those variables to the program the tab starts (a coding agent's
+    /// credential, say). They are never logged or stored, and are ignored
+    /// when the tab already exists. Defaults to false.
+    #[serde(default)]
+    pub session_env: Option<bool>,
 }
 
 /// Client → server control message on a text frame.
@@ -406,6 +414,7 @@ fn wrap_shell(cmd: &str, environ: Option<&str>) -> String {
         ("cmd" = Option<String>, Query, description = "Program to launch when the tab is created (default: login shell)"),
         ("cols" = Option<u16>, Query, description = "Initial columns (default 80)"),
         ("rows" = Option<u16>, Query, description = "Initial rows (default 24)"),
+        ("session_env" = Option<bool>, Query, description = "Wait for a first text frame {\"type\":\"env\",\"vars\":{...}} and pass those variables to the program the tab starts (never logged or stored)"),
     ),
     responses(
         (status = 101, description = "WebSocket established; PTY attached"),
@@ -508,6 +517,7 @@ pub async fn terminal(
     let cmd = wrap_shell(&params.cmd.unwrap_or_else(default_shell_cmd), environ);
     let cols = params.cols.unwrap_or(80);
     let rows = params.rows.unwrap_or(24);
+    let await_session_env = params.session_env.unwrap_or(false);
     // Take the working directory from the provider handle, not the DB row.
     // The handle is what the backend actually created; rows written before
     // the work_dir fix carry a "/workspace" that does not exist in the
@@ -536,6 +546,7 @@ pub async fn terminal(
                 cols,
                 rows,
                 work_dir,
+                await_session_env,
             };
             session.run().await;
         }))
@@ -554,6 +565,7 @@ struct TerminalSession {
     cols: u16,
     rows: u16,
     work_dir: String,
+    await_session_env: bool,
 }
 
 impl TerminalSession {
@@ -571,6 +583,7 @@ impl TerminalSession {
             cols,
             rows,
             work_dir,
+            await_session_env,
         } = self;
 
         let (mut ws_tx, mut ws_rx) = socket.split();
@@ -590,6 +603,34 @@ impl TerminalSession {
         // the first keystroke that landed mid-frame.
         let mut agent_out = FramedRead::new(StreamReader::new(agent_bytes), pty::FrameCodec);
 
+        // Variables for the program this tab starts, sent by the client as
+        // its first frame. Validated before the tab opens so a bad frame
+        // never starts an agent without its credential. Values are never
+        // logged; only how many arrived.
+        let env = if await_session_env {
+            match session_env::receive_session_env(&mut ws_rx, session_env::SESSION_ENV_TIMEOUT)
+                .await
+            {
+                Ok(vars) => {
+                    tracing::debug!(
+                        "Terminal on sandbox {} tab '{}' received {} session variable(s)",
+                        sandbox_id,
+                        tab,
+                        vars.len()
+                    );
+                    (!vars.is_empty()).then(|| session_env::session_shell_env(vars))
+                }
+                Err(e) => {
+                    send_error(&mut ws_tx, e.to_string()).await;
+                    let _ = agent_in.shutdown().await;
+                    let _ = ws_tx.close().await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         // OPEN the tab. Reattaches when it already exists, which is what
         // makes a long-running CLI survive disconnection.
         let open = pty::OpenRequest {
@@ -601,7 +642,7 @@ impl TerminalSession {
             replay_bytes: REPLAY_BYTES,
             label: Some(tab.clone()),
             cwd: Some(work_dir),
-            env: None,
+            env,
         };
         if let Err(e) = pty::write_json_frame(&mut agent_in, pty::OP_OPEN, &open).await {
             send_error(&mut ws_tx, format!("failed to open terminal tab: {}", e)).await;

@@ -223972,6 +223972,15 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "description": "Wait for a first text frame {\"type\":\"env\",\"vars\":{...}} and pass those variables to the program the tab starts (never logged or stored)",
+            "in": "query",
+            "name": "session_env",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

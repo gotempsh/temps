@@ -27,6 +27,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`sandbox outbound`](#sandbox-outbound)
 - [`sandbox attach-project`](#sandbox-attach-project)
 - [`sandbox public-access`](#sandbox-public-access)
+- [`sandbox pull`](#sandbox-pull)
 - [`sandbox fs`](#sandbox-fs)
 - [`sandbox snapshots`](#sandbox-snapshots)
 - [`sandbox snapshot`](#sandbox-snapshot)
@@ -81,6 +82,7 @@ Manage standalone sandboxes (/v1/sandbox API)
 - `outbound` - List the outbound connections a recording sandbox made, newest first
 - `attach-project` - Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
 - `public-access` - Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
+- `pull` - Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout
 - `fs` - Filesystem operations inside a sandbox
 - `snapshots` - Manage sandbox snapshots (ADR-037)
 - `snapshot` - Take a snapshot of a sandbox
@@ -502,6 +504,16 @@ Show or set which ports and paths of the previews anyone may open without signin
 | `--remove <n>` | Remove this port's rule; its paths follow preview access again | - | No |
 | `--clear` | Remove every rule; every path follows preview access again | - | No |
 | `--json` | Output as JSON | - | No |
+
+### `sandbox pull`
+
+Apply the changes made in this directory's sandbox (from `temps run`) to the local checkout
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--sandbox <id>` | Pull from this sandbox instead of the one linked to this directory | - | No |
 
 ### `sandbox fs`
 
