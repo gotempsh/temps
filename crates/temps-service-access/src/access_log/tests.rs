@@ -1680,6 +1680,7 @@ struct LateAlarms {
     close_fails: bool,
     resolved: Mutex<u32>,
     closed_by_id: Mutex<Vec<i32>>,
+    close_tries: Mutex<u32>,
 }
 
 #[async_trait::async_trait]
@@ -1701,6 +1702,7 @@ impl AlarmSink for LateAlarms {
         Ok(Vec::new())
     }
     async fn close(&self, alarm_id: i32, _: Option<i32>) -> Result<(), AlarmError> {
+        *self.close_tries.lock().unwrap() += 1;
         if self.close_fails {
             return Err(unavailable());
         }
@@ -1719,6 +1721,7 @@ async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id()
             close_fails,
             resolved: Mutex::new(0),
             closed_by_id: Mutex::new(Vec::new()),
+            close_tries: Mutex::new(0),
         });
         let feedback = Arc::new(AlarmFeedbackBox::default());
         let (tx, rx) = mpsc::channel(4);
@@ -1731,8 +1734,15 @@ async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id()
         .unwrap();
         drop(tx);
         run_alarms(rx, alarms.clone(), mock_db(), feedback.clone()).await;
-        tokio::time::sleep(delay * 2 + std::time::Duration::from_secs(60)).await;
+        // Long enough for every try at closing the late alarm.
+        tokio::time::sleep(delay * 2 + std::time::Duration::from_secs(3600)).await;
         assert_eq!(*alarms.resolved.lock().unwrap(), 1);
+        if close_fails {
+            assert_eq!(
+                *alarms.close_tries.lock().unwrap(),
+                super::writer::LATE_CLOSE_ATTEMPTS
+            );
+        }
         let closed = alarms.closed_by_id.lock().unwrap().clone();
         (closed, feedback.take())
     };
@@ -1755,8 +1765,8 @@ async fn an_alarm_a_slow_raise_stores_after_its_resolution_is_closed_by_its_id()
     );
     assert_eq!(
         run(late, Vec::new(), true).await,
-        (vec![], vec![AlarmFeedback::ResolveFailed(key)]),
-        "an alarm that cannot be closed is tracked, so a quiet window closes it"
+        (vec![], vec![]),
+        "failing to close it (an operator may have) never marks it open, which would hide a new breach"
     );
     let in_time = super::writer::EARLIER_CHANGE_DEADLINE / 2;
     assert_eq!(

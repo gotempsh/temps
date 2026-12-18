@@ -59,9 +59,11 @@ const ALARM_DEADLINE: Duration = Duration::from_secs(15);
 /// ahead, so one that hangs for good cannot hold that alarm's later changes.
 pub(super) const EARLIER_CHANGE_DEADLINE: Duration = Duration::from_secs(120);
 /// Tries at closing an alarm a slow raise stored after its condition ended,
-/// the first retry after [`LATE_CLOSE_FIRST_RETRY`], doubling.
-const LATE_CLOSE_ATTEMPTS: u32 = 3;
+/// the first retry after [`LATE_CLOSE_FIRST_RETRY`], doubling up to
+/// [`LATE_CLOSE_MAX_RETRY`]: about 45 minutes in all.
+pub(super) const LATE_CLOSE_ATTEMPTS: u32 = 15;
 const LATE_CLOSE_FIRST_RETRY: Duration = Duration::from_secs(5);
+const LATE_CLOSE_MAX_RETRY: Duration = Duration::from_secs(300);
 /// Longest one database call of the writer may take.
 pub(super) const DB_DEADLINE: Duration = Duration::from_secs(10);
 /// After a failed read of the alarms left open before a restart, the next
@@ -874,7 +876,7 @@ pub(super) async fn run_alarms(
                         return;
                     };
                     if !applied.closed.contains(&alarm_id) {
-                        close_late_alarm(alarms.as_ref(), &feedback, key, alarm_id).await;
+                        close_late_alarm(alarms.as_ref(), key, alarm_id).await;
                     }
                 });
             }
@@ -949,14 +951,11 @@ pub(super) struct Applied {
 }
 
 /// Closes an alarm a slow raise stored after the resolution meant to close
-/// it, retrying with backoff. If it cannot, the alarm is tracked as open, so
-/// the next quiet window closes it.
-async fn close_late_alarm(
-    alarms: &dyn AlarmSink,
-    feedback: &AlarmFeedbackBox,
-    key: (VaultAlarm, Option<i32>),
-    alarm_id: i32,
-) {
+/// it, retrying with backoff. Failing to close it never marks the alarm open
+/// in the window: a database error does not show that it is (an operator
+/// may have closed it), and tracking it would keep a new breach from raising
+/// a new alarm. If every try fails, the error says which alarm to close.
+async fn close_late_alarm(alarms: &dyn AlarmSink, key: (VaultAlarm, Option<i32>), alarm_id: i32) {
     let mut delay = LATE_CLOSE_FIRST_RETRY;
     for attempt in 1..=LATE_CLOSE_ATTEMPTS {
         match alarms.close(alarm_id, key.1).await {
@@ -972,11 +971,10 @@ async fn close_late_alarm(
             Err(error) if attempt < LATE_CLOSE_ATTEMPTS => {
                 tracing::warn!(%error, alarm_id, attempt, retry_in_secs = delay.as_secs(), "Cannot close a vault access alarm stored after its condition ended; retrying");
                 tokio::time::sleep(delay).await;
-                delay *= 2;
+                delay = (delay * 2).min(LATE_CLOSE_MAX_RETRY);
             }
             Err(error) => {
-                tracing::warn!(%error, alarm_id, attempts = LATE_CLOSE_ATTEMPTS, "Cannot close a vault access alarm stored after its condition ended; the next quiet window closes it");
-                feedback.report(AlarmFeedback::ResolveFailed(key));
+                tracing::error!(%error, alarm_id, alarm = ?key.0, project_id = ?key.1, attempts = LATE_CLOSE_ATTEMPTS, "Cannot close a vault access alarm stored after its condition ended; close it by hand if it is still open");
             }
         }
     }
