@@ -221,6 +221,24 @@ export function failureThreshold(value: string | undefined): number | undefined 
   return parsed
 }
 
+/**
+ * What went unsaved when the server's answer does not carry the
+ * `--failure-threshold` that was sent, or `undefined` when it does. A server
+ * that predates failure thresholds ignores the field and answers without it,
+ * so the monitor waits for one failed check whatever the flag said.
+ */
+export function unsavedFailureThreshold(
+  monitorId: number,
+  requested: number | undefined,
+  saved: number | null | undefined,
+): string | undefined {
+  if (requested === undefined || (saved ?? 1) === requested) return undefined
+  const answered = saved === undefined || saved === null
+    ? 'this Temps server does not support failure thresholds yet, so an outage opens on the first failed check; upgrade the server to use --failure-threshold'
+    : `the server answered ${saved}`
+  return `Monitor ${monitorId} was saved without --failure-threshold ${requested}: ${answered}`
+}
+
 /** How many failed checks open an outage, for `monitors show`. */
 export function failureThresholdText(threshold: number | undefined): string {
   const value = threshold ?? 1
@@ -313,12 +331,14 @@ export function registerTargetMonitorCommands(monitors: Command): void {
       if (error || !data) throw new Error(getErrorMessage(error))
       return data
     })
+    const unsaved = unsavedFailureThreshold(monitor.id, threshold, monitor.failure_threshold)
     if (options.json) {
       json(monitor)
-      return
+    } else {
+      if (!unsaved) success(`Monitoring ${monitor.check?.target ?? options.target}; the first check runs within a minute`)
+      printMonitor(monitor)
     }
-    success(`Monitoring ${monitor.check?.target ?? options.target}; the first check runs within a minute`)
-    printMonitor(monitor)
+    if (unsaved) failure(unsaved)
   })
 
   const update = monitors
@@ -388,12 +408,14 @@ export function registerTargetMonitorCommands(monitors: Command): void {
       if (error || !data) throw new Error(getErrorMessage(error))
       return data
     })
+    const unsaved = unsavedFailureThreshold(monitor.id, threshold, monitor.failure_threshold)
     if (options.json) {
       json(monitor)
-      return
+    } else {
+      if (!unsaved) success(`Saved monitor ${monitor.id}${monitor.is_active ? '' : ' (paused)'}`)
+      printMonitor(monitor)
     }
-    success(`Saved monitor ${monitor.id}${monitor.is_active ? '' : ' (paused)'}`)
-    printMonitor(monitor)
+    if (unsaved) failure(unsaved)
   })
 
   monitors

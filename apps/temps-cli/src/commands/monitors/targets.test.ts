@@ -14,6 +14,7 @@ import {
   parseHeaderLines,
   readBounded,
   requestFromFiles,
+  unsavedFailureThreshold,
 } from './targets.js'
 
 describe('checkSpecFromOptions', () => {
@@ -148,5 +149,27 @@ describe('locationLines', () => {
       'worker-7 (eu): down — could not connect',
       'worker-9: no answer — no answer: could not reach its agent',
     ])
+  })
+})
+
+describe('unsavedFailureThreshold', () => {
+  it('says nothing when the answer carries the threshold sent, or none was sent', () => {
+    expect(unsavedFailureThreshold(3, undefined, undefined)).toBeUndefined()
+    expect(unsavedFailureThreshold(3, 3, 3)).toBeUndefined()
+    expect(unsavedFailureThreshold(3, 1, 1)).toBeUndefined()
+    // A server without the field waits for one failure, which is what 1 asks.
+    expect(unsavedFailureThreshold(3, 1, undefined)).toBeUndefined()
+  })
+
+  it('reports a threshold a server that predates it ignored', () => {
+    const unsaved = unsavedFailureThreshold(3, 3, undefined)
+    expect(unsaved).toContain('Monitor 3 was saved without --failure-threshold 3')
+    expect(unsaved).toContain('does not support failure thresholds')
+  })
+
+  it('reports a different threshold in the answer', () => {
+    expect(unsavedFailureThreshold(7, 4, 1)).toBe(
+      'Monitor 7 was saved without --failure-threshold 4: the server answered 1',
+    )
   })
 })

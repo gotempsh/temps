@@ -23,6 +23,7 @@ import {
   failureThreshold,
   failureThresholdText,
   printLocations,
+  unsavedFailureThreshold,
   registerTargetMonitorCommands,
 } from './targets.js'
 
@@ -357,8 +358,8 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
   const accepted = acceptedStatuses(options.acceptedStatuses)
   const threshold = failureThreshold(options.failureThreshold)
 
-  await withSpinner('Creating monitor...', async () => {
-    const { error } = await createMonitor({
+  const created = await withSpinner('Creating monitor...', async () => {
+    const { data, error } = await createMonitor({
       client,
       path: { project_id: projectId },
       body: {
@@ -371,11 +372,17 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
         ...(threshold !== undefined ? { failure_threshold: threshold } : {}),
       },
     })
-    if (error) {
+    if (error || !data) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
+  const unsaved = unsavedFailureThreshold(created.id, threshold, created.failure_threshold)
+  if (unsaved) {
+    failure(unsaved)
+    return
+  }
   success(`Monitor "${name}" created successfully`)
   info('The monitor will start checking immediately')
 }
