@@ -1045,6 +1045,49 @@ impl AlarmService {
         self.resolve_firing_alarms(open_alarms, alarm_type).await
     }
 
+    /// The open (firing or acknowledged) alarms of `alarm_type` about an
+    /// environment that a node's failure caused (`metadata.failed_node_id`),
+    /// as `(project_id, environment_id, failed_node_id)`, deduplicated. At
+    /// most `limit` alarms are read, oldest first. Lets a periodic pass close
+    /// each one once its gap is closed, retrying a close that failed.
+    pub async fn open_environment_alarms_of_failed_nodes(
+        &self,
+        alarm_type: AlarmType,
+        limit: u64,
+    ) -> Result<Vec<(i32, i32, i32)>, AlarmError> {
+        use sea_orm::QuerySelect;
+        let open = alarms::Entity::find()
+            .filter(alarms::Column::AlarmType.eq(alarm_type.as_str()))
+            .filter(alarms::Column::Status.is_in([
+                AlarmStatus::Firing.as_str(),
+                AlarmStatus::Acknowledged.as_str(),
+            ]))
+            .filter(alarms::Column::ProjectId.is_not_null())
+            .filter(alarms::Column::EnvironmentId.is_not_null())
+            .filter(sea_orm::sea_query::Expr::cust(
+                "metadata->>'failed_node_id' IS NOT NULL",
+            ))
+            .order_by_asc(alarms::Column::FiredAt)
+            .limit(limit)
+            .all(self.db.as_ref())
+            .await?;
+        let mut scopes: Vec<(i32, i32, i32)> = open
+            .iter()
+            .filter_map(|alarm| {
+                let failed_node_id = alarm
+                    .metadata
+                    .as_ref()?
+                    .get("failed_node_id")?
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok())?;
+                Some((alarm.project_id?, alarm.environment_id?, failed_node_id))
+            })
+            .collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        Ok(scopes)
+    }
+
     /// Whether a firing or acknowledged alarm of `alarm_type` is open about
     /// one environment, whichever deployment it names: so a condition that
     /// lasts is raised once, not again after a restart or a retry.
@@ -1984,14 +2027,26 @@ impl AlarmService {
         // Node alarms have no project or deployment scope either. Each node gets
         // its own bucket, or a second node going down inside the cooldown would
         // raise nothing.
+        // An alarm about an environment a node's failure left short carries
+        // that node as `failed_node_id` instead (so the node's recovery does
+        // not close it): two nodes failing within the cooldown must each
+        // raise theirs, or the first one's alarm, closed when its replicas
+        // return, leaves nothing open for the second's.
         if request.alarm_type.is_node_scoped() {
-            let node_id = request
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("node_id"))
-                .and_then(|id| id.as_i64());
-            if let Some(node_id) = node_id {
+            let metadata_id = |key: &str| {
+                request
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get(key))
+                    .and_then(|id| id.as_i64())
+            };
+            if let Some(node_id) = metadata_id("node_id") {
                 query = query.filter(alarm_for_node(node_id));
+            } else if let Some(failed_node_id) = metadata_id("failed_node_id") {
+                query = query.filter(sea_orm::sea_query::Expr::cust_with_values(
+                    "metadata->>'failed_node_id' = $1",
+                    [failed_node_id.to_string()],
+                ));
             }
         }
 
@@ -4622,6 +4677,80 @@ mod tests {
         let sql = format!("{log:?}");
         assert!(sql.contains("metadata->>'node_id'"), "{sql}");
         assert!(sql.contains("\"7\""), "bound to this node: {sql}");
+    }
+
+    /// The alarm that an environment was left below its replica count names
+    /// the failed node as `failed_node_id`; its cooldown is that node's, so
+    /// a second node failing within it still raises its own.
+    #[tokio::test]
+    async fn a_failed_node_capacity_alarm_cooldown_is_scoped_to_that_node() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(0)),
+            }]])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let mut request = node_offline_request(0);
+        request.alarm_type = AlarmType::NodeFailover;
+        request.project_id = Some(3);
+        request.environment_id = Some(9);
+        request.deployment_id = Some(61);
+        request.metadata = Some(serde_json::json!({"failed_node_id": 8}));
+        assert!(!service.is_in_cooldown(&request).await.unwrap());
+        drop(service);
+
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("metadata->>'failed_node_id'"), "{sql}");
+        assert!(sql.contains("\"8\""), "bound to this node: {sql}");
+    }
+
+    /// Each open capacity alarm is reported once per failed node and
+    /// environment, so a periodic pass can close (or retry closing) it.
+    #[tokio::test]
+    async fn open_capacity_alarms_are_listed_per_failed_node_and_environment() {
+        let alarm = |id: i32, environment_id: i32, failed_node_id: i32| {
+            let mut alarm = sample_alarm(id, "node_failover", "critical", "firing");
+            alarm.environment_id = Some(environment_id);
+            alarm.metadata = Some(serde_json::json!({"failed_node_id": failed_node_id}));
+            alarm
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![alarm(1, 9, 2), alarm(2, 9, 2), alarm(3, 9, 4)]])
+                .into_connection(),
+        );
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        assert_eq!(
+            service
+                .open_environment_alarms_of_failed_nodes(AlarmType::NodeFailover, 50)
+                .await
+                .unwrap(),
+            vec![(1, 9, 2), (1, 9, 4)]
+        );
+        drop(service);
+        let sql = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("service dropped its connection clone")
+                .into_transaction_log()
+        );
+        assert!(
+            sql.contains("metadata->>'failed_node_id' IS NOT NULL"),
+            "{sql}"
+        );
+        assert!(sql.contains("node_failover"), "{sql}");
     }
 
     #[test]

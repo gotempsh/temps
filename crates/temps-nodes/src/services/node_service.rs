@@ -45,10 +45,11 @@ pub const CONTAINER_STATUS_ORPHANED: &str = "orphaned";
 /// sends heartbeats again, after which the row becomes `retired`.
 pub const CONTAINER_STATUS_FAILED_OVER: &str = "failed_over";
 /// `deployment_containers.status` for a failed-over replica whose restoring
-/// redeploy was queued. It stays pending until its deployment is no longer
-/// the one its environment serves (the redeploy replaced it); if that has
-/// not happened when the retry interval passes (the redeploy failed), the
-/// redeploy is queued again.
+/// redeploy was queued, or that cannot be re-created (nothing records an
+/// image or source to build it from). It stays pending until its deployment
+/// is no longer the one its environment serves (a redeploy replaced it); if
+/// that has not happened when the retry interval passes, it is checked and
+/// its redeploy queued again.
 pub const CONTAINER_STATUS_FAILED_OVER_RECOVERING: &str = "failed_over_recovering";
 
 /// Why [`NodeService::retire_containers_on_node`] takes containers out of
@@ -3004,6 +3005,43 @@ impl NodeService {
             .await?)
     }
 
+    /// Whether the replicas node `failed_node_id` owed environment
+    /// `environment_id` are all accounted for: the node is active again and
+    /// none of its failed-over replicas of the deployment the environment
+    /// serves is still pending (out of routing, or dropped and waiting to be
+    /// re-created). A replica dropped in an earlier pass stays pending, so
+    /// another replica of the same node coming back later does not count as
+    /// the whole gap closing. Once the environment serves another
+    /// deployment, the old one's replicas owe it nothing.
+    pub async fn failed_node_gap_closed(
+        &self,
+        environment_id: i32,
+        failed_node_id: i32,
+    ) -> Result<bool, NodeError> {
+        let row = self
+            .db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT \
+                   EXISTS (SELECT 1 FROM nodes WHERE id = $2 AND status = 'active') AS active, \
+                   EXISTS (SELECT 1 FROM deployment_containers dc \
+                           JOIN environments e ON e.current_deployment_id = dc.deployment_id \
+                           WHERE e.id = $1 AND dc.node_id = $2 \
+                             AND dc.status IN ($3, $4)) AS pending",
+                [
+                    environment_id.into(),
+                    failed_node_id.into(),
+                    CONTAINER_STATUS_FAILED_OVER.into(),
+                    CONTAINER_STATUS_FAILED_OVER_RECOVERING.into(),
+                ],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(row.try_get::<bool>("", "active")? && !row.try_get::<bool>("", "pending")?)
+    }
+
     /// Check if a draining node has completed its drain (no remaining containers).
     /// If complete, transitions the node status from "draining" to "drained".
     /// Returns `true` if the drain is now complete.
@@ -3996,14 +4034,22 @@ impl NodeService {
         Ok(containers)
     }
 
-    /// The node of each live replica of `deployment_id`, one entry per
+    /// The node of each running replica of `deployment_id`, one entry per
     /// replica: `None` for a replica on the control plane. Failover reads it
     /// to tell whether a deployment it cannot re-create still serves from
-    /// its replicas on other nodes, or whether those nodes are down too.
+    /// its replicas on other nodes, or whether those nodes are down too. A
+    /// replica that is not running (left `stopped` by a pause that did not
+    /// finish) serves nothing wherever it is, so it is not listed; a row
+    /// with no status recorded (written before statuses were) is.
     pub async fn replica_nodes(&self, deployment_id: i32) -> Result<Vec<Option<i32>>, NodeError> {
         let containers = deployment_containers::Entity::find()
             .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
             .filter(deployment_containers::Column::DeletedAt.is_null())
+            .filter(
+                Condition::any()
+                    .add(deployment_containers::Column::Status.eq("running"))
+                    .add(deployment_containers::Column::Status.is_null()),
+            )
             .all(self.db.as_ref())
             .await?;
         Ok(containers
@@ -7285,6 +7331,56 @@ mod tests {
         );
         assert!(log.contains(r#"\"deployment_id\" = $1"#), "{log}");
         assert!(log.contains(r#"\"deleted_at\" IS NULL"#), "{log}");
+        assert!(
+            log.contains(r#"\"status\" = $2 OR \"deployment_containers\".\"status\" IS NULL"#),
+            "only running replicas are listed: {log}"
+        );
+        assert!(log.contains(r#"String(Some("running"))"#), "{log}");
+    }
+
+    /// A node's gap in an environment is closed only once the node is
+    /// active and none of its failed-over replicas of the serving
+    /// deployment is pending, whichever pass handled each.
+    #[tokio::test]
+    async fn a_failed_nodes_gap_closes_only_with_no_replica_pending() {
+        let answer = |active: bool, pending: bool| {
+            vec![std::collections::BTreeMap::from([
+                ("active".to_string(), sea_orm::Value::Bool(Some(active))),
+                ("pending".to_string(), sea_orm::Value::Bool(Some(pending))),
+            ])]
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([answer(true, false)])
+                .append_query_results([answer(true, true)])
+                .append_query_results([answer(false, false)])
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+        assert!(service.failed_node_gap_closed(9, 2).await.unwrap());
+        assert!(
+            !service.failed_node_gap_closed(9, 2).await.unwrap(),
+            "a replica of the node is still pending"
+        );
+        assert!(
+            !service.failed_node_gap_closed(9, 2).await.unwrap(),
+            "the node is not back"
+        );
+        drop(service);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("db still has owners"))
+                .into_transaction_log()
+        );
+        assert!(
+            log.contains("current_deployment_id = dc.deployment_id"),
+            "{log}"
+        );
+        assert!(
+            log.contains(CONTAINER_STATUS_FAILED_OVER_RECOVERING),
+            "{log}"
+        );
     }
 
     fn sample_deployment(id: i32, project_id: i32, environment_id: i32) -> deployments::Model {
