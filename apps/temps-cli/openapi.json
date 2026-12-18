@@ -120569,6 +120569,16 @@
               }
             },
             "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAiErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           }
         },
         "security": [
@@ -120635,6 +120645,16 @@
               }
             },
             "description": "Model not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAiErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           }
         },
         "security": [
@@ -121070,7 +121090,7 @@
                 }
               }
             },
-            "description": "Usage of the project's earlier paid requests waits to be written; retry after Retry-After"
+            "description": "On the shared key, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           },
           "529": {
             "content": {
@@ -121365,6 +121385,16 @@
               }
             },
             "description": "Internal error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAiErrorResponse"
+                }
+              }
+            },
+            "description": "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After"
           }
         },
         "security": [

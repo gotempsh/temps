@@ -1787,6 +1787,7 @@ mod tests {
             project_id: None,
             token_id: None,
             price_known: None,
+            write_id: None,
         };
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)

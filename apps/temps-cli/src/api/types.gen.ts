@@ -57584,6 +57584,10 @@ export type ChatCompletionsErrors = {
      * Internal error
      */
     500: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type ChatCompletionsError = ChatCompletionsErrors[keyof ChatCompletionsErrors];
@@ -57617,6 +57621,10 @@ export type EmbeddingsErrors = {
      * Model not found
      */
     404: OpenAiErrorResponse;
+    /**
+     * On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After
+     */
+    503: OpenAiErrorResponse;
 };
 
 export type EmbeddingsError = EmbeddingsErrors[keyof EmbeddingsErrors];

@@ -93,7 +93,7 @@ pub(crate) async fn record_usage(
                  and pausing the project's paid requests until then"
             );
             let spend = reservation.map(|reservation| reservation.keep_unrecorded(cost));
-            usage_service.keep_unwritten(record, spend);
+            usage_service.keep_unwritten(record, cost, spend);
         }
     }
 }
@@ -275,6 +275,8 @@ pub(crate) fn wrap_stream_with_usage_estimate(
     let failed_final = failed.clone();
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let finished_final = finished.clone();
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let completed_final = completed.clone();
     let mapped = async_stream::stream! {
         let mut inner = inner;
         let mut parser = SseUsage::new(usage_kind);
@@ -290,6 +292,9 @@ pub(crate) fn wrap_stream_with_usage_estimate(
             if result.is_err() || parser.errored() {
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            if parser.completed() {
+                completed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             yield result;
         }
         // Providers normally terminate SSE lines with LF. Retain accounting
@@ -303,6 +308,9 @@ pub(crate) fn wrap_stream_with_usage_estimate(
         }
         if parser.errored() {
             failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if parser.completed() {
+            completed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         finished.store(true, std::sync::atomic::Ordering::Relaxed);
     };
@@ -330,15 +338,22 @@ pub(crate) fn wrap_stream_with_usage_estimate(
             };
             let latency_ms = start.elapsed().as_millis() as i32;
 
+            let completed = completed_final.load(std::sync::atomic::Ordering::Relaxed);
+            // Judged by the stream's own events, not by how the transport
+            // ended: a reply that sent its end event was served, even if the
+            // caller stopped reading right after it (the console chat does);
+            // one that ended without it was cut short upstream.
             let status = if failed_final.load(std::sync::atomic::Ordering::Relaxed) {
                 502
+            } else if completed {
+                200
             } else if !finished {
-                // The caller closed the stream before the upstream ended it.
+                // The caller closed the stream before the reply ended.
                 499
             } else {
-                200
+                502
             };
-            if !finished && input == 0 && output == 0 {
+            if !completed && input == 0 && output == 0 {
                 if let Some(estimate) = prompt_estimate {
                     // The upstream accepted the request, so its prompt is
                     // billed even though no usage arrived to say so.
@@ -518,6 +533,9 @@ pub(crate) fn error_parts(error: AiGatewayError) -> (StatusCode, HeaderMap, Open
         }
         | AiGatewayError::UsageUnrecorded {
             retry_after_secs, ..
+        }
+        | AiGatewayError::LimitsUnavailable {
+            retry_after_secs, ..
         } => Some(*retry_after_secs),
         _ => None,
     };
@@ -537,6 +555,14 @@ pub(crate) fn error_parts(error: AiGatewayError) -> (StatusCode, HeaderMap, Open
         AiGatewayError::UsageUnrecorded { .. } => (
             StatusCode::SERVICE_UNAVAILABLE,
             OpenAiErrorResponse::new(error.to_string(), "server_error", Some("usage_unrecorded")),
+        ),
+        AiGatewayError::LimitsUnavailable { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            OpenAiErrorResponse::new(
+                error.to_string(),
+                "server_error",
+                Some("limits_unavailable"),
+            ),
         ),
         AiGatewayError::ProjectNotFound { .. } => (
             StatusCode::NOT_FOUND,
@@ -849,7 +875,8 @@ pub(crate) async fn reserve_sized_project_budget(
         (status = 400, description = "Invalid request", body = OpenAiErrorResponse),
         (status = 401, description = "Unauthorized", body = OpenAiErrorResponse),
         (status = 404, description = "Model not found", body = OpenAiErrorResponse),
-        (status = 500, description = "Internal error", body = OpenAiErrorResponse)
+        (status = 500, description = "Internal error", body = OpenAiErrorResponse),
+        (status = 503, description = "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After", body = OpenAiErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -1036,26 +1063,24 @@ async fn chat_completions(
                 let is_byok = cred_type == CredentialType::Byok;
                 let ctx = ai_context.clone();
                 tokio::spawn(async move {
-                    match usage_service
-                        .log_usage_with_context(
+                    record_usage(
+                        &usage_service,
+                        reservation,
+                        UsageEntry {
                             user_id,
-                            &provider_clone,
-                            &model_clone,
-                            input,
-                            output,
+                            provider: provider_clone,
+                            model: model_clone,
+                            input_tokens: input,
+                            output_tokens: output,
                             latency_ms,
-                            0,
-                            200,
-                            false, // non-streaming path
+                            status: 200,
+                            is_streaming: false,
                             is_byok,
                             cache,
-                            &ctx,
-                        )
-                        .await
-                    {
-                        Ok(cost) => settle(reservation, cost),
-                        Err(e) => error!(error = %e, "Failed to log AI usage"),
-                    }
+                            ai_context: ctx,
+                        },
+                    )
+                    .await;
                 });
 
                 info!(
@@ -1190,7 +1215,8 @@ async fn list_models(
         (status = 200, description = "Embedding response", body = EmbeddingResponse),
         (status = 400, description = "Invalid request", body = OpenAiErrorResponse),
         (status = 401, description = "Unauthorized", body = OpenAiErrorResponse),
-        (status = 404, description = "Model not found", body = OpenAiErrorResponse)
+        (status = 404, description = "Model not found", body = OpenAiErrorResponse),
+        (status = 503, description = "On the shared keys, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After", body = OpenAiErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -1263,26 +1289,24 @@ async fn embeddings(
                 let is_byok = cred_type == CredentialType::Byok;
                 let ctx = ai_context.clone();
                 tokio::spawn(async move {
-                    match usage_service
-                        .log_usage_with_context(
+                    record_usage(
+                        &usage_service,
+                        reservation,
+                        UsageEntry {
                             user_id,
-                            &provider,
-                            &model,
+                            provider,
+                            model,
                             input_tokens,
-                            0,
+                            output_tokens: 0,
                             latency_ms,
-                            0,
-                            200,
-                            false,
+                            status: 200,
+                            is_streaming: false,
                             is_byok,
-                            PromptTokensDetails::default(),
-                            &ctx,
-                        )
-                        .await
-                    {
-                        Ok(cost) => settle(reservation, cost),
-                        Err(e) => error!(error = %e, "Failed to log AI embedding usage"),
-                    }
+                            cache: PromptTokensDetails::default(),
+                            ai_context: ctx,
+                        },
+                    )
+                    .await;
                 });
             }
 
@@ -1386,6 +1410,7 @@ mod tests {
             project_id: Some(7),
             token_id: Some(11),
             price_known: Some(true),
+            write_id: None,
         }
     }
 
@@ -1509,10 +1534,10 @@ mod tests {
         drop(usage_service);
         let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
         assert_eq!(inserts(&log), 1, "the row was written once");
-        let looked_up = format!("{:?}", log[2]);
+        let looked_up = &log[2].statements()[0].sql;
         assert!(
-            looked_up.contains(r#"timestamp\" = "#) && looked_up.contains(r#"project_id\" = "#),
-            "the retry looks the row up by its time and owner: {looked_up}"
+            looked_up.contains(r#""timestamp" = "#) && looked_up.contains(r#""write_id" = "#),
+            "the retry looks the row up by its time and write id: {looked_up}"
         );
     }
 
@@ -2191,6 +2216,7 @@ mod tests {
                     project_id: None,
                     token_id: None,
                     price_known: None,
+                    write_id: None,
                 }]])
                 .into_connection(),
         );
@@ -2359,26 +2385,27 @@ mod tests {
         assert!(!reply_arm.contains("200,"), "{reply_arm}");
     }
 
-    /// Both ways a stream ends without usage: the provider never reported it, and
-    /// the provider failed partway. Neither may lose the request from the log.
+    /// Every way a stream ends without usage: the provider never reported it
+    /// but ended the reply, the connection closed before the reply's end
+    /// event, and the provider failed partway. None may lose the request from
+    /// the log, and only the reply that reached its end event is a success.
     #[tokio::test]
     async fn a_stream_that_reports_no_usage_still_logs_one_row() {
         use sea_orm::{DatabaseBackend, MockDatabase};
         use temps_entities::ai_usage_logs;
         use tokio_stream::StreamExt;
 
-        for (fails, status) in [(false, 200), (true, 502)] {
-            let chunks: Vec<Result<Bytes, AiGatewayError>> = if fails {
-                vec![
-                    Ok(Bytes::from_static(b"data: {}\n\n")),
-                    Err(AiGatewayError::UpstreamMalformedResponse {
-                        provider: "openai".into(),
-                        reason: "stream cut short".into(),
-                    }),
-                ]
-            } else {
-                vec![Ok(Bytes::from_static(b"data: {}\n\n"))]
-            };
+        for (ending, status) in [("[DONE]", 200), ("closed", 502), ("failed", 502)] {
+            let mut chunks: Vec<Result<Bytes, AiGatewayError>> =
+                vec![Ok(Bytes::from_static(b"data: {}\n\n"))];
+            match ending {
+                "[DONE]" => chunks.push(Ok(Bytes::from_static(b"data: [DONE]\n\n"))),
+                "failed" => chunks.push(Err(AiGatewayError::UpstreamMalformedResponse {
+                    provider: "openai".into(),
+                    reason: "stream cut short".into(),
+                })),
+                _ => {}
+            }
             // No tokens means no price lookup: the row is the only query.
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
@@ -2404,6 +2431,7 @@ mod tests {
                         project_id: None,
                         token_id: None,
                         price_known: None,
+                        write_id: None,
                     }]])
                     .into_connection(),
             );
@@ -2432,8 +2460,76 @@ mod tests {
                 .expect("the logger dropped its connection clone")
                 .into_transaction_log();
             let sql = format!("{log:?}");
+            assert_eq!(sql.matches("INSERT INTO").count(), 1, "{ending}: {sql}");
+            assert!(
+                sql.contains(&format!("Int(Some({status}))")),
+                "{ending}: {sql}"
+            );
+        }
+    }
+
+    /// A reply is judged by its last event, not by how the connection ends: a
+    /// caller that stops reading once it has the end event (the console chat
+    /// does) got the whole reply.
+    #[tokio::test]
+    async fn a_stream_whose_end_event_was_read_is_a_success_when_the_caller_then_leaves() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use tokio_stream::StreamExt;
+
+        for (kind, reply, end) in [
+            (
+                UsageKind::ChatCompletions,
+                &b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"[..],
+                &b"data: [DONE]\n\n"[..],
+            ),
+            (
+                UsageKind::AnthropicMessages,
+                &b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"[..],
+                &b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"[..],
+            ),
+        ] {
+            let (reply, end) = (Bytes::from_static(reply), Bytes::from_static(end));
+            // The connection stays open after the end event, as a proxy's may.
+            let source = async_stream::stream! {
+                yield Ok(reply);
+                yield Ok(end);
+                std::future::pending::<()>().await;
+            };
+            // No tokens means no price lookup: the row is the only query.
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![usage_row(0)]])
+                    .into_connection(),
+            );
+            let mut wrapped = wrap_stream_with_usage_tracking(
+                Box::pin(source),
+                Arc::new(UsageService::new(db.clone())),
+                None,
+                "openai".into(),
+                "streaming-test-model".into(),
+                Instant::now(),
+                false,
+                AiRequestContext::default(),
+                kind,
+                None,
+            );
+            wrapped.next().await.expect("reply").expect("bytes");
+            wrapped.next().await.expect("end event").expect("bytes");
+            drop(wrapped);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while Arc::strong_count(&db) > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("usage is logged");
+
+            let log = Arc::try_unwrap(db)
+                .expect("the logger dropped its connection clone")
+                .into_transaction_log();
+            let sql = format!("{log:?}");
             assert_eq!(sql.matches("INSERT INTO").count(), 1, "{sql}");
-            assert!(sql.contains(&format!("Int(Some({status}))")), "{sql}");
+            assert!(sql.contains("Int(Some(200))"), "{sql}");
         }
     }
 
@@ -2506,6 +2602,7 @@ mod tests {
                             project_id: None,
                             token_id: None,
                             price_known: None,
+                            write_id: None,
                         }]])
                         .into_connection(),
                 );
@@ -2664,3 +2761,5 @@ mod tests {
 
 #[cfg(test)]
 mod list_models_tests;
+#[cfg(test)]
+mod usage_durability_tests;

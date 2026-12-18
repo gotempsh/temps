@@ -12,8 +12,9 @@ use temps_entities::{ai_provider_keys, ai_provider_models, ai_usage_logs};
 use utoipa::ToSchema;
 
 use crate::error::AiGatewayError;
+use crate::services::budget_reservation::SpendLedger;
 use crate::services::budget_reservation::UnrecordedSpend;
-use crate::services::usage_replay::{Next, UsageRecord, WaitingUsage};
+use crate::services::usage_replay::{KeptRow, UsageRecord, WaitingUsage, FAILURES_ENDING_A_PASS};
 use crate::types::{ModelDetails, PromptTokensDetails};
 
 /// How many catalogue rows for one model id are inspected for a price. The
@@ -356,7 +357,7 @@ pub struct ConversationSummary {
 }
 
 /// Optional metadata the caller can attach to an AI gateway request.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiRequestContext {
     pub conversation_id: Option<String>,
     pub tags: Vec<String>,
@@ -546,6 +547,19 @@ impl UsageService {
         }
     }
 
+    /// Keep usage rows the database refuses in a journal at `path` as well,
+    /// so they survive a restart. See [`crate::services::usage_replay`].
+    pub fn with_unwritten_usage_journal(mut self, path: std::path::PathBuf) -> Self {
+        self.waiting = Arc::new(WaitingUsage::with_journal(path));
+        self
+    }
+
+    /// Usage rows waiting to be written.
+    #[cfg(test)]
+    pub(crate) fn waiting_rows(&self) -> usize {
+        self.waiting.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_waiting(db: Arc<DatabaseConnection>, waiting: Arc<WaitingUsage>) -> Self {
         Self { db, waiting }
@@ -553,7 +567,8 @@ impl UsageService {
 
     /// Write `record`'s row and return the cost it records. `retried` is set
     /// when an earlier write of it may have committed without saying so: the
-    /// row is then looked up first, and not written again if it is there.
+    /// row is then looked up by its write id first, and not written again if
+    /// it is there.
     pub(crate) async fn write_record(
         &self,
         record: &UsageRecord,
@@ -568,6 +583,7 @@ impl UsageService {
         self.insert_usage_row(
             self.db.as_ref(),
             record.at,
+            Some(record.write_id.clone()),
             entry.user_id,
             &entry.provider,
             &entry.model,
@@ -585,62 +601,111 @@ impl UsageService {
         .await
     }
 
-    /// The cost of `record`'s row if it was already written.
+    /// The cost of `record`'s row if it was already written. Looked up by its
+    /// write id and exact timestamp, which the timestamp index narrows to a
+    /// handful of rows.
     async fn recorded_cost_of(&self, record: &UsageRecord) -> Result<Option<i64>, AiGatewayError> {
-        let entry = &record.entry;
-        let context = &entry.ai_context;
-        let same = |column: ai_usage_logs::Column, value: Option<i32>| match value {
-            Some(value) => column.eq(value),
-            None => column.is_null(),
-        };
         let row = ai_usage_logs::Entity::find()
             .filter(ai_usage_logs::Column::Timestamp.eq(record.at))
-            .filter(ai_usage_logs::Column::Provider.eq(entry.provider.as_str()))
-            .filter(ai_usage_logs::Column::Model.eq(entry.model.as_str()))
-            .filter(ai_usage_logs::Column::InputTokens.eq(entry.input_tokens))
-            .filter(ai_usage_logs::Column::OutputTokens.eq(entry.output_tokens))
-            .filter(ai_usage_logs::Column::LatencyMs.eq(entry.latency_ms))
-            .filter(ai_usage_logs::Column::Status.eq(entry.status))
-            .filter(same(ai_usage_logs::Column::ProjectId, context.project_id))
-            .filter(same(ai_usage_logs::Column::TokenId, context.token_id))
-            .filter(same(ai_usage_logs::Column::UserId, entry.user_id))
+            .filter(ai_usage_logs::Column::WriteId.eq(record.write_id.as_str()))
             .one(self.db.as_ref())
             .await?;
         Ok(row.map(|row| row.estimated_cost_microcents))
     }
 
-    /// Keep `record`, whose row could not be written, until the database
-    /// takes it; `spend` is its cost, counted against the project's budget
-    /// until then. See [`crate::services::usage_replay`].
-    pub(crate) fn keep_unwritten(&self, record: UsageRecord, spend: Option<UnrecordedSpend>) {
-        if self.waiting.push(record, spend) {
-            let service = self.clone();
-            tokio::spawn(async move { service.replay_waiting().await });
+    /// Keep `record`, whose row could not be written and which was priced at
+    /// `cost_microcents`, until the database takes it; `spend` is that cost
+    /// held against the project's budget until then. See
+    /// [`crate::services::usage_replay`].
+    pub(crate) fn keep_unwritten(
+        &self,
+        record: UsageRecord,
+        cost_microcents: i64,
+        spend: Option<UnrecordedSpend>,
+    ) {
+        let kept = KeptRow {
+            record,
+            cost_microcents,
+            counted: spend.is_some(),
+        };
+        if self.waiting.push(kept, spend) {
+            self.start_replay();
         }
     }
 
+    /// Queue again the rows kept in the journal by an earlier run, their
+    /// spend held in `ledger` again, and start writing them. Called once at
+    /// startup.
+    pub(crate) fn resume_unwritten(&self, ledger: &Arc<SpendLedger>) -> usize {
+        let rows: Vec<_> = self
+            .waiting
+            .kept_in_journal()
+            .into_iter()
+            .map(|kept| {
+                let spend = match (kept.counted, kept.record.entry.ai_context.project_id) {
+                    (true, Some(project_id)) => {
+                        Some(ledger.unrecorded(project_id, kept.cost_microcents, kept.record.at))
+                    }
+                    _ => None,
+                };
+                (kept, spend)
+            })
+            .collect();
+        let resumed = rows.len();
+        if self.waiting.restore(rows) {
+            self.start_replay();
+        }
+        resumed
+    }
+
+    fn start_replay(&self) {
+        let service = self.clone();
+        tokio::spawn(async move { service.replay_waiting().await });
+    }
+
     /// Write the waiting rows, oldest first, backing off while the database
-    /// refuses them. Ends when none waits.
+    /// refuses them. Each pass tries every row, so one the database keeps
+    /// refusing does not hold back the others; a pass ends early when the
+    /// first writes all fail, the database being down. Ends when none waits.
     async fn replay_waiting(self) {
         let mut delay = self.waiting.first_delay();
         loop {
             tokio::time::sleep(delay).await;
-            loop {
-                let Next::Write(seq, record) = self.waiting.next() else {
-                    return;
+            let mut written = 0usize;
+            let mut refused: Vec<String> = Vec::new();
+            let mut last_error = None;
+            for write_id in self.waiting.waiting_ids() {
+                let Some(record) = self.waiting.get(&write_id) else {
+                    continue;
                 };
                 match self.write_record(&record, true).await {
                     Ok(cost) => {
-                        self.waiting.written(seq, cost);
-                        delay = self.waiting.first_delay();
+                        self.waiting.written(&write_id, cost);
+                        written += 1;
                     }
                     Err(write_error) => {
-                        delay = self.waiting.next_delay(delay);
-                        self.waiting.failed(&write_error, delay);
-                        break;
+                        refused.push(write_id);
+                        last_error = Some(write_error);
+                        if written == 0 && refused.len() >= FAILURES_ENDING_A_PASS {
+                            break;
+                        }
                     }
                 }
             }
+            if written > 0 && !refused.is_empty() {
+                self.waiting.refused_while_others_were_written(&refused);
+            }
+            if self.waiting.finish_if_empty() {
+                return;
+            }
+            delay = match last_error {
+                Some(write_error) => {
+                    let delay = self.waiting.next_delay(delay);
+                    self.waiting.failed(&write_error, delay);
+                    delay
+                }
+                None => self.waiting.first_delay(),
+            };
         }
     }
 
@@ -841,6 +906,7 @@ impl UsageService {
         self.insert_usage_row(
             connection,
             chrono::Utc::now(),
+            None,
             user_id,
             provider,
             model,
@@ -866,6 +932,7 @@ impl UsageService {
         &self,
         connection: &C,
         at: DateTime<Utc>,
+        write_id: Option<String>,
         user_id: Option<i32>,
         provider: &str,
         model: &str,
@@ -926,6 +993,7 @@ impl UsageService {
             project_id: Set(context.project_id),
             token_id: Set(context.token_id),
             price_known: Set(Some(price_known)),
+            write_id: Set(write_id),
             ..Default::default()
         };
 

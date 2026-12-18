@@ -56,6 +56,14 @@ pub async fn create_ai_gateway_app_state(
     let anthropic_messages_service =
         Arc::new(AnthropicMessagesService::new(gateway_service.clone()));
     let limits_service = Arc::new(AiLimitsService::new(db.clone(), usage_service.clone()));
+    let resumed = limits_service.resume_unwritten_usage();
+    if resumed > 0 {
+        tracing::warn!(
+            rows = resumed,
+            "Resumed writing AI usage rows the database refused before the restart; paid \
+             requests of the projects they belong to wait until they are written"
+        );
+    }
     Arc::new(AiGatewayAppState {
         db,
         gateway_service,
@@ -83,6 +91,16 @@ pub(crate) fn test_app_state(
     db: Arc<sea_orm::DatabaseConnection>,
     audit: Arc<dyn AuditLogger>,
 ) -> Arc<AiGatewayAppState> {
+    test_app_state_with_usage(db.clone(), audit, UsageService::new(db))
+}
+
+/// [`test_app_state`] recording usage through `usage_service`.
+#[cfg(test)]
+pub(crate) fn test_app_state_with_usage(
+    db: Arc<sea_orm::DatabaseConnection>,
+    audit: Arc<dyn AuditLogger>,
+    usage_service: UsageService,
+) -> Arc<AiGatewayAppState> {
     let encryption = Arc::new(
         temps_core::EncryptionService::new(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -101,7 +119,7 @@ pub(crate) fn test_app_state(
         provider_key_service.clone(),
         provider_model_service.clone(),
     ));
-    let usage_service = Arc::new(UsageService::new(db.clone()));
+    let usage_service = Arc::new(usage_service);
     let ai: Arc<dyn temps_ai::AiService> = Arc::new(crate::services::GatewayAiService::new(
         gateway_service.clone(),
         db.clone(),

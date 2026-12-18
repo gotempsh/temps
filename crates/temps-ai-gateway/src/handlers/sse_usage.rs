@@ -27,6 +27,8 @@ enum AnthropicEvent {
     Other,
     MessageStart,
     MessageDelta,
+    /// `message_stop`: the message ended as it should.
+    MessageStop,
     /// An `error` event: the stream failed after its 200 status was sent.
     Error,
 }
@@ -143,6 +145,11 @@ struct JsonUsage {
     invalid: bool,
     started: bool,
     terminal: bool,
+    /// Responses only: the line's `type` ends the reply as it should
+    /// (`response.completed`, `response.incomplete`), or as a failure
+    /// (`response.failed`).
+    completes: bool,
+    fails: bool,
     input: i64,
     output: i64,
     cache: PromptTokensDetails,
@@ -190,6 +197,8 @@ impl JsonUsage {
             invalid: false,
             started: false,
             terminal: false,
+            completes: false,
+            fails: false,
             input: 0,
             output: 0,
             cache: PromptTokensDetails::default(),
@@ -280,6 +289,7 @@ impl JsonUsage {
                     self.event = match value.as_ref().and_then(|v| v.as_str()) {
                         Some("message_start") => AnthropicEvent::MessageStart,
                         Some("message_delta") => AnthropicEvent::MessageDelta,
+                        Some("message_stop") => AnthropicEvent::MessageStop,
                         Some("error") => AnthropicEvent::Error,
                         _ => AnthropicEvent::Other,
                     };
@@ -294,10 +304,14 @@ impl JsonUsage {
         }
         match (scope, key) {
             (Scope::Root, Key::Type) => {
+                let event = value.as_ref().and_then(|v| v.as_str());
                 self.terminal = matches!(
-                    value.as_ref().and_then(|v| v.as_str()),
+                    event,
                     Some("response.completed" | "response.incomplete" | "response.failed")
                 );
+                self.completes =
+                    matches!(event, Some("response.completed" | "response.incomplete"));
+                self.fails = event == Some("response.failed");
             }
             (Scope::Usage, Key::Input) => self.input = value.and_then(|v| v.as_i64()).unwrap_or(0),
             (Scope::Usage, Key::Output) => {
@@ -562,8 +576,16 @@ pub(super) struct SseUsage {
     cache: PromptTokensDetails,
     /// Anthropic only: the usage accumulated over the stream's events.
     anthropic: AnthropicTotals,
-    /// Anthropic only: the stream carried an `error` event.
+    /// The stream carried an event saying it failed: Anthropic's `error`,
+    /// the Responses API's `response.failed`.
     errored: bool,
+    /// The stream carried the event that ends a reply as it should: `[DONE]`,
+    /// Anthropic's `message_stop`, the Responses API's `response.completed`.
+    completed: bool,
+    /// The first bytes of the current data line, to recognise `[DONE]`, and
+    /// how many bytes it has.
+    head: [u8; 8],
+    data_len: usize,
 }
 
 impl SseUsage {
@@ -575,7 +597,16 @@ impl SseUsage {
             cache: PromptTokensDetails::default(),
             anthropic: AnthropicTotals::default(),
             errored: false,
+            completed: false,
+            head: [0; 8],
+            data_len: 0,
         }
+    }
+
+    /// Whether the stream sent the event that ends a reply as it should.
+    /// Whatever comes after it, the reply was served.
+    pub(super) fn completed(&self) -> bool {
+        self.completed
     }
 
     /// Whether the stream reported a failure in an event of its own, after
@@ -608,6 +639,10 @@ impl SseUsage {
                         self.ignored = true;
                     }
                 } else {
+                    if let Some(slot) = self.head.get_mut(self.data_len) {
+                        *slot = byte;
+                    }
+                    self.data_len = self.data_len.saturating_add(1);
                     self.json.push(byte);
                 }
             }
@@ -628,9 +663,26 @@ impl SseUsage {
         if usage.is_some() && !self.json.anthropic() {
             self.cache = self.json.cache;
         }
-        if data && self.json.complete() && self.json.event == AnthropicEvent::Error {
-            self.errored = true;
+        if data && self.json.complete() {
+            match self.json.event {
+                AnthropicEvent::Error => self.errored = true,
+                AnthropicEvent::MessageStop => self.completed = true,
+                _ => {}
+            }
+            if !self.json.anthropic() {
+                self.completed |= self.json.completes;
+                self.errored |= self.json.fails;
+            }
         }
+        if data
+            && self
+                .head
+                .get(..self.data_len)
+                .is_some_and(|head| head.trim_ascii() == b"[DONE]")
+        {
+            self.completed = true;
+        }
+        self.data_len = 0;
         let kind = self.json.kind;
         // Reuse the bounded stack allocation across data lines.
         let mut frames = std::mem::take(&mut self.json.frames);
@@ -1002,6 +1054,67 @@ mod tests {
             "data: {\"type\":\"error\"}\n",
             UsageKind::ChatCompletions
         ));
+    }
+
+    #[test]
+    fn a_reply_is_completed_only_by_the_event_that_ends_it() {
+        let completed = |stream: &str, kind: UsageKind| {
+            let mut parser = SseUsage::new(kind);
+            for chunk in stream.as_bytes().chunks(3) {
+                parser.push(chunk, |_, _, _| {});
+            }
+            parser.finish_line();
+            (parser.completed(), parser.errored())
+        };
+        use UsageKind::{AnthropicMessages, ChatCompletions, Responses};
+        for (stream, kind) in [
+            (
+                "data: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+                ChatCompletions,
+            ),
+            ("data:[DONE]\r\n", ChatCompletions),
+            ("data: [DONE]", ChatCompletions),
+            (
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                AnthropicMessages,
+            ),
+            (
+                "data: {\"type\":\"response.completed\",\"response\":{}}\n",
+                Responses,
+            ),
+            (
+                "data: {\"type\":\"response.incomplete\",\"response\":{}}\n",
+                Responses,
+            ),
+        ] {
+            assert_eq!(completed(stream, kind), (true, false), "{stream}");
+        }
+        for (stream, kind) in [
+            // Cut short: content, but no end.
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n",
+                ChatCompletions,
+            ),
+            (
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"[DONE]\"}}\n",
+                AnthropicMessages,
+            ),
+            ("data: [DONE] and more\n", ChatCompletions),
+            ("data: {\"type\":\"message_stop\"\n", AnthropicMessages),
+            (
+                "data: {\"type\":\"response.output_text.delta\"}\n",
+                Responses,
+            ),
+        ] {
+            assert_eq!(completed(stream, kind), (false, false), "{stream}");
+        }
+        assert_eq!(
+            completed(
+                "data: {\"type\":\"response.failed\",\"response\":{}}\n",
+                Responses
+            ),
+            (false, true)
+        );
     }
 
     #[test]

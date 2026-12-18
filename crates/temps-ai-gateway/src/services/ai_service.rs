@@ -241,6 +241,9 @@ fn completion_error(purpose: &str, model: &str, error: AiGatewayError) -> AiErro
         }
         | AiGatewayError::UsageUnrecorded {
             retry_after_secs, ..
+        }
+        | AiGatewayError::LimitsUnavailable {
+            retry_after_secs, ..
         } => (Kind::RateLimited, None, Some(*retry_after_secs)),
         AiGatewayError::TranslationError { .. }
         | AiGatewayError::Validation { .. }

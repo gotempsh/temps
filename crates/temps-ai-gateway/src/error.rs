@@ -136,6 +136,17 @@ pub enum AiGatewayError {
         retry_after_secs: u64,
     },
 
+    #[error(
+        "Could not read the AI gateway limits of project {project_id}, so its requests on the \
+         operator's provider keys cannot be checked against its budget ({awaiting_rows} usage \
+         record(s) waiting to be written); retry in {retry_after_secs}s"
+    )]
+    LimitsUnavailable {
+        project_id: i32,
+        awaiting_rows: usize,
+        retry_after_secs: u64,
+    },
+
     #[error("Project {project_id} not found; cannot configure AI gateway limits for it")]
     ProjectNotFound { project_id: i32 },
 

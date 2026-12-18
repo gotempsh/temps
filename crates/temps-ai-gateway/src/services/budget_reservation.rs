@@ -592,20 +592,40 @@ impl BudgetReservation {
     /// the row was written. Dropped unwritten, the cost stays counted for the
     /// rest of the month, so the project cannot spend it twice.
     pub(crate) fn keep_unrecorded(self, cost_microcents: i64) -> UnrecordedSpend {
+        self.ledger
+            .unrecorded(self.project_id, cost_microcents, chrono::Utc::now())
+        // The hold is released when `self` drops, after the cost is counted.
+    }
+}
+
+impl SpendLedger {
+    /// Count `cost_microcents` of a usage row recorded at `at` that waits to
+    /// be written: what [`BudgetReservation::keep_unrecorded`] does, and what
+    /// a row kept across a restart is counted as again. A row of an earlier
+    /// month no longer bears on the budget, so it neither counts nor pauses
+    /// the project's requests.
+    pub(crate) fn unrecorded(
+        self: &Arc<Self>,
+        project_id: i32,
+        cost_microcents: i64,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> UnrecordedSpend {
         let cost = cost_microcents.max(0);
-        let month = month_index(chrono::Utc::now());
-        {
-            let mut projects = self.ledger.lock();
-            let spend = projects.entry(self.project_id).or_default();
+        let month = month_index(at);
+        let this_month = month == month_index(chrono::Utc::now());
+        if this_month {
+            let mut projects = self.lock();
+            let spend = projects.entry(project_id).or_default();
             spend.unrecorded = spend.unrecorded_now().saturating_add(cost);
             spend.unrecorded_month = month;
             spend.awaiting_rows = spend.awaiting_rows.saturating_add(1);
         }
         UnrecordedSpend {
-            ledger: self.ledger.clone(),
-            project_id: self.project_id,
+            ledger: self.clone(),
+            project_id,
             amount: cost,
             month,
+            counted: this_month,
             written: false,
         }
     }
@@ -619,6 +639,8 @@ pub(crate) struct UnrecordedSpend {
     project_id: i32,
     amount: i64,
     month: i32,
+    /// Whether the cost was counted: only a row of the current month is.
+    counted: bool,
     written: bool,
 }
 
@@ -626,20 +648,24 @@ impl UnrecordedSpend {
     /// The row was written at `cost_microcents`: the next read of the rows
     /// includes it, so it stops counting apart and paid requests resume.
     pub(crate) fn written(mut self, cost_microcents: i64) {
+        self.written = true;
+        if !self.counted {
+            return;
+        }
         let mut projects = self.ledger.lock();
         let spend = projects.entry(self.project_id).or_default();
         if spend.unrecorded_month == self.month {
             spend.unrecorded = spend.unrecorded.saturating_sub(self.amount).max(0);
+            // Until the next read of the rows, which includes it.
+            spend.settled = spend.settled.saturating_add(cost_microcents.max(0));
         }
-        spend.settled = spend.settled.saturating_add(cost_microcents.max(0));
         spend.awaiting_rows = spend.awaiting_rows.saturating_sub(1);
-        self.written = true;
     }
 }
 
 impl Drop for UnrecordedSpend {
     fn drop(&mut self) {
-        if self.written {
+        if self.written || !self.counted {
             return;
         }
         // Given up on: the cost stays counted as spent for the month, but no
@@ -688,6 +714,28 @@ mod tests {
             ledger.reserve(1, 100, 10).unwrap_err(),
             Refused::Spent { used: 100 }
         );
+    }
+
+    #[test]
+    fn a_kept_row_of_an_earlier_month_neither_counts_nor_pauses_requests() {
+        let ledger = Arc::new(SpendLedger::default());
+        ledger.finish_read(1, 0, 0);
+        let last_month = chrono::Utc::now() - chrono::Duration::days(40);
+        let kept = ledger.unrecorded(1, 500, last_month);
+        assert_eq!(ledger.unrecorded_of(1), 0);
+        assert_eq!(ledger.awaiting_rows_of(1), 0);
+        assert!(ledger.reserve(1, 100, 10).is_ok());
+        kept.written(500);
+        assert_eq!(
+            ledger.spend_of(1).2,
+            0,
+            "last month's row is not this month's spend"
+        );
+        // One of this month pauses them until written.
+        let kept = ledger.unrecorded(1, 50, chrono::Utc::now());
+        assert_eq!(ledger.awaiting_rows_of(1), 1);
+        kept.written(50);
+        assert_eq!(ledger.awaiting_rows_of(1), 0);
     }
 
     #[test]

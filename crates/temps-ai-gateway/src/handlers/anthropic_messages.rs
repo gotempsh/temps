@@ -215,7 +215,7 @@ fn reply_response(
         (status = 429, description = "Project rate limit or budget reached, or Anthropic rate limited the request", body = AnthropicErrorResponse),
         (status = 500, description = "Internal error", body = AnthropicErrorResponse),
         (status = 502, description = "Anthropic refused the shared key's credentials, or could not be reached", body = AnthropicErrorResponse),
-        (status = 503, description = "Usage of the project's earlier paid requests waits to be written; retry after Retry-After", body = AnthropicErrorResponse),
+        (status = 503, description = "On the shared key, the project's limits could not be read, or (with a monthly budget) usage of its earlier paid requests waits to be written; retry after Retry-After", body = AnthropicErrorResponse),
         (status = 529, description = "Anthropic is overloaded", body = AnthropicErrorResponse)
     ),
     security(("bearer_auth" = []))

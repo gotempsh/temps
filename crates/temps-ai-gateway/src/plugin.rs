@@ -506,7 +506,15 @@ impl TempsPlugin for AiGatewayPlugin {
             // gateway handler, so it needs the usage service to record tokens
             // for them; otherwise assistant traffic would be invisible in
             // AI Gateway usage and spend views.
-            let usage_service = Arc::new(UsageService::new(db.clone()));
+            // Usage rows the database refuses are kept in a journal under the
+            // data directory until they are written, across restarts.
+            let unwritten_usage_journal = context
+                .require_service::<temps_config::ConfigService>()
+                .get_data_subdir("ai-gateway")
+                .join("unwritten-usage.jsonl");
+            let usage_service = Arc::new(
+                UsageService::new(db.clone()).with_unwritten_usage_journal(unwritten_usage_journal),
+            );
             context.register_service(usage_service.clone());
             let gateway_ai_service = Arc::new(
                 crate::services::GatewayAiService::new(gateway_service.clone(), db.clone())
