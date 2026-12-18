@@ -22,9 +22,10 @@
 //! anything. A crash, or an outcome left unknown, between inserting the
 //! manifest and retiring the originals leaves both readable: a duplicate,
 //! never a gap. The merged chunk's row records its originals until they are
-//! retired, so the next pass over the container finishes that swap (or
-//! withdraws the merged chunk, if an original has gone) before it selects
-//! anything to merge, instead of merging the duplicate lines a second time.
+//! retired, so the next pass over the container finishes that swap before it
+//! selects anything to merge, instead of merging the duplicate lines a second
+//! time. It first reads the merged chunk back whole, and withdraws it instead
+//! if an original has gone or the merged object cannot serve its lines.
 //!
 //! **GC.** Nothing deletes an object while a reader might be mid-fetch.
 //! Retention and compaction only *tombstone* manifests (`deleted_at`); this
@@ -314,11 +315,13 @@ impl CompactorService {
     /// unfinished (a restart, or a lost compaction lock, between inserting
     /// the merged chunk and retiring its sources). Both stay live until
     /// then; a merge over them would write each of those lines twice. A
-    /// merge whose sources are all live is swapped in, indexing it first if
-    /// the stopped pass did not; one with a source gone (a purge, retention,
-    /// or a later merge retired it) is withdrawn, since it holds lines that
-    /// were deleted or are already live elsewhere. Any failure stops the
-    /// container's pass, so nothing is merged over a duplicate.
+    /// merge whose sources are all live is swapped in once its chunk reads
+    /// back whole, indexing it first if the stopped pass did not; one with a
+    /// source gone (a purge, retention, or a later merge retired it) is
+    /// withdrawn, since it holds lines that were deleted or are already live
+    /// elsewhere, and so is one whose chunk is gone or cannot be decoded,
+    /// since its sources are the only readable copy. Any other failure stops
+    /// the container's pass, so nothing is merged over a duplicate.
     async fn settle_unfinished_merges(
         &self,
         container_id: &str,
@@ -357,6 +360,15 @@ impl CompactorService {
                 .await?;
             return Ok(CompactionReport::default());
         }
+        // Once the sources are retired the merged chunk is the only copy of
+        // their lines, and GC deletes theirs: read it back whole first, as
+        // the merge read its sources, whether or not the index has its rows
+        // (an index mark says nothing about the object).
+        let Some(decoded) = self.read_back_replacement(&m).await? else {
+            self.withdraw_replacement(m.id, m.seq, &m.storage_key)
+                .await?;
+            return Ok(CompactionReport::default());
+        };
         info!(
             container_id = m.labels.container_id,
             seq = m.seq,
@@ -364,10 +376,10 @@ impl CompactorService {
             sources = sources.len(),
             "finishing a merge a stopped compaction pass left unfinished"
         );
-        if !indexed {
-            let lines: Vec<LogLine> = self
-                .read_all(&m)
-                .await?
+        if indexed {
+            drop(decoded);
+        } else {
+            let lines: Vec<LogLine> = decoded
                 .into_iter()
                 .map(|l| decoded_to_log_line(&m.labels, l))
                 .collect();
@@ -399,6 +411,65 @@ impl CompactorService {
         } else {
             CompactionReport::default()
         })
+    }
+
+    /// Read an unfinished merge's chunk back whole before its swap is
+    /// finished. `None` when it can never serve its lines (its object is
+    /// gone, cannot be decoded, or holds a different number of lines than
+    /// its row says), so the merge is withdrawn and its healthy sources
+    /// stay. Any other read error is returned: nothing is retired, and the
+    /// next pass reads it again.
+    async fn read_back_replacement(
+        &self,
+        m: &Manifest,
+    ) -> Result<Option<Vec<DecodedLine>>, LogAggregatorError> {
+        let error = match self.read_all(m).await {
+            Ok(lines) if i64::try_from(lines.len()).ok() == Some(i64::from(m.line_count)) => {
+                return Ok(Some(lines));
+            }
+            Ok(lines) => {
+                warn!(
+                    container_id = m.labels.container_id,
+                    seq = m.seq,
+                    storage_key = m.storage_key,
+                    decoded = lines.len(),
+                    expected = m.line_count,
+                    "an unfinished merge's chunk holds a different number of lines than its \
+                     manifest; withdrawing it and keeping its sources"
+                );
+                return Ok(None);
+            }
+            Err(e) => e,
+        };
+        // A range read of a missing object fails as an I/O or storage
+        // error, not as `ChunkNotFound`, so a failure that is not a decode
+        // error asks the store whether the object is still there.
+        let gone = match &error {
+            LogAggregatorError::ChunkFormat { .. }
+            | LogAggregatorError::DecompressionFailed { .. }
+            | LogAggregatorError::ChunkNotFound { .. } => true,
+            _ => matches!(self.storage.chunk_exists(&m.storage_key).await, Ok(false)),
+        };
+        if gone {
+            warn!(
+                container_id = m.labels.container_id,
+                seq = m.seq,
+                storage_key = m.storage_key,
+                error = %error,
+                "an unfinished merge's chunk cannot be read back; withdrawing it and keeping its \
+                 sources"
+            );
+            return Ok(None);
+        }
+        warn!(
+            container_id = m.labels.container_id,
+            seq = m.seq,
+            storage_key = m.storage_key,
+            error = %error,
+            "could not read back an unfinished merge's chunk; keeping it and its sources until a \
+             later pass can"
+        );
+        Err(error)
     }
 
     /// Hand a merged chunk's lines to the line index before its sources may

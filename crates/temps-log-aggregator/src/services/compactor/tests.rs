@@ -595,6 +595,26 @@ impl SwapFixture {
         live
     }
 
+    /// Overwrite `m`'s object with as many zero bytes: it is still there,
+    /// but its footer no longer decodes.
+    async fn corrupt(&self, m: &Manifest) {
+        let len = self.storage.read_chunk(&m.storage_key).await.unwrap().len();
+        self.storage
+            .write_chunk(&m.storage_key, &vec![0u8; len])
+            .await
+            .unwrap();
+    }
+
+    /// Every line the live chunks of the window hold, read from storage.
+    async fn live_lines(&self) -> usize {
+        let compactor = self.compactor();
+        let mut lines = 0;
+        for m in self.live().await {
+            lines += compactor.read_all(&m).await.unwrap().len();
+        }
+        lines
+    }
+
     fn source_ids(&self) -> Vec<uuid::Uuid> {
         self.sources.iter().map(|m| m.id).collect()
     }
@@ -829,6 +849,178 @@ async fn an_unfinished_merge_of_an_earlier_day_is_settled() {
     let (start, end) = fx.window;
     let day = chrono::Duration::days(1);
     let report = fx.compactor().compact_window(start + day, end + day).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+}
+
+/// An index mark says nothing about the object: a merge whose stopped pass
+/// indexed its chunk, and whose chunk can no longer be decoded, is withdrawn
+/// rather than swapped in, so its healthy sources are not retired in favour
+/// of a copy that cannot serve their lines.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_indexed_unfinished_merge_that_cannot_be_decoded_keeps_its_sources() {
+    let Some(fx) = SwapFixture::new("swap-undecodable-indexed-33").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    fx.corrupt(&merged).await;
+    let sink = Arc::new(RecordingSink::default());
+    let (start, end) = fx.window;
+    let report = fx
+        .compactor()
+        .with_line_index(sink.clone())
+        .compact_window(start, end)
+        .await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live = fx.live().await;
+    assert!(
+        live.iter().all(|m| m.id != merged.id),
+        "the undecodable merged chunk is withdrawn: {live:?}"
+    );
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+    assert_eq!(
+        sink.events.lock().unwrap().first(),
+        Some(&format!("forget [{}]", merged.seq)),
+        "the withdrawn merged chunk's index rows are forgotten"
+    );
+}
+
+/// An unfinished merge whose object is gone is withdrawn too, even when
+/// the index holds its rows and the store reports the missing object as an
+/// I/O error rather than as a missing chunk.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_indexed_unfinished_merge_whose_object_is_gone_keeps_its_sources() {
+    let Some(fx) = SwapFixture::new("swap-gone-indexed-000034").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    fx.storage.delete_chunk(&merged.storage_key).await.unwrap();
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    let live = fx.live().await;
+    assert!(
+        live.iter().all(|m| m.id != merged.id),
+        "the merged chunk with no object is withdrawn: {live:?}"
+    );
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// An unindexed unfinished merge that cannot be decoded does not hold the
+/// container's compaction up forever: it is withdrawn, and the same pass
+/// merges its healthy sources again.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_undecodable_unfinished_merge_does_not_block_the_container() {
+    let Some(fx) = SwapFixture::new("swap-undecodable-block-35").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.corrupt(&merged).await;
+    let (start, end) = fx.window;
+    let report = fx.compactor().compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "the sources are merged again: {report:?}"
+    );
+    let live = fx.live().await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_ne!(live[0].id, merged.id, "{live:?}");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// Storage whose reads of one key fail as an outage would, while the object
+/// is still there.
+struct FailingReads {
+    inner: Arc<dyn LogStorage>,
+    key: String,
+}
+
+impl FailingReads {
+    fn check(&self, key: &str) -> Result<(), LogAggregatorError> {
+        if key == self.key {
+            return Err(LogAggregatorError::ChunkReadFailed {
+                chunk_id: uuid::Uuid::nil(),
+                storage_key: key.to_string(),
+                reason: "test outage".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl LogStorage for FailingReads {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        self.check(key)?;
+        self.inner.read_chunk(key).await
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        self.check(key)?;
+        self.inner.read_chunk_range(key, start, end).await
+    }
+
+    async fn list_chunks(&self, prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        self.inner.list_chunks(prefix).await
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, key: &str) -> Result<bool, LogAggregatorError> {
+        self.inner.chunk_exists(key).await
+    }
+}
+
+/// A merged chunk that cannot be read back for now is neither swapped in
+/// nor withdrawn: the pass stops with both it and its sources live, and a
+/// later pass that can read it finishes the swap.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unfinished_merge_that_cannot_be_read_for_now_retires_nothing() {
+    let Some(fx) = SwapFixture::new("swap-read-outage-0000036").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.manifests.mark_indexed(merged.seq).await.unwrap();
+    let storage: Arc<dyn LogStorage> = Arc::new(FailingReads {
+        inner: fx.storage.clone(),
+        key: merged.storage_key.clone(),
+    });
+    let (start, end) = fx.window;
+    let report = CompactorService::new(fx.manifests.clone(), storage, None)
+        .compact_window(start, end)
+        .await;
+    assert_eq!(
+        (report.chunks_in, report.failed),
+        (0, 1),
+        "the container is skipped: {report:?}"
+    );
+    let mut expected = fx.sources.clone();
+    expected.push(merged.clone());
+    assert_eq!(fx.live().await, expected, "nothing is retired or withdrawn");
+
+    let report = fx.compactor().compact_window(start, end).await;
     assert_eq!(
         (report.chunks_in, report.chunks_out, report.failed),
         (4, 1, 0),
