@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { signalFixture } from './ingest-setup.fixture'
 import {
@@ -189,4 +189,36 @@ test('each prompt names the library to prefer over plain HTTP', () => {
     expect(prompt).toContain(expected[feature])
     expect(prompt).toContain('only where no library fits')
   }
+})
+
+describe('analytics prompt and identity mode', () => {
+  const project = { id: 42, name: 'My app', slug: 'my-app' }
+  const prompt = (cookieless: boolean) =>
+    monitoringSetupPrompt(
+      'analytics',
+      project,
+      'https://console.example.com',
+      signalFixture('analytics'),
+      { cookieless }
+    )
+
+  test('a persistent project is told to send stable client ids', () => {
+    expect(prompt(false)).toContain('stable per browser and per tab')
+    expect(prompt(false)).toContain('"visitor_id"')
+  })
+
+  test('a cookieless project is told to store and send no ids', () => {
+    const text = prompt(true)
+    expect(text).toContain('This project is cookieless')
+    expect(text).not.toContain('stable per browser and per tab')
+    // The browser payloads it is told to send carry no ids. (The one-off
+    // verification curl may; the server ignores them for this project.)
+    const payloads = text.slice(
+      text.indexOf('Payloads (JSON)'),
+      text.indexOf('Verify:')
+    )
+    expect(payloads).toContain('"event_name":"page_view"')
+    expect(payloads).not.toContain('visitor_id":')
+    expect(payloads).not.toContain('session_id":')
+  })
 })

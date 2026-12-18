@@ -348,7 +348,9 @@ export function PlainHttpSetupView({
    */
   cookieless?: boolean
 }) {
-  const prompt = monitoringSetupPrompt(setup.signal, project, origin, setup)
+  const prompt = monitoringSetupPrompt(setup.signal, project, origin, setup, {
+    cookieless,
+  })
   return (
     <div className="space-y-6" data-testid={`plain-http-${setup.signal}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
