@@ -1273,6 +1273,28 @@ impl ManifestRepo {
             .collect()
     }
 
+    /// The ones among `ids` that a live merged chunk was merged from and
+    /// has not yet replaced: an unfinished merge's sources.
+    pub async fn unfinished_merge_sources_among(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>, LogAggregatorError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows = self
+            .query_all(
+                "SELECT DISTINCT source AS id \
+                 FROM log_chunks, unnest(merged_from) AS source \
+                 WHERE deleted_at IS NULL AND merged_from IS NOT NULL \
+                   AND merged_from && $1::uuid[] AND source = ANY($1::uuid[])"
+                    .to_string(),
+                vec![Value::from(ids.to_vec())],
+            )
+            .await?;
+        rows.iter().map(|row| Ok(row.try_get("", "id")?)).collect()
+    }
+
     /// The live rows among `ids`, as `(id, seq)`.
     pub async fn live_among(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, i64)>, LogAggregatorError> {
         if ids.is_empty() {

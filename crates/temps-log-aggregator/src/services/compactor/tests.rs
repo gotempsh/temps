@@ -967,6 +967,40 @@ fn only_errors_a_retry_cannot_fix_make_a_chunk_unservable() {
     )));
 }
 
+/// A source of an unfinished merge whose object is lost still has its lines
+/// in the merged chunk: reconciliation leaves it live instead of tombstoning
+/// it as missing, and the next pass finishes the swap rather than
+/// withdrawing the only copy of those lines as a merge that lost a source.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_lost_source_object_of_an_unfinished_merge_keeps_its_lines() {
+    let Some(fx) = SwapFixture::new("swap-lost-source-object-37").await else {
+        return;
+    };
+    let merged = fx.interrupted_swap().await;
+    fx.storage
+        .delete_chunk(&fx.sources[0].storage_key)
+        .await
+        .unwrap();
+    let compactor = fx.compactor();
+    let reconciled = compactor.reconcile_once().await;
+    assert_eq!(
+        (reconciled.tombstoned, reconciled.failed),
+        (0, 0),
+        "{reconciled:?}"
+    );
+
+    let (start, end) = fx.window;
+    let report = compactor.compact_window(start, end).await;
+    assert_eq!(
+        (report.chunks_in, report.chunks_out, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await, [merged], "the swap is finished");
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
 /// Storage whose reads of one key fail as an outage would, while the object
 /// is still there.
 struct FailingReads {

@@ -1111,6 +1111,39 @@ impl CompactorService {
                     }
                 }
             }
+            // A source of an unfinished merge whose object is gone still has
+            // its lines in the merged chunk: tombstoning it would make the
+            // next compaction pass withdraw that chunk as one that lost a
+            // source to a purge, deleting the only copy left. It stays live
+            // for that pass to finish the swap, which retires it.
+            if !missing.is_empty() {
+                match self
+                    .manifests
+                    .unfinished_merge_sources_among(&missing)
+                    .await
+                {
+                    Ok(merging) if !merging.is_empty() => {
+                        info!(
+                            chunks = merging.len(),
+                            "reconcile: objects of unfinished merges' sources are missing; left \
+                             for compaction to finish those merges"
+                        );
+                        (missing, missing_seqs) = missing
+                            .iter()
+                            .copied()
+                            .zip(missing_seqs.iter().copied())
+                            .filter(|(id, _)| !merging.contains(id))
+                            .unzip();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        error!(error = %e, "reconcile: could not tell missing objects from unfinished merges' sources; tombstoning none");
+                        report.failed += 1;
+                        missing.clear();
+                        missing_seqs.clear();
+                    }
+                }
+            }
             if !missing.is_empty() {
                 match self.manifests.mark_deleted(&missing).await {
                     Ok(n) => {
