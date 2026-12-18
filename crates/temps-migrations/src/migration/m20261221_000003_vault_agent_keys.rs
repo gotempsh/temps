@@ -54,6 +54,47 @@ const API_KEY_SCOPE_WITHOUT_BUNDLE: &str = "(environment_id IS NULL OR project_i
      ((project_id IS NOT NULL AND left(key_prefix,4) = 'tkp_') OR \
       (project_id IS NULL AND left(key_prefix,4) <> 'tkp_'))";
 
+/// The downgrade's locks, taken before any of its steps: every table and
+/// view it alters or drops, and every table their foreign keys point at, all
+/// at once or not at all. Holding one of these while waiting for another
+/// could deadlock with a write under way (issuing a key share-locks its
+/// bundle, then inserts the key; a query through the grants view holds the
+/// view, then waits for the table), and Postgres would fail one of the two. A
+/// failed attempt rolls back to the savepoint, releasing what it took.
+const DOWN_LOCKS: &str = r#"
+DO $$ DECLARE attempts integer := 0; BEGIN
+ LOOP
+  BEGIN
+   LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants,
+    access_bundles, access_consumers, access_consumer_attributions,
+    sandbox_service_grants
+    IN ACCESS EXCLUSIVE MODE NOWAIT;
+   RETURN;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'Cannot downgrade vault agent keys: API keys, vault links, access sessions or grants were still in use after 30 seconds; stop every Temps process using this database and run the downgrade again';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
+END $$;
+"#;
+
+/// Every relation the downgrade alters or drops, or points a dropped foreign
+/// key at: `DOWN_LOCKS` must hold each of them.
+#[cfg(test)]
+const DOWN_TOUCHES: &[&str] = &[
+    "api_keys",
+    "access_vault_links",
+    "access_sessions",
+    "access_grants",
+    "access_bundles",
+    "access_consumers",
+    "access_consumer_attributions",
+    "sandbox_service_grants",
+];
+
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
@@ -164,29 +205,8 @@ INSERT INTO access_consumer_attributions(consumer_id, name, issued_by)
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let sql = format!(
             r#"
-DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; named bigint := 0;
- attempts integer := 0;
+{DOWN_LOCKS}DO $$ DECLARE keys bigint; sessions bigint; grants bigint; links bigint; named bigint := 0;
 BEGIN
- -- Every table the steps below alter or drop, and every table their foreign
- -- keys point at, all at once or not at all: holding one of these while
- -- waiting for another could deadlock with a write under way (issuing a key
- -- share-locks its bundle, then inserts the key), and Postgres would fail one
- -- of the two. A failed attempt rolls back to the savepoint, releasing what
- -- it took.
- LOOP
-  BEGIN
-   LOCK TABLE api_keys, access_vault_links, access_sessions, access_grants,
-    access_bundles, access_consumers, access_consumer_attributions
-    IN ACCESS EXCLUSIVE MODE NOWAIT;
-   EXIT;
-  EXCEPTION WHEN lock_not_available THEN
-   attempts := attempts + 1;
-   IF attempts >= 300 THEN
-    RAISE EXCEPTION 'Cannot downgrade vault agent keys: API keys, vault links, access sessions or grants were still in use after 30 seconds; stop every Temps process using this database and run the downgrade again';
-   END IF;
-   PERFORM pg_sleep(0.1);
-  END;
- END LOOP;
  IF to_regclass('access_consumer_attributions') IS NOT NULL THEN
   SELECT count(*) INTO named FROM access_consumer_attributions;
  END IF;
@@ -478,6 +498,42 @@ INSERT INTO access_sessions(id,vault_id,link_id,legacy_project_link,bundle_id,bu
         writer.commit().await.unwrap();
 
         downgrade.await.unwrap().unwrap();
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_locks_every_relation_it_touches_before_any_step() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping vault agent keys downgrade lock list: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared(DOWN_LOCKS).await.unwrap();
+        let held = tx
+            .query_all(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT c.relname::text AS name FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                 WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND l.granted",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<String>("", "name").unwrap())
+            .collect::<Vec<_>>();
+        let missing: Vec<&&str> = DOWN_TOUCHES
+            .iter()
+            .filter(|name| !held.iter().any(|held| held == *name))
+            .collect();
+        assert!(missing.is_empty(), "not locked up front: {missing:?}");
+        tx.rollback().await.unwrap();
         test.cleanup().await;
     }
 
