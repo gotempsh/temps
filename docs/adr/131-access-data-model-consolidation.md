@@ -122,6 +122,8 @@ only: no existing table is altered and no existing row is rewritten.
 - `access_consumers`:
   - one row per sandbox, `consumer_sandbox_<id>`, filled for existing
     sandboxes and by a trigger on new ones;
+  - dated by its sandbox's creation, so a downgrade and upgrade rebuild it
+    as it was;
   - deleted with its sandbox.
 - `access_service_revisions`:
   - each service's current version;
@@ -161,12 +163,17 @@ seconds, so it never waits holding one and cannot deadlock with a write
 under way, even one that locked a row before writing it. `up` does the
 same before its first step, because it runs while the previous binary
 still serves and dropping a trigger takes its table in `ACCESS EXCLUSIVE`
-mode. `temps serve` applies every pending migration in one transaction, so
-each migration of this series also takes, with its own, the relations the
-series' later migrations in the same binary alter: otherwise a request of
-the previous binary holding one of those and waiting on one already taken
-would make the later migration give up and roll the whole upgrade back. A
-binary that carries only this migration takes only its own. Its stamp sorts
+mode. `temps serve` usually applies every pending migration in one
+transaction, so each migration of this series also takes, with its own,
+the relations the series' later migrations in the same binary alter:
+otherwise a request of the previous binary holding one of those and
+waiting on one already taken would make the later migration give up and
+roll the whole upgrade back. A binary that carries only this migration
+takes only its own. `temps migrate` with progress, and `temps serve` on a
+database that also carries migrations from another build, apply and
+commit one migration at a time instead: there the extra locks are only
+held until that migration commits, and a later migration that fails
+leaves the earlier ones applied. Its stamp sorts
 after every migration on `main`: Sea-ORM rolls back in registry order, so a
 one-step rollback must find it last. `scripts/check_migration_order.py`
 checks that for every pull request into `main` against `main` as it is
