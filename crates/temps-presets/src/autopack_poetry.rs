@@ -29,11 +29,29 @@ const POETRY_LINK: &str = "/usr/local/bin/poetry";
 /// The unpinned install autopack plans.
 const UNPINNED_INSTALL: &str = "/opt/poetry/bin/pip install poetry";
 
+/// The commands that create [`POETRY_VENV`] and [`POETRY_LINK`]. A step
+/// named `poetry` without both (one an `autopack.json` defines for itself)
+/// provides neither path, so nothing is copied from it.
+const CREATES_VENV: &str = "python -m venv /opt/poetry";
+const CREATES_LINK: &str = "ln -sf /opt/poetry/bin/poetry /usr/local/bin/poetry";
+
 /// Apply the Poetry fix-ups to a plan autopack produced for an application
-/// whose `autopack.lock`, if any, is `lock`. A plan without a `poetry` step
-/// is left as it is.
+/// whose `autopack.lock`, if any, is `lock`. A plan without autopack's Poetry
+/// install step is left as it is.
 pub(crate) fn carry_poetry(plan: &mut BuildPlan, lock: Option<&Lock>) -> Result<(), String> {
-    if plan.step(POETRY_STEP).is_none() {
+    let installs_poetry = plan.step(POETRY_STEP).is_some_and(|step| {
+        let runs = |wanted: &str| {
+            step.commands.iter().any(|command| {
+                matches!(
+                    command,
+                    Command::Exec(exec)
+                        if exec.custom_name.as_deref() == Some(wanted) || exec.cmd == wanted
+                )
+            })
+        };
+        runs(CREATES_VENV) && runs(CREATES_LINK)
+    });
+    if !installs_poetry {
         return Ok(());
     }
 
@@ -87,13 +105,79 @@ fn pin_poetry(plan: &mut BuildPlan, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A version pip accepts after `==` and `sh` passes through unchanged:
-/// starts with a digit, then digits, letters, `.`, `+`, `-`, `_` or `!`.
+/// A PEP 440 version in its normalized form, which is what a lock records:
+/// `[N!]N(.N)*[{a|b|rc}N][.postN][.devN][+local]`, the local label being
+/// lowercase letters and digits separated by dots. Every character it allows
+/// is one `sh` passes through unchanged.
 fn is_release_version(version: &str) -> bool {
-    version.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_' | b'!'))
+    /// Consume one or more ASCII digits.
+    fn number(rest: &mut &str) -> bool {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        *rest = &rest[digits..];
+        digits > 0
+    }
+    /// Consume `prefix` followed by a number, if `rest` starts with it.
+    fn tagged(rest: &mut &str, prefix: &str) -> Result<bool, ()> {
+        let Some(after) = rest.strip_prefix(prefix) else {
+            return Ok(false);
+        };
+        *rest = after;
+        if number(rest) {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+
+    let (public, local) = match version.split_once('+') {
+        Some((public, local)) => (public, Some(local)),
+        None => (version, None),
+    };
+    if let Some(local) = local {
+        let valid_label = |label: &str| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        };
+        if !local.split('.').all(valid_label) {
+            return false;
+        }
+    }
+
+    let mut rest = public;
+    // Epoch.
+    if let Some((epoch, after)) = rest.split_once('!') {
+        if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        rest = after;
+    }
+    // Release: N(.N)*
+    if !number(&mut rest) {
+        return false;
+    }
+    while let Some(after) = rest.strip_prefix('.') {
+        if !after.starts_with(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        rest = after;
+        number(&mut rest);
+    }
+    // Pre-release: aN, bN or rcN.
+    for prefix in ["rc", "a", "b"] {
+        match tagged(&mut rest, prefix) {
+            Ok(true) => break,
+            Ok(false) => continue,
+            Err(()) => return false,
+        }
+    }
+    for prefix in [".post", ".dev"] {
+        if tagged(&mut rest, prefix).is_err() {
+            return false;
+        }
+    }
+    rest.is_empty()
 }
 
 #[cfg(test)]
@@ -209,6 +293,34 @@ mod tests {
         assert!(error.contains("1.8; rm -rf /"), "{error}");
     }
 
+    /// A step an `autopack.json` names `poetry` for an app that is not a
+    /// Poetry project installs nothing at /opt/poetry, so nothing is copied.
+    #[test]
+    fn a_user_step_named_poetry_is_not_carried_into_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("requirements.txt"), "flask\ngunicorn\n").unwrap();
+        fs::write(dir.path().join("app.py"), "").unwrap();
+        fs::write(
+            dir.path().join("autopack.json"),
+            r#"{"steps":{
+                "poetry":{"inputs":[{"step":"install"}],"commands":[{"cmd":"echo hello"}]},
+                "build":{"inputs":[{"step":"poetry"},{"local":true}]}
+            }}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("autopack.lock"),
+            r#"{"version":1,"tools":{"poetry":"not a version"}}"#,
+        )
+        .unwrap();
+        let dockerfile = render(dir.path());
+        assert!(
+            dockerfile.contains("echo hello"),
+            "the user's step is planned:\n{dockerfile}"
+        );
+        assert!(!dockerfile.contains("/opt/poetry"), "{dockerfile}");
+    }
+
     #[test]
     fn a_plan_without_poetry_is_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -225,10 +337,24 @@ mod tests {
 
     #[test]
     fn release_versions_are_recognised() {
-        for version in ["1.8.3", "2.0.0b1", "1.8.3+local", "1!2.0", "2.1.0.post1"] {
+        for version in [
+            "1.8.3",
+            "2",
+            "2.0.0b1",
+            "2.0.0rc2",
+            "1.8.3+local.7",
+            "1!2.0",
+            "2.1.0.post1",
+            "2.1.0.dev3",
+            "2.0.0a1.post2.dev3",
+        ] {
             assert!(is_release_version(version), "{version}");
         }
-        for version in ["", "latest", "v1.8.3", "1.8 3", "1.8'", "1.8;x", "1.8$(x)"] {
+        for version in [
+            "", "latest", "v1.8.3", "1garbage", "1.8.3garbage", "1.8.", "1..8", "1.8b",
+            "1.8.post", "1.8+", "1.8+a..b", "1.8+Local", "!1.8", "x!1.8", "1_8", "1.8-1",
+            "1.8 3", "1.8'", "1.8;x", "1.8$(x)",
+        ] {
             assert!(!is_release_version(version), "{version}");
         }
     }
