@@ -19,9 +19,11 @@ pub struct Model {
     pub error_message: Option<String>,
     /// The workload a `job` run executes as. NULL for `http` runs.
     pub workload_id: Option<i64>,
-    /// `running | succeeded | failed | skipped` for `job` runs; NULL for
-    /// `http` runs, whose outcome is `status_code`, except `skipped` for an
-    /// occurrence not called because the previous call had not finished.
+    /// `running | succeeded | failed | skipped` for `job` and `workflow`
+    /// runs. For an `http` call: `running` until it is answered, then NULL,
+    /// its outcome being `status_code`; `failed` when it was never answered
+    /// (the deployment could not be looked up, or its server stopped);
+    /// `skipped` for an occurrence not called.
     pub state: Option<String>,
     /// Exit code of the run's last attempt.
     pub exit_code: Option<i32>,

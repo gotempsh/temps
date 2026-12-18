@@ -160,7 +160,7 @@ const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// the cron's next occurrence: the server making it stopped before it could
 /// record the answer. Longer than any call can take, so a call that is
 /// still going always counts.
-const HTTP_CALL_STALE_AFTER: Duration =
+pub(crate) const HTTP_CALL_STALE_AFTER: Duration =
     Duration::from_secs(CRON_REQUEST_TIMEOUT.as_secs() + 5 * 60);
 
 /// Most crons processed at once (an HTTP request waiting for its answer, or
@@ -211,6 +211,16 @@ pub struct DatabaseCronConfigService {
     /// loaded. Unset means `workflow` crons are recorded as failed with
     /// that reason.
     workflows: OnceLock<Arc<dyn temps_core::WorkflowControl>>,
+}
+
+/// Why an `http` call recorded as running for longer than
+/// [`HTTP_CALL_STALE_AFTER`] is reported as failed.
+pub(crate) fn interrupted_call_message() -> String {
+    format!(
+        "Interrupted: no answer was recorded within {}s of the call; the Temps server \
+         making it stopped (a restart, say) before it could record one",
+        HTTP_CALL_STALE_AFTER.as_secs()
+    )
 }
 
 /// What [`DatabaseCronConfigService::claim_occurrence`] did.
@@ -841,10 +851,30 @@ impl DatabaseCronConfigService {
             let stale_before = at
                 - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER)
                     .unwrap_or(chrono::Duration::MAX);
+            // A call whose server stopped before recording its answer is
+            // recorded as failed, not left running in the history.
+            cron_executions::Entity::update_many()
+                .col_expr(
+                    cron_executions::Column::State,
+                    Expr::value(cron_executions::STATE_FAILED),
+                )
+                .col_expr(
+                    cron_executions::Column::ErrorMessage,
+                    Expr::value(interrupted_call_message()),
+                )
+                .col_expr(cron_executions::Column::FinishedAt, Expr::value(at))
+                .filter(cron_executions::Column::CronId.eq(cron.id))
+                .filter(cron_executions::Column::State.eq(cron_executions::STATE_RUNNING))
+                .filter(cron_executions::Column::WorkloadId.is_null())
+                .filter(cron_executions::Column::WorkflowRunId.is_null())
+                .filter(cron_executions::Column::ExecutedAt.lte(stale_before))
+                .exec(&txn)
+                .await?;
             let unfinished = cron_executions::Entity::find()
                 .filter(cron_executions::Column::CronId.eq(cron.id))
                 .filter(cron_executions::Column::State.eq(cron_executions::STATE_RUNNING))
                 .filter(cron_executions::Column::WorkloadId.is_null())
+                .filter(cron_executions::Column::WorkflowRunId.is_null())
                 .filter(cron_executions::Column::ExecutedAt.gt(stale_before))
                 .order_by_desc(cron_executions::Column::ExecutedAt)
                 .one(&txn)
@@ -1317,7 +1347,11 @@ impl DatabaseCronConfigService {
                     // occurrences until it went stale.
                     if let Some(call) = http_call {
                         let ended = cron_executions::Entity::update_many()
-                            .col_expr(cron_executions::Column::State, Expr::value(None::<String>))
+                            .col_expr(
+                                cron_executions::Column::State,
+                                Expr::value(cron_executions::STATE_FAILED),
+                            )
+                            .col_expr(cron_executions::Column::FinishedAt, Expr::value(Utc::now()))
                             .col_expr(cron_executions::Column::StatusCode, Expr::value(500))
                             .col_expr(
                                 cron_executions::Column::ErrorMessage,

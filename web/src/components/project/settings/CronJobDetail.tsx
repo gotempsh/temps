@@ -32,7 +32,7 @@ import {
 } from '@temps-sdk/ds'
 import { useParams } from 'react-router'
 import { useGoBack } from '@/hooks/useGoBack'
-import { executionStatus } from './cronExecutionStatus'
+import { executionAnswered, executionStatus } from './cronExecutionStatus'
 
 const executionColumns: DataTableColumn<CronExecutionInfo>[] = [
   {
@@ -48,7 +48,10 @@ const executionColumns: DataTableColumn<CronExecutionInfo>[] = [
   {
     key: 'duration',
     header: 'Response Time',
-    render: (execution) => fmtDuration(execution.response_time_ms),
+    render: (execution) =>
+      executionAnswered(execution)
+        ? fmtDuration(execution.response_time_ms)
+        : '-',
   },
   {
     key: 'details',
@@ -62,9 +65,9 @@ const executionColumns: DataTableColumn<CronExecutionInfo>[] = [
               {execution.workflow_run_id}
             </code>
           </div>
-        ) : execution.state ? null : (
+        ) : execution.workload_id == null && execution.status_code > 0 ? (
           <div>Status: {execution.status_code}</div>
-        )}
+        ) : null}
         {execution.error_message && (
           <div className="text-destructive whitespace-normal break-words">
             {execution.error_message}

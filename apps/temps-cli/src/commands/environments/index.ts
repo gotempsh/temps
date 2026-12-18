@@ -2157,8 +2157,11 @@ async function listCronExecutions(
     { header: 'ID', key: 'id', color: (v) => colors.muted(String(v)) },
     {
       header: 'Status',
-      accessor: (e) => String(e.status_code),
+      accessor: formatCronRunStatus,
       color: (v) => {
+        if (v === 'running') return colors.warning(v)
+        if (v === 'skipped') return colors.muted(v)
+        if (v === 'failed') return colors.error(v)
         const code = parseInt(v, 10)
         if (code >= 200 && code < 300) return colors.success(v)
         if (code >= 400) return colors.error(v)
@@ -2168,7 +2171,7 @@ async function listCronExecutions(
     { header: 'URL', key: 'url', color: (v) => colors.primary(v) },
     {
       header: 'Response Time',
-      accessor: (e) => `${e.response_time_ms}ms`,
+      accessor: formatCronRunDuration,
     },
     { header: 'Executed At', key: 'executed_at' },
     {
@@ -2180,6 +2183,26 @@ async function listCronExecutions(
 
   printTable(executions, columns, { style: 'minimal' })
   newline()
+}
+
+type CronRun = Pick<CronExecutionInfo, 'state' | 'status_code' | 'response_time_ms'>
+
+/**
+ * What the Status column says about one cron run. A call still waiting for its
+ * answer and a skipped occurrence have no status code (the API sends 0), so
+ * they show their state instead; a run that failed without an answer shows
+ * `failed` rather than a status of 0.
+ */
+export function formatCronRunStatus(e: CronRun): string {
+  if (e.state === 'running' || e.state === 'skipped') return e.state
+  if (e.status_code > 0) return String(e.status_code)
+  return e.state
+}
+
+/** How long the run took, or `-` while it has no answer yet or was never made. */
+export function formatCronRunDuration(e: CronRun): string {
+  if (e.state === 'running' || e.state === 'skipped') return '-'
+  return `${e.response_time_ms}ms`
 }
 
 // Helper function to parse .env file content

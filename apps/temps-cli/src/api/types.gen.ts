@@ -11707,12 +11707,20 @@ export type CronExecutionInfo = {
      * The last lines of the run's output, with secret values redacted.
      */
     output_tail?: string | null;
+    /**
+     * How long the `http` call took. `0` while `state` is `running`.
+     */
     response_time_ms: number;
     /**
-     * `running | succeeded | failed | skipped` for a `job` or `workflow`
-     * run; absent for an `http` call, whose outcome is `status_code`.
+     * Whether the run is still going, and how it ended: read this before
+     * `status_code`, which an `http` call only has once it is answered.
      */
-    state?: string | null;
+    state: CronRunState;
+    /**
+     * The `http` call's answer status. `0` while `state` is `running` and
+     * for a skipped occurrence; set by the gateway for `job` and `workflow`
+     * runs (200 succeeded, 500 failed).
+     */
     status_code: number;
     url: string;
     /**
@@ -11829,6 +11837,11 @@ export type CronMonitorView = {
     slug: string;
     status: string;
 };
+
+/**
+ * Where a cron run is: still going, or how it ended.
+ */
+export type CronRunState = 'running' | 'succeeded' | 'failed' | 'skipped';
 
 /**
  * A sibling project that shares the same `trace_id`, returned by the

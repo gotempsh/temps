@@ -14,6 +14,8 @@ import {
   parseResourceUpdate,
   parseReplicaCount,
   generateSecretRequest,
+  formatCronRunStatus,
+  formatCronRunDuration,
 } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 import { MAX_CPU_MILLICORES } from '../../lib/cpu.js'
@@ -732,5 +734,27 @@ describe('environments container-exec', () => {
       {})
     expect(run.requests).toEqual([])
     expect(`${run.stdout}\n${run.stderr}`).toContain('Pass only one of --enable or --disable')
+  })
+})
+
+describe('cron execution history', () => {
+  test('a call still waiting for its answer shows running, not status 0 and 0ms', () => {
+    const running = { state: 'running', status_code: 0, response_time_ms: 0 } as const
+    expect(formatCronRunStatus(running)).toBe('running')
+    expect(formatCronRunDuration(running)).toBe('-')
+  })
+
+  test('an answered call shows its status code and duration', () => {
+    const answered = { state: 'failed', status_code: 503, response_time_ms: 42 } as const
+    expect(formatCronRunStatus(answered)).toBe('503')
+    expect(formatCronRunDuration(answered)).toBe('42ms')
+    expect(formatCronRunStatus({ state: 'succeeded', status_code: 204, response_time_ms: 7 })).toBe('204')
+  })
+
+  test('a skipped occurrence and a call that never got an answer show their state', () => {
+    const skipped = { state: 'skipped', status_code: 0, response_time_ms: 0 } as const
+    expect(formatCronRunStatus(skipped)).toBe('skipped')
+    expect(formatCronRunDuration(skipped)).toBe('-')
+    expect(formatCronRunStatus({ state: 'failed', status_code: 0, response_time_ms: 0 })).toBe('failed')
   })
 })

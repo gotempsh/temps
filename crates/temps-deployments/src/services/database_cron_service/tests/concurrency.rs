@@ -1040,7 +1040,7 @@ async fn an_http_cron_is_not_called_again_while_another_server_calls_it() {
 
     // A call left running by a server that stopped, past any call's length,
     // does not stop the next occurrence.
-    cron_executions::ActiveModel {
+    let stale = cron_executions::ActiveModel {
         cron_id: Set(slow.id),
         executed_at: Set(Utc::now()
             - chrono::Duration::from_std(HTTP_CALL_STALE_AFTER).expect("duration")
@@ -1055,6 +1055,7 @@ async fn an_http_cron_is_not_called_again_while_another_server_calls_it() {
     .insert(db.as_ref())
     .await
     .expect("stale call");
+    let stale_id = stale.id;
     set_next_run(db.as_ref(), slow.id, whole_minute_ago(1)).await;
     let third = read(db.clone()).await;
     endpoint.gate.add_permits(1);
@@ -1067,4 +1068,84 @@ async fn an_http_cron_is_not_called_again_while_another_server_calls_it() {
         2,
         "called again"
     );
+    // And it is no longer recorded as running: it failed, and says why.
+    let interrupted = cron_executions::Entity::find_by_id(stale_id)
+        .one(db.as_ref())
+        .await
+        .expect("execution lookup")
+        .expect("execution row");
+    assert_eq!(
+        interrupted.state.as_deref(),
+        Some(cron_executions::STATE_FAILED),
+        "{interrupted:?}"
+    );
+    assert!(
+        interrupted
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Interrupted")),
+        "{interrupted:?}"
+    );
+    assert!(interrupted.finished_at.is_some(), "{interrupted:?}");
+}
+
+/// A call whose deployment cannot be looked up (the database failed) is
+/// not made, and its row is closed as failed in the history: left running,
+/// it would skip the cron's next occurrences until it went stale.
+#[tokio::test]
+async fn an_http_call_whose_deployment_lookup_failed_does_not_hold_the_cron() {
+    use sea_orm::ConnectionTrait;
+    let Some(test_db) = database_or_skip().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let endpoint = GatedEndpoint::start().await;
+    let (_, _, cron) = cron_fixture_on_port(&db, endpoint.port).await;
+    set_next_run(db.as_ref(), cron.id, whole_minute_ago(2)).await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    let service = cron_service(&db);
+
+    // The claim reads only `crons` and `cron_executions`; the lookup that
+    // follows fails.
+    db.execute_unprepared("ALTER TABLE deployment_containers RENAME TO deployment_containers_away")
+        .await
+        .expect("hide the replicas");
+    let failed = service.process_cron(&read, Utc::now()).await;
+    db.execute_unprepared("ALTER TABLE deployment_containers_away RENAME TO deployment_containers")
+        .await
+        .expect("restore the replicas");
+    assert!(
+        matches!(failed, Err(CronServiceError::DatabaseError(_))),
+        "{failed:?}"
+    );
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 0, "not called");
+    let history = executions_of(db.as_ref(), cron.id).await;
+    let [call] = history.as_slice() else {
+        panic!("one record of the call that was not made: {history:?}");
+    };
+    assert_eq!(
+        call.state.as_deref(),
+        Some(cron_executions::STATE_FAILED),
+        "{call:?}"
+    );
+    assert!(
+        call.error_message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("DatabaseError")),
+        "{call:?}"
+    );
+
+    // The next occurrence is called, not skipped behind that row.
+    set_next_run(db.as_ref(), cron.id, whole_minute_ago(1)).await;
+    let read = crons::Entity::find_by_id(cron.id)
+        .one(db.as_ref())
+        .await
+        .expect("cron lookup")
+        .expect("cron row");
+    service.process_cron(&read, Utc::now()).await.expect("run");
+    assert_eq!(endpoint.answered.load(Ordering::SeqCst), 1, "called");
 }

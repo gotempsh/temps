@@ -4,8 +4,8 @@
 import type { CronExecutionInfo } from '@/api/client'
 import type { StatusTone } from '@temps-sdk/ds'
 
-/** How an execution ended: a `job` or `workflow` run by its `state`, an
- * `http` call by its status code. */
+/** How an execution ended, by the run state the API reports for every kind
+ * of cron (an `http` call is `running` until it is answered). */
 export function executionStatus(execution: CronExecutionInfo): {
   tone: StatusTone
   label: string
@@ -19,12 +19,11 @@ export function executionStatus(execution: CronExecutionInfo): {
       return { tone: 'idle', label: 'Skipped' }
     case 'failed':
       return { tone: 'error', label: 'Failed' }
-    default: {
-      const succeeded =
-        execution.status_code >= 200 && execution.status_code < 300
-      return succeeded
-        ? { tone: 'ok', label: 'Success' }
-        : { tone: 'error', label: 'Failed' }
-    }
   }
+}
+
+/** Whether the run has an answer to report: a call still waiting for one, or
+ * an occurrence that was skipped, has neither a status code nor a duration. */
+export function executionAnswered(execution: CronExecutionInfo): boolean {
+  return execution.state !== 'running' && execution.state !== 'skipped'
 }
