@@ -10,6 +10,7 @@ import { join } from 'node:path'
 
 import {
   encodeFrame,
+  encodeOutputFrame,
   encodeStdin,
   FRAME_EXIT,
   FRAME_STDERR,
@@ -39,7 +40,10 @@ describe('frames', () => {
   })
 
   test('the decoder reassembles frames split at every byte', () => {
-    const wire = Buffer.concat([encodeFrame(FRAME_STDOUT, Buffer.from('out')), encodeFrame(FRAME_EXIT, Buffer.from('0'))])
+    const wire = Buffer.concat([
+      encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('out')),
+      encodeOutputFrame(FRAME_EXIT, 1, Buffer.from('0')),
+    ])
     const dec = new FrameDecoder()
     const got = []
     for (const byte of wire) got.push(...dec.push(Buffer.from([byte])))
@@ -51,8 +55,27 @@ describe('frames', () => {
   })
 
   test('an absurd length is rejected instead of buffered', () => {
-    const bad = Buffer.from([FRAME_STDOUT, 0x7f, 0xff, 0xff, 0xff])
-    expect(() => new FrameDecoder().push(bad)).toThrow(/malformed/)
+    const bad = Buffer.from([FRAME_STDOUT, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff])
+    expect(() => new FrameDecoder().push(bad)).toThrow(/output was lost/)
+  })
+
+  test('a missing frame is reported as lost output, not passed on', () => {
+    const dec = new FrameDecoder()
+    expect(dec.push(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('{"a":1}\n')))).toHaveLength(1)
+    // Frame 1 was dropped on the way.
+    expect(() => dec.push(encodeOutputFrame(FRAME_STDOUT, 2, Buffer.from('{"c":3}\n')))).toThrow(
+      /expected frame 1, got 2/,
+    )
+  })
+
+  test('bytes lost mid-frame are caught at the next header', () => {
+    const whole = Buffer.concat([
+      encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('x'.repeat(100))),
+      encodeOutputFrame(FRAME_STDOUT, 1, Buffer.from('y'.repeat(100))),
+    ])
+    // Drop 40 bytes from the middle of the first frame's payload.
+    const damaged = Buffer.concat([whole.subarray(0, 30), whole.subarray(70)])
+    expect(() => new FrameDecoder().push(damaged)).toThrow(/output was lost/)
   })
 
   test('stuffing removes every 0xFE and unstuffing restores the bytes, split anywhere', () => {

@@ -42,6 +42,13 @@ import { describeUpgradeRejection, readRejectionBody, terminalSize, terminalWsUr
 const HANDSHAKE_TIMEOUT_MS = 120_000
 /** After a stop signal, how long to wait for the agent's exit before leaving anyway. */
 export const STOP_GRACE_MS = 5_000
+/**
+ * Output queued for a slow local reader before we stop reading the socket.
+ * Pausing pushes the slowdown back to the terminal agent, which drops output
+ * for a connection that stays behind (piped mode then fails, see `pipe.ts`),
+ * so a few MiB are absorbed here first.
+ */
+export const OUTPUT_HIGH_WATER = 8 * 1024 * 1024
 
 const CTRL_P = 0x10
 const CTRL_Q = 0x11
@@ -98,6 +105,8 @@ export interface SessionOptions {
   mapErr?: StreamRewriter
   /** Override {@link STOP_GRACE_MS} (tests). */
   stopGraceMs?: number
+  /** Override {@link OUTPUT_HIGH_WATER} (tests). */
+  outputHighWater?: number
 }
 
 export interface SessionResult {
@@ -136,6 +145,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let detached = false
     let stopping = false
     let stdinEnded = false
+    let outputLost = false
+    let exitFrameSeen = false
     let ready = !piped
     let preReady = Buffer.alloc(0)
     const marker = opts.readyMarker ? Buffer.from(opts.readyMarker, 'utf8') : null
@@ -144,9 +155,10 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     // Backpressure: while a local reader is behind, stop reading the
     // socket (TCP then pushes back on the sandbox) until it drains.
     let blocked = 0
+    const highWater = opts.outputHighWater ?? OUTPUT_HIGH_WATER
     const write = (stream: NodeJS.WriteStream, map: StreamRewriter | undefined, buf: Buffer) => {
       const out = map ? map.push(buf) : buf
-      if (out.length === 0 || stream.write(out)) return
+      if (out.length === 0 || stream.write(out) || stream.writableLength < highWater) return
       if (blocked++ === 0) socket.pause()
       stream.once('drain', () => {
         if (--blocked === 0 && !settled) socket.resume()
@@ -201,8 +213,12 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       try {
         decoded = frames.push(data)
       } catch (e) {
-        opts.log(`temps run: ${(e as Error).message}`)
+        // Output is incomplete from here on: stop the agent rather than let
+        // it carry on with nobody able to see what it does.
+        opts.log(`temps run: ${(e as Error).message} Stopping the agent.`)
+        outputLost = true
         code = 1
+        void opts.stopRemote().catch(() => undefined)
         socket.close()
         return
       }
@@ -211,6 +227,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         else if (f.type === FRAME_STDERR) write(process.stderr, opts.mapErr, f.payload)
         else if (f.type === FRAME_EXIT) {
           programExited = true
+          exitFrameSeen = true
           if (!stopping) code = Number(f.payload.toString()) || 0
         }
       }
@@ -259,7 +276,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         reject(err)
         return
       }
-      const lost = !programExited && !detached && !stopping
+      const lost = !programExited && !detached && !stopping && !outputLost
       if (lost) {
         opts.log(
           `temps run: lost the connection to sandbox ${opts.sandboxId} before the agent exited; ` +
@@ -335,6 +352,12 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         if (!ready && preReady.length > 0) process.stderr.write(preReady)
         if (!programExited && !stopping) {
           code = typeof event.code === 'number' ? event.code : event.signal ? 128 + event.signal : 1
+        }
+        if (piped && ready && !exitFrameSeen && !stopping && !outputLost) {
+          // The helper always sends its exit frame last; without it the end
+          // of the output never arrived either.
+          opts.log("temps run: the end of the agent's output was lost on the way from the sandbox.")
+          code = code || 1
         }
         programExited = true
         socket.close()

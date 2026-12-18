@@ -29,6 +29,7 @@ import { credentials, config, requireAuth } from '../../config/store.js'
 import { normalizeApiUrl } from '../../lib/api-client.js'
 import { readApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
+import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
 import { PathRewriter, RewriteChain } from './path-map.js'
 import { PIPE_HELPER, PIPE_HELPER_PATH } from './pipe.js'
 import { runAgentSession, STOP_GRACE_MS } from './session.js'
@@ -50,7 +51,10 @@ import {
   readState,
   remoteDir,
   shq,
+  assemblePatch,
+  pullCleanupScript,
   pullLockFile,
+  pullOutDir,
   updateState,
   withFileLock,
   workspaceLockFile,
@@ -92,6 +96,9 @@ export interface RunOptions {
 
 const log = (msg: string) => process.stderr.write(`${msg}\n`)
 
+/** How long the end of a run waits for an in-flight periodic sync. */
+const FINAL_SYNC_WAIT_MS = 60_000
+
 async function api(): Promise<Api> {
   await requireAuth()
   const apiKey = await credentials.getApiKey()
@@ -99,11 +106,17 @@ async function api(): Promise<Api> {
   return { baseUrl: normalizeApiUrl(config.get('apiUrl')), apiKey }
 }
 
-async function request<T>(a: Api, path: string, init: RequestInit = {}): Promise<T | null> {
+async function request<T>(
+  a: Api,
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T | null> {
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${a.apiKey}`)
   if (init.body) headers.set('Content-Type', 'application/json')
-  const res = await fetch(sandboxUrl(a.baseUrl, path), { ...init, headers })
+  const label = `${init.method ?? 'GET'} /v1/sandboxes${path.split('?')[0]}`
+  const res = await fetchWithDeadline(sandboxUrl(a.baseUrl, path), { ...init, headers }, timeoutMs, label)
   if (res.status === 404) return null
   if (!res.ok) throw await readApiError(res)
   if (res.status === 204) return {} as T
@@ -116,25 +129,41 @@ async function getSandbox(a: Api, id: string): Promise<SandboxInfo | null> {
 }
 
 async function exec(a: Api, id: string, script: string, signal?: AbortSignal): Promise<ExecResult> {
-  const res = await request<ExecResult>(a, `/${encodeURIComponent(id)}/exec`, {
-    method: 'POST',
-    body: JSON.stringify({ cmd: ['sh', '-c', script] }),
-    signal,
-  })
+  const res = await request<ExecResult>(
+    a,
+    `/${encodeURIComponent(id)}/exec`,
+    { method: 'POST', body: JSON.stringify({ cmd: ['sh', '-c', script] }), signal },
+    TRANSFER_TIMEOUT_MS,
+  )
   if (!res) throw new Error(`Sandbox ${id} not found`)
   return res
 }
 
+async function readFile(a: Api, id: string, path: string): Promise<Buffer> {
+  // api-coverage: GET /v1/sandboxes/{id}/fs/read
+  const res = await request<{ contents_b64: string }>(
+    a,
+    `/${encodeURIComponent(id)}/fs/read?path=${encodeURIComponent(path)}`,
+    {},
+    TRANSFER_TIMEOUT_MS,
+  )
+  if (!res) throw new Error(`${path} not found in sandbox ${id}`)
+  return Buffer.from(res.contents_b64, 'base64')
+}
+
 async function writeFile(a: Api, id: string, path: string, contents: Buffer): Promise<void> {
-  const res = await request(a, `/${encodeURIComponent(id)}/fs/write`, {
-    method: 'POST',
-    body: JSON.stringify({ path, contents_b64: contents.toString('base64'), mode: 0o600 }),
-  })
+  const res = await request(
+    a,
+    `/${encodeURIComponent(id)}/fs/write`,
+    { method: 'POST', body: JSON.stringify({ path, contents_b64: contents.toString('base64'), mode: 0o600 }) },
+    TRANSFER_TIMEOUT_MS,
+  )
   if (res === null) throw new Error(`Sandbox ${id} not found while uploading ${path}`)
 }
 
 function sandboxName(ws: WorkspaceIdentity): string {
-  const raw = `run-${basename(ws.root)}${ws.branch ? `-${ws.branch}` : ''}`
+  const revision = ws.branch ?? (ws.detachedAt ? ws.detachedAt.slice(0, 12) : null)
+  const raw = `run-${basename(ws.root)}${revision ? `-${revision}` : ''}`
   return raw.replace(/[^A-Za-z0-9-]+/g, '-').slice(0, 60)
 }
 
@@ -214,10 +243,12 @@ async function findOrCreate(
   const body: Record<string, unknown> = { lifecycle: 'workspace', name: sandboxName(ws) }
   if (opts.image) body.image = opts.image
   if (opts.backend) body.backend = opts.backend
-  const created = await request<{ sandbox: SandboxInfo }>(a, '', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  })
+  const created = await request<{ sandbox: SandboxInfo }>(
+    a,
+    '',
+    { method: 'POST', body: JSON.stringify(body) },
+    CREATE_TIMEOUT_MS,
+  )
   if (!created) throw new Error('Creating the sandbox returned 404; is this server new enough?')
   const sbx = created.sandbox
   if (opts.upload !== false) {
@@ -268,27 +299,35 @@ async function pull(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet = fal
 }
 
 async function pullLocked(a: Api, sbx: SandboxInfo, ws: WorkspaceIdentity, quiet: boolean): Promise<boolean> {
-  const res = await exec(a, sbx.id, pullScript(sbx.cwd))
-  if (res.exit_code !== 0) {
-    log(`temps run: could not read changes from ${sbx.id}: ${res.stderr.trim()}`)
-    return false
+  const outDir = pullOutDir()
+  try {
+    const res = await exec(a, sbx.id, pullScript(sbx.cwd, outDir))
+    if (res.exit_code !== 0) {
+      log(`temps run: could not read changes from ${sbx.id}: ${res.stderr.trim()}`)
+      return false
+    }
+    const header = parsePullOutput(res.stdout)
+    const pieces: Buffer[] = []
+    for (const part of header.parts) pieces.push(await readFile(a, sbx.id, `${outDir}/${part}`))
+    const patch = assemblePatch(header, pieces)
+    // The sandbox holds work for one branch. If the checkout moved to another
+    // one meanwhile, applying would put that work on the wrong branch, and
+    // recording the sync point would lose it for the right one.
+    const moved = branchMismatch(ws, sbx.id)
+    if (moved) {
+      if (patch.length > 0) log(`temps run: not applying the sandbox's changes: ${moved}`)
+      return false
+    }
+    const applied = applyPatch(ws.root, patch)
+    if (!quiet || patch.length > 0) log(`temps run: ${applied.message}`)
+    if (applied.ok && patch.length > 0) {
+      const adv = await exec(a, sbx.id, advanceScript(sbx.cwd, header.tree))
+      if (adv.exit_code !== 0) log(`temps run: could not record the sync point: ${adv.stderr.trim()}`)
+    }
+    return applied.ok
+  } finally {
+    await exec(a, sbx.id, pullCleanupScript(outDir)).catch(() => undefined)
   }
-  const { tree, patch } = parsePullOutput(res.stdout)
-  // The sandbox holds work for one branch. If the checkout moved to another
-  // one meanwhile, applying would put that work on the wrong branch, and
-  // recording the sync point would lose it for the right one.
-  const moved = branchMismatch(ws, sbx.id)
-  if (moved) {
-    if (patch.length > 0) log(`temps run: not applying the sandbox's changes: ${moved}`)
-    return false
-  }
-  const applied = applyPatch(ws.root, patch)
-  if (!quiet || patch.length > 0) log(`temps run: ${applied.message}`)
-  if (applied.ok && patch.length > 0) {
-    const adv = await exec(a, sbx.id, advanceScript(sbx.cwd, tree))
-    if (adv.exit_code !== 0) log(`temps run: could not record the sync point: ${adv.stderr.trim()}`)
-  }
-  return applied.ok
 }
 
 function real(path: string): string {
@@ -384,9 +423,14 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   })
 
   if (syncTimer) clearInterval(syncTimer)
-  while (syncing) await new Promise((r) => setTimeout(r, 100))
+  // Let a periodic sync that is mid-flight finish, but not for long: the
+  // agent's exit status should not wait on a slow server.
+  const waitUntil = Date.now() + FINAL_SYNC_WAIT_MS
+  while (syncing && Date.now() < waitUntil) await new Promise((r) => setTimeout(r, 100))
   if (result.detached) {
     log(`temps run: detached; the agent keeps running in ${sbx.id} (tab ${tab}).`)
+  } else if (syncing) {
+    log(`temps run: a sync of ${sbx.id} is still running; skipping the final one. Run \`temps sandbox pull\` later.`)
   } else if (managed && ws.isGit && opts.pull !== false) {
     // After a lost connection too: what the agent changed so far comes back,
     // and a later pull picks up the rest.

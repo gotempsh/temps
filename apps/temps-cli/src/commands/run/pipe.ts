@@ -12,11 +12,17 @@
  * runs inside the sandbox, starts the agent on three pipes, and frames
  * everything it relays over the (raw-mode) PTY:
  *
- *     type (1 byte) | length (u32, big-endian) | payload
+ *     client → sandbox:  type (1 byte) | length (u32 BE) | payload
+ *     sandbox → client:  type (1 byte) | sequence (u32 BE) | length (u32 BE) | payload
  *
  * Client → sandbox: `D` stdin bytes, `E` close the agent's stdin.
  * Sandbox → client: `O` stdout bytes, `R` stderr bytes, `X` exit status
  * (decimal text; 128+N for a signal).
+ *
+ * Sandbox → client frames are numbered from 0. The terminal agent drops
+ * output for a connection that falls far enough behind, and a dropped chunk
+ * would otherwise become corrupt JSON or garbled frames on the agent's
+ * stdout; with numbers the client sees the gap and fails instead.
  *
  * The sandbox → client stream is byte-stuffed so it never contains `0xFE`
  * (`0xFD` → `FD 01`, `0xFE` → `FD 02`): terminal agents in images built
@@ -29,7 +35,7 @@
  */
 
 /** Where the helper is written in the sandbox (under the sandbox user's home, so it owns it). */
-export const PIPE_HELPER_PATH = '/home/temps/.cache/temps-run/pipe-v1.pl'
+export const PIPE_HELPER_PATH = '/home/temps/.cache/temps-run/pipe-v2.pl'
 
 /**
  * Largest payload in one client frame. The terminal endpoint caps a
@@ -46,7 +52,30 @@ export const FRAME_EXIT = 0x58 // 'X'
 
 /** Largest frame the client accepts from the sandbox (the helper sends at most 64 KiB). */
 const MAX_INBOUND_PAYLOAD = 1024 * 1024
+const OUTPUT_HEADER = 9
+const OUTPUT_TYPES = new Set([FRAME_STDOUT, FRAME_STDERR, FRAME_EXIT])
 
+/** A sandbox → client frame as the helper sends it (numbered and stuffed); for tests. */
+export function encodeOutputFrame(type: number, seq: number, payload: Buffer = Buffer.alloc(0)): Buffer {
+  const head = Buffer.alloc(OUTPUT_HEADER)
+  head[0] = type
+  head.writeUInt32BE(seq, 1)
+  head.writeUInt32BE(payload.length, 5)
+  return stuff(Buffer.concat([head, payload]))
+}
+
+/** Output from the sandbox went missing on the way (see the module comment). */
+export class OutputLostError extends Error {
+  constructor(detail: string) {
+    super(
+      `part of the agent's output was lost on the way from the sandbox (${detail}); ` +
+        'the connection fell too far behind. What was printed so far is incomplete.',
+    )
+    this.name = 'OutputLostError'
+  }
+}
+
+/** A client → sandbox frame. */
 export function encodeFrame(type: number, payload: Buffer = Buffer.alloc(0)): Buffer {
   const head = Buffer.alloc(5)
   head[0] = type
@@ -110,23 +139,39 @@ export class Unstuffer {
   }
 }
 
-/** Reassembles frames from the helper's (stuffed) output, split anywhere. */
+/**
+ * Reassembles frames from the helper's (stuffed, numbered) output, split
+ * anywhere. Throws {@link OutputLostError} at the first sign that bytes went
+ * missing: a sequence number out of order, or a header that cannot be one.
+ */
 export class FrameDecoder {
   private buf: Buffer = Buffer.alloc(0)
   private readonly unstuff = new Unstuffer()
+  private next = 0
 
   push(stuffed: Buffer): Frame[] {
-    const chunk = this.unstuff.push(stuffed)
+    let chunk: Buffer
+    try {
+      chunk = this.unstuff.push(stuffed)
+    } catch (e) {
+      throw new OutputLostError((e as Error).message)
+    }
     this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk])
     const frames: Frame[] = []
-    while (this.buf.length >= 5) {
-      const len = this.buf.readUInt32BE(1)
-      if (len > MAX_INBOUND_PAYLOAD) {
-        throw new Error(`the sandbox sent a malformed piped-mode frame (${len} bytes); is the pipe helper out of date?`)
+    while (this.buf.length >= OUTPUT_HEADER) {
+      const type = this.buf[0] as number
+      const seq = this.buf.readUInt32BE(1)
+      const len = this.buf.readUInt32BE(5)
+      if (!OUTPUT_TYPES.has(type) || len > MAX_INBOUND_PAYLOAD) {
+        throw new OutputLostError(`a frame header did not parse after frame ${this.next - 1}`)
       }
-      if (this.buf.length < 5 + len) break
-      frames.push({ type: this.buf[0] as number, payload: this.buf.subarray(5, 5 + len) })
-      this.buf = this.buf.subarray(5 + len)
+      if (seq !== this.next) {
+        throw new OutputLostError(`expected frame ${this.next}, got ${seq}`)
+      }
+      if (this.buf.length < OUTPUT_HEADER + len) break
+      frames.push({ type, payload: this.buf.subarray(OUTPUT_HEADER, OUTPUT_HEADER + len) })
+      this.buf = this.buf.subarray(OUTPUT_HEADER + len)
+      this.next++
     }
     return frames
   }
@@ -138,7 +183,7 @@ export class FrameDecoder {
 }
 
 /**
- * The in-sandbox helper: `perl pipe-v1.pl PROGRAM [ARGS…]`.
+ * The in-sandbox helper: `perl pipe-v2.pl PROGRAM [ARGS…]`.
  *
  * - The agent's stdin is fed from `D` frames through a bounded buffer (1 MiB;
  *   past that it stops reading the terminal, which pushes back on the
@@ -154,6 +199,8 @@ export const PIPE_HELPER = String.raw`use strict;
 use warnings;
 use POSIX ();
 use Time::HiRes ();
+
+my $seq = 0; # numbers every frame sent to the client
 
 # The helper's own stderr is the terminal: anything it says goes in a frame.
 $SIG{__WARN__} = sub { frame('R', "temps run: $_[0]") };
@@ -185,7 +232,7 @@ $cin_w->blocking(0);
 
 sub frame {
   my ($type, $data) = @_;
-  my $f = $type . pack('N', length $data) . $data;
+  my $f = $type . pack('N N', $seq++, length $data) . $data;
   # Never send 0xFE: see the comment at the top of pipe.ts.
   $f =~ s/\xFD/\xFD\x01/g;
   $f =~ s/\xFE/\xFD\x02/g;

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws'
 
-import { encodeFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDOUT } from './pipe.js'
+import { encodeOutputFrame, FRAME_EXIT, FRAME_STDERR, FRAME_STDOUT } from './pipe.js'
 import { DetachDetector, runAgentSession, type SessionOptions, type SessionResult } from './session.js'
 import { READY_MARKER } from './workspace.js'
 
@@ -75,9 +75,9 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
       ws.send(Buffer.from(`noise before the helper${READY_MARKER}`))
       ws.send(
         Buffer.concat([
-          encodeFrame(FRAME_STDOUT, Buffer.from('{"type":"result"}\n')),
-          encodeFrame(FRAME_STDERR, Buffer.from('warning: something\n')),
-          encodeFrame(FRAME_EXIT, Buffer.from('7')),
+          encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('{"type":"result"}\n')),
+          encodeOutputFrame(FRAME_STDERR, 1, Buffer.from('warning: something\n')),
+          encodeOutputFrame(FRAME_EXIT, 2, Buffer.from('7')),
         ]),
       )
       ws.send(JSON.stringify({ type: 'exit', code: 7 }))
@@ -91,7 +91,7 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
   test('a connection that drops before the agent exits is a failure, not a detach', async () => {
     const r = await session((ws) => {
       ws.send(Buffer.from(READY_MARKER))
-      ws.send(encodeFrame(FRAME_STDOUT, Buffer.from('partial')))
+      ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('partial')))
       ws.close()
     })
     expect(r.stdout).toBe('partial')
@@ -110,6 +110,38 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     expect(r.stderr).toContain('No such file or directory')
     expect(r.stdout).toBe('')
     expect(r.result.code).toBe(127)
+  })
+
+  test('a gap in the output stops the agent and fails instead of printing corrupt output', async () => {
+    let stopped = false
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('{"n":0}\n')))
+        ws.send(encodeOutputFrame(FRAME_STDOUT, 2, Buffer.from('{"n":2}\n')))
+      },
+      {
+        stopRemote: async () => {
+          stopped = true
+        },
+      },
+    )
+    expect(r.stdout).toBe('{"n":0}\n')
+    expect(r.result.code).toBe(1)
+    expect(r.result.lost).toBe(false)
+    expect(stopped).toBe(true)
+    expect(r.logs.join('\n')).toContain('output was lost')
+  })
+
+  test('an exit without the helper\'s exit frame means the end of the output was lost', async () => {
+    const r = await session((ws) => {
+      ws.send(Buffer.from(READY_MARKER))
+      ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('partial')))
+      ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+      ws.close()
+    })
+    expect(r.result.code).toBe(1)
+    expect(r.logs.join('\n')).toContain('end of the agent')
   })
 
   test('a piped session refuses to join a tab that is already running', async () => {
@@ -147,16 +179,17 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     const run = session(
       (ws) => {
         ws.send(Buffer.from(READY_MARKER))
-        ws.send(encodeFrame(FRAME_STDOUT, Buffer.from('first;')))
+        ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('first;')))
         // Sent while the reader is still behind: must wait for the drain.
         setTimeout(() => {
-          ws.send(encodeFrame(FRAME_STDOUT, Buffer.from('second;')))
-          ws.send(encodeFrame(FRAME_EXIT, Buffer.from('0')))
+          ws.send(encodeOutputFrame(FRAME_STDOUT, 1, Buffer.from('second;')))
+          ws.send(encodeOutputFrame(FRAME_EXIT, 2, Buffer.from('0')))
           ws.send(JSON.stringify({ type: 'exit', code: 0 }))
           ws.close()
         }, 100)
       },
       {
+        outputHighWater: 0,
         stdoutWrite: (text) => {
           if (text === 'second;') expect(released).toBe(true)
           if (!firstWrite) return true

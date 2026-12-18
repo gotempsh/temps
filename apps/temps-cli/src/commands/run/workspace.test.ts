@@ -15,6 +15,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -27,7 +28,9 @@ import {
   buildUploadBundle,
   chunk,
   identifyWorkspace,
+  assemblePatch,
   parsePullOutput,
+  PATCH_PART_BYTES,
   pullScript,
   READY_MARKER,
   readState,
@@ -69,6 +72,19 @@ function gitRepo(): string {
   g('commit', '-q', '-m', 'init')
   g('remote', 'add', 'origin', 'https://git.example.test/org/repo.git')
   return root
+}
+
+/** Run a pull the way the CLI does: the script, then the pieces read as files. */
+function pullFrom(box: string): { code: number; stderr: string; tree: string; patch: Buffer } {
+  const out = join(scratch(), 'pull')
+  const r = sh(box, pullScript(box, out))
+  if (r.code !== 0) return { code: r.code, stderr: r.stderr, tree: '', patch: Buffer.alloc(0) }
+  const header = parsePullOutput(r.stdout)
+  const patch = assemblePatch(
+    header,
+    header.parts.map((p) => readFileSync(join(out, p))),
+  )
+  return { code: 0, stderr: r.stderr, tree: header.tree, patch }
 }
 
 /** Unpack an upload bundle the way the sandbox does. */
@@ -277,9 +293,9 @@ describe('upload and pull round trip', () => {
     expect(sh(box, baselineScript(box)).code).toBe(0)
 
     // Nothing changed yet: an empty pull.
-    let out = sh(box, pullScript(box))
+    let out = pullFrom(box)
     expect(out.code).toBe(0)
-    expect(parsePullOutput(out.stdout).patch.length).toBe(0)
+    expect(out.patch.length).toBe(0)
 
     // The agent edits, adds a binary file, deletes one, and even commits.
     writeFileSync(join(box, 'a.txt'), 'local edit before upload\nagent line\n')
@@ -287,9 +303,9 @@ describe('upload and pull round trip', () => {
     rmSync(join(box, 'src', 'b.txt'))
     execFileSync('git', ['-C', box, '-c', 'user.email=a@example.test', '-c', 'user.name=A', 'commit', '-qam', 'agent'])
 
-    out = sh(box, pullScript(box))
+    out = pullFrom(box)
     expect(out.code).toBe(0)
-    const { tree, patch } = parsePullOutput(out.stdout)
+    const { tree, patch } = out
     const applied = applyPatch(root, patch)
     expect(applied.ok).toBe(true)
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('local edit before upload\nagent line\n')
@@ -298,7 +314,7 @@ describe('upload and pull round trip', () => {
 
     // After advancing, the same changes are not sent again.
     expect(sh(box, advanceScript(box, tree)).code).toBe(0)
-    expect(parsePullOutput(sh(box, pullScript(box)).stdout).patch.length).toBe(0)
+    expect(pullFrom(box).patch.length).toBe(0)
   })
 
   test('a conflicting local edit keeps the patch instead of losing it', () => {
@@ -311,7 +327,7 @@ describe('upload and pull round trip', () => {
     writeFileSync(join(box, 'a.txt'), 'agent version\n')
     writeFileSync(join(root, 'a.txt'), 'someone edited this locally meanwhile\n')
 
-    const { patch } = parsePullOutput(sh(box, pullScript(box)).stdout)
+    const { patch } = pullFrom(box)
     const applied = applyPatch(root, patch)
     expect(applied.ok).toBe(false)
     const saved = applied.message.match(/saved at (\S+);/)?.[1]
@@ -320,7 +336,7 @@ describe('upload and pull round trip', () => {
     if (saved) rmSync(saved)
   })
 
-  test('text that is not UTF-8 survives the text-only exec output', () => {
+  test('text that is not UTF-8 comes back byte for byte', () => {
     const root = gitRepo()
     const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
     const box = join(scratch(), 'workspace')
@@ -331,8 +347,8 @@ describe('upload and pull round trip', () => {
     const latin1 = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a])
     writeFileSync(join(box, 'latin1.txt'), latin1)
 
-    // `sh` decodes stdout as UTF-8, like the exec API does.
-    const { patch } = parsePullOutput(sh(box, pullScript(box)).stdout)
+    // The patch travels as files, never as (UTF-8 decoded) exec output.
+    const { patch } = pullFrom(box)
     expect(applyPatch(root, patch).ok).toBe(true)
     expect(readFileSync(join(root, 'latin1.txt')).equals(latin1)).toBe(true)
   })
@@ -348,10 +364,9 @@ describe('upload and pull round trip', () => {
     writeFileSync(join(box, 'secret.txt'), 'unreadable\n')
     chmodSync(join(box, 'secret.txt'), 0o000)
     try {
-      const r = sh(box, pullScript(box))
+      const r = pullFrom(box)
       expect(r.code).toBe(4)
       expect(r.stderr).toContain('could not snapshot')
-      expect(r.stdout).toBe('')
     } finally {
       chmodSync(join(box, 'secret.txt'), 0o600)
     }
@@ -385,7 +400,7 @@ describe('upload and pull round trip', () => {
     expect(sh(box, baselineScript(box)).code).toBe(0)
 
     writeFileSync(join(box, 'first.txt'), 'draft\nby the agent\n')
-    const { patch } = parsePullOutput(sh(box, pullScript(box)).stdout)
+    const { patch } = pullFrom(box)
     expect(applyPatch(root, patch).ok).toBe(true)
     expect(readFileSync(join(root, 'first.txt'), 'utf8')).toBe('draft\nby the agent\n')
   })
@@ -401,11 +416,27 @@ describe('upload and pull round trip', () => {
 
     execFileSync('git', ['gc', '-q', '--prune=now'], { cwd: box })
     writeFileSync(join(box, 'a.txt'), 'uncommitted local edit\nagent\n')
-    const out = sh(box, pullScript(box))
+    const out = pullFrom(box)
     expect(out.stderr).toBe('')
     expect(out.code).toBe(0)
-    expect(applyPatch(root, parsePullOutput(out.stdout).patch).ok).toBe(true)
+    expect(applyPatch(root, out.patch).ok).toBe(true)
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('uncommitted local edit\nagent\n')
+  })
+
+  test('each detached commit is its own workspace, and moving between them blocks the sync', () => {
+    const root = gitRepo()
+    writeFileSync(join(root, 'a.txt'), 'two\n')
+    execFileSync('git', ['commit', '-qam', 'second'], { cwd: root })
+    execFileSync('git', ['switch', '-q', '--detach', 'HEAD~1'], { cwd: root })
+    const first = identifyWorkspace(root, 'u')
+    expect(first.branch).toBeNull()
+    expect(first.detachedAt).toMatch(/^[0-9a-f]{40}$/)
+    expect(branchMismatch(first, 'sbx_1')).toBeNull()
+
+    execFileSync('git', ['switch', '-q', '--detach', 'feature'], { cwd: root })
+    const second = identifyWorkspace(root, 'u')
+    expect(second.key).not.toBe(first.key)
+    expect(branchMismatch(first, 'sbx_1')).toContain('now on a detached HEAD at')
   })
 
   test('changes are not applied once the checkout is on another branch', () => {
@@ -423,9 +454,49 @@ describe('upload and pull round trip', () => {
   test('pull refuses a sandbox that has no baseline', () => {
     const box = scratch()
     execFileSync('git', ['init', '-q'], { cwd: box })
-    const r = sh(box, pullScript(box))
+    const r = pullFrom(box)
     expect(r.code).toBe(3)
     expect(r.stderr).toContain('no sync point')
+  })
+
+  test('a patch bigger than one piece arrives whole', () => {
+    const root = gitRepo()
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    sh(box, baselineScript(box))
+    // Random bytes: git stores them as a binary literal, so the patch is
+    // bigger than the file and spans several pieces.
+    const big = randomBytes(PATCH_PART_BYTES + 1024 * 1024)
+    writeFileSync(join(box, 'big.bin'), big)
+    const out = join(scratch(), 'pull')
+    const header = parsePullOutput(sh(box, pullScript(box, out)).stdout)
+    expect(header.parts.length).toBeGreaterThan(1)
+    const patch = assemblePatch(
+      header,
+      header.parts.map((p) => readFileSync(join(out, p))),
+    )
+    expect(applyPatch(root, patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'big.bin')).equals(big)).toBe(true)
+  })
+
+  test('a missing or altered piece is refused before anything is applied', () => {
+    const root = gitRepo()
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(bundle, box)
+    sh(box, baselineScript(box))
+    writeFileSync(join(box, 'a.txt'), 'agent version\n')
+    const out = join(scratch(), 'pull')
+    const header = parsePullOutput(sh(box, pullScript(box, out)).stdout)
+    const piece = readFileSync(join(out, header.parts[0] as string))
+    expect(() => assemblePatch(header, [piece.subarray(0, piece.length - 1)])).toThrow(/incomplete/)
+    const altered = Buffer.from(piece)
+    altered[altered.length - 2] = altered[altered.length - 2] === 0x41 ? 0x42 : 0x41
+    expect(() => assemblePatch(header, [altered])).toThrow(/checksum/)
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('one\n')
   })
 
   test('parsePullOutput rejects output that does not start with a tree id', () => {

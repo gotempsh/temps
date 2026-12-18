@@ -51,11 +51,12 @@ import { PIPE_HELPER_PATH } from './pipe.js'
  */
 export function branchMismatch(ws: WorkspaceIdentity, sandboxId: string): string | null {
   if (!ws.isGit) return null
-  const now = git(ws.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
-  if (now === ws.branch) return null
-  const name = (b: string | null) => (b ? `branch ${b}` : 'a detached HEAD')
+  const now = checkoutState(ws.root)
+  if (now.branch === ws.branch && now.detachedAt === ws.detachedAt) return null
+  const name = (s: { branch: string | null; detachedAt: string | null }) =>
+    s.branch ? `branch ${s.branch}` : s.detachedAt ? `a detached HEAD at ${s.detachedAt.slice(0, 12)}` : 'a detached HEAD'
   return (
-    `${ws.root} is now on ${name(now)}, and sandbox ${sandboxId} holds work for ${name(ws.branch)}. ` +
+    `${ws.root} is now on ${name(now)}, and sandbox ${sandboxId} holds work for ${name(ws)}. ` +
     `Switch back and run \`temps sandbox pull --sandbox ${sandboxId}\`.`
   )
 }
@@ -70,6 +71,8 @@ export interface WorkspaceIdentity {
   root: string
   /** Current branch, or null outside git / on a detached HEAD. */
   branch: string | null
+  /** On a detached HEAD, the commit it points at (null otherwise). */
+  detachedAt: string | null
   isGit: boolean
   /** Stable id for (api, root, branch). */
   key: string
@@ -96,13 +99,21 @@ export function workspaceKey(apiUrl: string, root: string, branch: string | null
     .slice(0, 16)
 }
 
+/** Which revision a checkout is on: its branch, or the commit of a detached HEAD. */
+function checkoutState(root: string): { branch: string | null; detachedAt: string | null } {
+  const branch = git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  return { branch, detachedAt: branch ? null : git(root, ['rev-parse', '-q', '--verify', 'HEAD']) }
+}
+
 export function identifyWorkspace(cwd: string, apiUrl: string): WorkspaceIdentity {
   const top = git(cwd, ['rev-parse', '--show-toplevel'])
   if (!top) {
-    return { root: cwd, branch: null, isGit: false, key: workspaceKey(apiUrl, cwd, null) }
+    return { root: cwd, branch: null, detachedAt: null, isGit: false, key: workspaceKey(apiUrl, cwd, null) }
   }
-  const branch = git(top, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
-  return { root: top, branch, isGit: true, key: workspaceKey(apiUrl, top, branch) }
+  const { branch, detachedAt } = checkoutState(top)
+  // Every detached checkout has no branch; the commit tells them apart.
+  const revision = branch ?? (detachedAt ? `@${detachedAt}` : null)
+  return { root: top, branch, detachedAt, isGit: true, key: workspaceKey(apiUrl, top, revision) }
 }
 
 export function readState(file = stateFile()): Record<string, WorkspaceRecord> {
@@ -439,42 +450,88 @@ export function baselineScript(dir: string): string {
   ].join('\n')
 }
 
+/** Pieces the patch is cut into, each fetched with one `/fs/read`. */
+export const PATCH_PART_BYTES = 8 * 1024 * 1024
+
+/** A fresh directory in the sandbox for one pull's patch pieces. */
+export function pullOutDir(): string {
+  return `/home/temps/.cache/temps-run/pull-${randomBytes(6).toString('hex')}`
+}
+
 /**
- * Script that prints the tree id of the sandbox's working tree on the first
- * line, then a binary patch of everything changed since the baseline,
- * base64-encoded: the exec API returns text, and a patch can hold bytes that
- * are not UTF-8 (a Latin-1 source file), which would otherwise be replaced.
- * It never touches the agent's own index, and leaves the baseline alone: the
- * caller moves it forward with `advanceScript` only once the patch applied.
+ * Script that writes a binary patch of everything changed since the sync
+ * point to `outDir`, cut into {@link PATCH_PART_BYTES} pieces, and prints
+ * one line: the tree id it describes, the patch size and git's blob hash of
+ * the patch, then the piece names, one per line.
+ *
+ * The patch itself never crosses the exec API: exec output is text (bytes
+ * that are not UTF-8 would be replaced) and capped, so a big change set
+ * would be cut short. The caller reads the pieces as files and checks size
+ * and hash before applying. It never touches the agent's own index, and
+ * leaves the sync point alone: the caller moves it with `advanceScript` only
+ * once the patch applied.
  */
-export function pullScript(dir: string): string {
+export function pullScript(dir: string, outDir: string): string {
+  const out = shq(outDir)
   return [
     `cd ${shq(dir)} || exit 1`,
     `base=$(git rev-parse -q --verify '${BASELINE_REF}^{tree}') || { echo "no sync point: this sandbox was not set up by temps run" >&2; exit 3; }`,
     ...SNAPSHOT_TREE,
-    'patch=$(mktemp) || exit 5',
-    'git diff --binary --full-index "$base" "$now" > "$patch" || { rm -f "$patch"; echo "git diff failed" >&2; exit 5; }',
-    'base64 < "$patch" > "$patch.b64" || { rm -f "$patch" "$patch.b64"; echo "base64 failed" >&2; exit 5; }',
-    'echo "$now"',
-    'tr -d \'\\n\' < "$patch.b64"',
-    'rc=$?',
-    'rm -f "$patch" "$patch.b64"',
-    'exit $rc',
+    `mkdir -p ${out} || exit 5`,
+    `git diff --binary --full-index "$base" "$now" > ${out}/patch || { echo "git diff failed" >&2; exit 5; }`,
+    `size=$(wc -c < ${out}/patch | tr -d ' ') || exit 5`,
+    `hash=$(git hash-object --no-filters ${out}/patch) || exit 5`,
+    `(cd ${out} && split -b ${PATCH_PART_BYTES} -a 4 patch part. && rm -f patch) || { echo "could not split the patch" >&2; exit 5; }`,
+    'echo "$now $size $hash"',
+    `cd ${out} && ls | grep '^part\.' | sort`,
+    'exit 0',
   ].join('\n')
 }
 
-/** Split `pullScript` output into the tree id and the decoded patch. */
-export function parsePullOutput(stdout: string): { tree: string; patch: Buffer } {
-  const nl = stdout.indexOf('\n')
-  const tree = (nl === -1 ? stdout : stdout.slice(0, nl)).trim()
-  if (!/^[0-9a-f]{40,64}$/.test(tree)) {
+/** Script that removes a pull's patch pieces. */
+export function pullCleanupScript(outDir: string): string {
+  return `rm -f ${shq(outDir)}/part.* ${shq(outDir)}/patch; rmdir ${shq(outDir)} 2>/dev/null; true`
+}
+
+export interface PullHeader {
+  tree: string
+  size: number
+  hash: string
+  parts: string[]
+}
+
+/** Parse what `pullScript` prints. */
+export function parsePullOutput(stdout: string): PullHeader {
+  const lines = stdout.split('\n').filter((l) => l.trim() !== '')
+  const m = /^([0-9a-f]{40}|[0-9a-f]{64}) (\d+) ([0-9a-f]{40}|[0-9a-f]{64})$/.exec((lines[0] ?? '').trim())
+  if (!m) {
     throw new Error(`unexpected output from the sandbox while syncing: ${JSON.stringify(stdout.slice(0, 120))}`)
   }
-  const encoded = nl === -1 ? '' : stdout.slice(nl + 1).replace(/\s+/g, '')
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
-    throw new Error('unexpected output from the sandbox while syncing: the patch is not base64')
+  const parts = lines.slice(1).map((l) => l.trim())
+  if (parts.some((p) => !/^part\.[a-z]+$/.test(p))) {
+    throw new Error(`unexpected patch piece names from the sandbox: ${JSON.stringify(parts.slice(0, 5))}`)
   }
-  return { tree, patch: Buffer.from(encoded, 'base64') }
+  return { tree: m[1] as string, size: Number(m[2]), hash: m[3] as string, parts }
+}
+
+/** Git's blob id for `data` (SHA-1 or SHA-256 to match `expected`'s length). */
+export function gitBlobHash(data: Buffer, expected: string): string {
+  return createHash(expected.length === 64 ? 'sha256' : 'sha1')
+    .update(`blob ${data.length}\0`)
+    .update(data)
+    .digest('hex')
+}
+
+/** Reassemble the pieces and check them against the header; throws if anything is missing or changed. */
+export function assemblePatch(header: PullHeader, pieces: Buffer[]): Buffer {
+  const patch = Buffer.concat(pieces)
+  if (patch.length !== header.size) {
+    throw new Error(`the patch from the sandbox is incomplete (${patch.length} of ${header.size} bytes); nothing was applied`)
+  }
+  if (gitBlobHash(patch, header.hash) !== header.hash) {
+    throw new Error('the patch from the sandbox does not match its checksum; nothing was applied')
+  }
+  return patch
 }
 
 /** Script that moves the sync point to `tree` after a successful pull. */
