@@ -423,7 +423,14 @@ async fn sessions_reference_their_consumer_and_read_approved_revisions() {
         })
         .collect();
     let issued = service
-        .authorize_session(9711, &vault.id, 9711, false, input, observed)
+        .authorize_session(
+            9711,
+            &vault.id,
+            9711,
+            false,
+            input.clone(),
+            observed.clone(),
+        )
         .await
         .unwrap();
 
@@ -470,6 +477,13 @@ async fn sessions_reference_their_consumer_and_read_approved_revisions() {
         .await
         .unwrap();
     assert_eq!(listed.items[0].bundle_name, "Approved name");
+    // An identical retry returns the same record, named as reads name it.
+    let retried = service
+        .authorize_session(9711, &vault.id, 9711, false, input, observed)
+        .await
+        .unwrap();
+    assert_eq!(retried.id, issued.id);
+    assert_eq!(retried.bundle_name, "Approved name");
 
     // Renaming the bundle is a new revision; the session keeps the name it
     // was approved under.
@@ -539,6 +553,137 @@ async fn sessions_reference_their_consumer_and_read_approved_revisions() {
         .await
         .unwrap();
     assert_eq!(again.bundle_name, "Approved name");
+    test.cleanup().await;
+}
+
+/// The approved bundle name is display only: a revocation whose name lookup
+/// fails still commits, ends the grants, and answers with the session's copy.
+#[tokio::test]
+async fn revocation_commits_when_the_approved_name_cannot_be_read() {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping Vault session name fallback: Docker unavailable");
+        return;
+    }
+    let mut test = temps_test_utils::TestDatabase::with_migrations()
+        .await
+        .unwrap();
+    let db = test.connection_arc();
+    db.execute_unprepared("INSERT INTO users (id,name,email) VALUES (9712,'Fallback user','session-fallback@example.com'); INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at) VALUES (9712,'Fallback tests','repo','owner','/','main','nodejs','session-fallback-tests',now(),now()); INSERT INTO sandboxes (id,public_id,name,user_id,project_id,status,backend) VALUES (9712,'sbx_fallback','fallback',9712,9712,'running','docker')").await.unwrap();
+    let encryption = super::super::tests::encryption();
+    let service = ServiceAccessService::new(
+        db.clone(),
+        encryption.clone(),
+        Arc::new(UnavailableTokenlessBroker),
+    );
+    let vault = service
+        .save_vault(
+            9712,
+            None,
+            SaveAccessVault {
+                name: "Fallback".into(),
+                service_ids: vec![],
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    let saved = service
+        .save_service(
+            9712,
+            None,
+            SaveAccessService {
+                vault_id: Some(vault.id.clone()),
+                name: "API".into(),
+                policy: SandboxAccessPolicy {
+                    provider: None,
+                    origin: "https://api.example.com".into(),
+                    path_prefixes: vec!["/v1".into()],
+                    methods: vec![AccessMethod::Get],
+                    github_repository: None,
+                    delivery: None,
+                },
+                max_ttl_seconds: 900,
+                enabled: true,
+                credential: Some(SecretString::new("fixture-token")),
+                clear_credential: false,
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    let bundle = service
+        .save_bundle(
+            9712,
+            &vault.id,
+            None,
+            SaveAccessBundle {
+                name: "Copied name".into(),
+                service_ids: vec![saved.id.clone()],
+                ttl_seconds: 300,
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    let worker = WorkerControl::new(Arc::new(HostAudit));
+    AuthorityStore::new(db.clone(), encryption, Arc::new(NoopAuditLogger))
+        .register(None, &worker.identity())
+        .await
+        .unwrap();
+    let observed = HostObservation {
+        worker: worker.identity(),
+        incarnation: Uuid::new_v4(),
+        node_id: None,
+        container_id: "fallback-container".into(),
+        container_name: "temps-sandbox-fallback".into(),
+        backend: "docker".into(),
+    };
+    let mut input = request();
+    input.bundle_id = bundle.id.clone();
+    input.consumer = AccessSessionConsumer::Sandbox {
+        sandbox_id: "sbx_fallback".into(),
+    };
+    input.services = vec![SessionServiceVersion {
+        service_id: saved.id.clone(),
+        version: 1,
+    }];
+    let issued = service
+        .authorize_session(9712, &vault.id, 9712, false, input, observed)
+        .await
+        .unwrap();
+
+    // Make the revision-name lookup fail; only that query reads this column.
+    db.execute_unprepared(
+        "ALTER TABLE access_bundle_revisions RENAME COLUMN name TO name_unavailable",
+    )
+    .await
+    .unwrap();
+    let revoked = service
+        .revoke_session(9712, &issued.id, 9712, false)
+        .await
+        .unwrap();
+    assert!(revoked.revoked_at.is_some());
+    assert_eq!(revoked.bundle_name, "Copied name");
+    let row = sessions::Entity::find_by_id(&issued.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.revoked_at.is_some(), "the revocation was committed");
+    let live = grants::Entity::find()
+        .filter(grants::Column::Id.is_in(row.grant_ids.clone()))
+        .filter(grants::Column::RevokedAt.is_null())
+        .count(db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(live, 0, "every grant of the session was revoked");
+    db.execute_unprepared(
+        "ALTER TABLE access_bundle_revisions RENAME COLUMN name_unavailable TO name",
+    )
+    .await
+    .unwrap();
     test.cleanup().await;
 }
 
