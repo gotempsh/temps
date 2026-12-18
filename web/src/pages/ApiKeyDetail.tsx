@@ -23,6 +23,7 @@ import {
 import { deleteApiKey, activateApiKey, deactivateApiKey } from '@/api/client'
 import { useApiKeyPermissions } from '@/components/api-keys/useApiKeyPermissions'
 import {
+  apiKeyCanActivate,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
   msUntilApiKeyExpiry,
@@ -305,7 +306,7 @@ export default function ApiKeyDetail() {
               <X className="mr-2 h-4 w-4" />
               Deactivate
             </Button>
-          ) : (
+          ) : !apiKeyCanActivate(apiKey) ? null : (
             <Button
               variant="outline"
               size="sm"

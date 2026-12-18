@@ -193,7 +193,7 @@ export function VaultAccessLog({
             description={
               filtered
                 ? 'Widen the time range or show all outcomes.'
-                : 'Each request a sandbox makes with these credentials appears here for 30 days.'
+                : 'Each request made with these credentials appears here for 30 days.'
             }
           />
         </div>
@@ -223,7 +223,7 @@ export function VaultAccessLog({
             },
             {
               key: 'via',
-              header: sandboxId ? 'Vault' : 'Sandbox',
+              header: sandboxId ? 'Vault' : 'Consumer',
               className: 'hidden @xl:table-cell',
               render: (row) =>
                 sandboxId ? (
