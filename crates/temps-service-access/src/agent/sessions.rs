@@ -101,7 +101,9 @@ impl AgentAccessService {
 
     /// Starts the session that replaces `session_id`, at the bundle's
     /// current version. The old session keeps serving the connections it
-    /// has until it expires, so renewal never cuts a streamed response.
+    /// has until it expires, so renewal never cuts a streamed response, or
+    /// until the new one is renewed in turn: renewing a session ends the one
+    /// it replaced, so a chain of renewals holds at most two live sessions.
     /// Refused once the key is revoked or expired, or the old session ended.
     pub async fn renew_session(
         &self,
@@ -228,6 +230,9 @@ impl AgentAccessService {
                 "expires_at",
                 "the session would last under a minute: the key is about to expire, or the bundle's lifetime is too short",
             ));
+        }
+        if let Some(previous) = renewing {
+            Self::end_replaced_session(&tx, &consumer, previous, now).await?;
         }
         Self::check_capacity(&tx, &consumer, api_key_id, renewing).await?;
         let mut grant_ids = Vec::with_capacity(selected.len());
@@ -422,11 +427,44 @@ impl AgentAccessService {
         Ok(())
     }
 
-    /// Refuses a session past the per-key or the instance cap. A session
-    /// another live session renewed is on its way out (it only finishes
-    /// the connections it has), so it does not count, and neither does the
-    /// one being renewed now. Each live session is renewed by at most the
-    /// few the cap allows, so live rows stay within a small multiple of it.
+    /// Ends, with its grants, the session `renewed` itself replaced, if it is
+    /// still live. By the time the agent renews again (three quarters into
+    /// the lifetime) that session has normally expired; ending it bounds a
+    /// chain of renewals, however fast, to two live sessions.
+    async fn end_replaced_session(
+        tx: &DatabaseTransaction,
+        consumer: &str,
+        renewed: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AgentAccessError> {
+        tx.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "WITH ended AS ( \
+               UPDATE access_sessions SET revoked_at = $1 \
+               WHERE access_consumer_id = $3 AND revoked_at IS NULL AND expires_at > $1 \
+                 AND id = (SELECT consent->>'renews' FROM access_sessions \
+                           WHERE id = $2 AND access_consumer_id = $3) \
+               RETURNING grant_ids) \
+             UPDATE access_grants SET revoked_at = $1, version = version + 1 \
+             WHERE id IN (SELECT unnest(grant_ids) FROM ended) \
+               AND access_consumer_id = $3 AND revoked_at IS NULL",
+            [now.into(), renewed.into(), consumer.into()],
+        ))
+        .await
+        .map_err(|e| {
+            AgentAccessError::database("end the session a renewed session replaced", renewed, e)
+        })?;
+        Ok(())
+    }
+
+    /// Refuses a session past the per-key or the instance cap. Per key, a
+    /// session another live session renewed is on its way out (it only
+    /// finishes the connections it has), so it does not count, and neither
+    /// does the one being renewed now: a renewal at the cap still goes
+    /// through. A chain holds at most two live sessions
+    /// ([`Self::end_replaced_session`]), so a key has at most twice its cap.
+    /// The instance cap counts every live session, renewed or not: the proxy
+    /// serves that many, and a session it would not serve is never issued.
     async fn check_capacity(
         tx: &DatabaseTransaction,
         consumer: &str,
@@ -444,9 +482,11 @@ impl AgentAccessService {
                SELECT id, access_consumer_id, consent->>'renews' AS renews \
                FROM access_sessions WHERE consumer_kind = 'api_key' \
                  AND revoked_at IS NULL AND expires_at > now()) \
-             SELECT count(*) FILTER (WHERE access_consumer_id = $1) AS own, count(*) AS all \
-             FROM live WHERE id IS DISTINCT FROM $2 \
-               AND id NOT IN (SELECT renews FROM live WHERE renews IS NOT NULL)",
+             SELECT count(*) FILTER ( \
+                      WHERE access_consumer_id = $1 AND id IS DISTINCT FROM $2 \
+                        AND id NOT IN (SELECT renews FROM live WHERE renews IS NOT NULL)) AS own, \
+                    count(*) AS all \
+             FROM live",
             [consumer.into(), renewing.map(str::to_owned).into()],
         ))
         .one(tx)

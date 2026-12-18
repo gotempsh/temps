@@ -573,6 +573,12 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
         }
         generation = next;
     }
+    // The first generation ended when the second was renewed: the key
+    // holds its cap's worth of sessions and their replacements, no more.
+    assert_eq!(
+        live_agent_sessions(f.db.as_ref()).await,
+        2 * MAX_SESSIONS_PER_KEY
+    );
     // The cap still holds for a new session.
     let error = f
         .agent
@@ -592,6 +598,59 @@ async fn sessions_per_key_are_capped_and_a_demoted_issuer_cuts_them() {
     f.agent.gateway().reconcile().await.unwrap();
     assert_eq!(f.agent.gateway().live_sessions(), 0);
     let reply = connect_through(&started[0], &started[0].token, "api0.example.com:443").await;
+    assert!(refused(&reply), "{reply}");
+}
+
+async fn live_agent_sessions(db: &sea_orm::DatabaseConnection) -> i64 {
+    sessions::Entity::find()
+        .filter(sessions::Column::ConsumerKind.eq("api_key"))
+        .filter(sessions::Column::RevokedAt.is_null())
+        .filter(sessions::Column::ExpiresAt.gt(Utc::now()))
+        .count(db)
+        .await
+        .unwrap() as i64
+}
+
+/// Renewing over and over, however fast, never holds more than the
+/// session being renewed and its replacement: each renewal ends the
+/// session the renewed one had replaced, and the proxy stops serving it.
+#[tokio::test]
+async fn a_chain_of_renewals_holds_at_most_two_live_sessions() {
+    let Some(f) = fixture("agent session renewal chain").await else {
+        return;
+    };
+    let first = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    let mut current = first.session_id.clone();
+    for _ in 0..(MAX_SESSIONS_PER_KEY * 3) {
+        current = f
+            .agent
+            .renew_session(f.key_id, &f.bundle.id, &current, no_env())
+            .await
+            .unwrap()
+            .session_id;
+        assert!(live_agent_sessions(f.db.as_ref()).await <= 2);
+    }
+    assert_eq!(live_agent_sessions(f.db.as_ref()).await, 2);
+    assert_eq!(f.agent.gateway().live_sessions(), 2);
+    // The first session, and its grants, ended along the way.
+    let ended = sessions::Entity::find_by_id(&first.session_id)
+        .one(f.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.revoked_at.is_some());
+    let live_grants = grants::Entity::find()
+        .filter(grants::Column::Id.is_in(ended.grant_ids.clone()))
+        .filter(grants::Column::RevokedAt.is_null())
+        .count(f.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(live_grants, 0);
+    let reply = connect_through(&first, &first.token, "api0.example.com:443").await;
     assert!(refused(&reply), "{reply}");
 }
 
