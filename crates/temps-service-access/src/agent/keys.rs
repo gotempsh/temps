@@ -161,8 +161,8 @@ impl AgentAccessService {
         vault_id: &str,
         query: AgentKeyQuery,
     ) -> Result<AgentKeyList, AgentAccessError> {
-        let page = query.page.unwrap_or(1).max(1);
-        let page_size = query.page_size.unwrap_or(20).clamp(1, 100);
+        let page = temps_core::pagination::clamp_page(query.page);
+        let page_size = temps_core::pagination::clamp_page_size(query.page_size);
         self.vault_exists(vault_id).await?;
         let rows = self
             .key_rows(vault_id, None, page_size, (page - 1) * page_size)

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use super::*;
-use crate::agent::types::{IssueAgentKeyRequest, PatchAgentProxySettings};
+use crate::agent::types::{AgentKeyQuery, IssueAgentKeyRequest, PatchAgentProxySettings};
 use crate::agent::{test_config, AgentGateway};
 use crate::broker::UnavailableTokenlessBroker;
 use crate::service::ServiceAccessService;
@@ -759,4 +759,35 @@ async fn a_session_never_outlives_its_key() {
         ),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn listing_keys_past_the_last_page_is_empty_not_a_failure() {
+    let Some(f) = fixture("agent key list paging").await else {
+        return;
+    };
+    let first = f
+        .agent
+        .list_keys(&f.vault_id, AgentKeyQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.total, first.items.len(), first.page_size),
+        (1, 1, 20)
+    );
+    // A page number far past the end (or one whose offset would overflow)
+    // is an empty page.
+    let past = f
+        .agent
+        .list_keys(
+            &f.vault_id,
+            AgentKeyQuery {
+                page: Some(u64::MAX),
+                page_size: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(past.items.is_empty());
+    assert_eq!(past.page_size, 1);
 }
