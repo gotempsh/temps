@@ -202,10 +202,12 @@ const DOWN: &str = r#"
 -- the checks below read. Hold them off until the tables are dropped, so a
 -- sandbox deleted or a service edited mid-downgrade cannot slip in between
 -- a check that passed and the drop that loses what it would have refused.
--- The locks are taken all at once or not at all: waiting for one while
--- holding another could deadlock with a writer that holds the first and
--- wants the second, and Postgres would fail one of the two. A failed attempt
--- rolls back to the savepoint, which releases what it took, and is retried.
+-- Every table the steps below read, alter or drop is locked, in the mode the
+-- strongest of them needs, all at once or not at all: waiting for one while
+-- holding another (or for a stronger lock on one already held) could
+-- deadlock with a writer that holds the first and wants the second, and
+-- Postgres would fail one of the two. A failed attempt rolls back to the
+-- savepoint, which releases what it took, and is retried.
 DO $$
 DECLARE
  attempts integer := 0;
@@ -213,7 +215,10 @@ BEGIN
  LOOP
   BEGIN
    LOCK TABLE sandboxes, sandbox_access_services, sandbox_service_grants,
-    access_vaults, access_bundles, access_sessions IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+    access_vaults, access_bundles, access_sessions, access_consumers,
+    access_service_revisions, access_bundle_revisions,
+    access_bundle_revision_services, access_vault_services
+    IN ACCESS EXCLUSIVE MODE NOWAIT;
    RETURN;
   EXCEPTION WHEN lock_not_available THEN
    attempts := attempts + 1;
@@ -708,6 +713,55 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             writer.execute_unprepared("UPDATE sandboxes SET id = id WHERE false"),
+        )
+        .await
+        .expect("the writer is not held up by a lock the downgrade took")
+        .unwrap();
+        writer.commit().await.unwrap();
+
+        downgrade.await.unwrap().unwrap();
+        test.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn the_downgrade_never_deadlocks_with_a_writer_that_locked_a_row_first() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model downgrade lock upgrade: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        // A sandbox change locks its row, then writes it. The downgrade
+        // must not take a lock that lets the row lock in and then wait for
+        // a stronger one while holding off the write.
+        let writer = db.begin().await.unwrap();
+        writer
+            .execute_unprepared("SELECT id FROM sandboxes WHERE id = 9941 FOR UPDATE")
+            .await
+            .unwrap();
+        let downgrade = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let manager = SchemaManager::new(db.as_ref());
+                Migration.down(&manager).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!downgrade.is_finished(), "the downgrade waits for the writer");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            writer.execute_unprepared("UPDATE sandboxes SET name = name WHERE id = 9941"),
         )
         .await
         .expect("the writer is not held up by a lock the downgrade took")
