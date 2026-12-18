@@ -1624,33 +1624,40 @@ impl ManifestRepo {
     /// every live chunk has been marked un-indexed so the reindexer rebuilds
     /// the index in the new store — rows left in the old store are never
     /// queried again and age out by its own retention.
+    ///
+    /// The new backend and the cleared marks commit in one transaction. Were
+    /// they two statements, a stop (or a failed attempt the caller retries)
+    /// between them would record the new backend and keep the old store's
+    /// marks, and every later start would see the backend as unchanged: the
+    /// reindexer would skip those chunks, and the compactor would trust their
+    /// marks when it finishes an interrupted merge.
     pub async fn activate_index_backend(&self, backend: &str) -> Result<bool, LogAggregatorError> {
-        let rows = self
-            .query_all(
+        let txn = self.db.begin().await?;
+        let rows = txn
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
                 "INSERT INTO log_line_index_state (id, backend, changed_at) \
                  VALUES (1, $1, now()) \
                  ON CONFLICT (id) DO UPDATE \
                      SET backend = EXCLUDED.backend, changed_at = now() \
                      WHERE log_line_index_state.backend <> EXCLUDED.backend \
-                 RETURNING backend"
-                    .to_string(),
-                vec![backend.into()],
-            )
+                 RETURNING backend",
+                [backend.into()],
+            ))
             .await?;
         // `RETURNING` yields a row only when the insert or the conditional
         // update actually wrote — i.e. first start or a real change.
         let changed = !rows.is_empty();
         if changed {
-            self.db
-                .execute(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    "UPDATE log_chunks SET indexed_at = NULL \
-                     WHERE deleted_at IS NULL AND indexed_at IS NOT NULL",
-                    vec![],
-                ))
-                .await
-                .map_err(LogAggregatorError::Database)?;
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET indexed_at = NULL \
+                 WHERE deleted_at IS NULL AND indexed_at IS NOT NULL",
+                [],
+            ))
+            .await?;
         }
+        txn.commit().await?;
         Ok(changed)
     }
 
@@ -2281,6 +2288,64 @@ mod tests {
             .await
             .unwrap();
         assert!(!tombstoned_after.iter().any(|(id, _)| *id == meta.id));
+    }
+
+    /// A switch of line-index store records the new store and clears the
+    /// old store's index marks together. A switch that fails between the two
+    /// leaves the old store recorded, so the retry still sees a change and
+    /// clears the marks, instead of finding the new store already recorded
+    /// and keeping marks that describe rows nothing reads any more.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_backend_switch_that_fails_midway_clears_the_marks_when_retried() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping backend switch test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("backend switch test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let seq = repo
+            .insert(&test_chunk_meta(990_010, "container-backend-switch"))
+            .await
+            .unwrap();
+        assert!(repo.activate_index_backend("timescaledb").await.unwrap());
+        repo.mark_indexed(seq).await.unwrap();
+        assert_eq!(repo.index_coverage().await.unwrap(), (1, 1));
+
+        // Clearing the marks fails, as a stop between the two writes would
+        // leave them.
+        let conn = db.connection_arc();
+        conn.execute_unprepared(
+            "CREATE FUNCTION test_refuse_index_reset() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test: clearing index marks refused'; END $$; \
+             CREATE TRIGGER test_refuse_index_reset BEFORE UPDATE OF indexed_at ON log_chunks \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse_index_reset()",
+        )
+        .await
+        .unwrap();
+        assert!(repo.activate_index_backend("clickhouse").await.is_err());
+        conn.execute_unprepared(
+            "DROP TRIGGER test_refuse_index_reset ON log_chunks; \
+             DROP FUNCTION test_refuse_index_reset()",
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            repo.activate_index_backend("clickhouse").await.unwrap(),
+            "the retry still sees the switch"
+        );
+        assert_eq!(
+            repo.index_coverage().await.unwrap(),
+            (1, 0),
+            "the old store's mark is cleared"
+        );
+        assert!(!repo.activate_index_backend("clickhouse").await.unwrap());
     }
 
     #[tokio::test]
