@@ -387,6 +387,53 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     expect(stops).toBeGreaterThan(1)
   })
 
+  test('a connection that closes mid-stop still kills an agent that ignores the request', async () => {
+    const signals: string[] = []
+    const started = Date.now()
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGTERM'), 50)
+        // The tab outlives this: the agent is still running in the sandbox.
+        setTimeout(() => ws.terminate(), 100)
+      },
+      {
+        stopGraceMs: 400,
+        stopRemote: async (signal = 'TERM') => {
+          signals.push(signal)
+          return signal === 'KILL'
+        },
+      },
+    )
+    expect(r.result.code).toBe(143)
+    expect(signals.at(-1)).toBe('KILL')
+    expect(r.logs.join('\n')).toContain('killed it')
+    expect(Date.now() - started).toBeGreaterThanOrEqual(400)
+  })
+
+  test('a connection that closes mid-stop ends once the sandbox says the agent is gone', async () => {
+    const signals: string[] = []
+    let exited = false
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGTERM'), 50)
+        setTimeout(() => ws.terminate(), 100)
+        setTimeout(() => (exited = true), 200)
+      },
+      {
+        stopGraceMs: 5000,
+        stopRemote: async (signal = 'TERM') => {
+          signals.push(signal)
+          return exited
+        },
+      },
+    )
+    expect(r.result.code).toBe(143)
+    expect(signals).not.toContain('KILL')
+    expect(r.logs.join('\n')).not.toContain('killed it')
+  })
+
   test('an agent that ignores the stop request is killed before we leave', async () => {
     const signals: string[] = []
     const r = await session(

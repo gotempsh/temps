@@ -26,7 +26,7 @@ import { realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import type { Command } from 'commander'
 
-import { credentials, config, requireAuth } from '../../config/store.js'
+import { requireAuthTarget } from '../../config/store.js'
 import { normalizeApiUrl } from '../../lib/api-client.js'
 import { readApiError, SandboxApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
@@ -102,11 +102,14 @@ const log = (msg: string) => process.stderr.write(`${msg}\n`)
 /** How long the end of a run waits for an in-flight periodic sync. */
 const FINAL_SYNC_WAIT_MS = 60_000
 
-async function api(): Promise<Api> {
-  await requireAuth()
-  const apiKey = await credentials.getApiKey()
-  if (!apiKey) throw new Error('Not authenticated. Run `temps login` first.')
-  return { baseUrl: normalizeApiUrl(config.get('apiUrl')), apiKey }
+/**
+ * The server and its key, read from one snapshot of the active context: read
+ * separately, a context switch in between would send one server's key to
+ * another.
+ */
+export async function api(): Promise<Api> {
+  const { apiUrl, apiKey } = await requireAuthTarget()
+  return { baseUrl: normalizeApiUrl(apiUrl), apiKey }
 }
 
 async function request<T>(

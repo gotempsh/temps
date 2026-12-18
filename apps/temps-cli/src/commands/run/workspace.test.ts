@@ -32,6 +32,7 @@ import {
   branchMismatch,
   buildRemoteCommand,
   buildUploadBundle,
+  entryExists,
   commandFile,
   commandScript,
   filePieces,
@@ -295,6 +296,33 @@ test('a staged command runs from its file and removes it', () => {
   expect(launchCommand('/x/run-abc-n1.sh')).toBe("exec sh '/x/run-abc-n1.sh'")
 })
 
+test('a checkout whose directory name ends in a space is not mistaken for its sibling', () => {
+  const parent = scratch()
+  for (const name of ['repo', 'repo ']) {
+    execFileSync('git', ['init', '-q', '-b', 'main', join(parent, name)])
+  }
+  const spaced = identifyWorkspace(join(parent, 'repo '), 'u')
+  const plain = identifyWorkspace(join(parent, 'repo'), 'u')
+  expect(spaced.root.endsWith('repo ')).toBe(true)
+  expect(spaced.root).not.toBe(plain.root)
+  expect(spaced.key).not.toBe(plain.key)
+})
+
+test.skipIf(process.getuid?.() === 0)('a tracked file that cannot be checked stops the upload instead of being dropped', () => {
+  const root = gitRepo()
+  chmodSync(join(root, 'src'), 0o000)
+  try {
+    expect(() => buildUploadBundle(identifyWorkspace(root, 'u'))).toThrow(/Could not check .*src\/b\.txt for the upload \(EACCES\)/)
+  } finally {
+    chmodSync(join(root, 'src'), 0o755)
+  }
+})
+
+test('a file deleted from the checkout is still left out of the upload', () => {
+  expect(entryExists(join(scratch(), 'missing'))).toBe(false)
+  expect(entryExists(join(scratch(), 'missing', 'below'))).toBe(false)
+})
+
 describe('stopping a tab', () => {
   test('KILL ends a program that ignores TERM and confirms it', async () => {
     const tab = `t${Date.now()}${Math.floor(Math.random() * 1000)}`
@@ -304,7 +332,10 @@ describe('stopping a tab', () => {
     })
     try {
       await new Promise((r) => setTimeout(r, 300))
-      expect(sh('/', stopScript(tab, 'TERM')).code).toBe(0)
+      const term = sh('/', stopScript(tab, 'TERM'))
+      expect(term.code).toBe(0)
+      // It ignored the request, and the answer says so.
+      expect(term.stdout.trim()).toBe('running')
       await new Promise((r) => setTimeout(r, 200))
       expect(child.exitCode).toBeNull()
       // Asynchronously, so this process can reap the killed child meanwhile.
@@ -352,6 +383,20 @@ describe('stopping a tab', () => {
 
   test('without a pid file a kill is not reported as done', () => {
     expect(sh('/', stopScript('t-no-such-tab', 'KILL')).stdout.trim()).toBe('unknown')
+    expect(sh('/', stopScript('t-no-such-tab', 'TERM')).stdout.trim()).toBe('unknown')
+  })
+
+  test('a stop request for a program that already exited says it is gone', async () => {
+    const tab = `x${Date.now()}${Math.floor(Math.random() * 1000)}`
+    mkdirSync('/tmp/temps-run', { recursive: true })
+    const child = spawn('sh', ['-c', `echo $$ > /tmp/temps-run/${tab}.pid`], { stdio: 'ignore' })
+    await new Promise((r) => child.on('close', r))
+    try {
+      expect(sh('/', stopScript(tab, 'TERM')).stdout.trim()).toBe('stopped')
+      expect(sh('/', stopScript(tab, 'INT')).stdout.trim()).toBe('stopped')
+    } finally {
+      rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
+    }
   })
 })
 
@@ -534,6 +579,24 @@ describe('upload and pull round trip', () => {
     } finally {
       chmodSync(join(box, 'src', 'b.txt'), 0o644)
     }
+  })
+
+  test('a same-size edit right after a snapshot is not hidden by the cache', async () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    // The cache written, then the edit in the same second, then the next
+    // snapshot's copy of the cache made in a later second.
+    const nextSecond = () => new Promise((r) => setTimeout(r, 1000 - (Date.now() % 1000) + 20))
+    await nextSecond()
+    writeFileSync(join(box, 'a.txt'), 'six\n')
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    writeFileSync(join(box, 'a.txt'), 'two\n')
+    await nextSecond()
+    const out = pullFrom(box)
+    expect(out.code).toBe(0)
+    expect(out.patch.toString()).toContain('diff --git a/a.txt')
   })
 
   test('a damaged snapshot cache is rebuilt and the snapshot stays exact', () => {

@@ -284,6 +284,18 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let stopScheduled = false
     let stoppingSince = 0
     let rejectedReattach = false
+    // Settles once a stop sequence has run its course: the agent is known
+    // to be gone, or the kill step finished. A session whose connection
+    // closes mid-stop waits for it, because the tab outlives the socket.
+    let endStop: () => void = () => undefined
+    const stopDone = new Promise<void>((r) => {
+      endStop = () => {
+        if (stopTimer) clearTimeout(stopTimer)
+        if (stopRetry) clearInterval(stopRetry)
+        r()
+      }
+    })
+    let socketGone = false
     /**
      * Ask the agent to stop, repeatedly while its tab may still be starting,
      * and kill it if it has not exited after the grace period: a
@@ -319,11 +331,20 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
                   'it may still be running there.',
           )
           socket.terminate()
+          endStop()
         })
       }, grace)
       // The tab may still be starting, before the remote command has written
-      // the pid the stop request kills by; ask again until we leave.
-      const stop = () => void opts.stopRemote(signal).catch(() => undefined)
+      // the pid the stop request kills by; ask again until we leave. With the
+      // connection gone, no exit event will come: the answer that the agent
+      // is gone is what ends the wait.
+      const stop = () =>
+        void opts
+          .stopRemote(signal)
+          .then((gone) => {
+            if (gone === true && socketGone) endStop()
+          })
+          .catch(() => undefined)
       stop()
       stopRetry = setInterval(stop, Math.max(50, Math.min(STOP_RETRY_MS, grace / 3)))
     }
@@ -333,7 +354,10 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         // it); only a later one is the user insisting.
         if (Date.now() - stoppingSince < SAME_SIGNAL_MS) return
         // A second signal: stop waiting, and do not leave the agent behind.
-        void opts.stopRemote('KILL').catch(() => undefined)
+        void opts
+          .stopRemote('KILL')
+          .catch(() => undefined)
+          .finally(endStop)
         socket.terminate()
         return
       }
@@ -366,6 +390,13 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     const finish = async (err?: Error) => {
       if (settled) return
       settled = true
+      if (stopScheduled && !programExited) {
+        // Stopping, and the connection is gone before the agent said it
+        // exited: keep the stop sequence (and the signal handlers, so a
+        // second Ctrl-C still kills) until it is known to be over.
+        socketGone = true
+        await stopDone
+      }
       flush(process.stdout, opts.mapOut)
       flush(process.stderr, opts.mapErr)
       cleanup()

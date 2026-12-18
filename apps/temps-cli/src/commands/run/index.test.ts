@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
 
+import * as contexts from '../../config/contexts.js'
 import {
+  api as resolveApi,
   parseSyncEvery,
   plaintextCredentialProblem,
   processControl,
@@ -557,4 +559,27 @@ test('a create the server turned down is not looked up', async () => {
   const r = await quietly(() => resolveSandbox(api, identifyWorkspace(repo, api.baseUrl), {}))
   expect(r.error?.message).toContain('Invalid image')
   expect(calls.some((c) => c.includes('/creations/'))).toBe(false)
+})
+
+test('the server and its key come from the same context even if it switches meanwhile', async () => {
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  delete process.env.TEMPS_API_URL
+  delete process.env.TEMPS_TOKEN
+  const first = { name: 'first', url: 'https://first.example.test', apiKey: 'tk_first' }
+  const second = { name: 'second', url: 'https://second.example.test', apiKey: 'tk_second' }
+  let reads = 0
+  // Every read after the first sees another context, as if `temps context
+  // use` ran in between.
+  const spy = spyOn(contexts, 'getActiveContextSync').mockImplementation(
+    () => (reads++ === 0 ? first : second) as unknown as ReturnType<typeof contexts.getActiveContextSync>,
+  )
+  try {
+    const target = await resolveApi()
+    expect(target.apiKey).toBe('tk_first')
+    expect(target.baseUrl.startsWith('https://first.example.test')).toBe(true)
+  } finally {
+    spy.mockRestore()
+    if (saved.url !== undefined) process.env.TEMPS_API_URL = saved.url
+    if (saved.token !== undefined) process.env.TEMPS_TOKEN = saved.token
+  }
 })

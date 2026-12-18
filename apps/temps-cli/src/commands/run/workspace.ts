@@ -174,7 +174,9 @@ function gitMarkerAbove(dir: string): string | null {
  */
 export function gitToplevel(cwd: string): string | null {
   const res = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' })
-  if (res.status === 0) return res.stdout.trim()
+  // Only git's line ending comes off: a directory name may itself end in
+  // whitespace, and trimming it would name a sibling checkout.
+  if (res.status === 0) return res.stdout.replace(/\r?\n$/, '')
   const marker = gitMarkerAbove(cwd)
   if (!marker) return null
   const why = res.error
@@ -416,11 +418,12 @@ export function pidFile(tab: string): string {
 }
 
 /**
- * Shell that stops the program a `temps run` tab started. `TERM` asks it to
- * exit. `KILL` ends it and everything it started (its process group, or its
- * direct children when it does not lead one, such as the agent under the
- * pipe helper), then prints `stopped` once it is gone or `running` if it is
- * still there after two seconds. Without a pid file nothing can be said.
+ * Shell that stops the program a `temps run` tab started. `TERM`, `INT` and
+ * `HUP` ask it to exit and print `stopped` if it is already gone, `running`
+ * if not. `KILL` ends it and everything it started (its process group, or
+ * its direct children when it does not lead one, such as the agent under
+ * the pipe helper), then prints `stopped` once it is gone or `running` if it
+ * is still there after two seconds. Without a pid file it prints `unknown`.
  */
 export type StopSignal = 'TERM' | 'INT' | 'HUP' | 'KILL'
 
@@ -428,7 +431,15 @@ export function stopScript(tab: string, signal: StopSignal): string {
   const pid = shq(pidFile(tab))
   // The signal the caller got goes on to the agent (the pipe helper passes
   // TERM, INT and HUP through), so it runs the matching handler.
-  if (signal !== 'KILL') return `p=$(cat ${pid} 2>/dev/null) || exit 0; kill -${signal} "$p" 2>/dev/null; exit 0`
+  if (signal !== 'KILL') {
+    // Also says whether it is gone yet, so a caller that lost the terminal
+    // can still tell when the agent exited.
+    return [
+      `p=$(cat ${pid} 2>/dev/null) || { echo unknown; exit 0; }`,
+      `kill -${signal} "$p" 2>/dev/null || { echo stopped; exit 0; }`,
+      'kill -0 "$p" 2>/dev/null && echo running || echo stopped',
+    ].join('\n')
+  }
   return [
     `p=$(cat ${pid} 2>/dev/null) || { echo unknown; exit 0; }`,
     'kill -0 "$p" 2>/dev/null || { echo stopped; exit 0; }',
@@ -601,13 +612,21 @@ export function sanitizeRemoteUrl(url: string): string | null {
   return u.toString()
 }
 
-/** Whether a directory entry exists, without following a symlink. */
+/**
+ * Whether a directory entry exists, without following a symlink. Only a
+ * missing path is absence; any other failure (a directory without search
+ * permission, an I/O error) throws with the path, because counting the
+ * file as deleted would publish a workspace without it.
+ */
 export function entryExists(path: string | Buffer): boolean {
   try {
     lstatSync(path)
     return true
-  } catch {
-    return false
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    const shown = typeof path === 'string' ? path : path.toString('utf8')
+    throw new Error(`Could not check ${shown} for the upload (${code ?? (e as Error).message}); fix its permissions and try again.`)
   }
 }
 
@@ -813,7 +832,10 @@ const SNAPSHOT_TREE = [
   "elif b=$(git rev-parse -q --verify 'HEAD^{tree}'); then :;",
   'else b=""; fi',
   'if [ -n "$b" ]; then',
-  '  if [ -s "$cache" ] && cp "$cache" "$idx" 2>/dev/null && GIT_INDEX_FILE="$idx" git read-tree -m "$b" 2>/dev/null; then :;',
+  // `-p`: git tells a file changed in the same instant the index was
+  // written by comparing with the index file's own time; a fresh copy's
+  // time would hide such an edit.
+  '  if [ -s "$cache" ] && cp -p "$cache" "$idx" 2>/dev/null && GIT_INDEX_FILE="$idx" git read-tree -m "$b" 2>/dev/null; then :;',
   '  else',
   '    rm -f "$idx"',
   '    GIT_INDEX_FILE="$idx" git read-tree "$b" || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git read-tree failed)" >&2; exit 4; }',
