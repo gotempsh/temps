@@ -113,6 +113,43 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     expect(r.result.code).toBe(127)
   })
 
+  test('a signal before the startup deadline keeps its own exit status', async () => {
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from('starting slowly\n'))
+        setTimeout(() => process.emit('SIGTERM', 'SIGTERM'), 30)
+      },
+      {
+        readyTimeoutMs: 150,
+        stopGraceMs: 400,
+        stopRemote: async (signal = 'TERM') => signal === 'KILL',
+      },
+    )
+    expect(r.result.code).toBe(143)
+    expect(r.logs.join('\n')).not.toContain('did not start')
+  })
+
+  test('a start marker that arrives after the startup deadline does not start stdin', async () => {
+    const before = process.stdin.listenerCount('data')
+    let during = -1
+    await session(
+      (ws) => {
+        setTimeout(() => {
+          ws.send(Buffer.from(READY_MARKER))
+          setTimeout(() => {
+            during = process.stdin.listenerCount('data')
+          }, 50)
+        }, 150)
+      },
+      {
+        readyTimeoutMs: 60,
+        stopGraceMs: 400,
+        stopRemote: async (signal = 'TERM') => signal === 'KILL',
+      },
+    )
+    expect(during).toBe(before)
+  })
+
   test('a session whose remote command never gets ready fails after the startup deadline', async () => {
     const signals: string[] = []
     const r = await session((ws) => ws.send(Buffer.from('starting slowly\n')), {

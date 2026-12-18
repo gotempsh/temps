@@ -121,10 +121,11 @@ function runHelper(
   input: Buffer[],
   timeoutMs = 10_000,
   stall?: { afterBytes: number; ms: number },
+  env?: Record<string, string>,
 ): Promise<Run> {
   return new Promise((resolve, reject) => {
     const started = Date.now()
-    const child = spawn('perl', [helper, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn('perl', [helper, ...argv], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } })
     let raw = ''
     child.stderr.on('data', (c: Buffer) => (raw += c.toString()))
     const dec = new FrameDecoder()
@@ -223,6 +224,29 @@ describe.skipIf(!hasPerl)('pipe helper', () => {
       ms: 2500,
     })
     expect(r.stdout.length).toBe(4194304)
+    expect(r.exit).toBe('0')
+  })
+
+  test('time blocked on a slow reader does not count toward the cut-off', async () => {
+    // A 1-second cap, and a reader that stops for longer than that while
+    // output the program wrote is still on its way.
+    const r = await runHelper(
+      ['sh', '-c', '(sleep 0.3; head -c 4194304 /dev/zero | tr "\\0" x) & exit 0'],
+      [],
+      20_000,
+      { afterBytes: 1024 * 1024, ms: 2500 },
+      { TEMPS_RUN_TEST_DRAIN_CAP: '1' },
+    )
+    expect(r.stdout.length).toBe(4194304)
+    expect(r.stderr.toString()).not.toContain('cut off')
+    expect(r.exit).toBe('0')
+  })
+
+  test('a process left writing after the program exits is still cut off', async () => {
+    const r = await runHelper(['sh', '-c', '(while :; do echo tick; sleep 0.1; done) & exit 0'], [], 20_000, undefined, {
+      TEMPS_RUN_TEST_DRAIN_CAP: '1',
+    })
+    expect(r.stderr.toString()).toContain('cut off 1s after it exited')
     expect(r.exit).toBe('0')
   })
 

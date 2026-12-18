@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { WebSocketServer } from 'ws'
 
 import * as contexts from '../../config/contexts.js'
+import * as workspace from './workspace.js'
 import {
   api as resolveApi,
   parseSyncEvery,
@@ -245,6 +246,29 @@ test.skipIf(process.getuid?.() === 0)('a sandbox whose link cannot be saved is r
   }
 })
 
+test('a sandbox linked to the directory is kept when a later setup step fails', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  // The link is saved, then something after it fails (releasing a lock).
+  const realUpdate = workspace.updateState
+  const spy = spyOn(workspace, 'updateState').mockImplementation(async (change, file) => {
+    await realUpdate(change, file)
+    throw new Error('could not release the lock')
+  })
+  try {
+    const r = await quietly(() => resolveSandbox(api, ws, {}))
+    expect(r.error).toBeUndefined()
+    expect(r.result?.sbx.id).toBe('sbx_new')
+    expect(r.stderr).toContain('it is kept and used')
+    expect(calls).not.toContain('POST /v1/sandboxes/sbx_new/stop')
+    expect(readState()[ws.key]?.sandboxId).toBe('sbx_new')
+  } finally {
+    spy.mockRestore()
+  }
+})
+
 test('an unreadable registry stops the run before any sandbox is created', async () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
@@ -359,7 +383,7 @@ test('a connection that never launches the agent syncs nothing, removes the stag
   }
 })
 
-test('setting up a workspace fails when its .git does not unpack, and works when it does', () => {
+test('setting up a workspace fails when its .git does not unpack, and works when it does, from a staging path with a space', () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
   writeFileSync(join(repo, 'a.txt'), 'one\n')
@@ -368,7 +392,7 @@ test('setting up a workspace fails when its .git does not unpack, and works when
   const bundle = buildUploadBundle(identifyWorkspace(repo, api.baseUrl))
   try {
     const stage = (name: string, gitArchive: (to: string) => void) => {
-      const staging = join(home, `${name}-staging`)
+      const staging = join(home, `${name} staging`)
       mkdirSync(staging)
       copyFileSync(bundle.tree, join(staging, 'tree.0000'))
       gitArchive(join(staging, 'git.0000'))
@@ -385,6 +409,7 @@ test('setting up a workspace fails when its .git does not unpack, and works when
     const ok = sh(unpackScript(good.staging, good.wd, true))
     expect(ok.status).toBe(0)
     expect(execFileSync('git', ['-C', good.wd, 'rev-parse', '-q', '--verify', 'refs/temps-run/baseline']).length).toBeGreaterThan(0)
+    expect(existsSync(good.staging)).toBe(false)
   } finally {
     bundle.dispose()
   }

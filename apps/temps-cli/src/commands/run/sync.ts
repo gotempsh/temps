@@ -7,6 +7,8 @@
  * 1. If an earlier sync applied a patch locally but could not record its
  *    sync point in the sandbox, record it now; until that works nothing
  *    else is synced, since the same patch would come back and not apply.
+ *    A sync cut off while applying (its record written just before) is
+ *    settled first: kept when its patch is in the checkout, dropped if not.
  * 2. The sandbox writes the patch since the sync point as pieces; they are
  *    streamed into a temporary file while their size and git hash are
  *    checked, so memory stays at one piece whatever the size.
@@ -17,7 +19,19 @@
  * runs in tests against a local directory.
  */
 
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -69,8 +83,45 @@ export function conflictPatchFile(pendingFile: string): string {
   return `${pendingFile.replace(/\.tree$/, '')}.conflict.patch`
 }
 
+/**
+ * The record of a patch being applied: the sync point it leads to, and a
+ * copy of the patch. Written before the checkout is touched, so an apply
+ * whose sync point could not be saved afterwards is never lost.
+ */
+export function applyingFiles(pendingFile: string): { tree: string; patch: string } {
+  return { tree: `${pendingFile}.applying`, patch: `${pendingFile}.applying.patch` }
+}
+
+/**
+ * Settle a record left by a sync that stopped while applying: its sync
+ * point becomes the pending one when the patch is in the checkout, and is
+ * dropped when it is not (the sync point did not move, so the next pull
+ * brings the same changes again).
+ */
+function settleApplying(o: SyncOptions): void {
+  const rec = applyingFiles(o.pendingFile)
+  if (!existsSync(rec.tree)) {
+    rmSync(rec.patch, { force: true })
+    return
+  }
+  if (!existsSync(o.pendingFile) && existsSync(rec.patch)) {
+    const inCheckout = spawnSync('git', ['apply', '--binary', '--reverse', '--check', rec.patch], {
+      cwd: o.ws.root,
+      encoding: 'utf8',
+    })
+    if (inCheckout.status === 0) {
+      renameSync(rec.tree, o.pendingFile)
+      rmSync(rec.patch, { force: true })
+      return
+    }
+  }
+  rmSync(rec.tree, { force: true })
+  rmSync(rec.patch, { force: true })
+}
+
 /** Returns true when the checkout is in sync with the sandbox afterwards. */
 export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean> {
+  settleApplying(o)
   if (existsSync(o.pendingFile)) {
     const tree = readFileSync(o.pendingFile, 'utf8').trim()
     const adv = await ops.exec(advanceScript(o.workDir, tree))
@@ -139,16 +190,39 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
       return false
     }
     const conflictFile = conflictPatchFile(o.pendingFile)
-    const applied = applyPatchFile(o.ws.root, patchFile, conflictFile)
+    const rec = applyingFiles(o.pendingFile)
+    if (header.size > 0) {
+      // Recorded before the checkout changes: if anything after the apply
+      // fails (saving the pending sync point, the process itself), the next
+      // sync finds this record and settles it instead of pulling changes
+      // whose earlier part is already applied. The patch copy first, so a
+      // record is never there without it.
+      mkdirSync(dirname(o.pendingFile), { recursive: true, mode: 0o700 })
+      copyFileSync(patchFile, rec.patch)
+      // Whole or not at all: a cut-off record would name no sync point.
+      writeFileSync(`${rec.tree}.tmp`, `${header.tree}\n`, { mode: 0o600 })
+      renameSync(`${rec.tree}.tmp`, rec.tree)
+    }
+    let applied: ReturnType<typeof applyPatchFile>
+    try {
+      applied = applyPatchFile(o.ws.root, patchFile, conflictFile)
+    } catch (e) {
+      settleApplying(o)
+      throw e
+    }
+    if (!applied.ok) {
+      rmSync(rec.tree, { force: true })
+      rmSync(rec.patch, { force: true })
+    }
     if (!(o.quiet && applied.repeated) && (!o.quiet || header.size > 0)) o.log(`temps run: ${applied.message}`)
     if (applied.ok) rmSync(conflictFile, { force: true })
     if (!applied.ok) return false
     if (header.size > 0) {
-      // Record the pending sync point before asking the sandbox to move it,
-      // and drop it only once the sandbox confirms: a thrown request (lost
-      // connection, timeout) must not leave the applied patch to come back.
-      mkdirSync(dirname(o.pendingFile), { recursive: true, mode: 0o700 })
-      writeFileSync(o.pendingFile, `${header.tree}\n`, { mode: 0o600 })
+      // The pending sync point is kept until the sandbox confirms it moved:
+      // a thrown request (lost connection, timeout) must not leave the
+      // applied patch to come back.
+      renameSync(rec.tree, o.pendingFile)
+      rmSync(rec.patch, { force: true })
       let failure: string
       try {
         // Applied: recorded even if the sync is being cancelled.

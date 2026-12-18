@@ -451,7 +451,8 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       }
       const limit = opts.readyTimeoutMs ?? READY_TIMEOUT_MS
       readyTimer = setTimeout(() => {
-        if (ready || settled) return
+        // Already stopping (a signal): its status stands, not a timeout's.
+        if (ready || settled || stopping) return
         startTimedOut = true
         code = 1
         if (preReady.length > 0) process.stderr.write(preReady)
@@ -506,7 +507,9 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           ready = true
           markLaunched()
           if (readyTimer) clearTimeout(readyTimer)
-          startStdin()
+          // Not once shutting down (a signal, the startup deadline): input
+          // queued meanwhile must not reach an agent being stopped.
+          if (!stopping) startStdin()
           if (rest.length > 0) onFrames(rest)
         } else if (preReady.length > MAX_PRE_READY_BYTES) {
           // Keep the tail for the error report; the head was shell noise.

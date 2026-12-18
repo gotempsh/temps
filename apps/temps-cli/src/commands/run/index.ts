@@ -229,16 +229,17 @@ export function unpackScript(staging: string, wd: string, withGit: boolean): str
     // whose target contains `..` and swaps the link in at the end, which
     // fails on some bind mounts. The archive is ours, built from
     // `git ls-files`, so member names are relative and never contain `..`.
-    `cat ${staging}/tree.* | tar -xzPf - -C ${dir}`,
+    // The directory quoted, the pieces' glob outside the quotes.
+    `cat ${shq(staging)}/tree.* | tar -xzPf - -C ${dir}`,
     ...(withGit
       ? [
-          `cat ${staging}/git.* | tar -xzPf - -C ${dir}`,
+          `cat ${shq(staging)}/git.* | tar -xzPf - -C ${dir}`,
           `test -d ${dir}/.git || { echo "the upload's .git did not unpack" >&2; exit 7; }`,
           `git -C ${dir} reset -q`,
           stageForcedScript(wd),
         ]
       : []),
-    `rm -rf ${staging}`,
+    `rm -rf ${shq(staging)}`,
     baselineScript(wd),
   ].join('\n')
 }
@@ -539,6 +540,13 @@ async function createAndSeed(
     // a step it cut short (an upload to a sandbox being removed) fails as
     // part of that, not as an error of its own.
     if (setup.cancelled) throw new SetupCancelled()
+    // A failure after the link was saved (releasing a lock) leaves a
+    // working setup: the sandbox is this directory's now, so removing it
+    // would leave the link pointing at nothing.
+    if (linkedTo(ws, sbx.id)) {
+      log(`temps run: ${(err as Error).message} (after linking ${sbx.id} to this directory; it is kept and used).`)
+      return { sbx, managed: true }
+    }
     throw new Error(`${(err as Error).message}\n${await removeNewSandbox(a, sbx.id)}`)
   }
   return { sbx, managed: true }
@@ -585,6 +593,15 @@ async function pull(
   } catch (e) {
     if (quiet && e instanceof LockTimeoutError) return false
     throw e
+  }
+}
+
+/** Whether the registry links `ws` to `sandboxId`; false when it cannot be read. */
+function linkedTo(ws: WorkspaceIdentity, sandboxId: string): boolean {
+  try {
+    return readState()[ws.key]?.sandboxId === sandboxId
+  } catch {
+    return false
   }
 }
 

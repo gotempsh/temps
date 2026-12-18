@@ -597,12 +597,12 @@ function writeUploadList(root: string, out: string): void {
     closeSync(rawFd)
   }
   const outFd = openSync(out, 'w', 0o600)
-  const prefix = Buffer.from(`${root}/`)
   const sep = Buffer.from([0])
+  const dirs = new Map<string, boolean>()
   const keep = (name: Buffer) => {
     // `lstat`, not `exists`: a symlink whose target is missing is still a
     // tracked file and must be uploaded.
-    if (name.length === 0 || !entryExists(Buffer.concat([prefix, name]))) return
+    if (name.length === 0 || !checkoutEntryExists(root, name, dirs)) return
     writeAll(outFd, name)
     writeAll(outFd, sep)
   }
@@ -684,6 +684,41 @@ export function entryExists(path: string | Buffer): boolean {
   }
 }
 
+/**
+ * Whether `name` (relative, as git spells it) is an entry of the checkout
+ * at `root`: it exists ({@link entryExists}) and every directory on the way
+ * to it is a real directory. A directory replaced by a symlink still has
+ * its indexed files listed by git, and reading them through the link would
+ * upload files from outside the checkout; such an entry counts as absent,
+ * like a deleted one. A symlink that is itself the entry is kept. `dirs`
+ * caches the answer per directory across calls.
+ */
+export function checkoutEntryExists(root: string, name: Buffer, dirs: Map<string, boolean>): boolean {
+  const base = Buffer.from(`${root}/`)
+  for (let slash = name.indexOf(0x2f); slash !== -1; slash = name.indexOf(0x2f, slash + 1)) {
+    const dir = name.subarray(0, slash)
+    const key = dir.toString('latin1')
+    let real = dirs.get(key)
+    if (real === undefined) {
+      const path = Buffer.concat([base, dir])
+      try {
+        real = lstatSync(path).isDirectory()
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+          throw new Error(
+            `Could not check ${path.toString('utf8')} for the upload (${code ?? (e as Error).message}); fix its permissions and try again.`,
+          )
+        }
+        real = false
+      }
+      dirs.set(key, real)
+    }
+    if (!real) return false
+  }
+  return entryExists(Buffer.concat([base, name]))
+}
+
 /** Inside the uploaded `.git`: the paths {@link stageForcedScript} stages. */
 const FORCED_LIST = 'temps-run-forced'
 
@@ -693,7 +728,7 @@ const FORCED_LIST = 'temps-run-forced'
  * every path in HEAD; any git failure is an error, so a forced file is never
  * silently left out.
  */
-function forcedFiles(root: string): string[] {
+function forcedFiles(root: string): Buffer[] {
   const added = spawnSync('git', ['diff', '--cached', '--name-only', '-z', '--diff-filter=A', '--no-renames'], {
     cwd: root,
     maxBuffer: 64 * 1024 * 1024,
@@ -713,10 +748,19 @@ function forcedFiles(root: string): string[] {
   if (ignored.status !== 0) {
     throw new Error(`Could not check which staged files in ${root} are ignored: ${ignored.stderr?.toString().trim()}`)
   }
-  return ignored.stdout
-    .toString('utf8')
-    .split('\0')
-    .filter((p) => p !== '' && entryExists(join(root, p)))
+  // Names stay bytes: one that is not UTF-8 would not survive a round trip
+  // through a string, and the sandbox would stage a different name.
+  const out: Buffer[] = []
+  const dirs = new Map<string, boolean>()
+  const all = ignored.stdout as Buffer
+  let start = 0
+  for (let end = all.indexOf(0); end !== -1 || start < all.length; end = all.indexOf(0, start)) {
+    const name = all.subarray(start, end === -1 ? all.length : end)
+    if (name.length > 0 && checkoutEntryExists(root, name, dirs)) out.push(Buffer.from(name))
+    if (end === -1) break
+    start = end + 1
+  }
+  return out
 }
 
 /**
@@ -798,7 +842,17 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
       // HEAD, so without this they would be ignored in the sandbox and
       // neither the baseline nor a pull would ever see them.
       const forced = forcedFiles(id.root)
-      if (forced.length > 0) writeFileSync(join(clone, '.git', FORCED_LIST), forced.join('\0'))
+      if (forced.length > 0) {
+        const fd = openSync(join(clone, '.git', FORCED_LIST), 'w', 0o600)
+        try {
+          forced.forEach((name, i) => {
+            if (i > 0) writeAll(fd, Buffer.from([0]))
+            writeAll(fd, name)
+          })
+        } finally {
+          closeSync(fd)
+        }
+      }
       gitDir = join(scratch, 'git.tgz')
       execFileSync('tar', ['-czf', gitDir, '.git'], { cwd: clone, stdio: ['ignore', 'ignore', 'inherit'] })
       rmSync(clone, { recursive: true, force: true })

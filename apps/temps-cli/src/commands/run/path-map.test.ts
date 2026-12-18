@@ -98,3 +98,9 @@ test('a root JSON would escape is not used for translation', () => {
   expect(sameInJsonString('/tmp/back\\slash')).toBe(false)
   expect(sameInJsonString('/tmp/new\nline')).toBe(false)
 })
+
+test('a path with DEL is translated, since JSON does not escape it', () => {
+  expect(JSON.stringify('/tmp/a\u007fb')).toBe('"/tmp/a\u007fb"')
+  expect(sameInJsonString('/tmp/a\u007fb')).toBe(true)
+  expect(sameInJsonString('/tmp/a\u001fb')).toBe(false)
+})

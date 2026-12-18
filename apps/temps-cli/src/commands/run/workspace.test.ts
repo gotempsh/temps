@@ -59,7 +59,7 @@ import {
   writeState,
 } from './workspace'
 import { FRAME_EXIT, FRAME_STDOUT, FrameDecoder, PIPE_HELPER } from './pipe'
-import { type SandboxOps, syncOnce } from './sync'
+import { applyingFiles, type SandboxOps, syncOnce } from './sync'
 
 const dirs: string[] = []
 function scratch(): string {
@@ -630,6 +630,49 @@ describe('upload and pull round trip', () => {
     expect(readFileSync(join(root, 'node_modules', 'patched.js'), 'utf8')).toBe('v2\n')
   })
 
+  test('a directory replaced by a symlink does not upload the files it points at', () => {
+    const root = gitRepo()
+    mkdirSync(join(root, 'conf'))
+    writeFileSync(join(root, 'conf', 'app.txt'), 'tracked\n')
+    execFileSync('git', ['-C', root, 'add', 'conf/app.txt'])
+    execFileSync('git', ['-C', root, '-c', 'user.email=t@example.test', '-c', 'user.name=T', 'commit', '-qm', 'conf'])
+    const outside = join(scratch(), 'outside')
+    mkdirSync(outside)
+    writeFileSync(join(outside, 'app.txt'), 'outside the checkout\n')
+    rmSync(join(root, 'conf'), { recursive: true })
+    symlinkSync(outside, join(root, 'conf'))
+    const bundle = buildUploadBundle(identifyWorkspace(root, 'u'))
+    try {
+      // The link itself is an untracked entry and is kept; nothing is read through it.
+      const members = execFileSync('tar', ['-tzf', bundle.tree], { encoding: 'utf8' }).split('\n')
+      expect(members).toContain('conf')
+      expect(members.some((m) => m.startsWith('conf/'))).toBe(false)
+    } finally {
+      bundle.dispose()
+    }
+  })
+
+  test('a force-added ignored file whose name is not UTF-8 is staged again under its own name', () => {
+    const root = gitRepo()
+    writeFileSync(join(root, '.gitignore'), '*.bin\n')
+    const name = Buffer.concat([Buffer.from('data-'), Buffer.from([0xff]), Buffer.from('.bin')])
+    try {
+      writeFileSync(Buffer.concat([Buffer.from(`${root}/`), name]), 'v1\n')
+    } catch (e) {
+      // Some filesystems (APFS) accept only UTF-8 names; nothing to test there.
+      console.log(`skipped: this filesystem refuses a non-UTF-8 name (${(e as NodeJS.ErrnoException).code})`)
+      return
+    }
+    execFileSync('git', ['-C', root, 'add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+      input: Buffer.concat([name, Buffer.from([0])]),
+    })
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    const staged = execFileSync('git', ['-C', box, 'diff', '--cached', '--name-only', '-z'])
+    expect(staged.includes(name)).toBe(true)
+  })
+
   // Proof that unchanged files are not read again: one made unreadable
   // after the first snapshot (ctime ignored, so its cached metadata still
   // matches) would fail `git add` if it were. Root reads it regardless.
@@ -1184,6 +1227,47 @@ describe('syncOnce', () => {
     throwing = false
     expect(await t.sync()).toBe(true)
     expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
+  })
+
+  /** What a sync stopped right after recording its apply leaves behind. */
+  function leaveApplying(t: ReturnType<typeof setup>, apply: boolean): void {
+    const pulled = pullFrom(t.box)
+    const rec = applyingFiles(t.pendingFile)
+    mkdirSync(dirname(t.pendingFile), { recursive: true })
+    writeFileSync(rec.patch, pulled.patch)
+    writeFileSync(rec.tree, `${pulled.tree}\n`)
+    if (apply) execFileSync('git', ['-C', t.root, 'apply', '--binary', rec.patch])
+  }
+
+  test('a sync stopped after applying is recorded as synced, and later changes apply on top', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\n')
+    // Applied, but the sync point was never saved as pending.
+    leaveApplying(t, true)
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\nsecond\n')
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
+    const rec = applyingFiles(t.pendingFile)
+    expect(existsSync(rec.tree) || existsSync(rec.patch) || existsSync(t.pendingFile)).toBe(false)
+  })
+
+  test('a sync stopped before its patch reached the checkout drops its record and applies the changes', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\n')
+    leaveApplying(t, false)
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\n')
+    const rec = applyingFiles(t.pendingFile)
+    expect(existsSync(rec.tree) || existsSync(rec.patch)).toBe(false)
+  })
+
+  test('a patch that does not apply leaves no apply record behind', async () => {
+    const t = setup()
+    writeFileSync(join(t.box, 'a.txt'), 'one\nagent\n')
+    writeFileSync(join(t.root, 'a.txt'), 'local edit\n')
+    expect(await t.sync()).toBe(false)
+    const rec = applyingFiles(t.pendingFile)
+    expect(existsSync(rec.tree) || existsSync(rec.patch) || existsSync(t.pendingFile)).toBe(false)
   })
 
   test('a replaced sandbox does not apply its changes automatically', async () => {

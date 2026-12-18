@@ -201,6 +201,10 @@ export class FrameDecoder {
  *   slow reader never cuts it short. A stray background child that holds a
  *   pipe open but stays quiet cannot keep the session alive; one that keeps
  *   writing is cut off after 30 seconds, and the cut is reported on stderr.
+ *   Time spent blocked writing to a slow client does not count toward
+ *   those 30 seconds: the program's own output (at most a pipe's worth is
+ *   left when it exits) always gets through, so what a cut drops comes from
+ *   processes it left running, and the program's exit status is kept.
  */
 export const PIPE_HELPER = String.raw`use strict;
 use warnings;
@@ -216,6 +220,10 @@ $SIG{PIPE} = 'IGNORE';
 binmode STDIN;
 binmode STDOUT;
 my $MAX_PENDING = 1 << 20;
+# Seconds of output relayed after the program exits; settable only so tests
+# need not wait 30 seconds.
+my $DRAIN_CAP = ($ENV{TEMPS_RUN_TEST_DRAIN_CAP} || 30) + 0;
+my $blocked = 0; # seconds spent waiting on the client in frame()
 
 pipe(my $cin_r, my $cin_w) or die "temps run: pipe: $!\n";
 pipe(my $out_r, my $out_w) or die "temps run: pipe: $!\n";
@@ -244,16 +252,18 @@ sub frame {
   $f =~ s/\xFD/\xFD\x01/g;
   $f =~ s/\xFE/\xFD\x02/g;
   my $off = 0;
+  my $t0 = Time::HiRes::time();
   while ($off < length $f) {
     my $n = syswrite(STDOUT, $f, length($f) - $off, $off);
-    if (!defined $n) { next if $!{EINTR} || $!{EAGAIN}; return }
+    if (!defined $n) { next if $!{EINTR} || $!{EAGAIN}; last }
     $off += $n;
   }
+  $blocked += Time::HiRes::time() - $t0;
 }
 
 my ($ibuf, $pend) = ('', '');
 my ($tty_open, $in_open, $out_open, $err_open, $eof_req) = (1, 1, 1, 1, 0);
-my ($status, $reaped_at, $quiet_since);
+my ($status, $reaped_at, $quiet_since, $blocked_at_reap);
 # Until the program has exited and its output is drained: a program that
 # closes stdout and stderr early may still be reading stdin.
 while ($out_open || $err_open || !defined $status) {
@@ -266,14 +276,15 @@ while ($out_open || $err_open || !defined $status) {
   if (!defined $status && waitpid($pid, POSIX::WNOHANG()) == $pid) {
     $status = $?;
     $reaped_at = $quiet_since = Time::HiRes::time();
+    $blocked_at_reap = $blocked;
   }
   if (defined $reaped_at) {
     my $now = Time::HiRes::time();
     # Leave only when nothing is waiting to be read: data still in a pipe
     # was written by the agent and must reach the client.
     last if $n <= 0 && $now - $quiet_since > 1;
-    if ($now - $reaped_at > 30 && ($out_open || $err_open)) {
-      frame('R', "temps run: output from processes the program left running was cut off 30s after it exited\n");
+    if ($now - $reaped_at - ($blocked - $blocked_at_reap) > $DRAIN_CAP && ($out_open || $err_open)) {
+      frame('R', "temps run: output from processes the program left running was cut off " . $DRAIN_CAP . "s after it exited\n");
       last;
     }
   }
