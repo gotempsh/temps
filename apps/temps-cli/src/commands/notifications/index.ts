@@ -260,6 +260,25 @@ export const ROUTE_FILTERS_UNSUPPORTED =
 
 export const KEEP_STORED_SECRET = '***'
 
+/**
+ * Takes out of service a route a server without route filters created for
+ * every project: removes it, or else disables it. Returns what was done, for
+ * the error the caller raises.
+ */
+async function withdrawUnfilteredRoute(id: number, enabled: boolean): Promise<string> {
+  const { error: deleteError } = await deleteNotificationRoute({ client, path: { id } })
+  if (!deleteError) {
+    return `The unfiltered route ${id} it created was removed.`
+  }
+  if (!enabled) {
+    return `The unfiltered route ${id} it created is disabled; remove it with: temps notifications routes remove --id ${id}`
+  }
+  const { error: disableError } = await updateNotificationRoute({ client, path: { id }, body: { enabled: false } })
+  return disableError
+    ? `The route ${id} it created forwards every project and could not be removed or disabled (${getErrorMessage(disableError) ?? 'no response'}): remove it with: temps notifications routes remove --id ${id}`
+    : `The unfiltered route ${id} it created was disabled; remove it with: temps notifications routes remove --id ${id}`
+}
+
 /** Parses --enabled; returns 'invalid' rather than throwing so the caller keeps its warn-and-exit UX. */
 export function parseEnabledFlag(value: string | undefined): boolean | undefined | 'invalid' {
   if (value === undefined) return undefined
@@ -1546,9 +1565,9 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
   const enabled = parsedEnabled ?? true
 
   const created = await withSpinner('Creating notification route...', async () => {
-    // A filtered route is created disabled and enabled only once the server
-    // has shown it kept the filters: an older server would drop them and
-    // forward every project's notifications to these providers.
+    // One call with the final state: a server with route filters keeps a
+    // filtered route's enabled state where a binary without them never
+    // reads it, so this needs only the create permission.
     const { data, error } = await createNotificationRoute({
       client,
       body: {
@@ -1558,37 +1577,18 @@ async function createRoute(options: RouteCreateOptions): Promise<void> {
         provider_ids: providerIds,
         projects,
         sources,
-        enabled: filtered ? false : enabled,
+        enabled,
       },
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    if (!filtered || !data) {
+    if (!filtered || !data || routeHasFilters(data)) {
       return data
     }
-    if (!routeHasFilters(data)) {
-      const { error: deleteError } = await deleteNotificationRoute({ client, path: { id: data.id } })
-      throw new Error(
-        deleteError
-          ? `${ROUTE_FILTERS_UNSUPPORTED} The unfiltered route ${data.id} was left disabled; remove it with: temps notifications routes remove --id ${data.id}`
-          : ROUTE_FILTERS_UNSUPPORTED
-      )
-    }
-    if (!enabled) {
-      return data
-    }
-    const { data: activated, error: enableError } = await updateNotificationRoute({
-      client,
-      path: { id: data.id },
-      body: { enabled: true },
-    })
-    if (enableError || !activated) {
-      throw new Error(
-        `Route ${data.id} was created disabled but could not be enabled: ${getErrorMessage(enableError) ?? 'no response'}. Enable it with: temps notifications routes update --id ${data.id} --enabled true`
-      )
-    }
-    return activated
+    // A server older than route filters dropped them and saved a route for
+    // every project: take it out of service at once.
+    throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} ${await withdrawUnfilteredRoute(data.id, data.enabled)}`)
   })
 
   if (options.json && created) {
@@ -1615,18 +1615,8 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
     return
   }
 
+  const filtersRequested = options.projects !== undefined || options.sources !== undefined
   const updated = await withSpinner('Updating notification route...', async () => {
-    if (options.projects !== undefined || options.sources !== undefined) {
-      // An older server would drop the filters and save the rest, leaving
-      // the route forwarding every project: check before changing anything.
-      const { data: current, error: getError } = await getNotificationRoute({ client, path: { id } })
-      if (getError || !current) {
-        throw new Error(getErrorMessage(getError) ?? `Route ${options.id} not found`)
-      }
-      if (!routeHasFilters(current)) {
-        throw new Error(ROUTE_FILTERS_UNSUPPORTED)
-      }
-    }
     const { data, error } = await updateNotificationRoute({
       client,
       path: { id },
@@ -1643,7 +1633,25 @@ async function updateRoute(options: RouteUpdateOptions): Promise<void> {
     if (error) {
       throw new Error(getErrorMessage(error))
     }
-    return data
+    if (!filtersRequested || !data || routeHasFilters(data)) {
+      return data
+    }
+    // A server older than route filters dropped them and saved the rest: the
+    // route forwards every project, possibly to new destinations. Disable it
+    // rather than leave it delivering what it was meant to narrow.
+    if (!data.enabled) {
+      throw new Error(`${ROUTE_FILTERS_UNSUPPORTED} Route ${data.id} is disabled; its other changes were saved.`)
+    }
+    const { error: disableError } = await updateNotificationRoute({
+      client,
+      path: { id: data.id },
+      body: { enabled: false },
+    })
+    throw new Error(
+      disableError
+        ? `${ROUTE_FILTERS_UNSUPPORTED} Route ${data.id} still forwards every project and could not be disabled: ${getErrorMessage(disableError) ?? 'no response'}. Disable it with: temps notifications routes update --id ${data.id} --enabled false`
+        : `${ROUTE_FILTERS_UNSUPPORTED} Route ${data.id} was disabled so it does not forward every project; its other changes were saved.`
+    )
   })
 
   if (options.json && updated) {
