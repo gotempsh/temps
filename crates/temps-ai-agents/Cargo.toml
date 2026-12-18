@@ -17,6 +17,7 @@ temps-core = { path = "../temps-core" }
 temps-agent-core = { path = "../temps-agent-core" }
 temps-ai-cli = { path = "../temps-ai-cli" }
 temps-sandbox-providers = { path = "../temps-sandbox-providers" }
+temps-service-access-runtime = { path = "../temps-service-access-runtime" }
 temps-ai = { path = "../temps-ai" }
 temps-entities = { path = "../temps-entities" }
 # ADR-055 §6: sandbox backends are runtime drivers (`SandboxExt`).

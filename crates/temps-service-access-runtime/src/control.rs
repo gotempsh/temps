@@ -4,7 +4,7 @@
 //! Authenticated host control boundary. A worker boot has one sealing key and
 //! pins one control-plane authority. Neither identity nor authority is accepted
 //! from guest traffic. Restart generates a new identity and needs fresh consent.
-use crate::{RuntimeError, SandboxBinding, WorkerProxy};
+use crate::{AuditSlot, RuntimeError, SandboxBinding, WorkerProxy};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -73,6 +73,8 @@ pub struct WorkerControl {
     seal_secret: SealSecretKey,
     initialized: OnceCell<Initialized>,
     audit: Arc<dyn AuditShipper>,
+    /// Told how many audit events the proxy drops before shipping them.
+    drops_to: Option<Arc<AuditSlot>>,
 }
 
 impl WorkerControl {
@@ -86,7 +88,17 @@ impl WorkerControl {
             seal_secret,
             initialized: OnceCell::new(),
             audit,
+            drops_to: None,
         }
+    }
+
+    /// Ships audit batches into `slot`, and tells it how many events the
+    /// proxy could not queue, so whoever stores the batches can record
+    /// those gaps as well.
+    pub fn with_audit_slot(slot: Arc<AuditSlot>) -> Self {
+        let mut control = Self::new(Arc::clone(&slot) as Arc<dyn AuditShipper>);
+        control.drops_to = Some(slot);
+        control
     }
 
     pub fn identity(&self) -> WorkerIdentity {
@@ -131,6 +143,10 @@ impl WorkerControl {
                 })
             })
             .await?;
+        if let Some(slot) = &self.drops_to {
+            // Once per process: the proxy starts once and lives as long.
+            slot.count_upstream_drops(initialized.proxy.audit_dropped());
+        }
         if initialized.authority != authority {
             return Err(self.invalid(
                 "configure authority",

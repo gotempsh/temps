@@ -251,6 +251,7 @@ pub mod session_replay_ingest_batches;
 pub mod session_replay_sessions;
 pub mod settings;
 pub mod telemetry_gap_windows;
+pub mod vault_access_events;
 pub mod visitor;
 pub mod visitor_identity_source;
 
