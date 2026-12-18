@@ -704,3 +704,59 @@ async fn no_session_starts_while_the_agent_proxy_is_off() {
         "nothing is written before the proxy can serve it"
     );
 }
+
+#[tokio::test]
+async fn a_session_never_outlives_its_key() {
+    let Some(f) = fixture("session capped at key expiry").await else {
+        return;
+    };
+    // The bundle allows ten minutes; the key expires in five.
+    let key_expiry = Utc::now() + Duration::seconds(300);
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE api_keys SET expires_at = $1 WHERE id = $2",
+        [key_expiry.into(), f.key_id.into()],
+    ))
+    .await
+    .unwrap();
+    let session = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap();
+    assert!(
+        (session.expires_at - key_expiry).num_milliseconds().abs() < 1_000,
+        "session ends at {}, key at {key_expiry}",
+        session.expires_at
+    );
+    let renewed = f
+        .agent
+        .renew_session(f.key_id, &f.bundle.id, &session.session_id, no_env())
+        .await
+        .unwrap();
+    assert!(renewed.expires_at <= key_expiry + Duration::seconds(1));
+
+    // A key about to expire cannot start a session that would last no time.
+    f.db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE api_keys SET expires_at = $1 WHERE id = $2",
+        [(Utc::now() + Duration::seconds(20)).into(), f.key_id.into()],
+    ))
+    .await
+    .unwrap();
+    let error = f
+        .agent
+        .start_session(f.key_id, &f.bundle.id, no_env())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentAccessError::Validation {
+                field: "expires_at",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
