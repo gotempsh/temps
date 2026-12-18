@@ -482,6 +482,10 @@ pub struct CronMonitorRun {
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
 }
+/// How long missed-run detection waits before looking again at a monitor
+/// whose stored schedule cannot be evaluated.
+const UNEVALUABLE_MONITOR_RETRY_MINUTES: i64 = 60;
+
 fn sql(text: &str, values: Vec<sea_orm::Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Postgres, text, values)
 }
@@ -784,6 +788,8 @@ impl CronMonitorService {
         Ok(())
     }
     /// Indexed, bounded work. Multiple instances claim disjoint due rows.
+    /// A monitor whose stored schedule cannot be evaluated is skipped, with a
+    /// warning, without failing the rest of its batch.
     /// Downtime coalesces missed occurrences into one failure per monitor;
     /// it never creates an unbounded historical backlog after a restart.
     pub async fn detect_due(&self, now: DateTime<Utc>) -> Result<usize, CronMonitorError> {
@@ -798,12 +804,42 @@ impl CronMonitorService {
                 tx.execute(sql("UPDATE cron_monitors SET next_check_at='9999-12-31 00:00:00+00',alarm_pending=false WHERE id=$1",vec![monitor.id.into()])).await?;
                 continue;
             }
-            let config: MonitorConfig =
-                serde_json::from_value(monitor.config.clone()).map_err(|_| {
-                    CronMonitorError::StoredConfiguration {
-                        monitor_id: monitor.id,
-                    }
-                })?;
+            // A stored configuration this build cannot evaluate (a schedule
+            // an earlier cron parser accepted, such as `5, * * * *`) skips
+            // this monitor only: failing here would roll back missed-run
+            // detection for every other monitor in the batch. It is checked
+            // before any of the monitor's writes, and with the same `now`
+            // the evaluation below repeats, so it cannot fail half-way.
+            // The stored configuration is left as it is; the monitor is
+            // looked at again in an hour, so it does not hold a batch slot
+            // every tick, and resumes once its schedule is updated.
+            let config = match serde_json::from_value::<MonitorConfig>(monitor.config.clone())
+                .map_err(|_| CronMonitorError::StoredConfiguration {
+                    monitor_id: monitor.id,
+                })
+                .and_then(|config| config.next_after(now).map(|_| config))
+            {
+                Ok(config) => config,
+                Err(error) => {
+                    tracing::warn!(
+                        monitor_id = monitor.id,
+                        project_id = monitor.project_id,
+                        error = %error,
+                        retry_in_minutes = UNEVALUABLE_MONITOR_RETRY_MINUTES,
+                        "cron monitor's stored schedule cannot be evaluated; skipping its \
+                         missed-run detection until the schedule is updated"
+                    );
+                    tx.execute(sql(
+                        "UPDATE cron_monitors SET next_check_at=$2 WHERE id=$1",
+                        vec![
+                            monitor.id.into(),
+                            (now + Duration::minutes(UNEVALUABLE_MONITOR_RETRY_MINUTES)).into(),
+                        ],
+                    ))
+                    .await?;
+                    continue;
+                }
+            };
             Self::initialize_deadlines(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
             Self::evaluate_deadlines(&tx, monitor, &config, now).await.map_err(|error| error.with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
             Self::reschedule(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
@@ -1137,6 +1173,143 @@ mod tests {
                 .is_err());
         }
     }
+    /// croner 5.0.2 refuses an empty list entry that earlier releases
+    /// ignored. A schedule in that form is refused when saved, with the
+    /// parser's reason, rather than stored and broken later.
+    #[test]
+    fn a_crontab_with_an_empty_list_entry_is_refused_on_save() {
+        for value in ["5, * * * *", "0 ,3 * * *", "0 1,,3 * * *"] {
+            let reason =
+                reason_for(serde_json::json!({"schedule": {"type": "crontab", "value": value}}));
+            assert!(
+                reason.contains(&format!("crontab '{value}' is invalid"))
+                    && reason.contains("Empty field or list entry"),
+                "{value}: {reason}"
+            );
+        }
+    }
+
+    /// One monitor whose stored schedule no longer parses (a trailing comma
+    /// saved before croner 5.0.2) is skipped by missed-run detection, with
+    /// its stored configuration untouched, while every other monitor in the
+    /// batch still has its missed run recorded. Before, its error rolled
+    /// back the whole batch on every tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unparsable_stored_schedule_does_not_fail_the_batch() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                eprintln!("Cron DB integration unavailable: {e}");
+                return;
+            }
+            Err(e) => panic!("Cron DB setup failed: {e}"),
+        };
+        let project = temps_entities::projects::ActiveModel {
+            name: Set("Synthetic monitors".into()),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            repo_name: Set("synthetic".into()),
+            repo_owner: Set("synthetic".into()),
+            directory: Set("/synthetic".into()),
+            main_branch: Set("main".into()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.connection())
+        .await
+        .unwrap();
+        let service = CronMonitorService::new(db.connection_arc());
+        let now = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let check_in = |slug: &str, id: char| MonitorCheckIn {
+            id: id.to_string().repeat(32),
+            slug: slug.into(),
+            status: "ok".into(),
+            duration: None,
+            config: Some(
+                serde_json::from_value(serde_json::json!({
+                    "schedule": {"type": "crontab", "value": "5 * * * *"}
+                }))
+                .unwrap(),
+            ),
+            release: None,
+            environment: None,
+            trace_id: None,
+            span_id: None,
+        };
+        service
+            .ingest_at(
+                project.id,
+                None,
+                None,
+                vec![
+                    check_in("before-job", '1'),
+                    check_in("stale-job", '2'),
+                    check_in("after-job", '3'),
+                ],
+                now,
+            )
+            .await
+            .unwrap();
+        let monitors = service.list(project.id, 100, 0).await.unwrap();
+        let id_of = |slug: &str| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.slug == slug)
+                .map(|monitor| monitor.id)
+                .unwrap()
+        };
+        let stale = id_of("stale-job");
+        // What an earlier croner accepted and stored.
+        let stale_config = serde_json::json!({
+            "schedule": {"type": "crontab", "value": "5, * * * *"},
+            "timezone": "UTC", "checkin_margin": 1, "max_runtime": 1440,
+            "failure_issue_threshold": 1, "recovery_threshold": 1
+        });
+        db.connection()
+            .execute(sql(
+                "UPDATE cron_monitors SET config=$2 WHERE id=$1",
+                vec![stale.into(), stale_config.clone().into()],
+            ))
+            .await
+            .unwrap();
+
+        let later = now + Duration::hours(2);
+        assert_eq!(service.detect_due(later).await.unwrap(), 3);
+
+        for slug in ["before-job", "after-job"] {
+            let runs = service.runs(project.id, id_of(slug), 100, 0).await.unwrap();
+            assert!(
+                runs.iter().any(|run| run.status == "missed"),
+                "{slug}: {:?}",
+                runs.iter().map(|run| &run.status).collect::<Vec<_>>()
+            );
+        }
+        let runs = service.runs(project.id, stale, 100, 0).await.unwrap();
+        assert!(runs.iter().all(|run| run.status != "missed"), "{runs:?}");
+        let row = db
+            .connection()
+            .query_one(sql(
+                "SELECT config, next_check_at FROM cron_monitors WHERE id=$1",
+                vec![stale.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get::<serde_json::Value>("", "config").unwrap(),
+            stale_config,
+            "the stored configuration is not rewritten"
+        );
+        assert_eq!(
+            row.try_get::<DateTime<Utc>>("", "next_check_at").unwrap(),
+            later + Duration::minutes(UNEVALUABLE_MONITOR_RETRY_MINUTES),
+            "looked at again later, not every tick"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn persisted_check_ins_deadlines_retries_thresholds_and_ownership() {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
