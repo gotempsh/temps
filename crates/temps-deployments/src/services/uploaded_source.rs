@@ -3,7 +3,8 @@
 
 //! Settling a source upload whose deployment was committed but could not be
 //! planned or queued: removed with its bundle and archive, or kept as failed
-//! under its `upload_request_id` with every job row it planned closed.
+//! under its `upload_request_id` with every job row it planned closed and its
+//! bundle and archive reclaimed.
 
 use std::sync::Arc;
 
@@ -68,7 +69,9 @@ pub(crate) enum AbandonedSourceUpload {
     /// Removed, with its bundle and archive: no caller can have seen it.
     Removed,
     /// Kept, failed, under its `upload_request_id`: a retry or a lookup may
-    /// already hold that ID, which must keep naming what happened.
+    /// already hold that ID, which must keep naming what happened. Only the
+    /// deployment row is kept: its bundle and archive are reclaimed, since
+    /// nothing will build from them.
     KeptAsFailed,
 }
 
@@ -199,12 +202,58 @@ async fn record_kept_source_upload_failed(
     transaction.commit().await
 }
 
+/// Settle a kept upload as failed: the full settlement, else the direct
+/// fallback. `false` when neither could be written.
+async fn kept_as_failed(
+    db: &Arc<DatabaseConnection>,
+    log_service: &Arc<LogService>,
+    workflow_executor: &WorkflowExecutionService,
+    deployment: &deployments::Model,
+    reason: String,
+) -> bool {
+    match fail_kept_source_upload(
+        db,
+        log_service,
+        workflow_executor,
+        deployment,
+        reason.clone(),
+    )
+    .await
+    {
+        Ok(()) => return true,
+        Err(error) => error!(
+            deployment_id = deployment.id,
+            upload_request_id = ?deployment.upload_request_id,
+            %error,
+            "Could not settle the unplanned source deployment as failed; recording it failed directly"
+        ),
+    }
+    match record_kept_source_upload_failed(db, deployment, &reason).await {
+        Ok(()) => true,
+        Err(error) => {
+            error!(
+                deployment_id = deployment.id,
+                upload_request_id = ?deployment.upload_request_id,
+                %error,
+                "Could not record the unplanned source deployment as failed; removing it instead"
+            );
+            false
+        }
+    }
+}
+
 /// Undo or settle a source upload whose deployment was committed but could
 /// not be planned or queued (see [`AbandonedSourceUpload`]). A kept upload
 /// whose settlement fails partway is recorded failed directly, so its
 /// `upload_request_id` keeps naming it. Only when that write fails too is it
 /// removed (its job rows go with it), so it is never left pending with
 /// nothing to run it.
+///
+/// Either way the bundle row and the archive are removed. A kept deployment
+/// needs neither to answer for its ID, and keeping them would let distinct
+/// uploads that fail planning each keep up to an archive's worth of disk
+/// with nothing to reclaim it. A redeploy of the kept deployment is then
+/// refused as having no retained archive, as for any expired bundle.
 pub(crate) async fn abandon_uploaded_source(
     db: &Arc<DatabaseConnection>,
     log_service: &Arc<LogService>,
@@ -214,35 +263,16 @@ pub(crate) async fn abandon_uploaded_source(
     archive_path: &std::path::Path,
     reason: String,
 ) {
-    if abandoned_source_upload(deployment) == AbandonedSourceUpload::KeptAsFailed {
-        match fail_kept_source_upload(
-            db,
-            log_service,
-            workflow_executor,
-            deployment,
-            reason.clone(),
-        )
-        .await
-        {
-            Ok(()) => return,
-            Err(error) => error!(
-                deployment_id = deployment.id,
-                upload_request_id = ?deployment.upload_request_id,
-                %error,
-                "Could not settle the unplanned source deployment as failed; recording it failed directly"
-            ),
-        }
-        match record_kept_source_upload_failed(db, deployment, &reason).await {
-            Ok(()) => return,
-            Err(error) => error!(
-                deployment_id = deployment.id,
-                upload_request_id = ?deployment.upload_request_id,
-                %error,
-                "Could not record the unplanned source deployment as failed; removing it instead"
-            ),
-        }
-    }
-    rollback_uploaded_source(db, Some(deployment.id), Some(bundle_id), archive_path).await;
+    // The deployment row goes too unless it is kept, failed, under its ID.
+    let remove_deployment = abandoned_source_upload(deployment) == AbandonedSourceUpload::Removed
+        || !kept_as_failed(db, log_service, workflow_executor, deployment, reason).await;
+    rollback_uploaded_source(
+        db,
+        remove_deployment.then_some(deployment.id),
+        Some(bundle_id),
+        archive_path,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -550,6 +580,112 @@ mod tests {
             .expect("read the neighbour job")
             .expect("the neighbour job exists");
         assert_eq!(neighbour.status, EntityJobStatus::Pending);
+    }
+
+    /// A stored source bundle of the fixture's project: its row and an
+    /// archive on disk.
+    async fn stored_bundle(fixture: &Fixture) -> (i32, std::path::PathBuf) {
+        let archive = fixture.temp_dir.join("upload.zip");
+        std::fs::write(&archive, b"PK\x05\x06").expect("write the archive");
+        let now = Utc::now();
+        let bundle = source_bundles::ActiveModel {
+            project_id: Set(fixture.deployment.project_id),
+            archive_path: Set("source-bundles/upload.zip".to_string()),
+            original_filename: Set(Some("source.zip".to_string())),
+            content_type: Set("application/zip".to_string()),
+            size_bytes: Set(4),
+            checksum: Set("sha256:fixture".to_string()),
+            directory: Set("/".to_string()),
+            preset: Set("nextjs".to_string()),
+            metadata: Set(None),
+            uploaded_at: Set(now),
+            created_at: Set(now),
+            ..Default::default()
+        }
+        .insert(fixture.db.as_ref())
+        .await
+        .expect("insert the source bundle");
+        (bundle.id, archive)
+    }
+
+    /// Whether the bundle row `bundle_id` and `archive` are both gone.
+    async fn reclaimed(fixture: &Fixture, bundle_id: i32, archive: &std::path::Path) -> bool {
+        let row = source_bundles::Entity::find_by_id(bundle_id)
+            .one(fixture.db.as_ref())
+            .await
+            .expect("read the source bundle");
+        row.is_none() && !archive.exists()
+    }
+
+    /// CodeRabbit on #2572: a kept upload answers for its ID with its
+    /// deployment row alone. Its bundle row and archive are reclaimed, so
+    /// distinct uploads that fail planning cannot each keep an archive on
+    /// disk with nothing to remove it.
+    #[tokio::test]
+    async fn a_kept_upload_reclaims_its_bundle_and_archive() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        let (bundle_id, archive) = stored_bundle(&fixture).await;
+        abandon_uploaded_source(
+            &fixture.db,
+            &fixture.log_service,
+            &fixture.workflow_executor,
+            &fixture.deployment,
+            bundle_id,
+            &archive,
+            "Planning the deployment failed: invalid configuration".to_string(),
+        )
+        .await;
+        let kept = deployments::Entity::find_by_id(fixture.deployment.id)
+            .one(fixture.db.as_ref())
+            .await
+            .expect("read the deployment")
+            .expect("the deployment is kept under its upload_request_id");
+        assert_eq!(kept.state, "failed");
+        assert!(
+            reclaimed(&fixture, bundle_id, &archive).await,
+            "bundle {bundle_id} or its archive is still kept"
+        );
+    }
+
+    /// The same when the upload is kept through the direct fallback.
+    #[tokio::test]
+    async fn a_kept_upload_settled_by_the_fallback_reclaims_its_bundle_and_archive() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        let (bundle_id, archive) = stored_bundle(&fixture).await;
+        let refusing_executor =
+            crate::services::workflow_execution_service::tests::service_writing_to(
+                fixture.db.clone(),
+                Arc::new(
+                    sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                        .into_connection(),
+                ),
+            )
+            .await
+            .expect("workflow executor");
+        abandon_uploaded_source(
+            &fixture.db,
+            &fixture.log_service,
+            &refusing_executor,
+            &fixture.deployment,
+            bundle_id,
+            &archive,
+            "Queueing the deployment failed: queue closed".to_string(),
+        )
+        .await;
+        let kept = deployments::Entity::find_by_id(fixture.deployment.id)
+            .one(fixture.db.as_ref())
+            .await
+            .expect("read the deployment")
+            .expect("the deployment is kept under its upload_request_id");
+        assert_eq!(kept.state, "failed");
+        assert!(
+            reclaimed(&fixture, bundle_id, &archive).await,
+            "bundle {bundle_id} or its archive is still kept"
+        );
     }
 
     /// Planning wrote its first job row and then failed: the row it left
