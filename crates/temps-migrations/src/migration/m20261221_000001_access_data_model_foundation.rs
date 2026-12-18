@@ -100,12 +100,15 @@ DROP TRIGGER IF EXISTS access_consumer_for_sandbox ON sandboxes;
 CREATE TRIGGER access_consumer_for_sandbox AFTER INSERT ON sandboxes
  FOR EACH ROW EXECUTE FUNCTION access_consumer_for_sandbox();
 
+-- A revision is dated by its row's `updated_at`, which the backfill below
+-- also uses, so a downgrade and upgrade rebuild the same date.
 CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds)
-  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds)
+ INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds, NEW.updated_at)
   ON CONFLICT (service_id, revision) DO UPDATE
-   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false
+   SET policy = EXCLUDED.policy, max_ttl_seconds = EXCLUDED.max_ttl_seconds, recovered = false,
+       recorded_at = EXCLUDED.recorded_at
    WHERE access_service_revisions.policy IS DISTINCT FROM EXCLUDED.policy
       OR access_service_revisions.max_ttl_seconds IS DISTINCT FROM EXCLUDED.max_ttl_seconds;
  RETURN NULL;
@@ -117,11 +120,11 @@ CREATE TRIGGER access_service_revision_history
 
 CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds)
-  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds)
+ INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
+  VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds, NEW.updated_at)
   ON CONFLICT (bundle_id, revision) DO UPDATE
    SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name,
-       ttl_seconds = EXCLUDED.ttl_seconds, recovered = false;
+       ttl_seconds = EXCLUDED.ttl_seconds, recovered = false, recorded_at = EXCLUDED.recorded_at;
  DELETE FROM access_bundle_revision_services
   WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (NEW.service_ids);
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
@@ -713,6 +716,59 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "{refused}"
         );
         assert_eq!(rows(&db, SERVICE_REVISIONS).await.len(), 4, "nothing was dropped");
+        test.cleanup().await;
+    }
+
+    /// A revision recorded after the upgrade is dated by its row's save, the
+    /// date the backfill gives it, so a downgrade and upgrade keep it.
+    #[tokio::test]
+    async fn a_revision_recorded_after_the_upgrade_keeps_its_date_through_a_rollback() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model revision dates: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        super::super::m20261221_000003_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        super::super::m20261221_000002_access_data_model_references::Migration
+            .down(&manager)
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        // Rows saved as the service code saves them, with their own
+        // `updated_at`, here well before the transaction's start.
+        db.execute_unprepared(
+            r#"INSERT INTO sandbox_access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version,updated_at)
+                 VALUES ('svc_dated',9941,'Dated','{"v":1}',60,true,'encrypted-fixture',1,'2026-01-02T03:04:05Z');
+               INSERT INTO access_bundles(id,project_id,vault_id,name,service_ids,ttl_seconds,version,updated_at)
+                 VALUES ('bundle_dated',9941,'vault_a','Dated',ARRAY['svc_two'],60,1,'2026-01-02T03:04:06Z')"#,
+        )
+        .await
+        .unwrap();
+        const DATES: &str = "SELECT 'service ' || recorded_at::text FROM access_service_revisions \
+             WHERE service_id = 'svc_dated' \
+             UNION ALL SELECT 'bundle ' || recorded_at::text FROM access_bundle_revisions \
+             WHERE bundle_id = 'bundle_dated' ORDER BY 1";
+        let recorded = rows(&db, DATES).await;
+        assert_eq!(
+            recorded,
+            ["bundle 2026-01-02 03:04:06+00", "service 2026-01-02 03:04:05+00"]
+        );
+
+        Migration.down(&manager).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+        assert_eq!(rows(&db, DATES).await, recorded);
         test.cleanup().await;
     }
 
