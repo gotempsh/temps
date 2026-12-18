@@ -46,12 +46,13 @@ import {
   LockTimeoutError,
   newTabId,
   pendingSyncFile,
-  pidFile,
   pullLockFile,
   READY_MARKER,
   readState,
   remoteDir,
   shq,
+  stageForcedScript,
+  stopScript,
   updateState,
   withFileLock,
   workspaceLockFile,
@@ -220,6 +221,7 @@ export function unpackScript(staging: string, wd: string, withGit: boolean): str
           `cat ${staging}/git.* | tar -xzPf - -C ${dir}`,
           `test -d ${dir}/.git || { echo "the upload's .git did not unpack" >&2; exit 7; }`,
           `git -C ${dir} reset -q`,
+          stageForcedScript(wd),
         ]
       : []),
     `rm -rf ${staging}`,
@@ -292,18 +294,32 @@ async function findOrCreate(
     if (moved) throw new Error(`The checkout changed while the sandbox was being set up: ${moved}`)
   }
   try {
-    stillOnRevision()
-    await upload(a, sbx, ws)
-    stillOnRevision()
-    await updateState((state) => {
-      state[ws.key] = linkSandbox(state[ws.key], {
-        sandboxId: sbx.id,
-        root: ws.root,
-        branch: ws.branch,
-        apiUrl: a.baseUrl,
-        createdAt: new Date().toISOString(),
-      })
-    })
+    // Under the workspace's sync lock, so no sync from the sandbox being
+    // replaced (`--new`) changes the checkout between the snapshot uploaded
+    // here and the moment the link points at the new one: such a change
+    // would be recorded as synced by the old sandbox and missing from the
+    // new one. Syncs that come later see they were replaced and stop.
+    await withFileLock(
+      pullLockFile(ws.key),
+      async () => {
+        stillOnRevision()
+        await upload(a, sbx, ws)
+        stillOnRevision()
+        await updateState((state) => {
+          state[ws.key] = linkSandbox(state[ws.key], {
+            sandboxId: sbx.id,
+            root: ws.root,
+            branch: ws.branch,
+            apiUrl: a.baseUrl,
+            createdAt: new Date().toISOString(),
+          })
+        })
+      },
+      {
+        timeoutMs: 10 * 60 * 1000,
+        onWait: () => log('temps run: waiting for a sync of this workspace to finish before uploading it…'),
+      },
+    )
   } catch (err) {
     // Same call as `temps sandbox rm`.
     const removed = await request(a, `/${encodeURIComponent(sbx.id)}/stop`, { method: 'POST' }).then(
@@ -475,13 +491,11 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     mapIn: mapPaths ? inboundPaths(ws.root, logicalRoot(cwd, ws.root), sbx.cwd) : undefined,
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     mapErr: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
-    stopRemote: async () => {
-      await exec(
-        a,
-        sbx.id,
-        `p=$(cat ${shq(pidFile(tab))} 2>/dev/null) && kill -TERM "$p" 2>/dev/null; true`,
-        AbortSignal.timeout(STOP_GRACE_MS),
-      ).catch(() => undefined)
+    stopRemote: async (signal = 'TERM') => {
+      const res = await exec(a, sbx.id, stopScript(tab, signal), AbortSignal.timeout(STOP_GRACE_MS)).catch(
+        () => null,
+      )
+      return res?.stdout.trim() === 'stopped'
     },
   }).catch((e: Error): SessionResult => {
     sessionError = e

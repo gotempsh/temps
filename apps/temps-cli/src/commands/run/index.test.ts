@@ -10,7 +10,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { parseSyncEvery, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
-import { buildUploadBundle, explicitSandboxMismatch, identifyWorkspace, linkSandbox, readState, stateFile, writeState } from './workspace.js'
+import {
+  buildUploadBundle,
+  explicitSandboxMismatch,
+  identifyWorkspace,
+  linkSandbox,
+  pullLockFile,
+  readState,
+  stateFile,
+  withFileLock,
+  writeState,
+} from './workspace.js'
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
@@ -286,4 +296,27 @@ test('periodic syncs never start for a run whose agent could not be started', as
     if (saved.url === undefined) delete process.env.TEMPS_API_URL
     if (saved.token === undefined) delete process.env.TEMPS_TOKEN
   }
+})
+
+test('a new sandbox is seeded only after a sync of the same checkout has finished', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  let syncDone = 0
+  let firstWrite = 0
+  onUploadWrite = () => {
+    if (!firstWrite) firstWrite = Date.now()
+  }
+  // Another run's sync of this checkout is in progress.
+  const sync = withFileLock(pullLockFile(ws.key), async () => {
+    await new Promise((r) => setTimeout(r, 400))
+    syncDone = Date.now()
+  })
+  await new Promise((r) => setTimeout(r, 50))
+  const r = await quietly(() => resolveSandbox(api, ws, { new: true }))
+  await sync
+  expect(r.error).toBeUndefined()
+  expect(firstWrite).toBeGreaterThanOrEqual(syncDone)
+  expect(r.stderr).toContain('waiting for a sync of this workspace')
 })

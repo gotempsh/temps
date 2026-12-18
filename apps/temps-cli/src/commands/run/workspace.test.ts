@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -38,6 +38,8 @@ import {
   sanitizeRemoteUrl,
   remoteDir,
   shq,
+  stageForcedScript,
+  stopScript,
   takeOverStale,
   updateState,
   UPLOAD_CHUNK_BYTES,
@@ -98,6 +100,7 @@ function unpack(bundle: { tree: string; gitDir: string | null; dispose(): void }
     if (bundle.gitDir) {
       execFileSync('tar', ['-xzf', bundle.gitDir, '-C', into])
       execFileSync('git', ['-C', into, 'reset', '-q'])
+      execFileSync('sh', ['-c', stageForcedScript(into)])
     }
   } finally {
     bundle.dispose()
@@ -251,6 +254,66 @@ describe('file lock', () => {
   })
 })
 
+describe('stopping a tab', () => {
+  test('KILL ends a program that ignores TERM and confirms it', async () => {
+    const tab = `t${Date.now()}${Math.floor(Math.random() * 1000)}`
+    mkdirSync('/tmp/temps-run', { recursive: true })
+    const child = spawn('sh', ['-c', `trap "" TERM; echo $$ > /tmp/temps-run/${tab}.pid; while :; do sleep 0.1; done`], {
+      stdio: 'ignore',
+    })
+    try {
+      await new Promise((r) => setTimeout(r, 300))
+      expect(sh('/', stopScript(tab, 'TERM')).code).toBe(0)
+      await new Promise((r) => setTimeout(r, 200))
+      expect(child.exitCode).toBeNull()
+      // Asynchronously, so this process can reap the killed child meanwhile.
+      const out = await new Promise<string>((resolve) => {
+        const k = spawn('sh', ['-c', stopScript(tab, 'KILL')])
+        let text = ''
+        k.stdout.on('data', (c: Buffer) => (text += c.toString()))
+        k.on('close', () => resolve(text))
+      })
+      expect(out.trim()).toBe('stopped')
+    } finally {
+      child.kill('SIGKILL')
+      rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
+    }
+  })
+
+  test('KILL takes the whole process group, so an agent under the pipe helper goes too', async () => {
+    const tab = `g${Date.now()}${Math.floor(Math.random() * 1000)}`
+    mkdirSync('/tmp/temps-run', { recursive: true })
+    // A group leader (like the tab's shell) with a child that ignores TERM.
+    const leader = spawn(
+      'sh',
+      ['-c', `echo $$ > /tmp/temps-run/${tab}.pid; sh -c 'trap "" TERM; while :; do sleep 0.1; done' & wait`],
+      { stdio: 'ignore', detached: true },
+    )
+    try {
+      await new Promise((r) => setTimeout(r, 300))
+      const kids = () => spawnSync('pgrep', ['-g', String(leader.pid)], { encoding: 'utf8' }).stdout.trim()
+      expect(kids()).not.toBe('')
+      // Under dash when there is one: the sandbox images' sh, and the strictest.
+      const shell = existsSync('/bin/dash') ? '/bin/dash' : 'sh'
+      const k = spawn(shell, ['-c', stopScript(tab, 'KILL').replace('command -v pkill', 'false')])
+      await new Promise((r) => k.on('close', r))
+      await new Promise((r) => setTimeout(r, 300))
+      expect(kids()).toBe('')
+    } finally {
+      try {
+        process.kill(-(leader.pid as number), 'SIGKILL')
+      } catch {
+        // gone
+      }
+      rmSync(`/tmp/temps-run/${tab}.pid`, { force: true })
+    }
+  })
+
+  test('without a pid file a kill is not reported as done', () => {
+    expect(sh('/', stopScript('t-no-such-tab', 'KILL')).stdout.trim()).toBe('unknown')
+  })
+})
+
 describe('remote command', () => {
   test('quotes every argument so the shell passes it through verbatim', () => {
     const d = scratch()
@@ -368,6 +431,24 @@ describe('upload and pull round trip', () => {
     expect(lstatSync(join(box, 'a.txt')).isDirectory()).toBe(true)
     expect(existsSync(join(box, 'a.txt', 'secret.env'))).toBe(false)
     expect(readFileSync(join(box, 'src', 'b.txt'), 'utf8')).toBe('two\n')
+  })
+
+  test('an ignored file staged with git add -f is synced from the start', () => {
+    const root = gitRepo()
+    mkdirSync(join(root, 'node_modules'))
+    writeFileSync(join(root, 'node_modules', 'patched.js'), 'v1\n')
+    execFileSync('git', ['-C', root, 'add', '-f', 'node_modules/patched.js'])
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(existsSync(join(box, '.git', 'temps-run-forced'))).toBe(false)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+
+    writeFileSync(join(box, 'node_modules', 'patched.js'), 'v2\n')
+    const out = pullFrom(box)
+    expect(out.code).toBe(0)
+    expect(applyPatch(root, out.patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'node_modules', 'patched.js'), 'utf8')).toBe('v2\n')
   })
 
   test('a synced file the agent starts ignoring is not deleted locally', () => {

@@ -40,8 +40,10 @@ import {
 import { describeUpgradeRejection, readRejectionBody, terminalSize, terminalWsUrl } from '../sandbox/shell.js'
 
 const HANDSHAKE_TIMEOUT_MS = 120_000
-/** After a stop signal, how long to wait for the agent's exit before leaving anyway. */
+/** After a stop signal, how long to wait for the agent's exit before killing it. */
 export const STOP_GRACE_MS = 5_000
+/** How long the kill that follows an ignored stop may take before we leave unconfirmed. */
+const KILL_WAIT_MS = 5_000
 /**
  * Output queued for a slow local reader before we stop reading the socket.
  * Pausing pushes the slowdown back to the terminal agent, which drops output
@@ -86,6 +88,9 @@ export class DetachDetector {
  */
 export const READY_TIMEOUT_MS = 2 * 60 * 1000
 
+/** A repeat of a stop signal within this long is the same signal, not a second one. */
+const SAME_SIGNAL_MS = 1000
+
 /** How often a stop request is repeated while the session winds down. */
 const STOP_RETRY_MS = 1000
 
@@ -99,8 +104,13 @@ export interface SessionOptions {
   tab: string
   cmd: string
   env: Record<string, string>
-  /** Stop the remote program (called on local termination). */
-  stopRemote: () => Promise<void>
+  /**
+   * Stop the remote program (called on local termination): `TERM` asks it
+   * to exit; `KILL`, sent when it ignored that for the grace period, ends it
+   * and everything it started. Resolves true when the program is known to
+   * be gone.
+   */
+  stopRemote: (signal?: 'TERM' | 'KILL') => Promise<boolean | void>
   /** Status lines; always stderr. */
   log: (msg: string) => void
   /**
@@ -255,13 +265,20 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let stopTimer: ReturnType<typeof setTimeout> | undefined
     let stopRetry: ReturnType<typeof setInterval> | undefined
     let cancelledBeforeStart = false
+    let stoppingSince = 0
+    let rejectedReattach = false
     const onSignal = (signal: NodeJS.Signals) => {
       if (stopping) {
-        // A second signal: stop waiting.
+        // The same signal can arrive twice at once (a dependency re-raising
+        // it); only a later one is the user insisting.
+        if (Date.now() - stoppingSince < SAME_SIGNAL_MS) return
+        // A second signal: stop waiting, and do not leave the agent behind.
+        void opts.stopRemote('KILL').catch(() => undefined)
         socket.terminate()
         return
       }
       stopping = true
+      stoppingSince = Date.now()
       code = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
       if (socket.readyState === WebSocket.CONNECTING) {
         // Nothing runs remotely yet: the tab opens only after the env frame
@@ -273,7 +290,27 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       // The deadline starts now, not when the stop request returns: a server
       // that stopped answering must not keep us here.
       const grace = opts.stopGraceMs ?? STOP_GRACE_MS
-      stopTimer = setTimeout(() => socket.terminate(), grace)
+      // A disconnected tab keeps running, so an agent that ignores the
+      // request is killed before we leave, and we say whether that worked.
+      stopTimer = setTimeout(() => {
+        if (stopRetry) clearInterval(stopRetry)
+        const killed = opts.stopRemote('KILL').then(
+          (r) => r === true,
+          () => false,
+        )
+        const timedOut = new Promise<boolean>((r) => setTimeout(() => r(false), Math.min(KILL_WAIT_MS, grace)))
+        void Promise.race([killed, timedOut]).then((confirmed) => {
+          // Logged even when the session ended meanwhile: the kill is what
+          // ended it, and the caller should know the agent did not stop.
+          opts.log(
+            confirmed
+              ? `temps run: the agent did not stop within ${Math.round(grace / 1000)}s; killed it.`
+              : `temps run: could not confirm that the agent in sandbox ${opts.sandboxId} stopped (tab ${opts.tab}); ` +
+                  'it may still be running there.',
+          )
+          socket.terminate()
+        })
+      }, grace)
       // The tab may still be starting, before the remote command has written
       // the pid the stop request kills by; ask again until we leave.
       const stop = () => void opts.stopRemote().catch(() => undefined)
@@ -349,6 +386,9 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     })
 
     socket.on('message', (data: Buffer, isBinary: boolean) => {
+      // Messages already queued when we turned down a reattach belong to the
+      // tab's other session.
+      if (rejectedReattach) return
       if (isBinary) {
         if (!piped) {
           process.stdout.write(data)
@@ -389,6 +429,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
         if (event.existed === true && piped) {
           // Its output so far went to whoever started it; joining mid-stream
           // would split frames.
+          rejectedReattach = true
           opts.log(`temps run: tab ${opts.tab} is already running; a piped session cannot attach to it.`)
           detached = true
           code = 1

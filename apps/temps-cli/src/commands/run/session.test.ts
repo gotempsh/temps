@@ -161,12 +161,26 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
   })
 
   test('a piped session refuses to join a tab that is already running', async () => {
-    const r = await session((ws) => {
-      ws.send(JSON.stringify({ type: 'ready', existed: true }))
-    })
+    let stops = 0
+    const r = await session(
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'ready', existed: true }))
+        // The other session's replay, already on its way.
+        ws.send(Buffer.from(READY_MARKER))
+        ws.send(encodeOutputFrame(FRAME_STDOUT, 0, Buffer.from('not yours\n')))
+        ws.send(encodeOutputFrame(FRAME_STDOUT, 7, Buffer.from('out of order\n')))
+      },
+      {
+        stopRemote: async () => {
+          stops++
+        },
+      },
+    )
     expect(r.result.code).toBe(1)
     expect(r.result.lost).toBe(false)
     expect(r.logs.join('\n')).toContain('already running')
+    expect(r.stdout).toBe('')
+    expect(stops).toBe(0)
   })
 })
 
@@ -270,6 +284,66 @@ describe.skipIf(process.stdin.isTTY === true)('piped session flow control', () =
     )
     expect(r.result.code).toBe(143)
     expect(stops).toBeGreaterThan(1)
+  })
+
+  test('an agent that ignores the stop request is killed before we leave', async () => {
+    const signals: string[] = []
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGTERM'), 50)
+      },
+      {
+        stopGraceMs: 300,
+        stopRemote: async (signal = 'TERM') => {
+          signals.push(signal)
+          return signal === 'KILL'
+        },
+      },
+    )
+    expect(r.result.code).toBe(143)
+    expect(signals).toContain('TERM')
+    expect(signals.at(-1)).toBe('KILL')
+    expect(r.logs.join('\n')).toContain('killed it')
+  })
+
+  test('the same signal delivered twice at once still gets the grace period', async () => {
+    const signals: string[] = []
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => {
+          process.emit('SIGTERM')
+          process.emit('SIGTERM')
+        }, 50)
+        // The agent exits on its own after the stop request.
+        setTimeout(() => {
+          ws.send(encodeOutputFrame(FRAME_EXIT, 0, Buffer.from('143')))
+          ws.send(JSON.stringify({ type: 'exit', code: 143 }))
+          ws.close()
+        }, 200)
+      },
+      {
+        stopGraceMs: 2000,
+        stopRemote: async (signal = 'TERM') => {
+          signals.push(signal)
+        },
+      },
+    )
+    expect(r.result.code).toBe(143)
+    expect(signals).not.toContain('KILL')
+  })
+
+  test('a kill that cannot be confirmed is reported', async () => {
+    const r = await session(
+      (ws) => {
+        ws.send(Buffer.from(READY_MARKER))
+        setTimeout(() => process.emit('SIGTERM'), 50)
+      },
+      { stopGraceMs: 300, stopRemote: async () => false },
+    )
+    expect(r.result.code).toBe(143)
+    expect(r.logs.join('\n')).toContain('could not confirm that the agent in sandbox sbx_test stopped')
   })
 
   test('a stop signal leaves after the grace period even if the stop request never returns', async () => {

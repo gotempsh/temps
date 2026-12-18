@@ -416,6 +416,28 @@ export function pidFile(tab: string): string {
   return `/tmp/temps-run/${tab}.pid`
 }
 
+/**
+ * Shell that stops the program a `temps run` tab started. `TERM` asks it to
+ * exit. `KILL` ends it and everything it started (its process group, or its
+ * direct children when it does not lead one, such as the agent under the
+ * pipe helper), then prints `stopped` once it is gone or `running` if it is
+ * still there after two seconds. Without a pid file nothing can be said.
+ */
+export function stopScript(tab: string, signal: 'TERM' | 'KILL'): string {
+  const pid = shq(pidFile(tab))
+  if (signal === 'TERM') return `p=$(cat ${pid} 2>/dev/null) || exit 0; kill -TERM "$p" 2>/dev/null; exit 0`
+  return [
+    `p=$(cat ${pid} 2>/dev/null) || { echo unknown; exit 0; }`,
+    'kill -0 "$p" 2>/dev/null || { echo stopped; exit 0; }',
+    'command -v pkill >/dev/null 2>&1 && pkill -KILL -P "$p" 2>/dev/null',
+    // `kill -9 -PID` is the group form every sh takes; dash rejects `--`.
+    'kill -9 -"$p" 2>/dev/null || kill -9 "$p" 2>/dev/null',
+    'i=0',
+    'while [ $i -lt 20 ]; do kill -0 "$p" 2>/dev/null || { echo stopped; exit 0; }; sleep 0.1; i=$((i+1)); done',
+    'echo running',
+  ].join('\n')
+}
+
 /** A fresh tab id for one `temps run` invocation. */
 export function newTabId(): string {
   return `run-${randomBytes(5).toString('hex')}`
@@ -510,6 +532,41 @@ export function entryExists(path: string): boolean {
   }
 }
 
+/** Inside the uploaded `.git`: the paths {@link stageForcedScript} stages. */
+const FORCED_LIST = 'temps-run-forced'
+
+/** Ignored files the index tracks but HEAD does not (new and `git add -f`), that exist. */
+function forcedFiles(root: string): string[] {
+  const listed = execFileSync('git', ['ls-files', '-z', '--cached', '--ignored', '--exclude-standard'], {
+    cwd: root,
+    maxBuffer: 256 * 1024 * 1024,
+  })
+    .toString('utf8')
+    .split('\0')
+    .filter((p) => p !== '')
+  if (listed.length === 0) return []
+  const head = spawnSync('git', ['ls-tree', '-r', '-z', '--name-only', 'HEAD'], {
+    cwd: root,
+    maxBuffer: 256 * 1024 * 1024,
+  })
+  const inHead = new Set(head.status === 0 ? head.stdout.toString('utf8').split('\0') : [])
+  return listed.filter((p) => !inHead.has(p) && entryExists(join(root, p)))
+}
+
+/**
+ * Shell, run in the unpacked checkout after `git reset`, that stages again
+ * the ignored files the local index had (see `forcedFiles`).
+ */
+export function stageForcedScript(dir: string): string {
+  const d = shq(dir)
+  return [
+    `if [ -s ${d}/.git/${FORCED_LIST} ]; then`,
+    `  (cd ${d} && git add -f --pathspec-from-file=.git/${FORCED_LIST} --pathspec-file-nul) || exit 7`,
+    'fi',
+    `rm -f ${d}/.git/${FORCED_LIST}`,
+  ].join('\n')
+}
+
 export interface UploadBundle {
   /** Gzipped tar of the working tree (a file in a private temp dir). */
   tree: string
@@ -578,6 +635,11 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
         }
         if (origin) execFileSync('git', ['-C', clone, 'remote', 'add', 'origin', origin], { stdio: 'ignore' })
       }
+      // Files staged with `git add -f` although ignored: the clone has only
+      // HEAD, so without this they would be ignored in the sandbox and
+      // neither the baseline nor a pull would ever see them.
+      const forced = forcedFiles(id.root)
+      if (forced.length > 0) writeFileSync(join(clone, '.git', FORCED_LIST), forced.join('\0'))
       gitDir = join(scratch, 'git.tgz')
       execFileSync('tar', ['-czf', gitDir, '.git'], { cwd: clone, stdio: ['ignore', 'ignore', 'inherit'] })
       rmSync(clone, { recursive: true, force: true })
