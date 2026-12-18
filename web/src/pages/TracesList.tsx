@@ -5,7 +5,10 @@ import { useEnvironmentFilter } from '@/components/project-frame/use-environment
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import { PageHeader } from '@/components/layout/PageContainer'
 import { Callout } from '@temps-sdk/ds'
+import { httpStatusOf } from '@/lib/http-error-status'
 import {
+  isForbiddenRead,
+  isRoleRefusal,
   readFailureExplanation,
   readFailureServerDetail,
 } from '@/lib/read-failure'
@@ -37,6 +40,7 @@ import {
   computeTracesTimeWindow,
   traceDetailPath,
   tracesListTimeBounds,
+  windowMovesOnRefresh,
   type TracesTimeRange,
 } from '@/lib/traces-time-window'
 import {
@@ -988,11 +992,21 @@ export default function TracesList({ project }: TracesListProps) {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (data) setLastLoaded({ identity: listIdentity, data })
   }, [data, listIdentity])
-  const listData =
-    data ??
-    (isError && lastLoaded?.identity === listIdentity
-      ? lastLoaded.data
-      : undefined)
+  // A refusal of the caller (401/403: the session ended, or the viewer lost
+  // access to this project) is not a passing failure: the rows they may no
+  // longer read are cleared, including react-query's own copy of the last
+  // page. Only a transient failure keeps them under the reason.
+  const accessRefused =
+    isError &&
+    (isForbiddenRead(error) ||
+      isRoleRefusal(error) ||
+      httpStatusOf(error) === 401)
+  const listData = accessRefused
+    ? undefined
+    : (data ??
+      (isError && lastLoaded?.identity === listIdentity
+        ? lastLoaded.data
+        : undefined))
 
   const traces = useMemo<TraceSummary[]>(
     () => listData?.data ?? [],
@@ -1106,12 +1120,14 @@ export default function TracesList({ project }: TracesListProps) {
               variant="ghost"
               size="icon"
               onClick={() => {
-                // Advance the relative window so list queries recompute against
-                // "now". Trace-id searches omit the window, so their query key
-                // does not change — refetch those explicitly. Also re-check the
-                // unwindowed "ever received a trace" probe.
-                setRefreshKey((k) => k + 1)
-                if (debouncedSearch) void refetch()
+                // Advance a relative window so list queries recompute against
+                // "now", a new query key. A custom (fixed) range recomputes to
+                // the same window and the same key, so ask that query again
+                // explicitly. Also re-check the unwindowed "ever received a
+                // trace" probe.
+                if (windowMovesOnRefresh(timeRange, { startTime, endTime }))
+                  setRefreshKey((k) => k + 1)
+                else void refetch()
                 void refetchProbe()
               }}
               disabled={isFetching}

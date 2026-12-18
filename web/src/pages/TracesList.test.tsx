@@ -268,6 +268,14 @@ test.each([
     )}`,
   },
   {
+    // A custom range with no search: the window cannot move, so Refresh
+    // must ask the same query again (before, it asked nothing).
+    label: 'a custom range',
+    entry: `/traces?range=${encodeURIComponent(
+      'custom:2026-01-01T00:00:00.000Z/2026-01-02T00:00:00.000Z'
+    )}`,
+  },
+  {
     // The default 24h range: Refresh re-anchors it on now, a new query.
     label: 'the default 24h range',
     entry: '/traces',
@@ -361,5 +369,109 @@ test.each([
       'The trace store is temporarily unavailable.'
     )
     expect(view.getByText('GET /synthetic')).toBeTruthy()
+  }
+)
+
+// A refresh refused because the viewer lost access to the project (403)
+// clears the rows they may no longer read, and their count, instead of
+// keeping them under the error as a passing failure would.
+test.each([
+  { label: 'the default 24h range', entry: '/traces' },
+  {
+    label: 'a custom range',
+    entry: `/traces?range=${encodeURIComponent(
+      'custom:2026-01-01T00:00:00.000Z/2026-01-02T00:00:00.000Z'
+    )}`,
+  },
+])(
+  'a refresh refused for lost access clears the loaded traces ($label)',
+  async ({ entry }) => {
+    let summaries = 0
+    client.setConfig({
+      baseUrl: 'https://console.example.test/api',
+      fetch: Object.assign(
+        (input: RequestInfo | URL) => {
+          const url = new URL(input instanceof Request ? input.url : input)
+          if (url.pathname.endsWith('/otel/has-traces/17'))
+            return Promise.resolve(Response.json({ has_traces: true }))
+          if (url.pathname.endsWith('/otel/trace-summaries')) {
+            summaries += 1
+            if (summaries === 1)
+              return Promise.resolve(
+                Response.json({
+                  data: [
+                    {
+                      trace_id: loadedTraceId,
+                      root_span_name: 'GET /synthetic',
+                      service_name: 'synthetic-api',
+                      kind: 'server',
+                      status_code: 'OK',
+                      duration_ms: 12,
+                      span_count: 3,
+                      error_count: 0,
+                      start_time: '2026-01-01T00:00:00Z',
+                    },
+                  ],
+                  total: 1,
+                })
+              )
+            return Promise.resolve(
+              Response.json(
+                {
+                  type: 'about:blank',
+                  title: 'Forbidden',
+                  status: 403,
+                  detail: 'You no longer have access to project 17.',
+                },
+                {
+                  status: 403,
+                  headers: { 'content-type': 'application/problem+json' },
+                }
+              )
+            )
+          }
+          return new Promise<Response>(() => {})
+        },
+        { preconnect: fetch.preconnect }
+      ),
+    })
+    const bar = {
+      environments: [],
+      selection: { environment: null, all: true, source: 'default' },
+      select: () => {},
+    } as unknown as ProjectEnvironmentContextValue
+    const view = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <MemoryRouter initialEntries={[entry]}>
+          <BreadcrumbProvider>
+            <ProjectEnvironmentContext.Provider value={bar}>
+              <TracesList
+                project={{ id: 17, slug: 'synthetic' } as ProjectResponse}
+              />
+            </ProjectEnvironmentContext.Provider>
+          </BreadcrumbProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+
+    expect(await view.findByText('GET /synthetic')).toBeTruthy()
+    expect(view.container.textContent).toContain('1 trace')
+    await waitFor(() =>
+      expect(
+        (view.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement)
+          .disabled
+      ).toBe(false)
+    )
+    fireEvent.click(view.getByRole('button', { name: 'Refresh' }))
+    expect(await view.findByText('Could not load traces')).toBeTruthy()
+    expect(view.container.textContent).toContain(
+      'You no longer have access to project 17.'
+    )
+    expect(view.queryByText('GET /synthetic')).toBeNull()
+    expect(view.container.textContent).not.toContain('1 trace')
   }
 )
