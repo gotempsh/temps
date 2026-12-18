@@ -12094,6 +12094,13 @@ async fn test_status_monitor_failure_threshold_default_and_reverse() -> anyhow::
     Migrator::up(&db, None).await?;
     roll_back_through(&db, MIGRATION).await?;
     assert!(!column_exists(&db, "status_monitors", "failure_threshold").await?);
+    assert!(!column_exists(&db, "status_checks", "checked_subject").await?);
+    // A constraint of the same name on another table does not stand in for
+    // the range check on this one.
+    db.execute_unprepared(
+        "ALTER TABLE projects ADD CONSTRAINT status_monitors_failure_threshold_range CHECK (true)",
+    )
+    .await?;
     db.execute_unprepared(
         "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
          VALUES (1, 'Sample site', 'sample-site', 'sample', 'example', '/', 'main', 'static', now(), now()); \
@@ -12103,6 +12110,7 @@ async fn test_status_monitor_failure_threshold_default_and_reverse() -> anyhow::
     .await?;
 
     Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "status_checks", "checked_subject").await?);
     let threshold = |id: i32| {
         let db = &db;
         async move {
@@ -12143,6 +12151,10 @@ async fn test_status_monitor_failure_threshold_default_and_reverse() -> anyhow::
     roll_back_through(&db, MIGRATION).await?;
     assert!(
         !column_exists(&db, "status_monitors", "failure_threshold").await?,
+        "dropped by down"
+    );
+    assert!(
+        !column_exists(&db, "status_checks", "checked_subject").await?,
         "dropped by down"
     );
     // And up again, with the rows that exist by now.

@@ -131,34 +131,6 @@ impl MonitorState {
     };
 }
 
-/// What a monitor's checks are evidence about: where and how they probe
-/// (including the encrypted request, which a target update rewrites only when
-/// the request changes) and what counts as up. Failed checks of another target or path do not count
-/// towards opening an outage of this one; the threshold and the name are left
-/// out, so changing them keeps the count.
-fn checked_subject(monitor: &status_monitors::Model) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    monitor.environment_id.hash(&mut hasher);
-    monitor.check_kind.hash(&mut hasher);
-    monitor.target.hash(&mut hasher);
-    monitor.request_encrypted.hash(&mut hasher);
-    monitor
-        .check_spec
-        .as_ref()
-        .map(ToString::to_string)
-        .hash(&mut hasher);
-    monitor.check_path.hash(&mut hasher);
-    monitor.check_path_revision.hash(&mut hasher);
-    monitor
-        .accepted_statuses
-        .as_ref()
-        .map(ToString::to_string)
-        .hash(&mut hasher);
-    monitor.probe_from_nodes.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// The state a check leaves, and the status it moved from when the change is one to report.
 fn advance(
     previous: Option<&MonitorState>,
@@ -262,8 +234,6 @@ pub struct OutageDetectionService {
     /// The last check `scan_monitors` judged for each monitor, so reading the
     /// same check again on the next scan does not count it twice.
     scanned_checks: RwLock<HashMap<i32, i32>>,
-    /// [`checked_subject`] of each monitor when its last check was judged.
-    checked_subjects: RwLock<HashMap<i32, u64>>,
     /// Number of consecutive failures before triggering alert
     failure_threshold: u32,
     /// Minimum time between alerts for same monitor (to avoid spam)
@@ -284,7 +254,6 @@ impl OutageDetectionService {
             monitor_states: RwLock::new(HashMap::new()),
             reviewed_unverified: RwLock::new(HashMap::new()),
             scanned_checks: RwLock::new(HashMap::new()),
-            checked_subjects: RwLock::new(HashMap::new()),
             failure_threshold: 1, // Alert on first failure
             alert_cooldown: Duration::minutes(5),
         }
@@ -410,13 +379,24 @@ impl OutageDetectionService {
 
     /// How many of a monitor's saved checks failed in a row, up to and
     /// including the check being judged (`up_to_check`, else the latest
-    /// saved), counting at most `limit`. Checks saved after the judged one
-    /// are not read: when the detector lags behind the scheduler, a later
-    /// success must not cancel the failures before it. Checks that say
-    /// nothing about the application are skipped, as the detector skips them.
+    /// saved), counting at most `limit`. This is the authoritative count: it
+    /// confirms an outage as well as cancelling one, so a completion that
+    /// never reached this process (a failed send, a lagging or restarted
+    /// listener) loses no failure and hides no success.
+    ///
+    /// - Checks saved after the judged one are not read: when the detector
+    ///   lags behind the scheduler, a later success must not cancel the
+    ///   failures before it.
+    /// - A check of another target ([`status_monitors::Model::checked_subject`])
+    ///   ends the run: failures of a replaced target prove nothing about the
+    ///   current one. A check saved without a subject counts for the current
+    ///   target.
+    /// - Checks that say nothing about the application, and checks saved
+    ///   while a maintenance window covered the monitor (which the detector
+    ///   ignored), are skipped: they neither count nor break the run.
     async fn stored_failures_in_a_row(
         &self,
-        monitor_id: i32,
+        monitor: &status_monitors::Model,
         up_to_check: Option<i32>,
         limit: u32,
     ) -> Result<u32, OutageError> {
@@ -428,7 +408,7 @@ impl OutageDetectionService {
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 r#"
-                SELECT c.status
+                SELECT c.status, c.checked_subject
                 FROM status_checks c
                 WHERE c.monitor_id = $1
                   AND c.status NOT IN ($2, $3, 'not_applicable')
@@ -438,11 +418,23 @@ impl OutageDetectionService {
                         AND judged.monitor_id = $1
                         AND (c.checked_at, c.id) > (judged.checked_at, judged.id)
                   )
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM status_page_maintenance_monitors mm
+                      JOIN status_page_maintenances m ON m.id = mm.maintenance_id
+                      JOIN status_page_monitors spm
+                        ON spm.status_page_id = m.status_page_id
+                       AND spm.monitor_id = mm.monitor_id
+                      WHERE mm.monitor_id = c.monitor_id
+                        AND (m.cancelled_at IS NULL OR m.cancelled_at > c.checked_at)
+                        AND m.starts_at <= c.checked_at
+                        AND m.ends_at > c.checked_at
+                  )
                 ORDER BY c.checked_at DESC, c.id DESC
                 LIMIT $5
                 "#,
                 [
-                    monitor_id.into(),
+                    monitor.id.into(),
                     NO_ADDRESS_CHECK_STATUS.into(),
                     UNVERIFIED_CHECK_STATUS.into(),
                     up_to_check.into(),
@@ -450,10 +442,14 @@ impl OutageDetectionService {
                 ],
             ))
             .await?;
+        let subject = monitor.checked_subject();
         let mut failed: u32 = 0;
         for row in rows {
             let status: String = row.try_get("", "status")?;
-            if !MonitorStatus::from_str(&status).is_outage() {
+            let checked: Option<i64> = row.try_get("", "checked_subject")?;
+            if checked.is_some_and(|checked| checked != subject)
+                || !MonitorStatus::from_str(&status).is_outage()
+            {
                 break;
             }
             failed = failed.saturating_add(1);
@@ -536,12 +532,13 @@ impl OutageDetectionService {
         // stores no state, so the next check tries again.
         let threshold = self.failure_threshold_of(&monitor);
         // Completions can go missing (a send that failed after the check was
-        // saved, a lagging queue), and a missed one may have been a success.
-        // The saved history is what proves the failures came in a row, so a
-        // failed check of a monitor that waits for several reads it first.
+        // saved, a lagging or restarted listener), and a missed one may have
+        // been a failure or a success. The saved history is what proves the
+        // failures came in a row, so a failed check of a monitor that waits
+        // for several is judged on it.
         let stored_failures = if status.is_outage() && threshold > 1 {
             Some(
-                self.stored_failures_in_a_row(monitor_id, check_id, threshold)
+                self.stored_failures_in_a_row(&monitor, check_id, threshold)
                     .await?,
             )
         } else {
@@ -555,44 +552,35 @@ impl OutageDetectionService {
         };
 
         let mut states = self.monitor_states.write().await;
-        let mut previous_state = states.get(&monitor_id).cloned().or(restored);
-        // Failures counted against another target or path prove nothing
-        // about this one: the count starts again, an open outage stays.
-        let subject = checked_subject(&monitor);
-        let previous_subject = self
-            .checked_subjects
-            .write()
-            .await
-            .insert(monitor_id, subject);
-        if let Some(state) = previous_state.as_mut() {
-            if previous_subject.is_some_and(|previous| previous != subject)
-                && !state.status.is_outage()
-            {
-                state.consecutive_failures = 0;
-            }
-        }
+        let previous_state = states.get(&monitor_id).cloned().or(restored);
 
         let (mut next, mut transition_from) = advance(previous_state.as_ref(), status, threshold);
         let previous_status = previous_state
             .as_ref()
             .map_or(MonitorStatus::Operational, |state| state.status);
-        if let Some(stored) = stored_failures {
-            let opens = next.status.is_outage() && !previous_status.is_outage();
-            if opens && stored < threshold {
+        // While no outage is open, the saved history alone decides whether
+        // this failure opens one, whatever the completions received so far.
+        if let Some(stored) = stored_failures.filter(|_| !previous_status.is_outage()) {
+            let opens = stored >= threshold;
+            if !opens {
                 debug!(
                     monitor_id,
                     stored, threshold, "the saved checks do not show enough failures in a row"
                 );
-                next = MonitorState {
-                    status: previous_status,
-                    active_incident_id: None,
-                    consecutive_failures: stored,
-                    unresolved_alarm: previous_state
-                        .as_ref()
-                        .and_then(|state| state.unresolved_alarm),
-                };
-                transition_from = None;
             }
+            next = MonitorState {
+                status: if opens { status } else { previous_status },
+                active_incident_id: None,
+                consecutive_failures: stored,
+                unresolved_alarm: if opens {
+                    None
+                } else {
+                    previous_state
+                        .as_ref()
+                        .and_then(|state| state.unresolved_alarm)
+                },
+            };
+            transition_from = opens.then_some(previous_status);
         }
         let event = transition_from.map(|previous_status| OutageEvent {
             monitor_id,
@@ -1078,10 +1066,6 @@ impl OutageDetectionService {
             .write()
             .await
             .retain(|id, _| active_ids.contains(id));
-        self.checked_subjects
-            .write()
-            .await
-            .retain(|id, _| active_ids.contains(id));
         {
             let mut states = self.monitor_states.write().await;
             let before = states.len();
@@ -1179,25 +1163,9 @@ impl OutageDetectionService {
             .collect()
     }
 
-    /// Forget the failed checks counted towards opening an outage, for one
-    /// monitor or for all of them. A completion this service did not judge
-    /// may have been a successful check, so the failures before it no longer
-    /// prove that the next one is consecutive. An open outage is kept.
-    async fn forget_unconfirmed_failures(&self, monitor_id: Option<i32>) {
-        let mut states = self.monitor_states.write().await;
-        for (id, state) in states.iter_mut() {
-            if monitor_id.is_none_or(|monitor_id| monitor_id == *id) && !state.status.is_outage() {
-                state.consecutive_failures = 0;
-            }
-        }
-    }
-
     /// Clear cached state for a monitor (e.g., when monitor is deleted)
     pub async fn clear_monitor_state(&self, monitor_id: i32) {
-        let mut states = self.monitor_states.write().await;
-        states.remove(&monitor_id);
-        drop(states);
-        self.checked_subjects.write().await.remove(&monitor_id);
+        self.monitor_states.write().await.remove(&monitor_id);
     }
 
     /// Retire HTTP state after an environment adopts a portless worker. No
@@ -1337,7 +1305,6 @@ WHERE NOT EXISTS (
                                 "Failed to process status check for monitor {}: {:?}",
                                 job.monitor_id, e
                             );
-                            self.forget_unconfirmed_failures(Some(job.monitor_id)).await;
                         }
                     }
                 }
@@ -1346,8 +1313,8 @@ WHERE NOT EXISTS (
                 }
                 Err(e) => {
                     error!("Error receiving job in outage detection service: {:?}", e);
-                    // A missed completion may have been a successful check.
-                    self.forget_unconfirmed_failures(None).await;
+                    // Nothing to forget: a missed completion is still in the
+                    // saved history, which counts the failures in a row.
                     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
                 }
             }
@@ -1849,29 +1816,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_target_or_request_is_another_subject_and_a_rename_is_not() {
-        let monitor = make_status_monitor_model(1, Some(1));
-        let subject = checked_subject(&monitor);
-        let same = status_monitors::Model {
-            name: "renamed".into(),
-            failure_threshold: Some(4),
-            ..monitor.clone()
-        };
-        assert_eq!(checked_subject(&same), subject);
-        let changes: [fn(&mut status_monitors::Model); 4] = [
-            |m| m.target = Some("https://other.example.test/".into()),
-            |m| m.request_encrypted = Some("another request".into()),
-            |m| m.check_path = Some("/healthz".into()),
-            |m| m.check_spec = Some(serde_json::json!({ "method": "HEAD" })),
-        ];
-        for (index, change) in changes.iter().enumerate() {
-            let mut changed = monitor.clone();
-            change(&mut changed);
-            assert_ne!(checked_subject(&changed), subject, "change {index}");
-        }
-    }
-
-    #[test]
     fn the_monitor_threshold_overrides_the_service_default() {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         let service = OutageDetectionService::new(
@@ -2195,6 +2139,7 @@ pub(crate) mod tests {
                 response_time_ms: None,
                 error_message: Some("Nothing to check".to_string()),
                 http_status: None,
+                checked_subject: None,
                 created_at: Utc::now(),
             };
             let db = Arc::new(

@@ -722,6 +722,8 @@ struct MonitorProbeSnapshot {
     monitor_id: i32,
     deployment_id: i32,
     monitor_updated_at: temps_core::UtcDateTime,
+    /// What the probe checked, saved with its result.
+    checked_subject: i64,
 }
 
 /// Service for performing health checks on monitored environments
@@ -1340,6 +1342,7 @@ impl HealthCheckService {
             response_time_ms: Set(outcome.response_time_ms),
             checked_at: Set(Utc::now()),
             error_message: Set(outcome.message.clone()),
+            checked_subject: Set(Some(monitor.checked_subject())),
             ..Default::default()
         };
         let txn = db.begin().await?;
@@ -1485,6 +1488,7 @@ impl HealthCheckService {
             monitor_id: monitor.id,
             deployment_id: current_deployment_id,
             monitor_updated_at: monitor.updated_at,
+            checked_subject: monitor.checked_subject(),
         };
 
         // ADR-096: without configured ingress, remote workloads use their
@@ -2190,6 +2194,7 @@ impl HealthCheckService {
             checked_at: Set(Utc::now()),
             error_message: Set(error_message.clone()),
             http_status: Set(http_status.and_then(|code| i16::try_from(code).ok())),
+            checked_subject: Set(Some(probe.checked_subject)),
             ..Default::default()
         };
 
@@ -3805,6 +3810,7 @@ mod tests {
                         "HTTP monitoring does not apply to a background worker".into(),
                     ),
                     http_status: None,
+                    checked_subject: None,
                 }]])
                 .into_connection(),
         );
@@ -3944,6 +3950,7 @@ mod tests {
                 response_time_ms: None,
                 error_message: None,
                 http_status: None,
+                checked_subject: None,
             }]])
             .append_exec_results([sea_orm::MockExecResult {
                 last_insert_id: 1,
@@ -5206,6 +5213,7 @@ mod tests {
                     response_time_ms: None,
                     error_message: Some("DNS resolution failed".into()),
                     http_status: None,
+                    checked_subject: None,
                 }]])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 1,
@@ -5475,6 +5483,7 @@ mod tests {
                 monitor_id: monitor.id,
                 deployment_id: deployment.id,
                 monitor_updated_at: monitor.updated_at,
+                checked_subject: monitor.checked_subject(),
             },
             CheckOutcome::new(
                 "major_outage",
@@ -5587,6 +5596,7 @@ mod tests {
                 monitor_id: monitor.id,
                 deployment_id: old_deployment.id,
                 monitor_updated_at: monitor.updated_at,
+                checked_subject: monitor.checked_subject(),
             },
             CheckOutcome::new(
                 "major_outage",
@@ -5618,6 +5628,7 @@ mod tests {
                 monitor_id: monitor.id,
                 deployment_id: current_deployment.id,
                 monitor_updated_at: probed_monitor_updated_at,
+                checked_subject: monitor.checked_subject(),
             },
             CheckOutcome::new(
                 "major_outage",
@@ -5719,6 +5730,7 @@ mod tests {
             monitor_id: 1,
             deployment_id: deployment.id,
             monitor_updated_at: Utc::now(),
+            checked_subject: 0,
         };
         let sql = |statement: String| {
             let db = db.clone();

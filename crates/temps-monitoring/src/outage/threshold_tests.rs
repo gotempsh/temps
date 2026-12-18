@@ -210,31 +210,31 @@ async fn a_scan_counts_each_failed_check_once() {
     assert_eq!(i.open_incidents().await, 1);
 }
 
-/// A completion that was not received may have been a successful check, so the
-/// failures counted before it no longer prove the next one is consecutive.
+/// A completion that was not received is still in the saved history: the
+/// failure it reported counts towards the run, so it loses no outage.
 #[tokio::test]
-async fn a_failed_receive_starts_the_count_again() {
+async fn a_failed_receive_loses_no_failure() {
     let Some(i) = installation().await else {
         return;
     };
     i.set_failure_threshold(Some(2)).await;
     i.check("down", Some(REFUSED), 2).await;
-    i.check("down", Some(REFUSED), 1).await;
-    let down = || {
+    let second = i.check("down", Some(REFUSED), 1).await;
+    let down = |check_id: i32| {
         Ok(Job::StatusCheckCompleted(
             temps_core::StatusCheckCompletedJob {
                 monitor_id: i.monitor_id,
                 status: "down".into(),
                 error_message: Some(REFUSED.into()),
-                check_id: None,
+                check_id: Some(check_id),
             },
         ))
     };
+    // The first completion is lost; the receive fails instead.
     let jobs = Jobs(
         [
-            down(),
             Err(temps_core::QueueError::ReceiveError("lagged by 1".into())),
-            down(),
+            down(second),
         ]
         .into(),
     );
@@ -243,12 +243,38 @@ async fn a_failed_receive_starts_the_count_again() {
         i.service.clone().start_monitoring(Box::new(jobs)),
     )
     .await;
-    assert_eq!(i.open_incidents().await, 0);
-    assert!(i.sent().is_empty(), "{:?}", i.sent());
+    assert_eq!(
+        i.open_incidents().await,
+        1,
+        "two failures in a row were saved"
+    );
+    assert_eq!(i.down_notifications(), OUTAGE_NOTIFICATIONS);
+}
 
-    i.check("down", Some(REFUSED), 0).await;
-    i.report("down", Some(REFUSED)).await;
-    assert_eq!(i.open_incidents().await, 1, "two in a row once received");
+/// A listener that restarts between two failures remembers nothing, and the
+/// second failure still opens the outage: the first one is saved.
+#[tokio::test]
+async fn a_restart_between_failures_loses_no_failure() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    assert!(i.checked(MonitorStatus::Down).await.is_none());
+
+    let restarted = i.restarted();
+    let second = i.check("down", Some(REFUSED), 0).await;
+    let opened = restarted
+        .process_check(
+            i.monitor_id,
+            Some(second),
+            MonitorStatus::Down,
+            Some(REFUSED.into()),
+        )
+        .await
+        .unwrap()
+        .expect("the second failure in a row");
+    assert_eq!(opened.previous_status, MonitorStatus::Operational);
+    assert_eq!(i.open_incidents().await, 1);
 }
 
 /// A failure of the old target does not count towards an outage of the new
@@ -391,4 +417,147 @@ async fn an_alarm_left_firing_is_resolved_when_a_raised_threshold_opens_no_outag
 
     // Resolved once: the next success says nothing.
     assert!(i.checked(MonitorStatus::Operational).await.is_none());
+}
+
+/// A failure of the old target that the detector reads after the target was
+/// replaced still belongs to the old target: it does not count towards an
+/// outage of the new one.
+#[tokio::test]
+async fn a_failure_judged_after_its_target_was_replaced_counts_for_the_old_one() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    let old = i.check("down", Some(REFUSED), 1).await;
+    status_monitors::ActiveModel {
+        id: Set(i.monitor_id),
+        check_path: Set(Some("/healthz".into())),
+        ..Default::default()
+    }
+    .update(i.db.as_ref())
+    .await
+    .unwrap();
+    // The old target's completion arrives late.
+    assert!(i
+        .service
+        .process_check(
+            i.monitor_id,
+            Some(old),
+            MonitorStatus::Down,
+            Some(REFUSED.into())
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_none(),
+        "the first failure of the new path"
+    );
+    assert_eq!(i.open_incidents().await, 0);
+    assert!(i.sent().is_empty(), "{:?}", i.sent());
+
+    assert!(i.checked(MonitorStatus::Down).await.is_some());
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// A deploy that writes the same probe path again changes nothing that is
+/// checked, so the failures before it still count.
+#[tokio::test]
+async fn storing_the_same_path_again_keeps_the_count() {
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    let monitor = status_monitors::Entity::find_by_id(i.monitor_id)
+        .one(i.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(i.checked(MonitorStatus::Down).await.is_none());
+    status_monitors::ActiveModel {
+        id: Set(i.monitor_id),
+        check_path: Set(monitor.check_path.clone()),
+        check_path_revision: Set(monitor.check_path_revision + 1),
+        ..Default::default()
+    }
+    .update(i.db.as_ref())
+    .await
+    .unwrap();
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_some(),
+        "the second failure in a row of the same path"
+    );
+    assert_eq!(i.open_incidents().await, 1);
+}
+
+/// A success saved while a maintenance window covered the monitor (which the
+/// detector ignored) does not break the run of failures around the window.
+#[tokio::test]
+async fn a_check_saved_during_maintenance_does_not_break_the_run() {
+    use temps_entities::{
+        status_page_maintenance_monitors, status_page_maintenances, status_page_monitors,
+        status_pages,
+    };
+    let Some(i) = installation().await else {
+        return;
+    };
+    i.set_failure_threshold(Some(2)).await;
+    let now = Utc::now();
+    let page = status_pages::ActiveModel {
+        slug: Set("status".into()),
+        title: Set("Status".into()),
+        is_published: Set(true),
+        theme: Set("light".into()),
+        show_uptime_percentage: Set(true),
+        show_response_times: Set(true),
+        subscriptions_enabled: Set(false),
+        subscription_sender_scoped: Set(false),
+        password_version: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(i.db.as_ref())
+    .await
+    .unwrap();
+    status_page_monitors::ActiveModel {
+        status_page_id: Set(page.id),
+        monitor_id: Set(i.monitor_id),
+        display_name: Set("app".into()),
+        position: Set(0),
+        counts_unreachable: Set(false),
+        created_at: Set(now),
+        ..Default::default()
+    }
+    .insert(i.db.as_ref())
+    .await
+    .unwrap();
+    let window = status_page_maintenances::ActiveModel {
+        status_page_id: Set(page.id),
+        title: Set("Database upgrade".into()),
+        starts_at: Set(now - Duration::minutes(25)),
+        ends_at: Set(now - Duration::minutes(15)),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(i.db.as_ref())
+    .await
+    .unwrap();
+    status_page_maintenance_monitors::ActiveModel {
+        maintenance_id: Set(window.id),
+        monitor_id: Set(i.monitor_id),
+    }
+    .insert(i.db.as_ref())
+    .await
+    .unwrap();
+
+    i.check("down", Some(REFUSED), 30).await;
+    // Saved while the window was on; the detector ignored its completion.
+    i.check("operational", None, 20).await;
+    assert!(
+        i.checked(MonitorStatus::Down).await.is_some(),
+        "the second failure in a row outside the window"
+    );
+    assert_eq!(i.open_incidents().await, 1);
 }

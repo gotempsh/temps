@@ -850,8 +850,18 @@ impl MonitorService {
             }
         }
 
-        let mut update = status_monitors::Entity::update_many()
-            .col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()));
+        // `updated_at` is the token that discards a probe result a change made
+        // stale. A running probe checks the same thing whatever the failure
+        // threshold, so an edit of the threshold alone keeps it: a recovery
+        // in flight is still recorded.
+        let only_threshold = name.is_none()
+            && request.check_interval_seconds.is_none()
+            && request.check_path.is_none()
+            && accepted_statuses.is_none();
+        let mut update = status_monitors::Entity::update_many();
+        if !only_threshold {
+            update = update.col_expr(status_monitors::Column::UpdatedAt, Expr::value(Utc::now()));
+        }
         if let Some(name) = name {
             update = update.col_expr(status_monitors::Column::Name, Expr::value(name));
         }
@@ -4649,6 +4659,10 @@ mod tests {
             .unwrap();
         assert_eq!(updated.failure_threshold, 5);
         assert_eq!(updated.name, "Default", "only the threshold changes");
+        assert_eq!(
+            updated.updated_at, default.updated_at,
+            "a probe running when only the threshold changed still records its result"
+        );
         for out_of_range in [0, -1, 11] {
             let error = service
                 .update_monitor(default.id, threshold(out_of_range))
@@ -4677,6 +4691,20 @@ mod tests {
         assert_eq!(reset.failure_threshold, 1);
         let stored = service.find_monitor_model(default.id).await.unwrap();
         assert_eq!(stored.failure_threshold, None, "NULL, not 1");
+
+        // An edit of anything else with it still moves the token.
+        let renamed = service
+            .update_monitor(
+                default.id,
+                UpdateMonitorRequest {
+                    name: Some("Renamed".into()),
+                    failure_threshold: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(renamed.updated_at > default.updated_at, "{renamed:?}");
     }
 
     /// Due an hour from now, so an update that reschedules has something to

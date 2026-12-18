@@ -98,12 +98,10 @@ impl OutageDetectionService {
                 MonitorStatus::Degraded
             };
             if checked.is_outage() {
-                // One failure short of the threshold: this check opens it,
-                // unless the saved checks show fewer failures in a row (the
-                // threshold was raised since). Then the alarm stays
-                // remembered, so the next success still resolves it.
+                // The saved checks decide whether this failure opens the
+                // outage again. Until one does, the alarm is remembered, so
+                // the next success still resolves it.
                 return MonitorState {
-                    consecutive_failures: threshold - 1,
                     unresolved_alarm: Some(alarmed),
                     ..MonitorState::OPERATIONAL
                 };

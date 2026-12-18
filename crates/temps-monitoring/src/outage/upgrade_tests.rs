@@ -156,6 +156,11 @@ fn started(db: &Arc<DatabaseConnection>, sent: &Arc<Sent>) -> Arc<OutageDetectio
 }
 
 impl Installation {
+    /// Another process on the same database, as after a restart.
+    pub(super) fn restarted(&self) -> Arc<OutageDetectionService> {
+        started(&self.db, &self.sent)
+    }
+
     async fn incident(&self, status: &str, message: Option<&str>, hours_ago: i64) -> i32 {
         let started = Utc::now() - Duration::hours(hours_ago);
         status_incidents::ActiveModel {
@@ -200,9 +205,15 @@ impl Installation {
         .id
     }
 
-    /// Save a check; its id.
+    /// Save a check of the monitor's current target, as the scheduler does; its id.
     pub(super) async fn check(&self, status: &str, message: Option<&str>, minutes_ago: i64) -> i32 {
+        let monitor = status_monitors::Entity::find_by_id(self.monitor_id)
+            .one(self.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
         status_checks::ActiveModel {
+            checked_subject: Set(Some(monitor.checked_subject())),
             monitor_id: Set(self.monitor_id),
             status: Set(status.into()),
             checked_at: Set(Utc::now() - Duration::minutes(minutes_ago)),
