@@ -578,13 +578,28 @@ async fn postgres_planner_rechecks_consent_and_preserves_other_services_on_revoc
             "healthy bearer grant survives GitHub outage"
         );
     }
-    // The policy enforced is the service revision a grant references, never
-    // the copy the grant row carries (ADR-131).
-    db.execute_unprepared(
-        r#"UPDATE access_grants SET policy_snapshot='{"origin":"https://copy.invalid","path_prefixes":["/"],"methods":["GET"]}'"#,
-    )
+    // A grant is enforced only while the revision it references is the policy
+    // it was approved with. Phase 1 could amend a revision in place, so a
+    // grant whose approval differs fails closed instead of being enforced
+    // with a policy nobody consented to (ADR-131).
+    let mismatched = grants[0].grant_id.clone();
+    db.execute_unprepared(&format!(
+        r#"UPDATE access_grants SET policy_snapshot='{{"origin":"https://copy.invalid","path_prefixes":["/"],"methods":["GET"]}}' WHERE id='{mismatched}'"#,
+    ))
     .await
     .unwrap();
+    let plan = planner.prepare(identity.boot_id).await.unwrap();
+    assert_eq!(plan.bindings.len(), 1);
+    assert_eq!(plan.bindings[0].plan.grants().len(), 1);
+    assert_ne!(plan.bindings[0].plan.grants()[0].grant_id(), mismatched);
+    assert!(!format!("{plan:?}").contains("copy.invalid"));
+    db.execute_unprepared(&format!(
+        "UPDATE access_grants g SET policy_snapshot=rev.policy FROM access_service_revisions rev \
+         WHERE rev.service_id=g.service_id AND rev.revision=g.service_version AND g.id='{mismatched}'"
+    ))
+    .await
+    .unwrap();
+    // The rules come from the referenced revision.
     let plan = planner.prepare(identity.boot_id).await.unwrap();
     assert_eq!(plan.bindings.len(), 1);
     assert_eq!(plan.bindings[0].plan.grants().len(), 2);
@@ -600,7 +615,6 @@ async fn postgres_planner_rechecks_consent_and_preserves_other_services_on_revoc
             .collect::<Vec<_>>()
     );
     assert!(rules.contains("api.example.com"), "{rules}");
-    assert!(!rules.contains("copy.invalid"), "{rules}");
     for grant in &grants {
         let prepared = plan.bindings[0]
             .plan

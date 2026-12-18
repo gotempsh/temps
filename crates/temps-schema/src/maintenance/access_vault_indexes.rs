@@ -86,6 +86,12 @@ const INDEXES: &[(&str, &str, &str)] = &[
         "access_sessions",
         "(access_consumer_id,created_at DESC,id DESC)",
     ),
+    // The api_keys foreign key's cascade looks a key's consumer up here.
+    (
+        "access_consumers_api_key",
+        "access_consumers",
+        "(api_key_id) WHERE api_key_id IS NOT NULL",
+    ),
 ];
 
 pub(super) async fn build<F>(connection: &mut sqlx::PgConnection, progress: &F) -> SchemaResult<()>

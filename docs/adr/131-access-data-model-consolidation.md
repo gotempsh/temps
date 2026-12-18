@@ -152,7 +152,13 @@ be rebuilt.
   - a session approves the services, name and lifetime of the pinned bundle
     revision, and lists show the name that revision had;
   - a grant enforces, and responses show, the policy of the service
-    revision it references, never its `policy_snapshot` copy;
+    revision it references, never its `policy_snapshot` copy. Phase 1 still
+    amended a revision when a service changed without a new version, so a
+    grant approved before such an amendment no longer matches its revision.
+    The worker planner keeps the check the old code made: a grant is
+    enforced only while its revision's policy equals its `policy_snapshot`.
+    A mismatched grant is not enforced and needs fresh consent, and the
+    check goes when phase 4 drops the column;
   - membership checks (bundle contents, retirement, audit scopes, project
     visibility) read `access_vault_services`. Vault responses still list
     `service_ids` in their saved order until phase 3, since membership rows
@@ -176,12 +182,22 @@ be rebuilt.
   `sandbox_access_services` to `access_services`. A writable view keeps the
   old names, with the old columns, for the previous binary, as ADR-103 did
   for runtime records. Trigger functions that named the old tables are
-  rewritten to the new names.
+  rewritten to the new names. Plain reads and writes work through a view,
+  but table maintenance does not: the previous binary's post-migration step
+  builds indexes and validates constraints under the old names, so while it
+  still runs against the new schema (during a rolling upgrade, or after a
+  binary-only rollback) that step logs a warning and retries. Serving is not
+  affected, and the new binary builds and validates the same objects on the
+  renamed tables; a binary rollback should also roll the schema back.
 - Revisions become strict: a content change without a new version is
   refused (SQLSTATE 23000), from the service code and from manual SQL alike.
 - ADR-130's API key consumers land here, as a second kind in
   `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
   issues one until ADR-130 phase 2. The downgrade refuses while one exists.
+  The table has a row per sandbox, so its new foreign key and checks are
+  added `NOT VALID` and its `api_key_id` index is built concurrently, both
+  by the post-migration maintenance. The column needs no unique index: the
+  consumer ID, the primary key, is derived from it.
 
 **Phase 3: arrays become derived.**
 - The service code stops writing `service_ids` and `grant_ids`.

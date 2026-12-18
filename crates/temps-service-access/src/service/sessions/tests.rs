@@ -525,6 +525,20 @@ async fn sessions_reference_their_consumer_and_read_approved_revisions() {
         ),
         "{refused}"
     );
+
+    // Revocation answers with the approved name too, the first time and on
+    // a repeated request.
+    let revoked = service
+        .revoke_session(9711, &issued.id, 9711, false)
+        .await
+        .unwrap();
+    assert!(revoked.revoked_at.is_some());
+    assert_eq!(revoked.bundle_name, "Approved name");
+    let again = service
+        .revoke_session(9711, &issued.id, 9711, false)
+        .await
+        .unwrap();
+    assert_eq!(again.bundle_name, "Approved name");
     test.cleanup().await;
 }
 
