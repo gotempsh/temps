@@ -1001,7 +1001,78 @@ async fn a_lost_source_object_of_an_unfinished_merge_keeps_its_lines() {
     assert_eq!(fx.live_lines().await, 200, "every line readable, once");
 }
 
+/// A store that answers "not found" for every object, as a missing or
+/// misnamed bucket does, and whose listing fails (`None`) or comes back
+/// empty.
+struct NothingThere {
+    inner: Arc<dyn LogStorage>,
+    listing: Option<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl LogStorage for NothingThere {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk(key).await
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk_range(key, start, end).await
+    }
+
+    async fn list_chunks(&self, _prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        self.listing
+            .clone()
+            .ok_or_else(|| LogAggregatorError::ChunkListFailed {
+                project_id: 0,
+                service: String::new(),
+                reason: "test: NoSuchBucket".into(),
+            })
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, _key: &str) -> Result<bool, LogAggregatorError> {
+        Ok(false)
+    }
+}
+
+/// Reconciliation never reads "not found" from a store it could not list,
+/// or that lists nothing, as every object being gone: a missing bucket or a
+/// wrong storage setting would otherwise tombstone every live chunk, and GC
+/// would delete the real objects once the setting is fixed.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_tombstones_nothing_when_the_store_cannot_be_listed() {
+    let Some(fx) = SwapFixture::new("reconcile-no-bucket-00038").await else {
+        return;
+    };
+    for listing in [None, Some(Vec::new())] {
+        let storage: Arc<dyn LogStorage> = Arc::new(NothingThere {
+            inner: fx.storage.clone(),
+            listing: listing.clone(),
+        });
+        let report = CompactorService::new(fx.manifests.clone(), storage, None)
+            .reconcile_once()
+            .await;
+        assert_eq!(report.tombstoned, 0, "listing {listing:?}: {report:?}");
+        assert!(report.failed > 0, "listing {listing:?}: {report:?}");
+        assert_eq!(fx.live().await, fx.sources, "listing {listing:?}");
+    }
+}
+
 /// Storage whose reads of one key fail as an outage would, while the object
+/// is still there./// Storage whose reads of one key fail as an outage would, while the object
 /// is still there.
 struct FailingReads {
     inner: Arc<dyn LogStorage>,

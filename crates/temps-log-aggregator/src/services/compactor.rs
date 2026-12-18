@@ -1040,13 +1040,15 @@ impl CompactorService {
     /// §8a.3). Objects without a manifest — a crash between PUT and commit,
     /// or a restored/older Postgres — are re-adopted from their own footer
     /// (the file is self-describing). Live manifests whose object no longer
-    /// exists are tombstoned so searches skip them instead of failing.
+    /// exists are tombstoned so searches skip them instead of failing, but
+    /// only when the store's listing worked and returned objects.
     pub async fn reconcile_once(&self) -> ReconcileReport {
         let mut report = ReconcileReport::default();
 
         // Pass 1: bucket → manifests.
-        match self.storage.list_chunks("logs/").await {
+        let listed = match self.storage.list_chunks("logs/").await {
             Ok(keys) => {
+                let listed = keys.len();
                 // v1 objects have no footer to adopt from and are skipped by
                 // their `.ndjson.zst` suffix; anything else ending in `.zst`
                 // is a v2 candidate (the trailer magic is checked on adopt).
@@ -1074,14 +1076,21 @@ impl CompactorService {
                         }
                     }
                 }
+                Some(listed)
             }
             Err(e) => {
                 error!(error = %e, "reconcile: bucket listing failed");
                 report.failed += 1;
+                None
             }
-        }
+        };
 
-        // Pass 2: manifests → bucket.
+        // Pass 2: manifests → bucket. Only against a store whose listing
+        // worked and holds objects: a missing or misnamed bucket, or a
+        // storage path pointing at an empty directory, answers "not found"
+        // for every object, and tombstoning on that word would hide every
+        // chunk and let GC delete the real objects once the setting is fixed.
+        let store_answered = matches!(listed, Some(n) if n > 0);
         let mut after = 0i64;
         loop {
             let page = match self.manifests.live_after_seq(after, 500).await {
@@ -1093,6 +1102,15 @@ impl CompactorService {
                 }
             };
             if page.is_empty() {
+                break;
+            }
+            if !store_answered {
+                error!(
+                    listed_objects = ?listed,
+                    "reconcile: the log store's listing failed or holds no objects while chunks \
+                     are live; tombstoning none of them. Check the log storage settings"
+                );
+                report.failed += 1;
                 break;
             }
             let mut missing = Vec::new();
