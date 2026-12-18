@@ -9,10 +9,20 @@
 //! compactor merges one container's chunks for one completed UTC day into as
 //! few objects as fit under [`MAX_COMPACTED_BYTES`], so the query planner's
 //! fan-out stays proportional to containers, not to flush ticks. The swap is:
-//! write the merged object → insert its manifest → tombstone the originals.
-//! A crash between the last two steps leaves the originals readable alongside
-//! the merged chunk (a transient duplicate, never a gap); the next run
-//! re-tombstones them because the merged manifest's key is deterministic.
+//! write the merged object (named after the manifest row this merge
+//! creates, so no other pass ever shares it) → insert its manifest → index
+//! it → retire the originals in one transaction, and only if every one of
+//! them is still live. If a purge or retention tombstoned an original
+//! meanwhile, the merged chunk is withdrawn instead, so compaction never
+//! republishes deleted lines. If the retirement fails, the merged chunk is
+//! withdrawn as well once the database confirms it did not commit; a failed
+//! COMMIT is resolved by looking up its transaction's status, and while that
+//! stays unknown the merged chunk is kept, since it may be the only live
+//! copy. A pass that lost its compaction lock stops before retiring
+//! anything. A crash, or an outcome left unknown, between inserting the
+//! manifest and retiring the originals leaves both readable: a duplicate,
+//! never a gap. A later pass over the same day merges the leftover merged
+//! chunk with its originals, so the lines it holds are written twice.
 //!
 //! **GC.** Nothing deletes an object while a reader might be mid-fetch.
 //! Retention and compaction only *tombstone* manifests (`deleted_at`); this
@@ -35,14 +45,19 @@ use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
+use crate::store::manifest::{CompactionLease, Inserted, Retirement};
 use crate::store::manifest::{Manifest, ManifestRepo};
 use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
-use sha2::{Digest, Sha256};
 
 /// A tombstoned manifest must be at least this old before its object is
 /// deleted. Longer than any search budget by a wide margin.
 pub const GC_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// Attempts at tombstoning a merged chunk that could not be swapped in, and
+/// the delay before the first retry (doubling after each).
+const WITHDRAW_ATTEMPTS: u32 = 4;
+const WITHDRAW_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Containers with fewer live chunks than this in a day are left alone.
 const MIN_CHUNKS_TO_COMPACT: u32 = 4;
@@ -252,6 +267,87 @@ impl CompactorService {
         self
     }
 
+    /// Take back a merged chunk this pass published but could not swap in:
+    /// tombstone its row, so readers stop seeing it and GC removes the object
+    /// after the grace period, and forget its index rows. The tombstone and
+    /// the forget's queue entry commit together ([`ManifestRepo::withdraw`]),
+    /// so a stop before the forget runs leaves it to `ForgetSweeper`. The
+    /// withdrawal is retried a few times; if it still fails, the error is
+    /// logged and returned so the pass counts the container as failed. An
+    /// already tombstoned row (a purge got there first) still has its index
+    /// rows forgotten.
+    async fn withdraw_replacement(
+        &self,
+        id: uuid::Uuid,
+        seq: i64,
+        storage_key: &str,
+    ) -> Result<(), LogAggregatorError> {
+        let retry = temps_core::retry::RetryConfig::new(WITHDRAW_ATTEMPTS)
+            .with_base_delay(WITHDRAW_RETRY_DELAY)
+            .with_max_delay(WITHDRAW_RETRY_DELAY * 4);
+        if let Err(e) = retry.retry(|| self.manifests.withdraw(id)).await {
+            error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; it stays live next to its sources");
+            return Err(e);
+        }
+        self.forget_queued(&[seq], "withdrawn").await;
+        Ok(())
+    }
+
+    /// Finish a merge whose sources were not retired. The replacement is
+    /// the row this pass created, under a key named after that row, so no
+    /// other pass can have retired its sources in favour of it: not a pass
+    /// of an older release that takes no compaction lock, and not one whose
+    /// lock connection was lost. It is withdrawn whenever the sources are
+    /// known to be untouched by this pass, whether a source had already gone
+    /// (a purge, retention or another pass's retirement got there first:
+    /// the replacement holds deleted lines, or duplicates that pass's
+    /// merged chunk) or the transaction did not commit (the replacement is
+    /// a duplicate, or holds lines a purge removed meanwhile). Withdrawing
+    /// also forgets its index rows, even when a purge already tombstoned it.
+    /// When the commit's outcome is unknown the replacement stays: if the
+    /// sources were retired it is the only live copy of their lines.
+    async fn settle_unretired(
+        &self,
+        retirement: Retirement,
+        id: uuid::Uuid,
+        seq: i64,
+        storage_key: &str,
+    ) -> Result<CompactionReport, LogAggregatorError> {
+        match retirement {
+            Retirement::Retired => Ok(CompactionReport::default()),
+            Retirement::Refused => {
+                warn!(
+                    seq,
+                    storage_key,
+                    "a source chunk was deleted while it was being merged; withdrawing the merged chunk"
+                );
+                self.withdraw_replacement(id, seq, storage_key).await?;
+                Ok(CompactionReport::default())
+            }
+            Retirement::NotApplied(e) => {
+                // A failed withdrawal is logged there; the error that stopped
+                // the swap is the one reported.
+                let _ = self.withdraw_replacement(id, seq, storage_key).await;
+                Err(e)
+            }
+            Retirement::InDoubt(e) => {
+                error!(
+                    seq,
+                    storage_key,
+                    error = %e,
+                    "could not tell whether a merged log chunk's sources were retired; keeping the merged chunk"
+                );
+                // A purge may have tombstoned the merged chunk after its own
+                // forget ran and before this pass indexed it; a tombstoned
+                // chunk's index rows must go either way.
+                if let Ok(None) = self.manifests.by_seq(&LogAccessScope::All, seq).await {
+                    self.forget_in_index(&[seq], "withdrawn").await;
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Forget retired chunks in the line index. Never fatal to compaction —
     /// but never just logged and dropped either: `seqs` is durably enqueued
     /// in `log_line_forget_backlog` *before* the immediate attempt, so a
@@ -265,6 +361,16 @@ impl CompactorService {
         }
         if let Err(e) = self.manifests.enqueue_forget(seqs).await {
             warn!(chunks = seqs.len(), why, error = %e, "could not durably queue chunks for line index forget");
+        }
+        self.forget_queued(seqs, why).await;
+    }
+
+    /// The immediate attempt at forgetting `seqs`, already queued in
+    /// `log_line_forget_backlog`: resolves the queue entries when the index
+    /// confirms, records the failure for `ForgetSweeper` otherwise.
+    async fn forget_queued(&self, seqs: &[i64], why: &str) {
+        if seqs.is_empty() {
+            return;
         }
         match self.line_index.forget_chunks(seqs).await {
             Ok(()) => {
@@ -320,7 +426,28 @@ impl CompactorService {
             }
         };
         for container_id in containers {
-            match self.compact_container(&container_id, start, end).await {
+            // One pass per container at a time, across processes too (two
+            // servers on one database during a replacement).
+            let mut lease = match self.manifests.try_lock_compaction(&container_id).await {
+                Ok(Some(lease)) => lease,
+                Ok(None) => {
+                    info!(
+                        container_id,
+                        "compactor: another process is compacting this container; skipped"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(container_id, error = %e, "compactor: could not lock container for compaction");
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            let compacted = self
+                .compact_container(&container_id, start, end, &mut lease)
+                .await;
+            lease.release().await;
+            match compacted {
                 Ok(r) => {
                     report.containers += 1;
                     report.chunks_in += r.chunks_in;
@@ -353,6 +480,7 @@ impl CompactorService {
         container_id: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        lease: &mut CompactionLease,
     ) -> Result<CompactionReport, LogAggregatorError> {
         let chunks = self
             .manifests
@@ -373,7 +501,7 @@ impl CompactorService {
             let identity = identity_of(&m);
             let resident: usize = lines.iter().map(|l| resident_bytes(l, &identity)).sum();
             if let Some(g) = group.take_if(|g| g.resident + resident > self.max_merge_bytes) {
-                report.add(&self.merge_group(g).await?);
+                report.add(&self.merge_group_under(g, lease).await?);
             }
             let g = group.get_or_insert_with(|| MergeGroup {
                 identity,
@@ -386,7 +514,7 @@ impl CompactorService {
             g.sources.push(m);
         }
         if let Some(g) = group {
-            report.add(&self.merge_group(g).await?);
+            report.add(&self.merge_group_under(g, lease).await?);
         }
         Ok(report)
     }
@@ -396,9 +524,21 @@ impl CompactorService {
         read_all_lines(self.storage.as_ref(), m).await
     }
 
-    /// Merge one group into a single chunk. A group of one chunk is left as
-    /// it is: there is nothing to merge it with.
+    /// [`Self::merge_group_under`] without a compaction lock, for tests that
+    /// drive one merge directly.
+    #[cfg(test)]
     async fn merge_group(&self, group: MergeGroup) -> Result<CompactionReport, LogAggregatorError> {
+        let mut lease = CompactionLease::unlocked(&group.identity.container_id);
+        self.merge_group_under(group, &mut lease).await
+    }
+
+    /// Merge one group into a single chunk, under `lease`. A group of one
+    /// chunk is left as it is: there is nothing to merge it with.
+    async fn merge_group_under(
+        &self,
+        group: MergeGroup,
+        lease: &mut CompactionLease,
+    ) -> Result<CompactionReport, LogAggregatorError> {
         let MergeGroup {
             identity,
             sources: run,
@@ -438,14 +578,16 @@ impl CompactorService {
         let encoded = encoder.finish(true)?;
         let labels = &encoded.footer.labels;
 
-        // Name the merged object by its content, as the writer names its
-        // chunks. Two different merges can start at the same instant (a
-        // second pass over a day already compacted starts its first merge
-        // where an existing compacted chunk starts), and a key built from the
-        // first timestamp alone would overwrite that chunk's object and then
-        // retire its manifest as a source. A retry of the same merge still
-        // lands on the same key.
-        let content_hash = hex::encode(Sha256::digest(&encoded.bytes));
+        // Name the merged object after the manifest row this merge creates,
+        // so it belongs to this pass alone. Merged chunks used to be named by
+        // a hash of their content, and two passes over the same sources (a
+        // server of an older release next to this one, which takes no
+        // compaction lock, or a pass whose lock connection was lost) then
+        // shared one row: one retired the sources in favour of it, and the
+        // other, refused, withdrew it, leaving no live copy of the lines. A
+        // unique key also means a merge never lands on a tombstoned row that
+        // GC is deleting, or on one of its own sources.
+        let id = uuid::Uuid::new_v4();
         let storage_key = build_storage_key_v2(
             identity.project_id,
             identity.external_service_id,
@@ -453,20 +595,8 @@ impl CompactorService {
             &identity.service,
             labels.started_at,
             &identity.container_id,
-            Some(&format!("c-{content_hash}")),
+            Some(&format!("c-{}", id.simple())),
         );
-        if let Some(source) = run.iter().find(|m| m.storage_key == storage_key) {
-            // The merge reproduced one of its own sources byte for byte, so
-            // the others added nothing. Writing it and retiring the sources
-            // would retire the only manifest of that object.
-            warn!(
-                container_id = identity.container_id,
-                seq = source.seq,
-                storage_key,
-                "compacted chunk equals one of its sources; leaving the group as it is"
-            );
-            return Ok(CompactionReport::default());
-        }
         let size = self
             .storage
             .write_chunk(&storage_key, &encoded.bytes)
@@ -474,7 +604,7 @@ impl CompactorService {
 
         let trailer = &encoded.trailer;
         let meta = ChunkMeta {
-            id: uuid::Uuid::new_v4(),
+            id,
             project_id: identity.project_id,
             external_service_id: identity.external_service_id,
             env: identity.env.clone(),
@@ -500,20 +630,17 @@ impl CompactorService {
             footer_len: Some(trailer.footer_len() as u32),
             bloom_len: trailer.bloom_len,
         };
-        let seq = self.manifests.insert(&meta).await?;
-        // The insert absorbs a conflict on the storage key and returns the
-        // row already there. That row holds this exact content (the key is
-        // its hash), but the sources may only be retired for a live one: a
-        // tombstoned row would hide the merged chunk, and its object is due
-        // for deletion.
-        let created = match self.manifests.by_seq(&LogAccessScope::All, seq).await? {
-            Some(row) => row.id == meta.id,
-            None => {
+        // The key is new, so the insert creates the row. A row already under
+        // it is not this pass's: nothing is retired or withdrawn for it.
+        let seq = match self.manifests.insert_reporting(&meta).await? {
+            Inserted::Created(seq) => seq,
+            Inserted::Existing { seq, live, .. } => {
                 warn!(
                     container_id = identity.container_id,
                     seq,
+                    live,
                     storage_key,
-                    "compacted chunk's key belongs to a tombstoned manifest; keeping sources"
+                    "compacted chunk's new key already has a manifest; keeping sources"
                 );
                 return Ok(CompactionReport::default());
             }
@@ -522,30 +649,36 @@ impl CompactorService {
         // The index must cover the replacement before the sources leave it,
         // or every line of this window vanishes from facets, histograms and
         // attribute search until the reindexer catches up. If the index
-        // rejects the rows, abandon this run atomically and leave the
-        // sources — and their index rows — exactly as they were for the
-        // next pass. The replacement is removed outright (row, then
-        // object), not tombstoned: its storage key is deterministic, and a
-        // tombstoned row under that key would absorb the retry's insert
-        // via `ON CONFLICT DO NOTHING` and hide the merged chunk forever.
-        // Only a replacement this pass created is removed: a row that was
-        // already there, and its object, belong to an earlier pass.
+        // rejects the rows, abandon this run and leave the sources — and
+        // their index rows — exactly as they were for the next pass. The
+        // replacement is withdrawn, not deleted: an error does not prove the
+        // index holds none of its rows (a write that committed and lost its
+        // reply, or the reindexer indexing it first), so its forget is
+        // queued in the same transaction as its tombstone, and GC removes
+        // the row and the object after the grace period. Its key is its
+        // own, so the tombstone stands in no later merge's way.
         let segments = [Arc::new(log_lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
-            Ok(IndexOutcome::Indexed) => self.manifests.mark_indexed(seq).await?,
+            Ok(IndexOutcome::Indexed) => {
+                if let Err(e) = self.manifests.mark_indexed(seq).await {
+                    // The sources are untouched; without this the merged
+                    // chunk and its sources would both stay live.
+                    drop(segments);
+                    return self
+                        .settle_unretired(Retirement::NotApplied(e), id, seq, &storage_key)
+                        .await;
+                }
+            }
             Ok(IndexOutcome::Skipped) => {}
+            // A purge tombstoned the merged chunk before it was indexed. It
+            // covers the sources' window, so retiring them is refused below
+            // and the merged chunk is settled as withdrawn.
+            Ok(IndexOutcome::Withdrawn) => {}
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
-                if !created {
-                    return Err(e);
-                }
-                self.manifests.mark_deleted(&[meta.id]).await?;
-                self.manifests.hard_delete(&[meta.id]).await?;
-                if let Err(del) = self.storage.delete_chunk(&storage_key).await {
-                    // Reconcile treats a manifest-less object as an orphan
-                    // and removes it later.
-                    warn!(storage_key, error = %del, "could not remove abandoned compacted object");
-                }
+                // A failed withdrawal is logged there; the index error is
+                // the one reported.
+                let _ = self.withdraw_replacement(id, seq, &storage_key).await;
                 return Err(e);
             }
         }
@@ -571,8 +704,35 @@ impl CompactorService {
                 .await;
         }
 
+        // Retire the sources in one transaction, and only if every one of
+        // them is still live. A purge or retention that tombstoned a source
+        // while this merge ran means the replacement holds lines that were
+        // deleted: withdraw it rather than publish them again.
+        // A pass that lost its lock may overlap another one over the same
+        // sources by now: stop before retiring anything, and take back the
+        // merged chunk, which is this pass's own.
+        if !lease.still_held().await {
+            warn!(
+                container_id = identity.container_id,
+                seq, storage_key, "compaction lock lost before retiring the sources; keeping them"
+            );
+            let merged_chunk = match self.withdraw_replacement(id, seq, &storage_key).await {
+                Ok(()) => "was withdrawn",
+                Err(_) => "is still live next to them: withdrawing it failed",
+            };
+            return Err(LogAggregatorError::CompactionLockLost {
+                container_id: identity.container_id.clone(),
+                seq,
+                merged_chunk,
+            });
+        }
         let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
-        self.manifests.mark_deleted(&ids).await?;
+        let retirement = self.manifests.retire_if_all_live(&ids).await;
+        if !matches!(retirement, Retirement::Retired) {
+            return self
+                .settle_unretired(retirement, id, seq, &storage_key)
+                .await;
+        }
         let seqs: Vec<i64> = run.iter().map(|m| m.seq).collect();
         self.forget_in_index(&seqs, "compacted").await;
         debug!(
@@ -804,652 +964,4 @@ impl CompactorService {
 const _: Option<LogStream> = None;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chunk::cache::ChunkCache;
-    use crate::chunk::ChunkLabels;
-    use crate::index::IndexOutcome;
-    use crate::types::LogLevel;
-    use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    use temps_test_containers::TestContainerExt;
-    use testcontainers::{
-        core::WaitFor, runners::AsyncRunner, ContainerAsync, GenericImage, ImageExt,
-    };
-
-    /// Records what the compactor tells the index, in order, and can be
-    /// told to reject the next `index_chunk`.
-    #[derive(Default)]
-    struct RecordingSink {
-        events: Mutex<Vec<String>>,
-        reject: Mutex<bool>,
-    }
-
-    #[async_trait::async_trait]
-    impl LineIndexSink for RecordingSink {
-        async fn index_chunk(
-            &self,
-            seq: i64,
-            _labels: &ChunkLabels,
-            segments: &[Arc<Vec<LogLine>>],
-        ) -> Result<IndexOutcome, LogAggregatorError> {
-            if *self.reject.lock().unwrap() {
-                return Err(LogAggregatorError::LineIndex {
-                    reason: "test rejection".into(),
-                });
-            }
-            let lines: usize = segments.iter().map(|s| s.len()).sum();
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("index {seq} ({lines} lines)"));
-            Ok(IndexOutcome::Indexed)
-        }
-
-        async fn forget_chunks(&self, seqs: &[i64]) -> Result<(), LogAggregatorError> {
-            let mut sorted = seqs.to_vec();
-            sorted.sort_unstable();
-            self.events
-                .lock()
-                .unwrap()
-                .push(format!("forget {sorted:?}"));
-            Ok(())
-        }
-    }
-
-    fn line(container: &str, ts: DateTime<Utc>, i: usize) -> LogLine {
-        LogLine {
-            ts,
-            stream: LogStream::Stdout,
-            level: if i.is_multiple_of(10) {
-                LogLevel::Error
-            } else {
-                LogLevel::Info
-            },
-            msg: format!("line {i}"),
-            fields: Some(serde_json::json!({"n": i})),
-            container_id: container.to_string(),
-            service: "svc".into(),
-            env: "prod".into(),
-            project_id: 7,
-            external_service_id: None,
-            deploy_id: Some(1),
-            node_id: None,
-            node_name: None,
-        }
-    }
-
-    /// Compaction must hand the merged chunk to the index — and have it
-    /// accepted — before the sources are forgotten, so analytics never lose
-    /// the window; and when the index rejects the merged chunk, nothing
-    /// changes for the sources.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn compaction_indexes_replacement_before_forgetting_sources() {
-        let db = match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(_) => {
-                println!("Docker/DB not available, skipping test");
-                return;
-            }
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn LogStorage> =
-            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
-        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
-        let cache = ChunkCache::open(Some(tmp.path().join("cache")), 8 * 1024 * 1024)
-            .await
-            .unwrap();
-        let sink = Arc::new(RecordingSink::default());
-        let writer = crate::services::ChunkWriterService::open_with_index(
-            storage.clone(),
-            manifests.clone(),
-            Some(tmp.path().join("wal")),
-            Some(cache.clone()),
-            sink.clone(),
-        )
-        .await
-        .unwrap();
-
-        // Six small sealed chunks of one container inside yesterday's window.
-        let container = "compact-me-000000000001";
-        let (start, end) = CompactorService::previous_day(Utc::now());
-        let mut ts = start + chrono::Duration::hours(1);
-        let mut n = 0usize;
-        for _ in 0..6 {
-            for _ in 0..50 {
-                ts += chrono::Duration::milliseconds(3);
-                n += 1;
-                writer.write_line(line(container, ts, n)).await.unwrap();
-            }
-            writer.flush_all().await;
-        }
-        let sources = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(sources.len(), 6);
-        let source_seqs: Vec<i64> = sources.iter().map(|m| m.seq).collect();
-        let (live, indexed) = manifests.index_coverage().await.unwrap();
-        assert_eq!((live, indexed), (6, 6), "writer indexed every seal");
-        sink.events.lock().unwrap().clear();
-
-        let compactor =
-            CompactorService::new(manifests.clone(), storage.clone(), Some(cache.clone()))
-                .with_line_index(sink.clone());
-
-        // 1. Rejection: atomic no-op for the sources.
-        *sink.reject.lock().unwrap() = true;
-        let report = compactor.compact_window(start, end).await;
-        assert_eq!(report.failed, 1, "{report:?}");
-        assert_eq!(report.chunks_out, 0);
-        let after = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(
-            after.iter().map(|m| m.seq).collect::<Vec<_>>(),
-            source_seqs,
-            "sources stay live when the index rejects the merged chunk"
-        );
-        assert!(
-            sink.events.lock().unwrap().is_empty(),
-            "nothing forgotten on rejection: {:?}",
-            sink.events.lock().unwrap()
-        );
-        let (live, indexed) = manifests.index_coverage().await.unwrap();
-        assert_eq!((live, indexed), (6, 6), "the abandoned replacement is gone");
-
-        // A search result's key from a source chunk, taken before compaction.
-        let store = crate::store::chunk_store::ChunkStore::new(
-            ManifestRepo::new(db.connection_arc()),
-            storage.clone(),
-            cache.clone(),
-            writer.clone(),
-        );
-        let scope = crate::store::LogAccessScope::All;
-        let mut q = crate::store::LogQuery::for_scope(scope.clone());
-        q.start_time = start;
-        q.end_time = end;
-        q.limit = 10;
-        q.text = Some("line 123".into());
-        let page = crate::store::LogLineStore::search(&store, &q)
-            .await
-            .unwrap();
-        let stale_key = page.lines[0].key();
-        assert_eq!(page.lines[0].message, "line 123");
-        assert!(stale_key.chunk_position().is_some());
-
-        // 2. Success: index the replacement, then forget the sources.
-        *sink.reject.lock().unwrap() = false;
-        let report = compactor.compact_window(start, end).await;
-        assert_eq!(
-            (report.chunks_in, report.chunks_out, report.failed),
-            (6, 1, 0)
-        );
-        let merged = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].line_count, 300);
-        let events = sink.events.lock().unwrap().clone();
-        let mut sorted_sources = source_seqs.clone();
-        sorted_sources.sort_unstable();
-        assert_eq!(
-            events,
-            vec![
-                format!("index {} (300 lines)", merged[0].seq),
-                format!("forget {sorted_sources:?}"),
-            ],
-            "replacement indexed strictly before sources are forgotten"
-        );
-        let (live, indexed) = manifests.index_coverage().await.unwrap();
-        assert_eq!((live, indexed), (1, 1), "merged chunk is marked indexed");
-
-        // 3. The pre-compaction key still resolves: its chunk is gone, so
-        //    context relocates the line by (container, timestamp).
-        let ctx = crate::store::LogLineStore::context(&store, &scope, &stale_key, 2, 2)
-            .await
-            .unwrap();
-        let messages: Vec<&str> = ctx.iter().map(|l| l.message.as_str()).collect();
-        assert_eq!(
-            messages,
-            ["line 121", "line 122", "line 123", "line 124", "line 125"],
-            "context around a compacted-away line id"
-        );
-        assert_eq!(ctx[2].timestamp, stale_key.timestamp);
-        assert!(
-            ctx[2].key().chunk_position().map(|(s, _)| s) == Some(merged[0].seq),
-            "relocated into the merged chunk"
-        );
-    }
-
-    /// The cap also bounds the merged chunk's uncompressed size, so a line's
-    /// fields must count at least what the encoder writes for them. Control
-    /// characters serialize to six bytes each; counting their decoded length
-    /// let fields that expand on serialization exceed the cap.
-    #[test]
-    fn value_bytes_covers_the_serialized_length_of_fields() {
-        let control = "\u{1}".repeat(256);
-        let cases = [
-            serde_json::json!({ "attr": control }),
-            serde_json::json!({ "quote\"key": "back\\slash \"quoted\"\n\t\r" }),
-            serde_json::json!({ "n": -1.797_693_134_862_315_7e308, "i": i64::MIN, "b": true }),
-            serde_json::json!([null, "\u{0}\u{8}\u{c}\u{1f}", ["nested", { "k": "ü✓" }]]),
-            serde_json::json!(""),
-        ];
-        for value in cases {
-            let serialized = serde_json::to_vec(&value).unwrap().len();
-            assert!(
-                value_bytes(&value) >= serialized,
-                "value_bytes {} < serialized {serialized} for {value}",
-                value_bytes(&value)
-            );
-        }
-        assert_eq!(json_escaped_len(&control), 256 * 6);
-        assert_eq!(json_escaped_len("plain ü"), "plain ü".len());
-    }
-
-    /// A day of repetitive container logs compresses far better than the
-    /// old fixed ratio assumed, so grouping by compressed size merged far
-    /// more decoded lines at once than the cap allows. Groups are measured
-    /// on the decoded lines: no merge holds more than the cap, and every
-    /// line survives the split.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn compaction_caps_each_merge_by_decoded_size_not_compressed_size() {
-        let db = match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-            {
-                eprintln!("Skipping compaction cap test: Docker unavailable: {error}");
-                return;
-            }
-            Err(error) => panic!("compaction cap test database setup failed: {error}"),
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn LogStorage> =
-            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
-        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
-        let writer = crate::services::ChunkWriterService::open_with_index(
-            storage.clone(),
-            manifests.clone(),
-            Some(tmp.path().join("wal")),
-            None,
-            Arc::new(NoLineIndex::default()),
-        )
-        .await
-        .unwrap();
-
-        // Six sealed chunks of one container, 50 long and nearly identical
-        // lines each: tiny once compressed, large once decoded.
-        let container = "compact-big-000000000002";
-        let (start, end) = CompactorService::previous_day(Utc::now());
-        let mut ts = start + chrono::Duration::hours(2);
-        let mut n = 0usize;
-        for _ in 0..6 {
-            for _ in 0..50 {
-                ts += chrono::Duration::milliseconds(3);
-                n += 1;
-                let mut l = line(container, ts, n);
-                l.msg = format!("{} request {n} done", "GET /api/items ".repeat(120));
-                writer.write_line(l).await.unwrap();
-            }
-            writer.flush_all().await;
-        }
-        let sources = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(sources.len(), 6);
-
-        // The cap fits two chunks' decoded lines but not three.
-        let compactor = CompactorService::new(manifests.clone(), storage.clone(), None);
-        let mut per_chunk = Vec::new();
-        for m in &sources {
-            let identity = identity_of(m);
-            let lines = compactor.read_all(m).await.unwrap();
-            per_chunk.push(
-                lines
-                    .iter()
-                    .map(|l| resident_bytes(l, &identity))
-                    .sum::<usize>(),
-            );
-        }
-        let largest = *per_chunk.iter().max().unwrap();
-        let cap = 2 * largest + largest / 2;
-        let compressed: usize = sources
-            .iter()
-            .map(|m| m.compressed_size_bytes as usize)
-            .sum();
-        assert!(
-            compressed * 10 < cap,
-            "the old estimate ({} bytes) would have merged all six chunks under a cap of {cap}",
-            compressed * 10
-        );
-
-        let report = compactor
-            .with_max_merge_bytes(cap)
-            .compact_window(start, end)
-            .await;
-        assert_eq!(
-            (report.chunks_in, report.chunks_out, report.failed),
-            (6, 3, 0),
-            "{report:?}"
-        );
-        let merged = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(
-            merged.iter().map(|m| m.line_count).collect::<Vec<_>>(),
-            [100, 100, 100],
-            "three merges of two chunks each, no line lost"
-        );
-    }
-
-    /// A second pass over a day already compacted (a restart the same UTC
-    /// day runs the daily pass again) can merge the first pass's chunks. The
-    /// new merge starts where the first of them starts, so a key built from
-    /// the first timestamp alone overwrote that chunk's object, the insert
-    /// returned its existing row, and retiring the sources retired the only
-    /// manifest left: every line of the day disappeared.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn compacting_an_already_compacted_day_again_keeps_every_line() {
-        let db = match temps_test_utils::TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-            {
-                eprintln!("Skipping second compaction pass test: Docker unavailable: {error}");
-                return;
-            }
-            Err(error) => panic!("second compaction pass test database setup failed: {error}"),
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn LogStorage> =
-            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
-        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
-        let writer = crate::services::ChunkWriterService::open_with_index(
-            storage.clone(),
-            manifests.clone(),
-            Some(tmp.path().join("wal")),
-            None,
-            Arc::new(NoLineIndex::default()),
-        )
-        .await
-        .unwrap();
-
-        let container = "compact-twice-0000000003";
-        let (start, end) = CompactorService::previous_day(Utc::now());
-        let mut ts = start + chrono::Duration::hours(3);
-        let mut n = 0usize;
-        for _ in 0..8 {
-            for _ in 0..50 {
-                ts += chrono::Duration::milliseconds(3);
-                n += 1;
-                writer.write_line(line(container, ts, n)).await.unwrap();
-            }
-            writer.flush_all().await;
-        }
-        let sources = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(sources.len(), 8);
-
-        // First pass: a cap that fits two chunks, so four merged chunks.
-        let compactor = CompactorService::new(manifests.clone(), storage.clone(), None);
-        let mut largest = 0;
-        for m in &sources {
-            let identity = identity_of(m);
-            let resident: usize = compactor
-                .read_all(m)
-                .await
-                .unwrap()
-                .iter()
-                .map(|l| resident_bytes(l, &identity))
-                .sum();
-            largest = largest.max(resident);
-        }
-        let first = CompactorService::new(manifests.clone(), storage.clone(), None)
-            .with_max_merge_bytes(2 * largest + largest / 2)
-            .compact_window(start, end)
-            .await;
-        assert_eq!(
-            (first.chunks_in, first.chunks_out, first.failed),
-            (8, 4, 0),
-            "{first:?}"
-        );
-
-        // Second pass over the same day with room for all of them.
-        let second = CompactorService::new(manifests.clone(), storage.clone(), None)
-            .with_max_merge_bytes(usize::MAX / 2)
-            .compact_window(start, end)
-            .await;
-        assert_eq!(
-            (second.chunks_in, second.chunks_out, second.failed),
-            (4, 1, 0),
-            "{second:?}"
-        );
-
-        let live = manifests
-            .for_container_window(container, start, end)
-            .await
-            .unwrap();
-        assert_eq!(
-            live.iter().map(|m| m.line_count).sum::<u32>(),
-            400,
-            "every line still has a live manifest: {live:?}"
-        );
-        let mut readable = 0;
-        for m in &live {
-            readable += compactor.read_all(m).await.unwrap().len();
-        }
-        assert_eq!(
-            readable, 400,
-            "every live manifest's object holds its lines"
-        );
-    }
-
-    #[derive(Default)]
-    struct RecordingGcStorage {
-        delete_calls: Mutex<Vec<String>>,
-        failed_keys: HashSet<String>,
-    }
-
-    impl RecordingGcStorage {
-        fn failing(keys: &[&str]) -> Self {
-            Self {
-                delete_calls: Mutex::new(Vec::new()),
-                failed_keys: keys.iter().map(|key| (*key).to_string()).collect(),
-            }
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.delete_calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl LogStorage for RecordingGcStorage {
-        async fn write_chunk(&self, _key: &str, _data: &[u8]) -> Result<u64, LogAggregatorError> {
-            panic!("gc test must not write objects")
-        }
-
-        async fn read_chunk(&self, _key: &str) -> Result<Vec<u8>, LogAggregatorError> {
-            panic!("gc test must not read objects")
-        }
-
-        async fn read_chunk_range(
-            &self,
-            _key: &str,
-            _start: u64,
-            _end: Option<u64>,
-        ) -> Result<Vec<u8>, LogAggregatorError> {
-            panic!("gc test must not range-read objects")
-        }
-
-        async fn list_chunks(&self, _prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
-            panic!("gc test must not list objects")
-        }
-
-        async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
-            self.delete_calls.lock().unwrap().push(key.to_string());
-            if self.failed_keys.contains(key) {
-                return Err(LogAggregatorError::StorageConfiguration {
-                    message: format!("injected delete failure for {key}"),
-                });
-            }
-            Ok(())
-        }
-
-        async fn chunk_exists(&self, _key: &str) -> Result<bool, LogAggregatorError> {
-            panic!("gc test must not check object existence")
-        }
-    }
-
-    async fn gc_test_database() -> Option<(ContainerAsync<GenericImage>, Arc<DatabaseConnection>)> {
-        let container = match GenericImage::new("postgres", "17-alpine")
-            .with_wait_for(WaitFor::message_on_stderr(
-                "database system is ready to accept connections",
-            ))
-            .with_env_var("POSTGRES_PASSWORD", "gc-test")
-            .with_startup_timeout(Duration::from_secs(120))
-            .with_test_labels()
-            .start()
-            .await
-        {
-            Ok(container) => container,
-            Err(error) => {
-                let message = error.to_string().to_lowercase();
-                if message.contains("socket")
-                    || message.contains("connection refused")
-                    || message.contains("permission denied")
-                    || message.contains("docker host")
-                    || message.contains("daemon")
-                {
-                    eprintln!("Skipping compactor GC test: Docker unavailable: {error}");
-                    return None;
-                }
-                panic!("compactor GC database startup failed: {error}");
-            }
-        };
-        let port = container
-            .get_host_port_ipv4(5432)
-            .await
-            .expect("Postgres port");
-        let db = Arc::new(
-            Database::connect(format!(
-                "postgres://postgres:gc-test@127.0.0.1:{port}/postgres"
-            ))
-            .await
-            .expect("connect to isolated compactor GC database"),
-        );
-        db.execute_unprepared(
-            "CREATE TABLE log_chunks (\
-                 id UUID PRIMARY KEY, \
-                 storage_key TEXT NOT NULL, \
-                 deleted_at TIMESTAMPTZ NULL\
-             )",
-        )
-        .await
-        .expect("create minimal log_chunks table");
-        Some((container, db))
-    }
-
-    async fn remaining_gc_ids(db: &DatabaseConnection) -> Vec<uuid::Uuid> {
-        let rows = db
-            .query_all(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT id FROM log_chunks ORDER BY id",
-            ))
-            .await
-            .expect("query remaining GC manifests");
-        rows.into_iter()
-            .map(|row| row.try_get("", "id").expect("remaining manifest UUID"))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn test_gc_once_groups_duplicate_keys_and_isolates_object_failures() {
-        let Some((_container, db)) = gc_test_database().await else {
-            return;
-        };
-        db.execute_unprepared(
-            "INSERT INTO log_chunks (id, storage_key, deleted_at) VALUES \
-             ('30000000-0000-0000-0000-000000000001', 'logs/gc/shared.zst', now() - interval '2 hours'), \
-             ('30000000-0000-0000-0000-000000000002', 'logs/gc/shared.zst', now() - interval '3 hours'), \
-             ('30000000-0000-0000-0000-000000000003', 'logs/gc/distinct.zst', now() - interval '4 hours')",
-        )
-        .await
-        .expect("seed successful GC groups");
-        let storage = Arc::new(RecordingGcStorage::default());
-        let service = CompactorService::new(
-            Arc::new(ManifestRepo::new(db.clone())),
-            storage.clone(),
-            None,
-        );
-        let report = service.gc_once().await;
-        assert_eq!(
-            (report.objects_deleted, report.rows_deleted, report.failed),
-            (2, 3, 0),
-            "two objects can own three manifests"
-        );
-        let mut calls = storage.calls();
-        calls.sort();
-        assert_eq!(calls, ["logs/gc/distinct.zst", "logs/gc/shared.zst"]);
-        assert!(remaining_gc_ids(&db).await.is_empty());
-
-        let failed_a = uuid::Uuid::from_u128(0x40000000000000000000000000000001);
-        let failed_b = uuid::Uuid::from_u128(0x40000000000000000000000000000002);
-        let protected_old = uuid::Uuid::from_u128(0x40000000000000000000000000000004);
-        let protected_live = uuid::Uuid::from_u128(0x40000000000000000000000000000005);
-        let protected_young = uuid::Uuid::from_u128(0x40000000000000000000000000000006);
-        db.execute_unprepared(&format!(
-            "INSERT INTO log_chunks (id, storage_key, deleted_at) VALUES \
-             ('{failed_a}', 'logs/gc/fail.zst', now() - interval '2 hours'), \
-             ('{failed_b}', 'logs/gc/fail.zst', now() - interval '3 hours'), \
-             ('40000000-0000-0000-0000-000000000003', 'logs/gc/success.zst', now() - interval '4 hours'), \
-             ('{protected_old}', 'logs/gc/live-protected.zst', now() - interval '5 hours'), \
-             ('{protected_live}', 'logs/gc/live-protected.zst', NULL), \
-             ('{protected_young}', 'logs/gc/young.zst', now() - interval '30 minutes')"
-        ))
-        .await
-        .expect("seed failed and protected GC manifests");
-
-        let storage = Arc::new(RecordingGcStorage::failing(&["logs/gc/fail.zst"]));
-        let service = CompactorService::new(
-            Arc::new(ManifestRepo::new(db.clone())),
-            storage.clone(),
-            None,
-        );
-        let report = service.gc_once().await;
-        assert_eq!(
-            (report.objects_deleted, report.rows_deleted, report.failed),
-            (1, 1, 1),
-            "failure is counted per object and its whole group is retained"
-        );
-        let mut calls = storage.calls();
-        calls.sort();
-        assert_eq!(
-            calls,
-            ["logs/gc/fail.zst", "logs/gc/success.zst"],
-            "protected live/grace keys are never offered to storage"
-        );
-        assert_eq!(
-            remaining_gc_ids(&db).await,
-            vec![
-                failed_a,
-                failed_b,
-                protected_old,
-                protected_live,
-                protected_young
-            ]
-        );
-    }
-}
+mod tests;
