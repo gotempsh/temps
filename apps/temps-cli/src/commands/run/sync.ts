@@ -40,7 +40,7 @@ import {
   blobHasher,
   branchMismatch,
   parsePullOutput,
-  patchInCheckout,
+  patchCheckoutState,
   pullCleanupScript,
   pullOutDir,
   pullScript,
@@ -110,19 +110,27 @@ function settleApplying(o: SyncOptions): string | null {
     // there; on another revision the check would say no and lose the record.
     const moved = branchMismatch(o.ws, o.sandboxId)
     if (moved) return moved
-    // Proof, not a guess: the checkout must hold exactly what the patch
-    // writes; a patch that also applies forwards (repeated lines) or a mode
-    // change git only warns about would fool a reverse check.
-    let applied: boolean
+    // Proof, not a guess: the checkout must be exactly as the patch found
+    // it or exactly as it leaves it. A reverse check passes both ways when
+    // lines repeat; a patch applied over local edits matches neither side.
+    let state: 'before' | 'after' | 'neither'
     try {
-      applied = patchInCheckout(o.ws.root, rec.patch)
+      state = patchCheckoutState(o.ws.root, rec.patch)
     } catch (e) {
       return `could not check whether the last interrupted sync was applied (${(e as Error).message})`
     }
-    if (applied) {
+    if (state === 'after') {
       renameSync(rec.tree, o.pendingFile)
       rmSync(rec.patch, { force: true })
       return null
+    }
+    if (state === 'neither') {
+      return (
+        `the last sync was interrupted while applying, and the files it changes match neither their state before ` +
+        `it nor after it (they have local edits), so whether its changes are in the checkout cannot be told. ` +
+        `Check them against ${rec.patch} (apply it with ` +
+        `\`git apply --3way ${rec.patch}\` if they are missing), then run \`temps sandbox pull --mark-synced\``
+      )
     }
   }
   rmSync(rec.tree, { force: true })

@@ -42,7 +42,7 @@ import {
   launchCommand,
   parsePullOutput,
   PATCH_PART_BYTES,
-  patchInCheckout,
+  patchCheckoutState,
   pullScript,
   READY_MARKER,
   SESSION_TOKEN_VAR,
@@ -1131,6 +1131,8 @@ test('filePieces reads a file in pieces and never yields nothing', () => {
 })
 
 describe('patch modes', () => {
+  const patchInCheckout = (root: string, patch: string) => patchCheckoutState(root, patch) === 'after'
+
   test('a mode change counts as in the checkout only when the file has that mode', () => {
     const root = gitRepo()
     chmodSync(join(root, 'a.txt'), 0o755)
@@ -1228,6 +1230,53 @@ describe('patch modes', () => {
     expect(patchInCheckout(root, patch)).toBe(true)
     writeFileSync(join(root, 'a.txt'), 'one\n')
     expect(patchInCheckout(root, patch)).toBe(false)
+  })
+
+  test('a checkout is before a patch, after it, or neither when it has local edits too', () => {
+    const root = gitRepo()
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}\n`)
+    writeFileSync(join(root, 'r.txt'), lines.join(''))
+    execFileSync('git', ['-C', root, 'add', 'r.txt'])
+    execFileSync('git', ['-C', root, 'commit', '-qm', 'r'])
+    const changed = [...lines]
+    changed[0] = 'changed 0\n'
+    writeFileSync(join(root, 'r.txt'), changed.join(''))
+    const patch = join(scratch(), 'p.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--binary', '--full-index']))
+    expect(patchCheckoutState(root, patch)).toBe('after')
+    writeFileSync(join(root, 'r.txt'), lines.join(''))
+    expect(patchCheckoutState(root, patch)).toBe('before')
+    // Applied over a local edit far from the hunk: neither side matches.
+    const edited = [...changed]
+    edited[29] = 'local 29\n'
+    writeFileSync(join(root, 'r.txt'), edited.join(''))
+    expect(patchCheckoutState(root, patch)).toBe('neither')
+  })
+
+  test('a file replaced by a symlink is judged on its final state', () => {
+    const root = gitRepo()
+    rmSync(join(root, 'a.txt'))
+    symlinkSync('src/b.txt', join(root, 'a.txt'))
+    const patch = join(scratch(), 'type.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--binary', '--full-index']))
+    expect(readFileSync(patch, 'utf8')).toContain('deleted file mode 100644')
+    expect(patchCheckoutState(root, patch)).toBe('after')
+    rmSync(join(root, 'a.txt'))
+    writeFileSync(join(root, 'a.txt'), 'one\n')
+    expect(patchCheckoutState(root, patch)).toBe('before')
+  })
+
+  test('a rename not applied is never taken as applied, even with a file already at its target', () => {
+    const root = gitRepo()
+    execFileSync('git', ['-C', root, 'mv', 'a.txt', 'moved.txt'])
+    const patch = join(scratch(), 'mv.patch')
+    writeFileSync(patch, execFileSync('git', ['-C', root, 'diff', '--cached', '-M', '--binary', '--full-index']))
+    expect(readFileSync(patch, 'utf8')).toContain('rename from a.txt')
+    expect(patchCheckoutState(root, patch)).toBe('after')
+    execFileSync('git', ['-C', root, 'mv', 'moved.txt', 'a.txt'])
+    expect(patchCheckoutState(root, patch)).toBe('before')
+    writeFileSync(join(root, 'moved.txt'), 'unrelated\n')
+    expect(patchCheckoutState(root, patch)).toBe('neither')
   })
 
   test('git-quoted paths are turned back into their bytes', () => {
@@ -1430,6 +1479,30 @@ describe('syncOnce', () => {
     leaveApplying(t, false)
     expect(await t.sync()).toBe(true)
     expect(readFileSync(join(t.root, 'r.txt'), 'utf8')).toBe(same.slice('same\n'.length))
+  })
+
+  test('an interrupted sync whose files have local edits as well stops for the user instead of guessing', async () => {
+    const t = setup()
+    const lines = Array.from({ length: 30 }, (_, i) => `line ${i}\n`)
+    for (const dir of [t.root, t.box]) writeFileSync(join(dir, 'r.txt'), lines.join(''))
+    execFileSync('git', ['-C', t.root, 'add', 'r.txt'])
+    execFileSync('git', ['-C', t.root, 'commit', '-qm', 'r'])
+    expect(sh(t.box, baselineScript(t.box)).code).toBe(0)
+    const changed = [...lines]
+    changed[0] = 'agent 0\n'
+    writeFileSync(join(t.box, 'r.txt'), changed.join(''))
+    // A local edit far from the change, then the patch applied over it.
+    const local = [...lines]
+    local[29] = 'local 29\n'
+    writeFileSync(join(t.root, 'r.txt'), local.join(''))
+    leaveApplying(t, true)
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('--mark-synced')
+    expect(existsSync(applyingFiles(t.pendingFile).tree)).toBe(true)
+    // Nothing applied twice.
+    const now = readFileSync(join(t.root, 'r.txt'), 'utf8')
+    expect(now.split('agent 0').length).toBe(2)
+    expect(now).toContain('local 29')
   })
 
   test('a patch that does not apply leaves no apply record behind', async () => {

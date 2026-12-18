@@ -1207,32 +1207,49 @@ function filteredBlobId(root: string, rel: Buffer): string | null {
   return res.status === 0 ? res.stdout.toString().trim() : null
 }
 
+/** What a path must be for one side of a patch: absent, or present with a known content and mode. */
+type PathExpectation = { absent: true } | { absent: false; blob: string | null; mode: string | null }
+
+/** One file's change in a patch, as {@link patchCheckoutState} reads it. */
+interface PatchSection {
+  /** The path before (a rename's or copy's source; otherwise the same as `to`). */
+  from: Buffer | null
+  /** The path after. */
+  to: Buffer | null
+  oldBlob: string | null
+  newBlob: string | null
+  oldMode: string | null
+  newMode: string | null
+  created: boolean
+  deleted: boolean
+  renamed: boolean
+  copied: boolean
+  /** A header line could not be read. */
+  unreadable: boolean
+}
+
+const ZERO_BLOB = /^0+$/
+
 /**
- * Whether the checkout at `root` holds exactly what `file` (a
- * `git diff --binary --full-index` patch) leads to: every file it writes
- * has the content (the blob id on its `index` line) and the mode it sets,
- * and every file it deletes is gone. Unlike `git apply --reverse --check`
- * this is proof: a patch can apply both ways (repeated lines), and modes
- * only draw a warning there. Reads the patch line by line with bounded
- * memory, names as bytes, renamed files under their new name. A header it
- * cannot read counts as not applied, so the change is pulled again and any
- * conflict is reported instead of the change dropped. Throws when `file`
- * holds no file changes at all, or a file cannot be read.
+ * Where the checkout at `root` stands against `file` (a
+ * `git diff --binary --full-index` patch): `before` when every path the
+ * patch touches is exactly as the patch expects to find it (content from
+ * the left side of its `index` lines, modes, absent files), `after` when
+ * every path is exactly what the patch makes of it, and `neither` when
+ * the checkout matches neither, so whether the patch is in it cannot be
+ * told (it was applied over local edits, or edited since). A path replaced
+ * by another file type (a deletion and a creation in a row) is judged on
+ * its final state. Unlike `git apply --reverse --check`, which a patch
+ * passes both ways when its lines repeat and which only warns about modes,
+ * this is exact. Reads the patch line by line with bounded memory, names
+ * as bytes. Throws when `file` holds no file changes, or a file cannot be
+ * read.
  */
-export function patchInCheckout(root: string, file: string): boolean {
+export function patchCheckoutState(root: string, file: string): 'before' | 'after' | 'neither' {
   const prefix = Buffer.from(`${root}/`)
-  let sections = 0
-  let result = true
-  let inHeader = false
-  let target: Buffer | null = null
-  let mode: string | null = null
-  let blob: string | null = null
-  let deleted = false
-  const settle = (): boolean => {
-    if (!inHeader) return true
-    inHeader = false
-    if (target === null) return false
-    const path = Buffer.concat([prefix, target])
+  const matches = (rel: Buffer | null, want: PathExpectation): boolean => {
+    if (rel === null) return false
+    const path = Buffer.concat([prefix, rel])
     let st: Stats | null
     try {
       st = lstatSync(path)
@@ -1241,52 +1258,126 @@ export function patchInCheckout(root: string, file: string): boolean {
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e
       st = null
     }
-    if (deleted || (blob !== null && /^0+$/.test(blob))) return st === null
+    if (want.absent) return st === null
     if (st === null) return false
-    if (mode === '120000' && !st.isSymbolicLink()) return false
+    if (want.mode === '120000' && !st.isSymbolicLink()) return false
     // Git reads only the owner's execute bit.
-    if ((mode === '100755' || mode === '100644') && (!st.isFile() || ((st.mode & 0o100) !== 0) !== (mode === '100755'))) {
+    if (
+      (want.mode === '100755' || want.mode === '100644') &&
+      (!st.isFile() || ((st.mode & 0o100) !== 0) !== (want.mode === '100755'))
+    ) {
       return false
     }
-    if (blob !== null) {
-      const algorithm = blob.length === 64 ? 'sha256' : 'sha1'
-      if (entryBlobId(path, st, algorithm).startsWith(blob)) return true
-      // Written through a filter (autocrlf, attributes): compare as git stores it.
-      return st.isFile() && (filteredBlobId(root, target)?.startsWith(blob) ?? false)
-    }
-    return true
+    if (want.blob === null) return true
+    const algorithm = want.blob.length === 64 ? 'sha256' : 'sha1'
+    if (entryBlobId(path, st, algorithm).startsWith(want.blob)) return true
+    // Written through a filter (autocrlf, attributes): compare as git stores it.
+    return st.isFile() && (filteredBlobId(root, rel)?.startsWith(want.blob) ?? false)
   }
+  const blobOrNull = (b: string | null) => (b !== null && !ZERO_BLOB.test(b) ? b : null)
+  /** Expectations per path for each side; `pre` from `first`, `post` from `last` (the same section, or a type change's two). */
+  const check = (first: PatchSection, last: PatchSection, side: 'pre' | 'post'): boolean => {
+    if (first.unreadable || last.unreadable) return false
+    if (side === 'pre') {
+      if (first.created) return matches(first.to, { absent: true })
+      const ok = matches(first.from, { absent: false, blob: blobOrNull(first.oldBlob), mode: first.oldMode })
+      return ok && (!first.renamed && !first.copied ? true : matches(first.to, { absent: true }))
+    }
+    if (last.deleted) return matches(last.from, { absent: true })
+    const ok = matches(last.to, { absent: false, blob: blobOrNull(last.newBlob), mode: last.newMode })
+    // A rename's source must be gone. A pure rename carries no content id,
+    // so its target is checked for presence and mode only; a target that
+    // was already there beforehand fails the other side's check instead.
+    return ok && (!last.renamed || matches(last.from, { absent: true }))
+  }
+  let sections = 0
+  let before = true
+  let after = true
+  let held: PatchSection | null = null
+  const judge = (first: PatchSection, last: PatchSection) => {
+    sections++
+    if (before) before = check(first, last, 'pre')
+    if (after) after = check(first, last, 'post')
+  }
+  const finish = (sec: PatchSection) => {
+    if (sec.from === null) sec.from = sec.to
+    // A deletion followed by a creation of the same path is one type change.
+    if (held) {
+      const h = held
+      held = null
+      if (h.deleted && sec.created && h.from !== null && sec.to !== null && h.from.equals(sec.to)) {
+        judge(h, sec)
+        return
+      }
+      judge(h, h)
+    }
+    if (sec.deleted) held = sec
+    else judge(sec, sec)
+  }
+  let cur: PatchSection | null = null
+  let inHeader = false
   scanLines(file, (l, cut) => {
     if (l.startsWith('diff --git ')) {
-      if (!settle()) return (result = false)
-      sections++
+      if (cur) finish(cur)
+      cur = {
+        from: null,
+        to: cut ? null : diffGitTarget(l.slice('diff --git '.length)),
+        oldBlob: null,
+        newBlob: null,
+        oldMode: null,
+        newMode: null,
+        created: false,
+        deleted: false,
+        renamed: false,
+        copied: false,
+        unreadable: cut,
+      }
       inHeader = true
-      target = cut ? null : diffGitTarget(l.slice('diff --git '.length))
-      mode = null
-      blob = null
-      deleted = false
-      return true
+      return before || after
     }
-    if (!inHeader) return true
+    if (!inHeader || cur === null) return true
+    const c: PatchSection = cur
     if (l.startsWith('@@') || l.startsWith('GIT binary patch') || l.startsWith('Binary files ')) {
-      if (!settle()) return (result = false)
+      inHeader = false
     } else if (cut) {
-      target = null
-    } else if (l.startsWith('new mode ')) mode = l.slice('new mode '.length).trim()
-    else if (l.startsWith('new file mode ')) mode = l.slice('new file mode '.length).trim()
-    else if (l.startsWith('deleted file mode ')) deleted = true
-    else if (l.startsWith('index ')) blob = /^index [0-9a-f]+\.\.([0-9a-f]+)/.exec(l)?.[1] ?? null
-    else if (l.startsWith('rename to ')) target = headerPath(l.slice('rename to '.length), false)
-    else if (l.startsWith('copy to ')) target = headerPath(l.slice('copy to '.length), false)
-    // git ends this line with a tab when the name has a space; a name that
+      c.unreadable = true
+    } else if (l.startsWith('old mode ')) c.oldMode = l.slice('old mode '.length).trim()
+    else if (l.startsWith('new mode ')) c.newMode = l.slice('new mode '.length).trim()
+    else if (l.startsWith('new file mode ')) {
+      c.created = true
+      c.newMode = l.slice('new file mode '.length).trim()
+    } else if (l.startsWith('deleted file mode ')) {
+      c.deleted = true
+      c.oldMode = l.slice('deleted file mode '.length).trim()
+    } else if (l.startsWith('index ')) {
+      const m = /^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: (\d+))?/.exec(l)
+      if (!m) c.unreadable = true
+      else {
+        c.oldBlob = m[1] as string
+        c.newBlob = m[2] as string
+        if (m[3]) {
+          c.oldMode ??= m[3]
+          c.newMode ??= m[3]
+        }
+      }
+    } else if (l.startsWith('rename from ')) {
+      c.renamed = true
+      c.from = headerPath(l.slice('rename from '.length), false)
+    } else if (l.startsWith('rename to ')) c.to = headerPath(l.slice('rename to '.length), false)
+    else if (l.startsWith('copy from ')) {
+      c.copied = true
+      c.from = headerPath(l.slice('copy from '.length), false)
+    } else if (l.startsWith('copy to ')) c.to = headerPath(l.slice('copy to '.length), false)
+    // git ends these lines with a tab when the name has a space; a name that
     // really ends in a tab is quoted, so the tab is never part of it.
-    else if (l.startsWith('+++ ') && !l.startsWith('+++ /dev/null')) target = headerPath(l.slice(4).replace(/\t$/, ''), true)
+    else if (l.startsWith('+++ ') && !l.startsWith('+++ /dev/null')) c.to = headerPath(l.slice(4).replace(/\t$/, ''), true)
+    else if (l.startsWith('--- ') && !l.startsWith('--- /dev/null')) c.from = headerPath(l.slice(4).replace(/\t$/, ''), true)
     return true
   })
-  if (!result) return false
-  if (!settle()) return false
+  if (cur) finish(cur)
+  if (held) judge(held, held)
   if (sections === 0) throw new Error(`${file} holds no file changes`)
-  return true
+  return after ? 'after' : before ? 'before' : 'neither'
 }
 
 /**
@@ -1316,7 +1407,7 @@ export function applyPatchFile(
   let inCheckout = false
   if (reverse.status === 0) {
     try {
-      inCheckout = patchInCheckout(root, file)
+      inCheckout = patchCheckoutState(root, file) === 'after'
     } catch {
       inCheckout = false
     }
