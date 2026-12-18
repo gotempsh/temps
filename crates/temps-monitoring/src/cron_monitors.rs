@@ -772,16 +772,25 @@ impl CronMonitorService {
         Ok(())
     }
     /// Log that `monitor`'s stored configuration cannot be evaluated and look
-    /// at it again in [`UNEVALUABLE_MONITOR_RETRY_MINUTES`], or at its
-    /// earliest started run's deadline if that comes first, so timeouts are
-    /// still enforced on time. Its stored configuration is not touched; it is
-    /// evaluated again once its schedule is updated, from the console or the
-    /// API, or by a check-in carrying a new schedule for a monitor its SDK
-    /// configures.
+    /// at it again in [`UNEVALUABLE_MONITOR_RETRY_MINUTES`]. Its stored
+    /// configuration is not touched; it is evaluated again once its schedule
+    /// is updated, from the console or the API, or by a check-in carrying a
+    /// new schedule for a monitor its SDK configures.
+    ///
+    /// `runs_timed_out` says whether this tick timed out the monitor's
+    /// started runs. Only then does an earlier started run's deadline bring
+    /// the next look forward, so the remaining runs time out on time; every
+    /// deadline still in the past then belongs to a run beyond this tick's
+    /// bounded page, which the next tick times out. A configuration that does
+    /// not decode cannot time out its runs (their failure needs its
+    /// thresholds), so its overdue deadlines would make it due on every tick,
+    /// logging each time and, with enough such monitors, taking every batch
+    /// slot from the healthy ones: it waits the full interval instead.
     async fn defer_unevaluable(
         tx: &DatabaseTransaction,
         monitor: &CronMonitor,
         error: &CronMonitorError,
+        runs_timed_out: bool,
         now: DateTime<Utc>,
     ) -> Result<(), CronMonitorError> {
         tracing::warn!(
@@ -789,14 +798,16 @@ impl CronMonitorService {
             project_id = monitor.project_id,
             error = %error,
             retry_in_minutes = UNEVALUABLE_MONITOR_RETRY_MINUTES,
-            "cron monitor's stored schedule cannot be evaluated; its missed starts are not \
-             detected until the schedule is updated (started runs still time out)"
+            runs_timed_out,
+            "cron monitor's stored configuration cannot be evaluated; its missed starts are not \
+             detected until it is updated"
         );
         tx.execute(sql(
-            "UPDATE cron_monitors SET next_check_at=LEAST($2,(SELECT min(COALESCE(deadline_at,started_at)) FROM cron_monitor_runs WHERE monitor_id=$1 AND status='in_progress')) WHERE id=$1",
+            "UPDATE cron_monitors SET next_check_at=CASE WHEN $3 THEN LEAST($2,(SELECT min(COALESCE(deadline_at,started_at)) FROM cron_monitor_runs WHERE monitor_id=$1 AND status='in_progress')) ELSE $2 END WHERE id=$1",
             vec![
                 monitor.id.into(),
                 (now + Duration::minutes(UNEVALUABLE_MONITOR_RETRY_MINUTES)).into(),
+                runs_timed_out.into(),
             ],
         ))
         .await?;
@@ -856,15 +867,15 @@ impl CronMonitorService {
             // A stored configuration this build cannot read skips this
             // monitor only: failing here would roll back missed-run detection
             // for every other monitor in the batch. It is left as stored and
-            // looked at again later, so it does not hold a batch slot every
-            // tick.
+            // looked at again an hour later, even with overdue started runs,
+            // so it does not hold a batch slot every tick.
             let config = match serde_json::from_value::<MonitorConfig>(monitor.config.clone()) {
                 Ok(config) => config,
                 Err(_) => {
                     let error = CronMonitorError::StoredConfiguration {
                         monitor_id: monitor.id,
                     };
-                    Self::defer_unevaluable(&tx, monitor, &error, now).await?;
+                    Self::defer_unevaluable(&tx, monitor, &error, false, now).await?;
                     continue;
                 }
             };
@@ -877,7 +888,7 @@ impl CronMonitorService {
             Self::evaluate_deadlines(&tx, monitor, &config, next.as_ref().ok().copied(), now).await.map_err(|error| error.with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?;
             match next {
                 Ok(_) => Self::reschedule(&tx, monitor.id, &config).await.map_err(|error| CronMonitorError::from(error).with_context("evaluate cron deadlines", Some(monitor.project_id), Some(monitor.id)))?,
-                Err(error) => Self::defer_unevaluable(&tx, monitor, &error, now).await?,
+                Err(error) => Self::defer_unevaluable(&tx, monitor, &error, true, now).await?,
             }
         }
         tx.commit().await?;
@@ -1364,6 +1375,74 @@ mod tests {
             row.try_get::<DateTime<Utc>>("", "next_check_at").unwrap(),
             start + Duration::minutes(8),
             "looked at again by the running run's deadline"
+        );
+    }
+
+    /// A monitor whose stored configuration does not decode cannot time out
+    /// its started runs, so their overdue deadlines must not bring its next
+    /// look forward: it would come due on every tick, and enough such
+    /// monitors would take every batch slot from the healthy ones. It waits
+    /// the full retry interval, and a healthy monitor due in the same batch
+    /// is still checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undecodable_configuration_with_overdue_runs_is_not_due_every_tick() {
+        let Some((db, project)) = database_with_project().await else {
+            return;
+        };
+        let service = CronMonitorService::new(db.connection_arc());
+        let start = DateTime::parse_from_rfc3339("2026-10-19T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hung = sdk_check_in("undecodable-job", '1', "in_progress", Some("5 * * * *"));
+        let healthy = sdk_check_in("healthy-job", '2', "ok", Some("5 * * * *"));
+        service
+            .ingest_at(project.id, None, None, vec![hung, healthy], start)
+            .await
+            .unwrap();
+        let monitors = service.list(project.id, 100, 0).await.unwrap();
+        let id_of = |slug: &str| monitors.iter().find(|m| m.slug == slug).unwrap().id;
+        let (undecodable, healthy) = (id_of("undecodable-job"), id_of("healthy-job"));
+        let stored = serde_json::json!({"schedule": {"type": "unknown"}});
+        db.connection()
+            .execute(sql(
+                "UPDATE cron_monitors SET config=$2 WHERE id=$1",
+                vec![undecodable.into(), stored.clone().into()],
+            ))
+            .await
+            .unwrap();
+
+        // The started run's deadline (00:05) and both expected starts (00:05,
+        // one minute's margin) have passed.
+        let now = start + Duration::minutes(6);
+        assert_eq!(service.detect_due(now).await.unwrap(), 2);
+        let runs = service.runs(project.id, healthy, 100, 0).await.unwrap();
+        assert!(runs.iter().any(|run| run.status == "missed"), "{runs:?}");
+
+        let row = db
+            .connection()
+            .query_one(sql(
+                "SELECT config, next_check_at FROM cron_monitors WHERE id=$1",
+                vec![undecodable.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.try_get::<serde_json::Value>("", "config").unwrap(),
+            stored
+        );
+        assert_eq!(
+            row.try_get::<DateTime<Utc>>("", "next_check_at").unwrap(),
+            now + Duration::minutes(UNEVALUABLE_MONITOR_RETRY_MINUTES),
+            "not brought forward to the overdue deadline"
+        );
+        assert_eq!(
+            service
+                .detect_due(now + Duration::seconds(15))
+                .await
+                .unwrap(),
+            0,
+            "neither monitor is due on the next tick"
         );
     }
 
