@@ -10,10 +10,10 @@
 //! `main`, yet `migrate down` reverts the `main` migration that sorts after
 //! it instead, dropping what that one added.
 //!
-//! Which migrations `main` has is read from git (the merge base with
-//! `origin/main`), so nothing here names a branch's migrations. On `main`,
-//! or without git, there is nothing to compare and the test says so. Pull
-//! requests are also checked without a database by
+//! Which migrations `main` has is read from git (`origin/main`'s tree, which
+//! the CI group running this fetches), so nothing here names a branch's
+//! migrations. On `main`, or without git, there is nothing to compare and the
+//! test says so. Pull requests are also checked without a database by
 //! `scripts/check_migration_order.py`.
 
 use std::collections::BTreeSet;
@@ -37,11 +37,12 @@ fn git(directory: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The migrations at the merge base with `origin/main`, or `None` when git
-/// cannot tell.
+/// The migrations in `origin/main`'s tree, or `None` when git cannot tell.
+/// The tree itself, not a merge base, so a shallow checkout with `main`
+/// fetched at depth 1 is enough; a migration main gained since this branch
+/// left it is simply not in this branch's registry.
 fn migrations_on_main() -> Option<BTreeSet<String>> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migration");
-    let base = git(&directory, &["merge-base", "HEAD", "origin/main"])?;
     let listing = git(
         &directory,
         &[
@@ -49,7 +50,7 @@ fn migrations_on_main() -> Option<BTreeSet<String>> {
             // Without it, entries are filtered by the working directory.
             "--full-tree",
             "--name-only",
-            &format!("{}:crates/temps-migrations/src/migration", base.trim()),
+            "origin/main:crates/temps-migrations/src/migration",
         ],
     )?;
     let names: BTreeSet<String> = listing
