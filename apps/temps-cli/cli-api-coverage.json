@@ -154,6 +154,13 @@
       ]
     },
     {
+      "reason": "Anthropic's own Messages API, forwarded unread for Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL`): its body is Anthropic's request format, which no CLI flags describe. `/ai/v1/messages` answers JSON or a stream by `stream` and is not generated into the CLI client (`openapi-ts.config.ts` excludes it). The CLI calls models through `temps ai gateway chat-completions`.",
+      "entries": [
+        "POST /ai/v1/messages",
+        "POST /ai/v1/messages/count_tokens"
+      ]
+    },
+    {
       "reason": "Not generated into the CLI client (`openapi-ts.config.ts` excludes it): the route answers JSON or a stream by `Accept`, and the CLI calls its `/json` and `/stream` forms.",
       "entries": [
         "POST /ai/v1/responses"

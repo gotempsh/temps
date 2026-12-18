@@ -31,7 +31,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, TransactionTrait,
+    Value,
 };
 use uuid::Uuid;
 
@@ -74,6 +75,118 @@ pub struct Manifest {
 pub struct ManifestCursor {
     pub ended_at: DateTime<Utc>,
     pub id: Uuid,
+}
+
+/// One process's claim on compacting a container, from
+/// [`ManifestRepo::try_lock_compaction`]: a session-level Postgres advisory
+/// lock held on a connection of its own, outside the pool, so compaction's
+/// queries never wait for the connection the lock sits on (a pool of one
+/// connection still works). Closing that connection releases the lock;
+/// [`Self::release`] does it, and dropping the lease closes the socket,
+/// which the server treats the same way.
+pub struct CompactionLease {
+    container_id: String,
+    /// `None` on a database that is not Postgres (unit tests on a mock),
+    /// where there is no other process to exclude.
+    conn: Option<sea_orm::sqlx::PgConnection>,
+}
+
+impl CompactionLease {
+    /// A lease that locks nothing, for tests that drive one merge directly.
+    #[cfg(test)]
+    pub(crate) fn unlocked(container_id: &str) -> Self {
+        Self {
+            container_id: container_id.to_string(),
+            conn: None,
+        }
+    }
+
+    /// Whether the lock is still held: its connection still answers, within
+    /// [`COMPACTION_LOCK_QUERY_TIMEOUT`], and still holds an advisory lock.
+    /// A lock whose connection was lost may already belong to another pass,
+    /// so a pass checks this right before it retires anything. A lease
+    /// without a connection (no Postgres) is always held.
+    pub async fn still_held(&mut self) -> bool {
+        use sea_orm::sqlx;
+        let Some(conn) = self.conn.as_mut() else {
+            return true;
+        };
+        let held = tokio::time::timeout(
+            COMPACTION_LOCK_QUERY_TIMEOUT,
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted)",
+            )
+            .fetch_one(conn),
+        )
+        .await;
+        match held {
+            Ok(Ok(held)) => held,
+            Ok(Err(e)) => {
+                tracing::warn!(container_id = self.container_id, error = %e, "log compaction lock connection failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    container_id = self.container_id,
+                    timeout = ?COMPACTION_LOCK_QUERY_TIMEOUT,
+                    "log compaction lock connection did not answer"
+                );
+                false
+            }
+        }
+    }
+
+    pub async fn release(mut self) {
+        use sea_orm::sqlx::Connection;
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if let Err(e) = conn.close().await {
+            tracing::warn!(
+                container_id = self.container_id,
+                error = %e,
+                "could not close a log compaction lock connection; the server releases its lock when the socket goes"
+            );
+        }
+    }
+}
+
+/// How long opening the connection for a compaction lock may take.
+const COMPACTION_LOCK_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a query on the compaction lock's connection (taking the lock,
+/// checking it is still held) may take. A server that accepted the
+/// connection and then stopped answering would otherwise stall the whole
+/// compaction run.
+const COMPACTION_LOCK_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How [`ManifestRepo::retire_if_all_live`] ended.
+#[derive(Debug)]
+pub enum Retirement {
+    /// Every row was live and is now tombstoned.
+    Retired,
+    /// A row was no longer live, so nothing was changed.
+    Refused,
+    /// The transaction did not commit, so nothing was changed.
+    NotApplied(LogAggregatorError),
+    /// The commit failed and whether it was applied could not be established.
+    InDoubt(LogAggregatorError),
+}
+
+/// Lookups of a failed commit's outcome before calling it in doubt.
+const COMMIT_RESOLVE_ATTEMPTS: u32 = 10;
+/// Wait between those lookups while the commit is still in progress.
+const COMMIT_RESOLVE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// What [`ManifestRepo::insert_reporting`] did with a manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inserted {
+    /// This call created the row.
+    Created(i64),
+    /// A row was already stored under the storage key; `live` is false
+    /// when it has been tombstoned.
+    Existing { id: Uuid, seq: i64, live: bool },
 }
 
 /// The `log_chunks` manifest repository.
@@ -650,6 +763,14 @@ impl ManifestRepo {
     /// to the same object. A crash-and-replay of a v2 key is absorbed and
     /// returns the existing v2 row's `seq` (ADR-046 §8a.2).
     pub async fn insert(&self, meta: &ChunkMeta) -> Result<i64, LogAggregatorError> {
+        Ok(match self.insert_reporting(meta).await? {
+            Inserted::Created(seq) | Inserted::Existing { seq, .. } => seq,
+        })
+    }
+
+    /// [`Self::insert`], saying whether this call created the row or found
+    /// one already under the storage key, and whether that one is live.
+    pub async fn insert_reporting(&self, meta: &ChunkMeta) -> Result<Inserted, LogAggregatorError> {
         let sql = "INSERT INTO log_chunks \
                     (id, project_id, external_service_id, env, service, container_id, \
                      deploy_id, node_id, node_name, started_at, ended_at, storage_key, \
@@ -693,26 +814,230 @@ impl ManifestRepo {
         self.advance_position(&meta.container_id, meta.ended_at)
             .await?;
         if let Some(row) = rows.first() {
-            return Ok(row.try_get::<i64>("", "seq")?);
+            return Ok(Inserted::Created(row.try_get::<i64>("", "seq")?));
         }
 
         // Conflict: another writer already inserted this v2 storage_key.
-        // Fetch that v2 row rather than selecting legacy metadata that happens
-        // to refer to the same object.
+        self.stored_under(&meta.storage_key).await?.ok_or_else(|| {
+            LogAggregatorError::ManifestConflictUnresolved {
+                storage_key: meta.storage_key.clone(),
+            }
+        })
+    }
+
+    /// The v2 row stored under `storage_key`, as [`Inserted::Existing`]
+    /// (live or tombstoned), or `None` when there is none. Legacy v1 rows
+    /// that happen to refer to the same object are not considered.
+    pub async fn stored_under(
+        &self,
+        storage_key: &str,
+    ) -> Result<Option<Inserted>, LogAggregatorError> {
         let rows = self
             .query_all(
-                "SELECT seq FROM log_chunks \
+                "SELECT id, seq, deleted_at IS NULL AS live FROM log_chunks \
                  WHERE storage_key = $1 AND format_version >= 2"
                     .to_string(),
-                vec![meta.storage_key.clone().into()],
+                vec![storage_key.into()],
             )
             .await?;
-        rows.first()
-            .map(|row| row.try_get::<i64>("", "seq"))
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(Inserted::Existing {
+            id: row.try_get::<Uuid>("", "id")?,
+            seq: row.try_get::<i64>("", "seq")?,
+            live: row.try_get::<bool>("", "live")?,
+        }))
+    }
+
+    /// Claim `container_id` for compaction, or `None` when another process
+    /// holds it. Passes over the same sources should not overlap: they would
+    /// do the same work twice, and the slower one withdraws its merged
+    /// chunk. Overlap is still safe (a server of an older release takes no
+    /// lock), since each pass withdraws only the merged chunk it created.
+    pub async fn try_lock_compaction(
+        &self,
+        container_id: &str,
+    ) -> Result<Option<CompactionLease>, LogAggregatorError> {
+        use sea_orm::sqlx::{self, Connection};
+        let lock_error = |e: sqlx::Error| {
+            LogAggregatorError::Database(sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(e)))
+        };
+        if !matches!(
+            self.db.as_ref(),
+            DatabaseConnection::SqlxPostgresPoolConnection(_)
+        ) {
+            return Ok(Some(CompactionLease {
+                container_id: container_id.to_string(),
+                conn: None,
+            }));
+        }
+        let options = self.db.get_postgres_connection_pool().connect_options();
+        let mut conn = tokio::time::timeout(
+            COMPACTION_LOCK_CONNECT_TIMEOUT,
+            sqlx::PgConnection::connect_with(&options),
+        )
+        .await
+        .map_err(|_| {
+            LogAggregatorError::Database(sea_orm::DbErr::Conn(sea_orm::RuntimeErr::Internal(
+                format!(
+                    "timed out after {COMPACTION_LOCK_CONNECT_TIMEOUT:?} opening a connection \
+                     to lock log chunk compaction of container {container_id}"
+                ),
+            )))
+        })?
+        .map_err(lock_error)?;
+        let locked: bool = tokio::time::timeout(
+            COMPACTION_LOCK_QUERY_TIMEOUT,
+            sqlx::query_scalar(
+                "SELECT pg_try_advisory_lock(hashtextextended('log-chunk-compaction:' || $1, 0))",
+            )
+            .bind(container_id)
+            .fetch_one(&mut conn),
+        )
+        .await
+        .map_err(|_| LogAggregatorError::OperationTimedOut {
+            operation: "take the log chunk compaction lock",
+            target: format!("container {container_id} (after {COMPACTION_LOCK_QUERY_TIMEOUT:?})"),
+        })?
+        .map_err(lock_error)?;
+        if !locked {
+            conn.close().await.map_err(lock_error)?;
+            return Ok(None);
+        }
+        Ok(Some(CompactionLease {
+            container_id: container_id.to_string(),
+            conn: Some(conn),
+        }))
+    }
+
+    /// Tombstone every row in `ids` in one transaction, but only if all of
+    /// them are still live. Compaction retires its sources this way, so a
+    /// source that a purge or retention tombstoned while the merge was
+    /// running is never stood in for by a replacement that still holds its
+    /// lines. The retired rows are queued for the line index forget
+    /// (`log_line_forget_backlog`) in the same transaction.
+    ///
+    /// The answer is always definite about what happened except when the
+    /// commit itself fails: the database can apply a commit and lose the
+    /// reply. That outcome is then looked up by transaction id, waiting a
+    /// short while for a commit still in progress, and reported as
+    /// [`Retirement::InDoubt`] only if it cannot be established.
+    pub async fn retire_if_all_live(&self, ids: &[Uuid]) -> Retirement {
+        if ids.is_empty() {
+            return Retirement::Retired;
+        }
+        let wanted = ids.iter().collect::<std::collections::HashSet<_>>().len() as u64;
+        let txn = match self.db.begin().await {
+            Ok(txn) => txn,
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        let xid = match txn
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT txid_current() AS xid",
+            ))
+            .await
+        {
+            Ok(Some(row)) => match row.try_get::<i64>("", "xid") {
+                Ok(xid) => xid,
+                Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+            },
+            Ok(None) => {
+                return Retirement::NotApplied(LogAggregatorError::Database(
+                    sea_orm::DbErr::RecordNotFound(format!(
+                        "txid_current() returned no row while retiring {wanted} log chunk(s)"
+                    )),
+                ))
+            }
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        let retired = match txn
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE log_chunks SET deleted_at = now() \
+                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL",
+                [Value::from(ids.to_vec())],
+            ))
+            .await
+        {
+            Ok(result) => result.rows_affected(),
+            // Dropping the transaction rolls it back; it never reached COMMIT.
+            Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+        };
+        if retired != wanted {
+            // COMMIT is never sent, so nothing can have been applied even if
+            // the rollback itself fails (the server aborts the transaction
+            // when the connection goes).
+            if let Err(e) = txn.rollback().await {
+                tracing::warn!(xid, error = %e, "rollback of a refused log chunk retirement failed; it was never committed");
+            }
+            return Retirement::Refused;
+        }
+        // Queue the retired rows for the line index forget in the same
+        // transaction, so the queue entries commit exactly when the
+        // tombstones do. A COMMIT whose reply is lost then still leaves
+        // `ForgetSweeper` the sources to forget, and one that did not apply
+        // queues nothing that would forget live chunks.
+        if let Err(e) = txn
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = ANY($1::uuid[]) \
+                 ON CONFLICT (chunk_seq) DO NOTHING",
+                [Value::from(ids.to_vec())],
+            ))
+            .await
+        {
+            return Retirement::NotApplied(LogAggregatorError::Database(e));
+        }
+        match txn.commit().await {
+            Ok(()) => Retirement::Retired,
+            Err(e) => {
+                self.resolve_commit(xid, LogAggregatorError::Database(e))
+                    .await
+            }
+        }
+    }
+
+    /// What became of transaction `xid` after its COMMIT returned `error`.
+    pub(crate) async fn resolve_commit(&self, xid: i64, error: LogAggregatorError) -> Retirement {
+        for attempt in 0..COMMIT_RESOLVE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(COMMIT_RESOLVE_WAIT).await;
+            }
+            match self.transaction_status(xid).await {
+                Ok(Some(status)) if status == "committed" => {
+                    tracing::warn!(xid, error = %error, "log chunk retirement reported an error but committed");
+                    return Retirement::Retired;
+                }
+                Ok(Some(status)) if status == "aborted" => return Retirement::NotApplied(error),
+                // "in progress": the commit is still being resolved.
+                Ok(Some(_)) => {}
+                // Too old to look up, or the lookup failed: try again.
+                Ok(None) | Err(_) => {}
+            }
+        }
+        Retirement::InDoubt(error)
+    }
+
+    /// `txid_status` of a transaction: `committed`, `aborted` or
+    /// `in progress`, or `None` when it is too old to tell.
+    pub(crate) async fn transaction_status(
+        &self,
+        xid: i64,
+    ) -> Result<Option<String>, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT txid_status($1) AS status".to_string(),
+                vec![xid.into()],
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .map(|row| row.try_get::<Option<String>>("", "status"))
             .transpose()?
-            .ok_or_else(|| LogAggregatorError::ManifestConflictUnresolved {
-                storage_key: meta.storage_key.clone(),
-            })
+            .flatten())
     }
 
     /// Tombstone: set `deleted_at = now()` for `ids`, returning how many rows
@@ -731,6 +1056,40 @@ impl ManifestRepo {
             .await
             .map(|r| r.rows_affected())
             .map_err(LogAggregatorError::Database)
+    }
+
+    /// Withdraw the chunk `id`: tombstone it if it is still live and queue
+    /// its line index forget (`log_line_forget_backlog`), in one
+    /// transaction. The queue entry commits exactly when the tombstone
+    /// does, so no stop between the two (a crash, a lost connection) can
+    /// leave a chunk hidden from readers while its index rows stay counted
+    /// with nothing queued to remove them. An already tombstoned chunk is
+    /// queued too: whoever tombstoned it may have forgotten its rows before
+    /// they were written. Returns the chunk's `seq`, or `None` when no row
+    /// has this id.
+    pub async fn withdraw(&self, id: Uuid) -> Result<Option<i64>, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
+            [Value::from(id)],
+        ))
+        .await?;
+        let queued = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = $1 \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET chunk_seq = EXCLUDED.chunk_seq \
+                 RETURNING chunk_seq",
+                [Value::from(id)],
+            ))
+            .await?;
+        let seq = queued
+            .map(|row| row.try_get::<i64>("", "chunk_seq"))
+            .transpose()?;
+        txn.commit().await?;
+        Ok(seq)
     }
 
     /// Like [`Self::mark_deleted`] but returns the `seq` of every row newly

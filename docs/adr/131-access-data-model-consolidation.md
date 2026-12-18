@@ -141,9 +141,11 @@ only: no existing table is altered and no existing row is rewritten.
 A change that does not move the version number only happens through manual
 SQL and test fixtures: the service code bumps the version on every edit.
 Such a change amends that revision instead of failing, so the previous
-binary and existing tests behave exactly as before. `down` refuses once a
-revision has been recorded since the upgrade, because that history cannot
-be rebuilt.
+binary and existing tests behave exactly as before. `down` refuses when
+`up` could not rebuild what it would drop: a revision recorded since the
+upgrade; a recovered revision whose source grant or session has gone (a
+sandbox deletion cascades its grants away) or changed; or a vault whose
+membership rows no longer match its `service_ids`.
 
 **Phase 2: the code reads and writes the new model
 (`m20261218_000001_access_data_model_references`).**
@@ -211,6 +213,14 @@ be rebuilt.
   are dropped once no approval made before the upgrade is still live.
   Grants last at most 24 hours, but legacy approvals that renew themselves
   have to be counted first.
+- Before that drop, the same migration copies every legacy per-service
+  approval, live or revoked, into `access_legacy_approvals`: the assignment
+  ID, its service and sandbox, `approved_by`, `approved_at` and
+  `revoked_at`. It has no foreign keys and is never pruned, so ADR-103's
+  rule that consent history is kept still holds once the assignments
+  table is gone, and that phase's `down` rebuilds the assignments from it.
+  Grant rows cannot carry this: their `created_by` and `created_at` are the
+  grant's, not the approval's.
 - The compatibility views and the arrays are dropped one release after
   phase 3.
 
@@ -245,7 +255,9 @@ be rebuilt.
   - new and deleted sandboxes, and versioned edits to services, bundles and
     vaults, are kept in step;
   - a same-version change amends its revision;
-  - `down` refuses once history was recorded;
+  - `down` refuses once history was recorded, and when a recovered
+    revision's source grant or session is gone or a vault's membership rows
+    disagree with its array;
   - the existing vault and access test suites pass unchanged with the
     triggers in place.
 - **Each later phase:** the previous binary runs against the new schema; a
