@@ -18,20 +18,54 @@ export type AnalyticsPromptFramework = {
   apiRouteCode?: string
 }
 
-/** Every option the provider takes, as the prompt documents them. */
+/**
+ * The provider's main options, as `<TempsAnalyticsProvider>` takes them
+ * (`TempsAnalyticsProviderProps` of `@temps-sdk/react-analytics`): flat
+ * props, every one shown with its default.
+ */
 const PROVIDER_CONFIGURATION = `<TempsAnalyticsProvider
   basePath="/api/_temps"
-  autoTrack={{
-    pageviews: true,       // Auto-track page views
-    pageLeave: true,       // Track time on page
-    speedAnalytics: true,  // Track Web Vitals (LCP, FCP, CLS, TTFB, INP)
-    engagement: true,      // Track engagement
-    engagementInterval: 30000,
-  }}
-  debug={process.env.NODE_ENV === 'development'}
+  autoTrackPageviews={true}
+  autoTrackPageLeave={true}
+  autoTrackSpeedAnalytics={true}
+  autoTrackEngagement={true}
+  heartbeatInterval={30000}
+  ignoreLocalhost={true}
 >
   {children}
 </TempsAnalyticsProvider>`
+
+const PROVIDER_OPTIONS = `- \`basePath\`: where the tracker sends its data (default \`/api/_temps\`)
+- \`autoTrackPageviews\`: page views on route changes
+- \`autoTrackPageLeave\`: page leave and time on page
+- \`autoTrackSpeedAnalytics\`: Web Vitals (LCP, FCP, CLS, TTFB, INP)
+- \`autoTrackEngagement\`, \`heartbeatInterval\`: engagement heartbeats, every 30 s by default
+- \`ignoreLocalhost\`: send nothing from localhost
+- \`cookieless\`: store nothing on the device (no visitor or session id)`
+
+/**
+ * How to run the Temps skill. The skill does not know the project's identity
+ * mode and installs the default, persistent tracker, so a cookieless
+ * project's prompt tells it, and never lets the agent skip the setup below,
+ * which carries the `cookieless` prop.
+ */
+function skillSection(cookieless: boolean): string {
+  const invoke = cookieless
+    ? '/temps add analytics with the cookieless prop on TempsAnalyticsProvider'
+    : '/temps add analytics'
+  const after = cookieless
+    ? 'This project is cookieless. Left to its defaults the skill installs a tracker that stores a visitor id, so after it runs, compare its code with the Setup below: every `TempsAnalyticsProvider` passes `cookieless`, and nothing stores a visitor or session id (no cookie, localStorage or sessionStorage).'
+    : 'If the skill is already installed, just run `/temps add analytics` and skip the manual steps below.'
+  return `\`\`\`bash
+# Install the skill (one-time)
+npx skills add https://github.com/gotempsh/temps --skill temps
+
+# Then invoke it in your CLI:
+${invoke}
+\`\`\`
+
+${after}`
+}
 
 export function analyticsAiPrompt({
   framework: fw,
@@ -48,15 +82,7 @@ export function analyticsAiPrompt({
 
 Works with Claude Code, OpenCode, Codex, and any other CLI that supports the skills format. The \`temps\` skill has the canonical, framework-specific instructions and stays up to date.
 
-\`\`\`bash
-# Install the skill (one-time)
-npx skills add https://github.com/gotempsh/temps --skill temps
-
-# Then invoke it in your CLI:
-/temps add analytics
-\`\`\`
-
-If the skill is already installed, just run \`/temps add analytics\` and skip the manual steps below.
+${skillSection(cookieless)}
 
 ## Installation
 
@@ -76,18 +102,20 @@ ${fw.apiRouteCode ? `\n## API Route (for proxying analytics events)\n\n\`\`\`typ
 
 ## Provider Configuration
 
-The TempsAnalyticsProvider accepts these options:
+The TempsAnalyticsProvider takes its options as props:
 
 \`\`\`tsx
 ${withCookielessTracker(PROVIDER_CONFIGURATION, cookieless)}
 \`\`\`
+
+${PROVIDER_OPTIONS}
 
 ## Available Hooks
 
 | Hook | Purpose |
 |------|---------|
 | \`useTrackEvent\` | Track custom events |
-| \`useAnalytics\` | Access analytics context, identify users |
+| \`useTempsAnalytics\` | Access the analytics context, identify users |
 | \`useScrollVisibility\` | Track element visibility on scroll |
 | \`usePageLeave\` | Track page leave and time on page |
 | \`useEngagementTracking\` | Heartbeat engagement monitoring |
@@ -118,11 +146,11 @@ function MyComponent() {
 
 \`\`\`tsx
 'use client';
-import { useAnalytics } from '@temps-sdk/react-analytics';
+import { useTempsAnalytics } from '@temps-sdk/react-analytics';
 import { useEffect } from 'react';
 
 function UserProfile({ user }) {
-  const { identify } = useAnalytics();
+  const { identify } = useTempsAnalytics();
 
   useEffect(() => {
     if (user) {
