@@ -80,6 +80,7 @@ impl LogMetadataService {
             bloom_len: Set(meta.bloom_len as i32),
             deleted_at: Set(None),
             indexed_at: Set(None),
+            merged_from: Set(None),
         };
 
         model.insert(self.db.as_ref()).await?;

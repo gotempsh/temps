@@ -189,6 +189,38 @@ pub enum Inserted {
     Existing { id: Uuid, seq: i64, live: bool },
 }
 
+/// What [`ManifestRepo::withdraw_merge`] did with a merged chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeWithdrawal {
+    /// The chunk is tombstoned (now, or already by a purge) and its line
+    /// index forget is queued.
+    Withdrawn(i64),
+    /// Its swap had finished: its sources were retired in its favour, so it
+    /// is the live copy of their lines and was left alone.
+    Finished,
+    /// No row has this id.
+    Missing,
+}
+
+/// A live merged chunk whose sources were never retired in its favour, from
+/// [`ManifestRepo::unfinished_merges`].
+#[derive(Debug, Clone)]
+pub struct UnfinishedMerge {
+    pub manifest: Manifest,
+    /// The chunks it was merged from.
+    pub sources: Vec<Uuid>,
+    /// Whether the line index has accepted its lines.
+    pub indexed: bool,
+}
+
+/// Where a merged chunk stands, from [`ManifestRepo::merge_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeState {
+    pub live: bool,
+    /// Its sources have not been retired in its favour.
+    pub unfinished: bool,
+}
+
 /// The `log_chunks` manifest repository.
 pub struct ManifestRepo {
     db: Arc<DatabaseConnection>,
@@ -771,13 +803,34 @@ impl ManifestRepo {
     /// [`Self::insert`], saying whether this call created the row or found
     /// one already under the storage key, and whether that one is live.
     pub async fn insert_reporting(&self, meta: &ChunkMeta) -> Result<Inserted, LogAggregatorError> {
+        self.insert_row(meta, None).await
+    }
+
+    /// [`Self::insert_reporting`] for a merged chunk, recording the chunks
+    /// it replaces (`merged_from`) in the same row. Until
+    /// [`Self::retire_if_all_live`] retires them in its favour, the row
+    /// marks an unfinished swap that a later pass finishes or withdraws
+    /// ([`Self::unfinished_merges`]).
+    pub async fn insert_merged(
+        &self,
+        meta: &ChunkMeta,
+        sources: &[Uuid],
+    ) -> Result<Inserted, LogAggregatorError> {
+        self.insert_row(meta, Some(sources)).await
+    }
+
+    async fn insert_row(
+        &self,
+        meta: &ChunkMeta,
+        merged_from: Option<&[Uuid]>,
+    ) -> Result<Inserted, LogAggregatorError> {
         let sql = "INSERT INTO log_chunks \
                     (id, project_id, external_service_id, env, service, container_id, \
                      deploy_id, node_id, node_name, started_at, ended_at, storage_key, \
                      line_count, compressed_size_bytes, has_errors, line_offsets, \
                      format_version, level_mask, footer_offset, footer_len, bloom_len, \
-                     level_counts) \
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) \
+                     level_counts, merged_from) \
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) \
                     ON CONFLICT (storage_key) WHERE format_version >= 2 DO NOTHING \
                     RETURNING seq"
             .to_string();
@@ -808,6 +861,7 @@ impl ManifestRepo {
                 .map(|c| *c as i32)
                 .collect::<Vec<i32>>()
                 .into(),
+            merged_from.map(<[Uuid]>::to_vec).into(),
         ];
 
         let rows = self.query_all(sql, values).await?;
@@ -918,12 +972,17 @@ impl ManifestRepo {
     /// lines. The retired rows are queued for the line index forget
     /// (`log_line_forget_backlog`) in the same transaction.
     ///
+    /// With `merged`, the same transaction finishes that merged chunk's
+    /// swap: it clears its `merged_from`, and refuses unless the chunk is
+    /// still live and its swap unfinished, so its sources are never retired
+    /// in favour of a chunk another pass withdrew, and never twice.
+    ///
     /// The answer is always definite about what happened except when the
     /// commit itself fails: the database can apply a commit and lose the
     /// reply. That outcome is then looked up by transaction id, waiting a
     /// short while for a commit still in progress, and reported as
     /// [`Retirement::InDoubt`] only if it cannot be established.
-    pub async fn retire_if_all_live(&self, ids: &[Uuid]) -> Retirement {
+    pub async fn retire_if_all_live(&self, merged: Option<Uuid>, ids: &[Uuid]) -> Retirement {
         if ids.is_empty() {
             return Retirement::Retired;
         }
@@ -952,6 +1011,28 @@ impl ManifestRepo {
             }
             Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
         };
+        if let Some(merged) = merged {
+            // Locks the merged chunk's row first: a concurrent withdrawal of
+            // it ([`Self::withdraw_merge`]) waits, then finds the swap done.
+            let finished = match txn
+                .execute(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE log_chunks SET merged_from = NULL \
+                     WHERE id = $1 AND deleted_at IS NULL AND merged_from IS NOT NULL",
+                    [Value::from(merged)],
+                ))
+                .await
+            {
+                Ok(result) => result.rows_affected(),
+                Err(e) => return Retirement::NotApplied(LogAggregatorError::Database(e)),
+            };
+            if finished != 1 {
+                if let Err(e) = txn.rollback().await {
+                    tracing::warn!(xid, error = %e, "rollback of a refused log chunk retirement failed; it was never committed");
+                }
+                return Retirement::Refused;
+            }
+        }
         let retired = match txn
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -1092,6 +1173,122 @@ impl ManifestRepo {
         Ok(seq)
     }
 
+    /// Withdraw the merged chunk `id` as [`Self::withdraw`] does, but only
+    /// while its swap is unfinished: a merged chunk whose sources were
+    /// retired in its favour (by this pass, or by another that finished the
+    /// swap) is the only live copy of their lines and is left alone. The
+    /// check and the tombstone happen under the row's lock, so a pass
+    /// finishing the swap at the same moment either goes first, and the
+    /// chunk is kept, or finds it withdrawn and retires nothing.
+    pub async fn withdraw_merge(&self, id: Uuid) -> Result<MergeWithdrawal, LogAggregatorError> {
+        let txn = self.db.begin().await?;
+        txn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE log_chunks SET deleted_at = now() \
+             WHERE id = $1 AND deleted_at IS NULL AND merged_from IS NOT NULL",
+            [Value::from(id)],
+        ))
+        .await?;
+        let Some(row) = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT deleted_at IS NULL AS live FROM log_chunks WHERE id = $1",
+                [Value::from(id)],
+            ))
+            .await?
+        else {
+            txn.rollback().await?;
+            return Ok(MergeWithdrawal::Missing);
+        };
+        if row.try_get::<bool>("", "live")? {
+            txn.rollback().await?;
+            return Ok(MergeWithdrawal::Finished);
+        }
+        let queued = txn
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) \
+                 SELECT seq FROM log_chunks WHERE id = $1 \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET chunk_seq = EXCLUDED.chunk_seq \
+                 RETURNING chunk_seq",
+                [Value::from(id)],
+            ))
+            .await?;
+        let Some(seq) = queued
+            .map(|row| row.try_get::<i64>("", "chunk_seq"))
+            .transpose()?
+        else {
+            txn.rollback().await?;
+            return Ok(MergeWithdrawal::Missing);
+        };
+        txn.commit().await?;
+        Ok(MergeWithdrawal::Withdrawn(seq))
+    }
+
+    /// Where the merged chunk `id` stands, or `None` when no row has it.
+    pub async fn merge_state(&self, id: Uuid) -> Result<Option<MergeState>, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "SELECT deleted_at IS NULL AS live, merged_from IS NOT NULL AS unfinished \
+                 FROM log_chunks WHERE id = $1"
+                    .to_string(),
+                vec![id.into()],
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                Ok(MergeState {
+                    live: row.try_get("", "live")?,
+                    unfinished: row.try_get("", "unfinished")?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Live merged chunks of `container_id` whose swap never finished: a
+    /// pass stopped (a restart, a lost compaction lock) between inserting
+    /// the merged chunk and retiring its sources. Oldest first.
+    pub async fn unfinished_merges(
+        &self,
+        container_id: &str,
+    ) -> Result<Vec<UnfinishedMerge>, LogAggregatorError> {
+        let sql = format!(
+            "SELECT {MANIFEST_COLUMNS}, merged_from, indexed_at IS NOT NULL AS indexed \
+             FROM log_chunks \
+             WHERE deleted_at IS NULL AND container_id = $1 AND merged_from IS NOT NULL \
+             ORDER BY ended_at ASC"
+        );
+        self.query_all(sql, vec![container_id.into()])
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(UnfinishedMerge {
+                    manifest: row_to_manifest(row)?,
+                    sources: row.try_get("", "merged_from")?,
+                    indexed: row.try_get("", "indexed")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The live rows among `ids`, as `(id, seq)`.
+    pub async fn live_among(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, i64)>, LogAggregatorError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .query_all(
+                "SELECT id, seq FROM log_chunks \
+                 WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL ORDER BY seq"
+                    .to_string(),
+                vec![Value::from(ids.to_vec())],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("", "id")?, row.try_get("", "seq")?)))
+            .collect()
+    }
+
     /// Like [`Self::mark_deleted`] but returns the `seq` of every row newly
     /// tombstoned, so the caller can forget them in the line index.
     pub async fn mark_deleted_returning_seqs(
@@ -1200,7 +1397,8 @@ impl ManifestRepo {
     }
 
     /// Container ids with at least `min_chunks` live chunks ending within
-    /// `[start, end)` — compaction candidates.
+    /// `[start, end)`, or with an unfinished merge among them: compaction
+    /// candidates.
     pub async fn fragmented_containers(
         &self,
         start: DateTime<Utc>,
@@ -1212,7 +1410,8 @@ impl ManifestRepo {
             .query_all(
                 "SELECT container_id FROM log_chunks \
                  WHERE deleted_at IS NULL AND ended_at >= $1 AND ended_at < $2 \
-                 GROUP BY container_id HAVING COUNT(*) >= $3 LIMIT $4"
+                 GROUP BY container_id \
+                 HAVING COUNT(*) >= $3 OR bool_or(merged_from IS NOT NULL) LIMIT $4"
                     .to_string(),
                 vec![
                     start.into(),

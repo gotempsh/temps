@@ -21,8 +21,10 @@
 //! copy. A pass that lost its compaction lock stops before retiring
 //! anything. A crash, or an outcome left unknown, between inserting the
 //! manifest and retiring the originals leaves both readable: a duplicate,
-//! never a gap. A later pass over the same day merges the leftover merged
-//! chunk with its originals, so the lines it holds are written twice.
+//! never a gap. The merged chunk's row records its originals until they are
+//! retired, so the next pass over the container finishes that swap (or
+//! withdraws the merged chunk, if an original has gone) before it selects
+//! anything to merge, instead of merging the duplicate lines a second time.
 //!
 //! **GC.** Nothing deletes an object while a reader might be mid-fetch.
 //! Retention and compaction only *tombstone* manifests (`deleted_at`); this
@@ -45,7 +47,9 @@ use crate::chunk::{DecodedLine, MAX_COMPACTED_BYTES};
 use crate::error::LogAggregatorError;
 use crate::index::{IndexOutcome, LineIndexSink, NoLineIndex};
 use crate::storage::{traits::build_storage_key_v2, LogStorage};
-use crate::store::manifest::{CompactionLease, Inserted, Retirement};
+use crate::store::manifest::{
+    CompactionLease, Inserted, MergeState, MergeWithdrawal, Retirement, UnfinishedMerge,
+};
 use crate::store::manifest::{Manifest, ManifestRepo};
 use crate::store::LogAccessScope;
 use crate::types::{ChunkMeta, LogLevel, LogLine, LogStream};
@@ -267,30 +271,262 @@ impl CompactorService {
         self
     }
 
-    /// Take back a merged chunk this pass published but could not swap in:
-    /// tombstone its row, so readers stop seeing it and GC removes the object
-    /// after the grace period, and forget its index rows. The tombstone and
-    /// the forget's queue entry commit together ([`ManifestRepo::withdraw`]),
-    /// so a stop before the forget runs leaves it to `ForgetSweeper`. The
-    /// withdrawal is retried a few times; if it still fails, the error is
-    /// logged and returned so the pass counts the container as failed. An
-    /// already tombstoned row (a purge got there first) still has its index
-    /// rows forgotten.
+    /// Take back a merged chunk whose swap did not finish: tombstone its
+    /// row, so readers stop seeing it and GC removes the object after the
+    /// grace period, and forget its index rows. The tombstone and the
+    /// forget's queue entry commit together ([`ManifestRepo::withdraw_merge`]),
+    /// so a stop before the forget runs leaves it to `ForgetSweeper`. A
+    /// merged chunk another pass already swapped in is left alone: its
+    /// sources are gone and it holds their lines. The withdrawal is retried
+    /// a few times; if it still fails, the error is logged and returned so
+    /// the pass counts the container as failed. An already tombstoned row (a
+    /// purge got there first) still has its index rows forgotten.
     async fn withdraw_replacement(
         &self,
         id: uuid::Uuid,
         seq: i64,
         storage_key: &str,
-    ) -> Result<(), LogAggregatorError> {
+    ) -> Result<MergeWithdrawal, LogAggregatorError> {
         let retry = temps_core::retry::RetryConfig::new(WITHDRAW_ATTEMPTS)
             .with_base_delay(WITHDRAW_RETRY_DELAY)
             .with_max_delay(WITHDRAW_RETRY_DELAY * 4);
-        if let Err(e) = retry.retry(|| self.manifests.withdraw(id)).await {
-            error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; it stays live next to its sources");
-            return Err(e);
+        let withdrawal = match retry.retry(|| self.manifests.withdraw_merge(id)).await {
+            Ok(withdrawal) => withdrawal,
+            Err(e) => {
+                error!(seq, storage_key, error = %e, "could not withdraw a merged log chunk; it stays live next to its sources");
+                return Err(e);
+            }
+        };
+        match withdrawal {
+            MergeWithdrawal::Withdrawn(_) => self.forget_queued(&[seq], "withdrawn").await,
+            MergeWithdrawal::Finished => info!(
+                seq,
+                storage_key, "another pass swapped this merged log chunk in; keeping it"
+            ),
+            MergeWithdrawal::Missing => {}
         }
-        self.forget_queued(&[seq], "withdrawn").await;
-        Ok(())
+        Ok(withdrawal)
+    }
+
+    /// Finish, or take back, every merge of `container_id` that a pass left
+    /// unfinished (a restart, or a lost compaction lock, between inserting
+    /// the merged chunk and retiring its sources). Both stay live until
+    /// then; a merge over them would write each of those lines twice. A
+    /// merge whose sources are all live is swapped in, indexing it first if
+    /// the stopped pass did not; one with a source gone (a purge, retention,
+    /// or a later merge retired it) is withdrawn, since it holds lines that
+    /// were deleted or are already live elsewhere. Any failure stops the
+    /// container's pass, so nothing is merged over a duplicate.
+    async fn settle_unfinished_merges(
+        &self,
+        container_id: &str,
+        lease: &mut CompactionLease,
+    ) -> Result<CompactionReport, LogAggregatorError> {
+        let mut report = CompactionReport::default();
+        for merge in self.manifests.unfinished_merges(container_id).await? {
+            report.add(&self.settle_unfinished_merge(merge, lease).await?);
+        }
+        Ok(report)
+    }
+
+    async fn settle_unfinished_merge(
+        &self,
+        merge: UnfinishedMerge,
+        lease: &mut CompactionLease,
+    ) -> Result<CompactionReport, LogAggregatorError> {
+        let UnfinishedMerge {
+            manifest: m,
+            mut sources,
+            indexed,
+        } = merge;
+        sources.sort_unstable();
+        sources.dedup();
+        let live = self.manifests.live_among(&sources).await?;
+        if live.len() != sources.len() {
+            warn!(
+                container_id = m.labels.container_id,
+                seq = m.seq,
+                storage_key = m.storage_key,
+                sources = sources.len(),
+                live = live.len(),
+                "an unfinished merge lost a source; withdrawing the merged chunk"
+            );
+            self.withdraw_replacement(m.id, m.seq, &m.storage_key)
+                .await?;
+            return Ok(CompactionReport::default());
+        }
+        info!(
+            container_id = m.labels.container_id,
+            seq = m.seq,
+            storage_key = m.storage_key,
+            sources = sources.len(),
+            "finishing a merge a stopped compaction pass left unfinished"
+        );
+        if !indexed {
+            let lines: Vec<LogLine> = self
+                .read_all(&m)
+                .await?
+                .into_iter()
+                .map(|l| decoded_to_log_line(&m.labels, l))
+                .collect();
+            if !self
+                .index_replacement(m.id, m.seq, &m.storage_key, &m.labels, lines)
+                .await?
+            {
+                return Ok(CompactionReport::default());
+            }
+        }
+        let seqs: Vec<i64> = live.iter().map(|(_, seq)| *seq).collect();
+        let retired = self
+            .finish_swap(
+                &m.labels.container_id,
+                m.id,
+                m.seq,
+                &m.storage_key,
+                &sources,
+                &seqs,
+                lease,
+            )
+            .await?;
+        Ok(if retired {
+            CompactionReport {
+                chunks_in: sources.len() as u64,
+                chunks_out: 1,
+                ..CompactionReport::default()
+            }
+        } else {
+            CompactionReport::default()
+        })
+    }
+
+    /// Hand a merged chunk's lines to the line index before its sources may
+    /// leave it, or every line of their window vanishes from facets,
+    /// histograms and attribute search until the reindexer catches up.
+    /// Returns whether the swap may go on. If the index rejects the rows,
+    /// the merged chunk is withdrawn and the error returned, leaving the
+    /// sources, and their index rows, as they were. It is withdrawn, not
+    /// deleted: an error does not prove the index holds none of its rows (a
+    /// write that committed and lost its reply, or the reindexer indexing it
+    /// first), so its forget is queued in the same transaction as its
+    /// tombstone, and GC removes the row and the object after the grace
+    /// period. Its key is its own, so the tombstone stands in no later
+    /// merge's way.
+    async fn index_replacement(
+        &self,
+        id: uuid::Uuid,
+        seq: i64,
+        storage_key: &str,
+        labels: &crate::chunk::ChunkLabels,
+        lines: Vec<LogLine>,
+    ) -> Result<bool, LogAggregatorError> {
+        let segments = [Arc::new(lines)];
+        match self.line_index.index_chunk(seq, labels, &segments).await {
+            Ok(IndexOutcome::Indexed) => {
+                if let Err(e) = self.manifests.mark_indexed(seq).await {
+                    // The sources are untouched; without this the merged
+                    // chunk and its sources would both stay live.
+                    self.settle_unretired(Retirement::NotApplied(e), id, seq, storage_key)
+                        .await?;
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Ok(IndexOutcome::Skipped) => Ok(true),
+            // A purge tombstoned the merged chunk before it was indexed. It
+            // covers the sources' window, so retiring them is refused and
+            // the merged chunk is settled as withdrawn.
+            Ok(IndexOutcome::Withdrawn) => Ok(true),
+            Err(e) => {
+                warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
+                // A failed withdrawal is logged there; the index error is
+                // the one reported.
+                let _ = self.withdraw_replacement(id, seq, storage_key).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Retire `sources` in favour of the merged chunk `id`, unless the
+    /// compaction lock was lost or a source is no longer live, in which case
+    /// the merged chunk is taken back instead. Returns whether the sources
+    /// were retired.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the merged chunk's id, seq and key and its sources' ids and seqs are all used"
+    )]
+    async fn finish_swap(
+        &self,
+        container_id: &str,
+        id: uuid::Uuid,
+        seq: i64,
+        storage_key: &str,
+        sources: &[uuid::Uuid],
+        source_seqs: &[i64],
+        lease: &mut CompactionLease,
+    ) -> Result<bool, LogAggregatorError> {
+        // A pass that lost its lock may overlap another one over the same
+        // sources by now: stop before retiring anything, and take back the
+        // merged chunk, unless the other pass has already swapped it in.
+        if !lease.still_held().await {
+            warn!(
+                container_id,
+                seq, storage_key, "compaction lock lost before retiring the sources; keeping them"
+            );
+            let outcome = self.lock_lost_outcome(id, seq, storage_key).await;
+            return Err(LogAggregatorError::CompactionLockLost {
+                container_id: container_id.to_string(),
+                seq,
+                outcome,
+            });
+        }
+        // Retire the sources in one transaction, and only if every one of
+        // them is still live. A purge or retention that tombstoned a source
+        // while this merge ran means the replacement holds lines that were
+        // deleted: withdraw it rather than publish them again.
+        let retirement = self.manifests.retire_if_all_live(Some(id), sources).await;
+        if !matches!(retirement, Retirement::Retired) {
+            self.settle_unretired(retirement, id, seq, storage_key)
+                .await?;
+            return Ok(false);
+        }
+        self.forget_in_index(source_seqs, "compacted").await;
+        Ok(true)
+    }
+
+    /// What became of a merge whose pass lost its compaction lock, once it
+    /// tried to take the merged chunk back. A withdrawal that reports an
+    /// error may still have committed (its reply lost), so the row is read
+    /// again before the error says the merged chunk is still live.
+    async fn lock_lost_outcome(&self, id: uuid::Uuid, seq: i64, storage_key: &str) -> &'static str {
+        match self.withdraw_replacement(id, seq, storage_key).await {
+            Ok(MergeWithdrawal::Withdrawn(_) | MergeWithdrawal::Missing) => {
+                "the sources stay and the merged chunk was withdrawn"
+            }
+            Ok(MergeWithdrawal::Finished) => {
+                "another pass had already retired the sources in favour of the merged chunk"
+            }
+            Err(_) => match self.manifests.merge_state(id).await {
+                Ok(None | Some(MergeState { live: false, .. })) => {
+                    "the sources stay and the merged chunk is no longer live, though withdrawing \
+                     it reported an error"
+                }
+                Ok(Some(MergeState {
+                    live: true,
+                    unfinished: true,
+                })) => {
+                    "the sources stay, and so does the merged chunk until a later pass finishes \
+                     or withdraws it: withdrawing it failed"
+                }
+                Ok(Some(MergeState {
+                    live: true,
+                    unfinished: false,
+                })) => "another pass had already retired the sources in favour of the merged chunk",
+                Err(_) => {
+                    "the sources stay; withdrawing the merged chunk failed, and whether it is \
+                     still live could not be read"
+                }
+            },
+        }
     }
 
     /// Finish a merge whose sources were not retired. The replacement is
@@ -482,11 +718,13 @@ impl CompactorService {
         end: DateTime<Utc>,
         lease: &mut CompactionLease,
     ) -> Result<CompactionReport, LogAggregatorError> {
+        // Settle what a stopped pass left first, so no merged chunk is
+        // merged again together with its own sources.
+        let mut report = self.settle_unfinished_merges(container_id, lease).await?;
         let chunks = self
             .manifests
             .for_container_window(container_id, start, end)
             .await?;
-        let mut report = CompactionReport::default();
         if (chunks.len() as u32) < MIN_CHUNKS_TO_COMPACT {
             return Ok(report);
         }
@@ -631,8 +869,12 @@ impl CompactorService {
             bloom_len: trailer.bloom_len,
         };
         // The key is new, so the insert creates the row. A row already under
-        // it is not this pass's: nothing is retired or withdrawn for it.
-        let seq = match self.manifests.insert_reporting(&meta).await? {
+        // it is not this pass's: nothing is retired or withdrawn for it. The
+        // row records the sources until they are retired, so a pass that
+        // stops before then leaves the next one a swap to finish rather than
+        // a duplicate to merge again.
+        let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
+        let seq = match self.manifests.insert_merged(&meta, &ids).await? {
             Inserted::Created(seq) => seq,
             Inserted::Existing { seq, live, .. } => {
                 warn!(
@@ -646,43 +888,12 @@ impl CompactorService {
             }
         };
 
-        // The index must cover the replacement before the sources leave it,
-        // or every line of this window vanishes from facets, histograms and
-        // attribute search until the reindexer catches up. If the index
-        // rejects the rows, abandon this run and leave the sources — and
-        // their index rows — exactly as they were for the next pass. The
-        // replacement is withdrawn, not deleted: an error does not prove the
-        // index holds none of its rows (a write that committed and lost its
-        // reply, or the reindexer indexing it first), so its forget is
-        // queued in the same transaction as its tombstone, and GC removes
-        // the row and the object after the grace period. Its key is its
-        // own, so the tombstone stands in no later merge's way.
-        let segments = [Arc::new(log_lines)];
-        match self.line_index.index_chunk(seq, labels, &segments).await {
-            Ok(IndexOutcome::Indexed) => {
-                if let Err(e) = self.manifests.mark_indexed(seq).await {
-                    // The sources are untouched; without this the merged
-                    // chunk and its sources would both stay live.
-                    drop(segments);
-                    return self
-                        .settle_unretired(Retirement::NotApplied(e), id, seq, &storage_key)
-                        .await;
-                }
-            }
-            Ok(IndexOutcome::Skipped) => {}
-            // A purge tombstoned the merged chunk before it was indexed. It
-            // covers the sources' window, so retiring them is refused below
-            // and the merged chunk is settled as withdrawn.
-            Ok(IndexOutcome::Withdrawn) => {}
-            Err(e) => {
-                warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
-                // A failed withdrawal is logged there; the index error is
-                // the one reported.
-                let _ = self.withdraw_replacement(id, seq, &storage_key).await;
-                return Err(e);
-            }
+        if !self
+            .index_replacement(id, seq, &storage_key, labels, log_lines)
+            .await?
+        {
+            return Ok(CompactionReport::default());
         }
-        drop(segments);
 
         if let Some(cache) = &self.cache {
             let off = trailer.footer_offset();
@@ -704,37 +915,21 @@ impl CompactorService {
                 .await;
         }
 
-        // Retire the sources in one transaction, and only if every one of
-        // them is still live. A purge or retention that tombstoned a source
-        // while this merge ran means the replacement holds lines that were
-        // deleted: withdraw it rather than publish them again.
-        // A pass that lost its lock may overlap another one over the same
-        // sources by now: stop before retiring anything, and take back the
-        // merged chunk, which is this pass's own.
-        if !lease.still_held().await {
-            warn!(
-                container_id = identity.container_id,
-                seq, storage_key, "compaction lock lost before retiring the sources; keeping them"
-            );
-            let merged_chunk = match self.withdraw_replacement(id, seq, &storage_key).await {
-                Ok(()) => "was withdrawn",
-                Err(_) => "is still live next to them: withdrawing it failed",
-            };
-            return Err(LogAggregatorError::CompactionLockLost {
-                container_id: identity.container_id.clone(),
-                seq,
-                merged_chunk,
-            });
-        }
-        let ids: Vec<uuid::Uuid> = run.iter().map(|m| m.id).collect();
-        let retirement = self.manifests.retire_if_all_live(&ids).await;
-        if !matches!(retirement, Retirement::Retired) {
-            return self
-                .settle_unretired(retirement, id, seq, &storage_key)
-                .await;
-        }
         let seqs: Vec<i64> = run.iter().map(|m| m.seq).collect();
-        self.forget_in_index(&seqs, "compacted").await;
+        if !self
+            .finish_swap(
+                &identity.container_id,
+                id,
+                seq,
+                &storage_key,
+                &ids,
+                &seqs,
+                lease,
+            )
+            .await?
+        {
+            return Ok(CompactionReport::default());
+        }
         debug!(
             container_id = identity.container_id,
             merged = run.len(),

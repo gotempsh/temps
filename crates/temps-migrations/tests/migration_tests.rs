@@ -14616,3 +14616,105 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
     Ok(())
 }
+
+/// `log_chunks.merged_from` is added as a nullable column: a chunk stored
+/// before it reads as no unfinished merge, a merged chunk can record its
+/// sources, and `down` drops the column and keeps every chunk.
+#[tokio::test]
+async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261218_000001_log_chunks_merged_from";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping log chunk merged_from migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    roll_back_through(&db, MIGRATION).await?;
+    let insert = |id: &str, key: &str| {
+        format!(
+            "INSERT INTO log_chunks (id, project_id, env, service, container_id, started_at, \
+             ended_at, storage_key, line_count, compressed_size_bytes, has_errors, line_offsets, \
+             format_version) VALUES ('{id}', 1, 'prod', 'api', 'c1', now(), now(), '{key}', 1, \
+             1, false, '{{}}', 2)"
+        )
+    };
+    let before = "00000000-0000-0000-0000-000000000001";
+    db.execute_unprepared(&insert(before, "before")).await?;
+
+    Migrator::up(&db, None).await?;
+    let merged = "00000000-0000-0000-0000-000000000002";
+    db.execute_unprepared(&insert(merged, "merged")).await?;
+    db.execute_unprepared(&format!(
+        "UPDATE log_chunks SET merged_from = ARRAY['{before}']::uuid[] WHERE id = '{merged}'"
+    ))
+    .await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT storage_key, cardinality(merged_from) AS sources FROM log_chunks \
+             ORDER BY storage_key"
+                .to_string(),
+        ))
+        .await?;
+    let rows: Vec<(String, Option<i32>)> = rows
+        .iter()
+        .map(|row| Ok((row.try_get("", "storage_key")?, row.try_get("", "sources")?)))
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("before".to_string(), None),
+            ("merged".to_string(), Some(1))
+        ]
+    );
+
+    roll_back_through(&db, MIGRATION).await?;
+    let column = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.columns \
+             WHERE table_name = 'log_chunks' AND column_name = 'merged_from'"
+                .to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(column.try_get::<i64>("", "n")?, 0, "the column is dropped");
+    let chunks = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM log_chunks".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(chunks.try_get::<i64>("", "n")?, 2, "every chunk is kept");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
