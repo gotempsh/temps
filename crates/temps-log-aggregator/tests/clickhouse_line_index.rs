@@ -120,6 +120,11 @@ async fn start_container() -> Option<ClickHouseConfig> {
 
 /// Get (or lazily start) the shared container's config. `None` means Docker
 /// is unavailable and the caller should skip.
+///
+/// Tests share the container, and a reclaim pass works on every tombstone
+/// in it, not only its own test's: the tests that forget chunks or reclaim
+/// run one at a time (`serial(clickhouse_tombstones)`), each on chunk seqs
+/// no other test uses.
 async fn shared_config() -> Option<&'static ClickHouseConfig> {
     static CELL: tokio::sync::OnceCell<Option<ClickHouseConfig>> =
         tokio::sync::OnceCell::const_new();
@@ -576,6 +581,7 @@ async fn index_chunk_and_analytics_over_real_clickhouse() {
 /// A reclaim pass must not read "no chunk-day entry" as "no rows": it clears
 /// only the tombstones of chunks whose rows it deleted itself.
 #[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
 async fn reclaim_keeps_a_tombstone_whose_chunk_day_entry_expired() {
     let Some(cfg) = shared_config().await else {
         eprintln!("Skipping: Docker unavailable");
@@ -637,6 +643,7 @@ async fn reclaim_keeps_a_tombstone_whose_chunk_day_entry_expired() {
 /// pass deleted the chunk's rows: the pass clears only the tombstones that
 /// existed when it started, even once the chunk has no chunk-day entry left.
 #[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
 async fn reclaim_keeps_a_tombstone_written_after_the_pass_started() {
     let Some(cfg) = shared_config().await else {
         eprintln!("Skipping: Docker unavailable");
@@ -693,6 +700,7 @@ async fn reclaim_keeps_a_tombstone_written_after_the_pass_started() {
 // ── 4. forget_chunks + set_retention_days ────────────────────────────────
 
 #[tokio::test]
+#[serial_test::serial(clickhouse_tombstones)]
 async fn forget_chunks_and_retention_over_real_clickhouse() {
     let Some(cfg) = shared_config().await else {
         eprintln!("Skipping: Docker unavailable");
