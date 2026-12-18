@@ -4396,6 +4396,20 @@ pub(crate) mod tests {
         Ok(WorkflowExecutionService { queue, ..service })
     }
 
+    /// A service built on `db` whose own queries (status changes included)
+    /// then go to `refusing_db`, for tests of what a caller does when the
+    /// executor's writes fail.
+    pub(crate) async fn service_writing_to(
+        db: Arc<DbConnection>,
+        refusing_db: Arc<DbConnection>,
+    ) -> Result<WorkflowExecutionService, Box<dyn std::error::Error>> {
+        let service = service_with_docker_handle(db, disabled_docker_handle()).await?;
+        Ok(WorkflowExecutionService {
+            db: refusing_db,
+            ..service
+        })
+    }
+
     pub(crate) fn disabled_docker_handle() -> Arc<DockerHandle> {
         Arc::new(DockerHandle::disabled(
             temps_core::PROFILE_CONTROL_PLANE,

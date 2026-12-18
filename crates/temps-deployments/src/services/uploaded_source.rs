@@ -8,9 +8,10 @@
 use std::sync::Arc;
 
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, TransactionTrait};
 use temps_deployment_logs::LogService;
-use temps_entities::{deployments, source_bundles};
+use temps_entities::types::JobStatus;
+use temps_entities::{deployment_jobs, deployments, source_bundles};
 use tracing::error;
 
 use super::workflow_execution_service::{WorkflowExecutionError, WorkflowExecutionService};
@@ -154,10 +155,56 @@ fn never_started_context(context_vars: Option<serde_json::Value>) -> serde_json:
     serde_json::Value::Object(vars)
 }
 
+/// The fallback when [`fail_kept_source_upload`] fails partway: in one
+/// transaction, close the job rows still `Pending` and record the deployment
+/// failed and never started, with `reason`. Nothing is published; the row
+/// only has to keep answering for its `upload_request_id` with what
+/// happened.
+async fn record_kept_source_upload_failed(
+    db: &DatabaseConnection,
+    deployment: &deployments::Model,
+    reason: &str,
+) -> Result<(), DbErr> {
+    let now = chrono::Utc::now();
+    let transaction = db.begin().await?;
+    deployment_jobs::Entity::update_many()
+        .col_expr(
+            deployment_jobs::Column::Status,
+            Expr::value(JobStatus::Cancelled),
+        )
+        .col_expr(
+            deployment_jobs::Column::ErrorMessage,
+            Expr::value(reason.to_string()),
+        )
+        .col_expr(deployment_jobs::Column::FinishedAt, Expr::value(now))
+        .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+        .filter(deployment_jobs::Column::Status.eq(JobStatus::Pending))
+        .exec(&transaction)
+        .await?;
+    deployments::Entity::update_many()
+        .col_expr(deployments::Column::State, Expr::value("failed"))
+        .col_expr(
+            deployments::Column::CancelledReason,
+            Expr::value(reason.to_string()),
+        )
+        .col_expr(
+            deployments::Column::ContextVars,
+            Expr::value(never_started_context(deployment.context_vars.clone())),
+        )
+        .col_expr(deployments::Column::FinishedAt, Expr::value(now))
+        .col_expr(deployments::Column::UpdatedAt, Expr::value(now))
+        .filter(deployments::Column::Id.eq(deployment.id))
+        .exec(&transaction)
+        .await?;
+    transaction.commit().await
+}
+
 /// Undo or settle a source upload whose deployment was committed but could
-/// not be planned or queued (see [`AbandonedSourceUpload`]). A deployment
-/// that cannot be settled as failed is removed instead (its job rows go with
-/// it), so it is never left pending with nothing to run it.
+/// not be planned or queued (see [`AbandonedSourceUpload`]). A kept upload
+/// whose settlement fails partway is recorded failed directly, so its
+/// `upload_request_id` keeps naming it. Only when that write fails too is it
+/// removed (its job rows go with it), so it is never left pending with
+/// nothing to run it.
 pub(crate) async fn abandon_uploaded_source(
     db: &Arc<DatabaseConnection>,
     log_service: &Arc<LogService>,
@@ -168,14 +215,30 @@ pub(crate) async fn abandon_uploaded_source(
     reason: String,
 ) {
     if abandoned_source_upload(deployment) == AbandonedSourceUpload::KeptAsFailed {
-        match fail_kept_source_upload(db, log_service, workflow_executor, deployment, reason).await
+        match fail_kept_source_upload(
+            db,
+            log_service,
+            workflow_executor,
+            deployment,
+            reason.clone(),
+        )
+        .await
         {
             Ok(()) => return,
             Err(error) => error!(
                 deployment_id = deployment.id,
                 upload_request_id = ?deployment.upload_request_id,
                 %error,
-                "Could not settle the unplanned source deployment as failed; removing it instead"
+                "Could not settle the unplanned source deployment as failed; recording it failed directly"
+            ),
+        }
+        match record_kept_source_upload_failed(db, deployment, &reason).await {
+            Ok(()) => return,
+            Err(error) => error!(
+                deployment_id = deployment.id,
+                upload_request_id = ?deployment.upload_request_id,
+                %error,
+                "Could not record the unplanned source deployment as failed; removing it instead"
             ),
         }
     }
@@ -422,6 +485,71 @@ mod tests {
         }
         abandon_and_assert_settled(&mut fixture, "Queueing the deployment failed: queue closed")
             .await;
+    }
+
+    /// CodeRabbit on #2572: the full settlement fails partway (here the
+    /// failed-status write, on a database that refuses every query), after a
+    /// retry may already hold the upload's ID. The deployment is still kept
+    /// under that ID, recorded failed with every planned job closed, instead
+    /// of being deleted so the ID answers 404.
+    #[tokio::test]
+    async fn a_failed_settlement_still_keeps_the_upload_under_its_id() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        insert_job(&fixture.db, fixture.deployment.id, "download_repo", 0).await;
+        let refusing_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let refusing_executor =
+            crate::services::workflow_execution_service::tests::service_writing_to(
+                fixture.db.clone(),
+                refusing_db,
+            )
+            .await
+            .expect("workflow executor");
+        let reason = "Queueing the deployment failed: queue closed";
+        abandon_uploaded_source(
+            &fixture.db,
+            &fixture.log_service,
+            &refusing_executor,
+            &fixture.deployment,
+            0,
+            &fixture.temp_dir.join("never-written.tar.gz"),
+            reason.to_string(),
+        )
+        .await;
+
+        let db = fixture.db.as_ref();
+        let kept = deployments::Entity::find_by_id(fixture.deployment.id)
+            .one(db)
+            .await
+            .expect("read the deployment")
+            .expect("the deployment is kept under its upload_request_id");
+        assert_eq!(kept.state, "failed");
+        assert_eq!(kept.cancelled_reason.as_deref(), Some(reason));
+        assert!(kept.finished_at.is_some());
+        assert_eq!(kept.upload_request_id.as_deref(), Some("attempt-1"));
+        let vars = kept.context_vars.as_ref().expect("context vars");
+        assert_eq!(
+            vars[NEVER_STARTED_CONTEXT_KEY],
+            serde_json::Value::Bool(true)
+        );
+        let jobs = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(fixture.deployment.id))
+            .all(db)
+            .await
+            .expect("read the planned jobs");
+        assert!(!jobs.is_empty());
+        assert!(jobs
+            .iter()
+            .all(|job| job.status == EntityJobStatus::Cancelled && job.finished_at.is_some()));
+        let neighbour = deployment_jobs::Entity::find_by_id(fixture.neighbour_job_id)
+            .one(db)
+            .await
+            .expect("read the neighbour job")
+            .expect("the neighbour job exists");
+        assert_eq!(neighbour.status, EntityJobStatus::Pending);
     }
 
     /// Planning wrote its first job row and then failed: the row it left
