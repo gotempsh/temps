@@ -938,6 +938,35 @@ async fn an_undecodable_unfinished_merge_does_not_block_the_container() {
     assert_eq!(fx.live_lines().await, 200, "every line readable, once");
 }
 
+/// A chunk whose bytes do not decode, whether its frame or a JSON part of
+/// it (its footer's labels, a line's fields), can never be read back; a
+/// storage failure may pass.
+#[test]
+fn only_errors_a_retry_cannot_fix_make_a_chunk_unservable() {
+    let json = serde_json::from_slice::<serde_json::Value>(b"{\"n\":").unwrap_err();
+    assert!(is_unservable(&LogAggregatorError::Serialization(json)));
+    assert!(is_unservable(&LogAggregatorError::ChunkFormat {
+        reason: "footer crc32 mismatch".into()
+    }));
+    assert!(is_unservable(&LogAggregatorError::DecompressionFailed {
+        chunk_id: uuid::Uuid::nil(),
+        reason: "bad frame".into()
+    }));
+    assert!(!is_unservable(&LogAggregatorError::ChunkReadFailed {
+        chunk_id: uuid::Uuid::nil(),
+        storage_key: "k".into(),
+        reason: "timeout".into()
+    }));
+    assert!(!is_unservable(&LogAggregatorError::S3 {
+        bucket: "b".into(),
+        key: "k".into(),
+        reason: "AccessDenied".into()
+    }));
+    assert!(!is_unservable(&LogAggregatorError::Io(
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    )));
+}
+
 /// Storage whose reads of one key fail as an outage would, while the object
 /// is still there.
 struct FailingReads {

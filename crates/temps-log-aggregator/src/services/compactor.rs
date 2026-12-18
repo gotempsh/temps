@@ -132,6 +132,21 @@ fn identity_of(m: &Manifest) -> ChunkIdentity {
     }
 }
 
+/// Whether reading a chunk failed in a way no retry can fix: its object is
+/// not there, or its bytes do not decode. Reading a whole chunk
+/// ([`read_all_lines`]) parses its footer and each line's fields as JSON, so
+/// a [`LogAggregatorError::Serialization`] there comes from its bytes too.
+/// Storage errors (a denied or failed request) are not: they may pass.
+fn is_unservable(error: &LogAggregatorError) -> bool {
+    matches!(
+        error,
+        LogAggregatorError::ChunkNotFound { .. }
+            | LogAggregatorError::ChunkFormat { .. }
+            | LogAggregatorError::DecompressionFailed { .. }
+            | LogAggregatorError::Serialization(_)
+    )
+}
+
 /// Consecutive chunks of one container being gathered into one merge, with
 /// their decoded lines.
 struct MergeGroup {
@@ -444,12 +459,8 @@ impl CompactorService {
         // A range read of a missing object fails as an I/O or storage
         // error, not as `ChunkNotFound`, so a failure that is not a decode
         // error asks the store whether the object is still there.
-        let gone = match &error {
-            LogAggregatorError::ChunkFormat { .. }
-            | LogAggregatorError::DecompressionFailed { .. }
-            | LogAggregatorError::ChunkNotFound { .. } => true,
-            _ => matches!(self.storage.chunk_exists(&m.storage_key).await, Ok(false)),
-        };
+        let gone = is_unservable(&error)
+            || matches!(self.storage.chunk_exists(&m.storage_key).await, Ok(false));
         if gone {
             warn!(
                 container_id = m.labels.container_id,
