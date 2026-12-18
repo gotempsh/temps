@@ -899,6 +899,20 @@ jobs:
       - name: Every test binary is run by a CI group or allow-listed
         run: python3 scripts/ci_test_coverage.py
 
+      # A migration added by this change must sort after every migration the
+      # base branch has: Sea-ORM rolls back in file-name order, so one that
+      # sorts earlier makes a one-step `migrate down` revert the base's
+      # migration instead. Checked against the base as it is now, so it holds
+      # however far the base has moved. Here because this job is required.
+      - name: New migrations sort after the base branch's
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          python3 scripts/test_check_migration_order.py
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          python3 scripts/check_migration_order.py --base "$BASE_SHA"
+
   web-typecheck:
     name: Web TypeScript Check
     needs: changes
