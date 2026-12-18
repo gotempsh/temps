@@ -192,11 +192,18 @@ mod tests {
 
     /// A source upload with `upload_request_id`, committed as pending, plus
     /// a neighbour deployment with a pending job of its own. Returns
-    /// `None` (the test skips) when no test database is available.
+    /// `None` (the test skips) only when no container runtime is available;
+    /// any other failure to prepare the database fails the test.
     async fn fixture() -> Option<Fixture> {
-        let Ok(test_db) = TestDatabase::with_migrations().await else {
-            println!("Skipping kept source upload test: no test database");
-            return None;
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping kept source upload test: {error}");
+                return None;
+            }
+            Err(error) => panic!("failed to prepare test database: {error}"),
         };
         let temp_dir =
             std::env::temp_dir().join(format!("kept_source_upload_{}", uuid::Uuid::new_v4()));
