@@ -125,6 +125,21 @@ pub trait CloudSpanSource: Send + Sync {
     async fn count_span_stats(&self, query: SpanStatsQuery) -> StorageResult<u64>;
 }
 
+/// Refuse an environment-filtered trace read whose window Temps Cloud
+/// serves ([`OtelError::EnvironmentFilterUnavailableInCloud`]). The span
+/// list, the trace count and the trace summaries all go through it, so the
+/// Traces page gets one clear answer instead of a failing summary request
+/// next to a list and count that mix environments.
+fn refuse_cloud_environment_filter(query: &TraceQuery) -> StorageResult<()> {
+    match query.environment_id {
+        Some(environment_id) => Err(OtelError::EnvironmentFilterUnavailableInCloud {
+            project_id: query.project_id,
+            environment_id,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// The Cloud-side half of the metric read path (ADR-043 §3 Phase C1).
 ///
 /// Split from [`CloudSpanSource`] rather than folded into it: metrics route
@@ -507,6 +522,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.query_spans(query).await,
             CloudTelemetryWriteMode::Cloud => {
+                refuse_cloud_environment_filter(&query)?;
                 self.cloud
                     .query_spans(Self::clamped(query, &resolution))
                     .await
@@ -521,6 +537,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.query_trace_summaries(query).await,
             CloudTelemetryWriteMode::Cloud => {
+                refuse_cloud_environment_filter(&query)?;
                 self.cloud
                     .query_trace_summaries(Self::clamped(query, &resolution))
                     .await
@@ -535,6 +552,7 @@ impl OtelStorage for CloudRoutedOtelStorage {
         match resolution.source {
             CloudTelemetryWriteMode::Local => self.local.count_traces(query).await,
             CloudTelemetryWriteMode::Cloud => {
+                refuse_cloud_environment_filter(&query)?;
                 self.cloud
                     .count_traces(Self::clamped(query, &resolution))
                     .await
@@ -1079,6 +1097,8 @@ mod tests {
     #[derive(Default)]
     struct CountingCloudSource {
         query_spans: AtomicUsize,
+        trace_summaries: AtomicUsize,
+        count_traces: AtomicUsize,
         get_trace: AtomicUsize,
         has_traces: AtomicUsize,
         genai_summaries: AtomicUsize,
@@ -1169,9 +1189,11 @@ mod tests {
             &self,
             _query: TraceQuery,
         ) -> StorageResult<Vec<TraceSummary>> {
+            self.trace_summaries.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }
         async fn count_traces(&self, _query: TraceQuery) -> StorageResult<u64> {
+            self.count_traces.fetch_add(1, Ordering::SeqCst);
             Ok(0)
         }
         async fn has_traces(&self, _project_id: i32) -> StorageResult<bool> {
@@ -1333,6 +1355,104 @@ mod tests {
         assert_eq!(cloud.genai_summaries.load(Ordering::SeqCst), 1);
         assert_eq!(cloud.genai_count.load(Ordering::SeqCst), 1);
         assert_eq!(cloud.genai_detail.load(Ordering::SeqCst), 1);
+    }
+
+    /// A routed store whose spans ledger serves the last two days from
+    /// Temps Cloud for project 7, with `reads` interval lookups queued.
+    fn cloud_served_routed(
+        reads: usize,
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        chrono::DateTime<chrono::Utc>,
+    ) {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use temps_entities::project_telemetry_write_intervals::{
+            Model, TelemetrySignalGroup, TelemetryWriteIntervalReason,
+        };
+        let now = chrono::Utc::now();
+        let interval = Model {
+            id: 1,
+            project_id: 7,
+            signal_group: TelemetrySignalGroup::Spans,
+            mode: CloudTelemetryWriteMode::Cloud,
+            effective_from: now - chrono::Duration::days(2),
+            effective_to: None,
+            reason: TelemetryWriteIntervalReason::Operator,
+        };
+        let mut db = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..reads {
+            db = db.append_query_results([vec![interval.clone()]]);
+        }
+        let cloud = Arc::new(CountingCloudSource::default());
+        let routed = CloudRoutedOtelStorage::new(
+            Arc::new(crate::test_support::MockOtelStorage::default()),
+            cloud.clone(),
+            Arc::new(TelemetryWriteModeService::new(Arc::new(
+                db.into_connection(),
+            ))),
+        );
+        (routed, cloud, now)
+    }
+
+    /// Asked for one environment's traces in a window Temps Cloud serves,
+    /// the span list, the count and the summaries all give the same typed
+    /// refusal, and none of them asks Cloud: before, the summaries failed
+    /// while the list and count answered with every environment's spans.
+    #[tokio::test]
+    async fn an_environment_filter_on_a_cloud_served_window_is_refused_by_every_trace_read() {
+        let (routed, cloud, now) = cloud_served_routed(3);
+        let query = TraceQuery {
+            project_id: 7,
+            environment_id: Some(3),
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        let refused = |error: OtelError| match error {
+            OtelError::EnvironmentFilterUnavailableInCloud {
+                project_id,
+                environment_id,
+            } => (project_id, environment_id),
+            other => panic!("expected the Cloud environment refusal, got {other:?}"),
+        };
+        let spans = routed
+            .query_spans(query.clone())
+            .await
+            .expect_err("span list");
+        assert_eq!(refused(spans), (7, 3));
+        let count = routed.count_traces(query.clone()).await.expect_err("count");
+        assert_eq!(refused(count), (7, 3));
+        let summaries = routed
+            .query_trace_summaries(query)
+            .await
+            .expect_err("summaries");
+        assert_eq!(refused(summaries), (7, 3));
+        assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 0);
+        assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 0);
+        assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 0);
+    }
+
+    /// Without an environment filter the same Cloud-served reads still go
+    /// to Cloud.
+    #[tokio::test]
+    async fn an_unfiltered_cloud_served_window_still_reads_from_cloud() {
+        let (routed, cloud, now) = cloud_served_routed(3);
+        let query = TraceQuery {
+            project_id: 7,
+            start_time: Some(now - chrono::Duration::hours(1)),
+            end_time: Some(now),
+            ..Default::default()
+        };
+        routed.query_spans(query.clone()).await.expect("span list");
+        routed.count_traces(query.clone()).await.expect("count");
+        routed
+            .query_trace_summaries(query)
+            .await
+            .expect("summaries");
+        assert_eq!(cloud.query_spans.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud.count_traces.load(Ordering::SeqCst), 1);
+        assert_eq!(cloud.trace_summaries.load(Ordering::SeqCst), 1);
     }
 
     // ── Metric routing (ADR-043 §3) ───────────────────────────────────────

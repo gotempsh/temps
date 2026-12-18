@@ -84,6 +84,21 @@ pub enum OtelError {
     #[error("Validation error: {message}")]
     Validation { message: String },
 
+    /// A trace read filtered by environment whose window is served from
+    /// Temps Cloud. Cloud spans carry no deployment, only a free-text
+    /// environment label, so Cloud cannot apply the environment rule the
+    /// local backends use (the environment's deployments, or the label).
+    /// Refused rather than answered from the label alone, which would drop
+    /// deployed spans without one, or answered unfiltered, which would mix
+    /// environments.
+    #[error(
+        "Traces of project {project_id} in this time window are stored in Temps Cloud, which cannot filter them by environment {environment_id}: Cloud spans carry no deployment, so the environment's deployed spans cannot be told apart. Clear the environment filter, or choose a time window kept on this instance."
+    )]
+    EnvironmentFilterUnavailableInCloud {
+        project_id: i32,
+        environment_id: i32,
+    },
+
     #[error("Metric dashboard {dashboard_id} not found")]
     DashboardNotFound { dashboard_id: i32 },
 
@@ -288,6 +303,9 @@ impl OtelError {
             OtelError::DecompressionFailed { .. } => "decompression_failed",
             OtelError::UnsupportedEncoding { .. } => "unsupported_encoding",
             OtelError::Validation { .. } => "validation",
+            OtelError::EnvironmentFilterUnavailableInCloud { .. } => {
+                "environment_filter_unavailable"
+            }
             OtelError::AuthFailed { .. }
             | OtelError::MissingAuthToken { .. }
             | OtelError::InvalidApiKey => "auth_failed",
@@ -336,6 +354,7 @@ impl OtelError {
             | OtelError::UnsupportedEncoding { .. }
             | OtelError::S3 { .. }
             | OtelError::Validation { .. }
+            | OtelError::EnvironmentFilterUnavailableInCloud { .. }
             | OtelError::DashboardNotFound { .. }
             | OtelError::DeploymentNotFound { .. }
             | OtelError::MetricAlertNotFound { .. }
