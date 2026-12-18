@@ -20,8 +20,8 @@ import {
 } from '@/hooks/useSelfUpdate'
 import type {
   SelfUpdateAttempt,
+  SelfUpdatePath,
   SelfUpdatePhase,
-  SelfUpdateRestartMode,
 } from '@/api/client/types.gen'
 import {
   AlertTriangle,
@@ -205,7 +205,8 @@ export function UpdateNowDialog({
                   caveat={capability?.caveat ?? null}
                   manualCommand={capability?.manual_command ?? 'temps upgrade'}
                   binaryPath={capability?.binary_path ?? ''}
-                  restartMode={capability?.restart_mode}
+                  updatePath={capability?.update_path}
+                  updatePathReason={capability?.update_path_reason ?? ''}
                   loading={capabilityPending}
                 />
               )}
@@ -245,9 +246,7 @@ export function UpdateNowDialog({
                 {startUpdate.isPending && (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 )}
-                {capability?.restart_mode === 'manual'
-                  ? 'Install update'
-                  : 'Update and restart'}
+                {updateActionLabel(capability?.update_path)}
               </Button>
             </>
           )}
@@ -257,6 +256,20 @@ export function UpdateNowDialog({
   )
 }
 
+/// What the primary button promises, which is the whole difference between
+/// the three paths: no downtime, a short restart, or nothing until the
+/// operator restarts themselves.
+function updateActionLabel(updatePath?: SelfUpdatePath): string {
+  switch (updatePath) {
+    case 'socket_handoff':
+      return 'Update'
+    case 'install':
+      return 'Install update'
+    default:
+      return 'Update and restart'
+  }
+}
+
 function ConfirmBody({
   currentVersion,
   latestVersion,
@@ -264,7 +277,8 @@ function ConfirmBody({
   caveat,
   manualCommand,
   binaryPath,
-  restartMode,
+  updatePath,
+  updatePathReason,
   loading,
 }: {
   currentVersion?: string | null
@@ -273,10 +287,11 @@ function ConfirmBody({
   caveat: string | null
   manualCommand: string
   binaryPath: string
-  restartMode?: SelfUpdateRestartMode
+  updatePath?: SelfUpdatePath
+  updatePathReason: string
   loading: boolean
 }) {
-  const willRestart = restartMode !== 'manual'
+  const willRestart = updatePath === 'restart'
   return (
     <>
       <p>
@@ -291,12 +306,19 @@ function ConfirmBody({
             (currently <span className="font-mono">{currentVersion}</span>)
           </>
         )}
-        {willRestart ? ', then restart.' : '.'}
+        {updatePath === 'socket_handoff'
+          ? ', then hand ports 80/443 to it without closing them.'
+          : willRestart
+            ? ', then restart.'
+            : '.'}
       </p>
       <p className="text-muted-foreground">
-        {willRestart
-          ? 'The server — including proxied traffic to your deployed apps — is unavailable for a few seconds while it restarts. The previous binary is kept alongside the new one so you can roll back by hand.'
-          : 'Nothing goes offline: temps keeps serving the current version until you restart it yourself, which is when the new version takes over. The previous binary is kept alongside the new one so you can roll back by hand.'}
+        {updatePathReason ||
+          (willRestart
+            ? 'The server — including proxied traffic to your deployed apps — is unavailable for a few seconds while it restarts.'
+            : 'Nothing goes offline: temps keeps serving the current version until you restart it yourself, which is when the new version takes over.')}{' '}
+        The previous binary is kept alongside the new one so you can roll back
+        by hand.
       </p>
 
       {caveat && (

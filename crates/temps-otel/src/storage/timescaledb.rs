@@ -33,8 +33,11 @@ use crate::ingest::decode::{INGEST_ENVIRONMENT_ATTRIBUTE, SENTRY_ENVIRONMENT_ATT
 use crate::types::*;
 
 /// The SQL predicate selecting rows of one environment, for a span or trace
-/// summary table aliased `alias` (`""`, `"s."`, `"ts."`), with the
-/// environment id bound at `$param_idx` (used three times).
+/// summary table qualified by `alias` (`"otel_spans."`, `"s."`, `"ts."`), with
+/// the environment id bound at `$param_idx` (used three times). The alias must
+/// not be empty: the subquery reads `environments`, which has its own
+/// `project_id`, so an unqualified column would compare the environment's
+/// project with itself.
 ///
 /// A row Temps deployed carries its `deployment_id`, and the deployment
 /// names the environment. A row with no deployment (an External project's
@@ -1732,7 +1735,8 @@ impl OtelStorage for TimescaleDbStorage {
             param_idx += 1;
         }
         if let Some(environment_id) = query.environment_id {
-            where_clauses.push(environment_filter_sql("", param_idx));
+            // Qualified: unqualified, project_id resolves to environments.project_id.
+            where_clauses.push(environment_filter_sql("otel_spans.", param_idx));
             values.push(environment_id.into());
             param_idx += 1;
         }
@@ -3043,7 +3047,7 @@ impl OtelStorage for TimescaleDbStorage {
     }
 
     async fn apply_retention(&self, _project_id: i32) -> StorageResult<u64> {
-        // No-op. The OTel hypertables (`otel_metrics`, `otel_spans`,
+        // The OTel hypertables (`otel_metrics`, `otel_spans`,
         // `otel_log_events`) all have a native TimescaleDB
         // `add_retention_policy(..., INTERVAL '90 days')` registered in
         // `m20260225_000001_create_otel_tables`. Timescale runs that policy
@@ -3065,31 +3069,19 @@ impl OtelStorage for TimescaleDbStorage {
         // hypertables it does nothing — Timescale's policy is the single
         // source of truth for their retention.
         //
-        // EXCEPTION: `otel_trace_summaries` is a plain table, NOT a
-        // hypertable, so no native retention policy covers it. A summary row
-        // can't outlive the spans it derives from, which `otel_spans` expires
-        // at 90 days, so we sweep summaries on the same window here. This is a
-        // plain indexed DELETE on `last_span_start_time`
-        // and does not race any Timescale `drop_chunks` worker, since the
-        // summary table has no chunks.
-        let deleted = self
-            .db
-            .execute(Statement::from_string(
-                DatabaseBackend::Postgres,
-                "DELETE FROM otel_trace_summaries WHERE last_span_start_time < now() - INTERVAL '90 days'"
-                    .to_string(),
-            ))
-            .await
-            .map(|r| r.rows_affected())
-            .unwrap_or_else(|e| {
-                // Non-fatal: a failed summary sweep just leaves stale rows that
-                // the next tick retries. Never propagate — the retention task
-                // logs and continues.
-                warn!(error = %e, "otel_trace_summaries retention sweep failed");
-                0
-            });
-
-        Ok(deleted)
+        // `otel_trace_summaries` is a plain table no policy covers: it is swept on the window of the `otel_spans` policy, never ahead of the chunks that policy has actually dropped.
+        let pass = super::trace_summary_retention::sweep_trace_summaries(
+            &self.db,
+            super::trace_summary_retention::TraceSummaryRetentionLimits::default(),
+        )
+        .await?;
+        if !pass.complete {
+            warn!(
+                deleted = pass.deleted,
+                "otel_trace_summaries retention pass stopped at its batch limit; the next pass continues"
+            );
+        }
+        Ok(pass.deleted)
     }
 
     async fn get_p95_latency(

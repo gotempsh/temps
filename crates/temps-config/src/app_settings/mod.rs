@@ -1785,7 +1785,7 @@ pub struct PreviewGatewaySettings {
     /// Docker image reference. Empty follows this Temps release's digest;
     /// a nonempty value is an explicit operator pin.
     #[schema(
-        example = "ghcr.io/gotempsh/temps-preview-gateway@sha256:02d5cdd382c3285d569032e84321d5ce8fc089372a3f08651119f6eda8cb1448"
+        example = "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a"
     )]
     pub image: String,
     /// Host port to publish the gateway on (always bound to 127.0.0.1).
