@@ -352,7 +352,6 @@ pub async fn deploy_from_uploaded_source(
     if let Some(upload_request_id) = query.upload_request_id.as_deref() {
         validate_upload_request_id(upload_request_id)?;
     }
-    let upload_permit = ArchiveUploadPermit::acquire()?;
 
     let project = load_deployment_project(&state, project_id).await?;
     refuse_external_project(&project)?;
@@ -406,6 +405,9 @@ pub async fn deploy_from_uploaded_source(
             return Ok((StatusCode::ACCEPTED, Json(replay)));
         }
     }
+    // Taken only now: a replay above reads no archive, so a retry of a
+    // committed upload is answered even while four other uploads stream.
+    let upload_permit = ArchiveUploadPermit::acquire()?;
 
     const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
     let relative_path = format!("source-bundles/{}.zip", uuid::Uuid::new_v4());
@@ -817,28 +819,39 @@ fn source_upload_match_outcome(
         SourceUploadRequestMatch::None => Ok(None),
         SourceUploadRequestMatch::Found(deployment) => Ok(Some(*deployment)),
         SourceUploadRequestMatch::OtherKind { deployment_id } => {
+            // The answer names no deployment: the caller may only create
+            // deployments, and the ID tells it nothing it may read.
+            warn!(
+                upload_request_id,
+                deployment_id, "Source upload reused an upload_request_id an image upload holds"
+            );
             Err(problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Upload Request ID Already Used")
                 .with_detail(format!(
-                    "upload_request_id {upload_request_id} already belongs to deployment {deployment_id}, which is not a source upload. Generate a new ID for each upload."
+                    "upload_request_id {upload_request_id} already belongs to a deployment that is not a source upload. Generate a new ID for each upload."
                 )))
         }
     }
 }
 
 /// An image upload's lookup by `upload_request_id`. Both kinds share one
-/// unique index: an ID a source upload holds is a 409, never that deployment.
+/// unique index: an ID a source upload holds is a 409 that names no
+/// deployment, since the caller need only be allowed to create them.
 fn image_upload_match_outcome(
     found: Option<deployments::Model>,
     upload_request_id: &str,
 ) -> Result<Option<deployments::Model>, Problem> {
     match found {
         Some(deployment) if crate::services::is_uploaded_source(&deployment) => {
+            warn!(
+                upload_request_id,
+                deployment_id = deployment.id,
+                "Image upload reused an upload_request_id a source upload holds"
+            );
             Err(problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Upload Request ID Already Used")
                 .with_detail(format!(
-                    "upload_request_id {upload_request_id} already belongs to deployment {}, which is a source upload. Generate a new ID for each upload.",
-                    deployment.id
+                    "upload_request_id {upload_request_id} already belongs to a source upload's deployment. Generate a new ID for each upload."
                 )))
         }
         found => Ok(found),
@@ -3538,7 +3551,8 @@ mod tests {
 
     /// A retried source upload gets back the deployment its ID started,
     /// answered as a source deployment; an ID an image upload holds is a
-    /// 409 naming that deployment; an unknown ID lets the upload proceed.
+    /// 409 that does not name that deployment; an unknown ID lets the
+    /// upload proceed.
     #[test]
     fn a_known_upload_request_id_returns_its_deployment_or_refuses_another_kind() {
         let found = source_upload_match_outcome(
@@ -3568,9 +3582,10 @@ mod tests {
         );
         assert_eq!(status, StatusCode::CONFLICT);
         let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("attempt-1"), "{detail}");
         assert!(
-            detail.contains("77") && detail.contains("attempt-1"),
-            "{detail}"
+            !detail.contains("77"),
+            "names the other deployment: {detail}"
         );
     }
 
@@ -3586,7 +3601,7 @@ mod tests {
     }
 
     /// An image upload never answers with a source upload's deployment: the
-    /// POST refuses the ID (409, naming the deployment), and its own and
+    /// POST refuses the ID (409, naming no deployment), and its own and
     /// another image upload's rows pass through unchanged.
     #[test]
     fn an_image_upload_refuses_an_id_a_source_upload_holds() {
@@ -3596,9 +3611,10 @@ mod tests {
         );
         assert_eq!(status, StatusCode::CONFLICT);
         let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("attempt-1"), "{detail}");
         assert!(
-            detail.contains("42") && detail.contains("attempt-1"),
-            "{detail}"
+            !detail.contains("42"),
+            "names the other deployment: {detail}"
         );
 
         let image = deployment_row(7);
@@ -3678,6 +3694,13 @@ mod tests {
         assert!(
             retry_check < archive_read,
             "a retry is answered before the upload is read"
+        );
+        let permit = body
+            .find("ArchiveUploadPermit::acquire()")
+            .expect("throttles archive reads");
+        assert!(
+            retry_check < permit && permit < archive_read,
+            "a retry needs no upload permit; an archive read does"
         );
         assert!(body.contains("upload_request_id: Set(query.upload_request_id.clone())"));
         assert!(body.contains("is_unique_violation(&error)"));

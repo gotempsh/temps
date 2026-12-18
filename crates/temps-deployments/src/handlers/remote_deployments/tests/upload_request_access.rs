@@ -344,3 +344,75 @@ async fn a_retry_by_a_caller_that_may_not_read_deployments_learns_nothing() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert!(body.contains(&api.deployment.slug), "{body}");
 }
+
+/// CodeRabbit on #2572: an `upload_request_id` an image upload holds is
+/// refused to a source upload with a 409 that names no deployment. The
+/// caller need only be allowed to create deployments, so the image
+/// deployment's ID is not its to learn.
+#[tokio::test]
+async fn an_id_an_image_upload_holds_is_refused_without_naming_its_deployment() {
+    let Some(api) = Api::start().await else {
+        return;
+    };
+    let image = deployments::ActiveModel {
+        project_id: Set(api.project_id),
+        environment_id: Set(api.environment_id),
+        slug: Set("upload-project-image-upload".to_string()),
+        state: Set("running".to_string()),
+        metadata: Set(Some(DeploymentMetadata {
+            deployment_source_type: Some(SourceType::DockerImage),
+            ..Default::default()
+        })),
+        upload_request_id: Set(Some("image-upload-id".to_string())),
+        ..Default::default()
+    }
+    .insert(api.state.db.as_ref())
+    .await
+    .expect("insert the image upload's deployment");
+
+    let uri = format!(
+        "/projects/{}/environments/{}/deploy/source?upload_request_id=image-upload-id",
+        api.project_id, api.environment_id
+    );
+    for (who, caller) in [
+        ("an upload-only key", create_only_key()),
+        ("a create-only project member", member(CREATE_ONLY_MEMBER)),
+    ] {
+        let (status, body) = api
+            .send(
+                Some(caller),
+                Request::post(uri.clone())
+                    .header(
+                        header::CONTENT_TYPE,
+                        "multipart/form-data; boundary=upload-boundary",
+                    )
+                    .body(Body::from("--upload-boundary--\r\n"))
+                    .expect("request"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{who}: {body}");
+        assert!(
+            !body.contains(&format!("deployment {}", image.id)) && !body.contains(&image.slug),
+            "{who} learned the image deployment: {body}"
+        );
+    }
+}
+
+/// CodeRabbit on #2572: a retry of a committed upload reads no archive, so
+/// it needs no upload permit. With every permit taken by uploads that are
+/// streaming, the retry still gets its deployment back, not a 429.
+#[tokio::test]
+async fn a_retry_is_answered_while_every_upload_permit_is_taken() {
+    let Some(api) = Api::start().await else {
+        return;
+    };
+    let mut permits = Vec::new();
+    while let Ok(permit) = super::super::ArchiveUploadPermit::acquire() {
+        permits.push(permit);
+    }
+    assert!(!permits.is_empty(), "the permits were all free");
+    let (status, body) = api.retry_upload(Some(member(READING_MEMBER))).await;
+    drop(permits);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body.contains(&api.deployment.slug), "{body}");
+}
