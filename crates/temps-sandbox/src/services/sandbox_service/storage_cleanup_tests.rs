@@ -14,11 +14,11 @@ use super::{
     },
     reconcile::VM_RECONCILE_REPORTED_IDS,
     source_import::{
-        authorize_seed_connection, clean_git_environment, connection_clone_credentials,
-        git_source_network_options, project_clone_url, sandbox_image_is_trusted_for_credentials,
-        sanitize_privileged_import_environment, tarball_extract_command,
-        validate_connection_clone_origin, ProjectCloneUrl, ProjectRepositoryGrant,
-        SeedConnectionAuthority, SourceNetworkPin,
+        authorize_seed_connection, clean_git_environment, clone_url_names_repository,
+        connection_clone_credentials, git_source_network_options, project_clone_url,
+        sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
+        tarball_extract_command, validate_connection_clone_origin, ProjectCloneUrl,
+        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -1857,8 +1857,8 @@ async fn source_from_project_refuses_an_inactive_provider_before_using_its_conne
 #[tokio::test]
 async fn source_from_project_clones_a_generic_servers_stored_url_without_a_grant() {
     // A generic git server has no repository API to ask: the project's
-    // stored URL is cloned with its connection under the ordinary rules
-    // (the caller must own it), never with the project's grant.
+    // stored URL is cloned with its connection, with the project's grant
+    // only when it is exactly the project's repository at the provider.
     let data_root = unique_data_root("project-generic-provider");
     let stored = "https://git.example.test/acme/api.git";
     let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1877,10 +1877,12 @@ async fn source_from_project_clones_a_generic_servers_stored_url_without_a_grant
         .expect("a generic server's project has its stored URL")
         .expect("a Git project has a seed source");
 
-    assert!(
-        seed.repository.is_none(),
-        "no grant without a looked-up URL"
+    assert_eq!(
+        seed.repository,
+        ProjectRepositoryGrant::for_project(&project_row(Some(stored)), stored),
+        "the stored URL is the project's repository at the provider"
     );
+    assert!(seed.repository.is_some());
     match seed.source {
         SandboxSource::Git {
             url,
@@ -1892,6 +1894,28 @@ async fn source_from_project_clones_a_generic_servers_stored_url_without_a_grant
         }
         other => panic!("expected a git source, got {other:?}"),
     }
+
+    // A stored URL for another repository is cloned under the ordinary
+    // rules only: the caller must own the connection.
+    let elsewhere = "https://git.example.test/other/acme/api.git";
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![project_row(Some(elsewhere))]])
+        .append_query_results([vec![git_connection(None, "connection-token")]])
+        .append_query_results([vec![git_provider(
+            "generic",
+            Some("https://git.example.test"),
+        )]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let seed = service
+        .source_from_project(12)
+        .await
+        .expect("a generic server's project has its stored URL")
+        .expect("a Git project has a seed source");
+    assert!(
+        seed.repository.is_none(),
+        "another repository gets no grant"
+    );
 
     // Without a stored URL there is nothing to clone.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -1918,7 +1942,8 @@ async fn source_from_project_clones_a_generic_servers_stored_url_without_a_grant
 async fn source_from_project_clones_the_stored_url_when_its_credential_cannot_look_up() {
     // A username-and-password (a Bitbucket app password) or SSH-key
     // credential cannot call the repository API: the stored URL is cloned
-    // with the connection under the ordinary rules, without a grant.
+    // with the connection, and as it is the project's repository at the
+    // provider, with the project's grant.
     for auth_method in ["basic", "ssh"] {
         let data_root = unique_data_root(&format!("project-{auth_method}-credential"));
         let stored = "https://bitbucket.org/acme/api.git";
@@ -1936,7 +1961,11 @@ async fn source_from_project_clones_the_stored_url_when_its_credential_cannot_lo
             .await
             .expect("the stored URL is the source")
             .expect("a Git project has a seed source");
-        assert!(seed.repository.is_none(), "{auth_method}");
+        assert_eq!(
+            seed.repository,
+            ProjectRepositoryGrant::for_project(&project_row(Some(stored)), stored),
+            "{auth_method}"
+        );
         match seed.source {
             SandboxSource::Git {
                 url,
@@ -1957,6 +1986,8 @@ async fn a_github_app_providers_looked_up_repository_is_authorized_for_the_proje
     // The provider row keeps the App's page as its base URL. The repository
     // is looked up through the connection, and the grant minted for the
     // answer authorizes the project's own connection without owning it.
+    // (The connection here holds a token: minting an installation's scoped
+    // token is covered by the credential tests, not this one.)
     let mut server = mockito::Server::new_async().await;
     let repository = server
         .mock("GET", "/repos/acme/api")
@@ -1996,6 +2027,109 @@ async fn a_github_app_providers_looked_up_repository_is_authorized_for_the_proje
     );
     repository.assert_async().await;
     let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[tokio::test]
+async fn source_from_project_refuses_a_looked_up_clone_url_for_another_repository() {
+    // The provider names the repository asked for but answers with the
+    // address of another one, here beneath an extra group: it is not used.
+    let mut server = mockito::Server::new_async().await;
+    let repository = server
+        .mock("GET", "/repos/acme/api")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(github_repository_body(
+            "https://github.com/other/acme/api.git",
+        ))
+        .create_async()
+        .await;
+    let provider = github_provider_at(&server.url());
+    let connection = git_connection(None, "connection-token");
+    let data_root = unique_data_root("project-other-clone-url");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![project_row(None)]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![connection]])
+        .append_query_results([vec![provider]])
+        .into_connection();
+
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let err = service
+        .source_from_project(12)
+        .await
+        .expect_err("another repository's address is not the project's");
+    match &err {
+        SandboxError::ProjectRepositoryUnresolved { reason, .. } => {
+            assert!(reason.contains("not repository acme/api's"), "{reason}");
+        }
+        other => panic!("expected ProjectRepositoryUnresolved, got {other:?}"),
+    }
+    repository.assert_async().await;
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+#[test]
+fn a_clone_url_names_a_repository_beneath_the_providers_repository_root() {
+    // GitHub serves repositories at the host's root, whatever page a GitHub
+    // App provider keeps as its base URL.
+    for github in [
+        git_provider("github", None),
+        git_provider("github", Some("https://github.com/apps/example-app")),
+    ] {
+        for url in [
+            "https://github.com/acme/api.git",
+            "https://github.com/acme/api",
+            "https://github.com/Acme/API.git",
+            "https://github.com/acme/api/",
+        ] {
+            assert!(
+                clone_url_names_repository(url, &github, "acme", "api"),
+                "{url} {:?}",
+                github.base_url
+            );
+        }
+        for url in [
+            "https://github.com/acme/other.git",
+            "https://github.com/acme/xapi.git",
+            "https://github.com/other/acme/api.git",
+            "https://github.com/apps/example-app/acme/api.git",
+            "https://github.com/acme/api.git/extra",
+            "https://github.com/acme/api.git?ref=x",
+            "https://github.com/acme/api.git#x",
+            "https://elsewhere.example/acme/api.git",
+            "not a url",
+        ] {
+            assert!(
+                !clone_url_names_repository(url, &github, "acme", "api"),
+                "{url} {:?}",
+                github.base_url
+            );
+        }
+    }
+
+    // A GitLab served under a path, with a nested group: exactly beneath
+    // its base path, with no group before or after it.
+    let gitlab = git_provider("gitlab", Some("https://git.example.test/gitlab"));
+    assert!(clone_url_names_repository(
+        "https://git.example.test/gitlab/acme/platform/api.git",
+        &gitlab,
+        "acme/platform",
+        "api"
+    ));
+    for url in [
+        "https://git.example.test/gitlab/other/acme/platform/api.git",
+        "https://git.example.test/elsewhere/acme/platform/api.git",
+        "https://git.example.test/acme/platform/api.git",
+        "https://git.example.test/gitlab/platform/api.git",
+    ] {
+        assert!(
+            !clone_url_names_repository(url, &gitlab, "acme/platform", "api"),
+            "{url}"
+        );
+    }
 }
 
 /// A Git project with no connection, cloning `git_url` if it has one.

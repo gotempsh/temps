@@ -370,6 +370,64 @@ pub(super) fn validate_connection_clone_origin(
     Ok(())
 }
 
+/// The path every repository `provider` serves begins with: the host's root
+/// on GitHub and GitHub Enterprise Server, whatever page a GitHub App
+/// provider keeps as its base URL; beneath the base URL's path elsewhere (a
+/// GitLab or Gitea served under `/gitlab`).
+fn repository_root_path(
+    provider: &temps_entities::git_providers::Model,
+    base: &url::Url,
+) -> String {
+    if provider.provider_type.eq_ignore_ascii_case("github") {
+        String::new()
+    } else {
+        base.path().trim_end_matches('/').to_ascii_lowercase()
+    }
+}
+
+/// Does `clone_url` address exactly the repository `owner/name` at
+/// `provider`? Same origin as the provider, path `<repository root>/<owner>/
+/// <name>` with an optional `.git` ([`repository_root_path`]), no query or
+/// fragment, compared without case as providers resolve paths.
+///
+/// It confirms an address Temps already has for the project's repository --
+/// the one its provider answered with, or the one stored on a project whose
+/// connection cannot look repositories up -- before the project's grant
+/// covers it. Nothing a caller sends is matched with it.
+pub(super) fn clone_url_names_repository(
+    clone_url: &str,
+    provider: &temps_entities::git_providers::Model,
+    owner: &str,
+    name: &str,
+) -> bool {
+    let Some(base) = provider
+        .base_url
+        .as_deref()
+        .or_else(|| default_git_provider_base_url(&provider.provider_type))
+        .and_then(|base| url::Url::parse(base).ok())
+    else {
+        return false;
+    };
+    let Ok(clone) = url::Url::parse(clone_url) else {
+        return false;
+    };
+    if clone.query().is_some()
+        || clone.fragment().is_some()
+        || validate_connection_clone_origin(clone_url, provider).is_err()
+    {
+        return false;
+    }
+    let path = clone.path().trim_end_matches('/').to_ascii_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    let expected = format!(
+        "{}/{}/{}",
+        repository_root_path(provider, &base),
+        owner.trim_matches('/').to_ascii_lowercase(),
+        name.trim_matches('/').to_ascii_lowercase()
+    );
+    path == expected
+}
+
 /// Where a project's workspace clones from, as a deployment of it would.
 ///
 /// A public repository with a stored `git_url` is cloned from it without
@@ -443,11 +501,11 @@ pub(super) fn provider_looks_up_repositories(
 /// What a project's connection clones its repository from.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ConnectedClone {
-    /// The URL the provider reports for the project's repository, after it
-    /// confirmed that repository is the one asked for.
+    /// An address confirmed to be the project's repository
+    /// ([`clone_url_names_repository`]): the project's grant covers it.
     Repository(String),
-    /// The project's stored URL: the repository cannot be looked up through
-    /// the connection.
+    /// The project's stored URL, which the connection cannot confirm: cloned
+    /// under the ordinary rules for a connection, without the grant.
     Stored(String),
 }
 
@@ -688,10 +746,11 @@ impl SandboxService {
     /// The provider is checked before the connection's token is used: an
     /// inactive one is refused without being contacted. When the repository
     /// cannot be looked up through the connection
-    /// ([`provider_looks_up_repositories`]), its project's stored URL is
-    /// cloned under the ordinary rules for a connection, without the
-    /// project's grant. Otherwise the provider is asked for the repository,
-    /// and its answer is used only when it is that repository's.
+    /// ([`provider_looks_up_repositories`]), the project's stored URL is
+    /// cloned, with the project's grant only when it is exactly the
+    /// project's repository at the provider. Otherwise the provider is asked
+    /// for the repository, and its answer is used only when it names that
+    /// repository and its clone URL is that repository's.
     async fn project_repository_clone(
         &self,
         project: &projects::Model,
@@ -740,6 +799,9 @@ impl SandboxService {
         }
         if !provider_looks_up_repositories(&provider) {
             return match stored {
+                Some(url) if clone_url_names_repository(url, &provider, owner, name) => {
+                    Ok(ConnectedClone::Repository(url.to_string()))
+                }
                 Some(url) => Ok(ConnectedClone::Stored(url.to_string())),
                 None => Err(unresolved(
                     "the connection cannot look repositories up (a generic git server, or a \
@@ -749,11 +811,18 @@ impl SandboxService {
                 )),
             };
         }
-        self.git_provider_manager
+        let url = self
+            .git_provider_manager
             .repository_clone_url(connection_id, owner, name)
             .await
-            .map(ConnectedClone::Repository)
-            .map_err(|error| unresolved(error.to_string()))
+            .map_err(|error| unresolved(error.to_string()))?;
+        if !clone_url_names_repository(&url, &provider, owner, name) {
+            return Err(unresolved(format!(
+                "the clone URL the provider answered with is not repository {owner}/{name}'s \
+                 at the provider's base URL"
+            )));
+        }
+        Ok(ConnectedClone::Repository(url))
     }
 
     /// Seed a fresh sandbox's `/workspace` with the requested content.
