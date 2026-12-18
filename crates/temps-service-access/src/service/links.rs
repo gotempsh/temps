@@ -418,6 +418,7 @@ impl ServiceAccessService {
             vault_id: Set(vault_id.into()),
             project_id: Set(project_id),
             sandbox_id: Set(sandbox_id),
+            access_consumer_id: Set(None),
             created_at: Set(Utc::now()),
             revoked_at: Set(None),
         }

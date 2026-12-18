@@ -454,7 +454,7 @@ fn grant() -> grants::Model {
         id: "grant_test".into(),
         project_id: Some(7),
         service_id: "svc_test".into(),
-        sandbox_id: 42,
+        sandbox_id: Some(42),
         service_version: 1,
         policy_snapshot: serde_json::to_value(policy()).unwrap(),
         created_by: Some(1),

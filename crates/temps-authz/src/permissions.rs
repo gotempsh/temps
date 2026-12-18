@@ -96,6 +96,9 @@ pub enum Permission {
     /// This is deliberately separate from `SettingsWrite` and is granted only
     /// to the full administrator role by default.
     ClusterCaRotate,
+    /// Start, renew and end access sessions from the bundle an agent key is
+    /// scoped to (ADR-130). Held only by the `vault_launcher` role.
+    VaultAgentSessionsWrite,
 
     // DNS provider and unattended automation permissions
     DnsProvidersRead,
@@ -377,6 +380,7 @@ impl fmt::Display for Permission {
             Permission::SettingsRead => "settings:read",
             Permission::SettingsWrite => "settings:write",
             Permission::ClusterCaRotate => "cluster_ca:rotate",
+            Permission::VaultAgentSessionsWrite => "vault_agent_sessions:write",
             Permission::DnsProvidersRead => "dns_providers:read",
             Permission::DnsProvidersWrite => "dns_providers:write",
             Permission::DnsAutomationWrite => "dns_automation:write",
@@ -511,6 +515,7 @@ impl Permission {
             "settings:read" => Some(Permission::SettingsRead),
             "settings:write" => Some(Permission::SettingsWrite),
             "cluster_ca:rotate" => Some(Permission::ClusterCaRotate),
+            "vault_agent_sessions:write" => Some(Permission::VaultAgentSessionsWrite),
             "dns_providers:read" => Some(Permission::DnsProvidersRead),
             "dns_providers:write" => Some(Permission::DnsProvidersWrite),
             "dns_automation:write" => Some(Permission::DnsAutomationWrite),
@@ -678,6 +683,7 @@ impl Permission {
             Permission::SettingsRead,
             Permission::SettingsWrite,
             Permission::ClusterCaRotate,
+            Permission::VaultAgentSessionsWrite,
             Permission::DnsProvidersRead,
             Permission::DnsProvidersWrite,
             Permission::DnsAutomationWrite,
@@ -807,6 +813,9 @@ pub enum Role {
     ApiReader,
     Custom, // For API keys with custom permissions
     MetricsIngest,
+    /// An agent key (`tkv_`): starts and ends access sessions of its own
+    /// vault bundle, and nothing else (ADR-130).
+    VaultLauncher,
 }
 
 impl fmt::Display for Role {
@@ -819,6 +828,7 @@ impl fmt::Display for Role {
             Role::ApiReader => "api_reader",
             Role::Custom => "custom",
             Role::MetricsIngest => "metrics_ingest",
+            Role::VaultLauncher => "vault_launcher",
         };
         write!(f, "{}", name)
     }
@@ -835,6 +845,7 @@ impl Role {
             "api_reader" => Some(Role::ApiReader),
             "custom" => Some(Role::Custom),
             "metrics_ingest" => Some(Role::MetricsIngest),
+            "vault_launcher" => Some(Role::VaultLauncher),
             _ => None,
         }
     }
@@ -848,6 +859,7 @@ impl Role {
             Role::ApiReader,
             Role::Custom,
             Role::MetricsIngest,
+            Role::VaultLauncher,
         ]
     }
 
@@ -1338,6 +1350,7 @@ impl Role {
             ],
             Role::Custom => &[],        // Custom role has no default permissions
             Role::MetricsIngest => &[], // Auth is checked by role type string, not permission list
+            Role::VaultLauncher => &[Permission::VaultAgentSessionsWrite],
         }
     }
 

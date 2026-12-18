@@ -1254,6 +1254,7 @@ async fn failed_last_used_write_is_retried_on_the_next_request() {
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     };
 
     service.record_last_used(&key).await;
@@ -2302,6 +2303,7 @@ async fn resending_the_stored_expiry_does_not_write_it() {
         service_id: None,
         project_id: None,
         environment_id: None,
+        bundle_id: None,
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)

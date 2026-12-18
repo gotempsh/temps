@@ -303,7 +303,11 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
 
         // Start from the schema before this migration, with existing data.
-        // Phase 2 references these tables, so it comes off first.
+        // Agent keys and phase 2 reference these tables, so they come off first.
+        super::super::m20261219_000001_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         super::super::m20261218_000001_access_data_model_references::Migration
             .down(&manager)
             .await

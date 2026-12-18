@@ -336,6 +336,11 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         let manager = SchemaManager::new(db.as_ref());
 
         // Start from the schema before this migration, with existing history.
+        // Agent keys build on it, so they come off first.
+        super::super::m20261219_000001_vault_agent_keys::Migration
+            .down(&manager)
+            .await
+            .unwrap();
         Migration.down(&manager).await.unwrap();
         assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();

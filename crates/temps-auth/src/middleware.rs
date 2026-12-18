@@ -153,7 +153,10 @@ pub async fn extract_auth_from_request(
                 let token = auth_str.trim_start_matches("Bearer ");
 
                 // Try API key first (they have a specific format: tk_...)
-                if token.starts_with("tk_") || token.starts_with("tkp_") {
+                if token.starts_with("tk_")
+                    || token.starts_with("tkp_")
+                    || token.starts_with(crate::apikey_service::AGENT_KEY_PREFIX)
+                {
                     match api_key_service.validate_api_key_with_scope(token).await {
                         Ok(validated) => return Ok(validated.into_auth_context()),
                         Err(e) => {

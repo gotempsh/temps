@@ -670,6 +670,7 @@ mod tests {
         temps_entities::api_keys::Model {
             project_id: None,
             environment_id: None,
+            bundle_id: None,
             id: 9,
             name: "restricted-plugin-key".to_string(),
             key_hash: "hash".to_string(),
