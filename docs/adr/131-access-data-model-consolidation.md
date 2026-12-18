@@ -141,7 +141,13 @@ only: no existing table is altered and no existing row is rewritten.
 A change that does not move the version number only happens through manual
 SQL and test fixtures: the service code bumps the version on every edit.
 Such a change amends that revision instead of failing, so the previous
-binary and existing tests behave exactly as before. `down` refuses when
+binary and existing tests behave exactly as before. A revision is dated by
+its row's `updated_at` at the save that recorded it, the date the backfill
+gives a current version, so a downgrade and upgrade rebuild it. The one
+exception is a later save that changes nothing a revision records: it
+moves only `updated_at`, and a rebuilt
+current revision takes that later date. Refusing the downgrade for it would
+refuse nearly every downgrade for a date nothing reads yet. `down` refuses when
 `up` could not rebuild what it would drop: a revision or a vault membership
 recorded since the upgrade (a membership's `added_at` cannot be rebuilt); a
 recovered revision whose source grant or session has gone (a sandbox
@@ -155,7 +161,8 @@ seconds, so it never waits holding one and cannot deadlock with a write
 under way, even one that locked a row before writing it. Its stamp sorts
 after every migration on `main`: Sea-ORM rolls back in registry order, so a
 one-step rollback must find it last. `scripts/check_migration_order.py`
-checks that for every pull request against its base as it is then, and
+checks that for every pull request into `main` against `main` as it is
+then, and again on every push to `main` against the commit before it, and
 `rollback_order_tests` upgrades from `main`'s schema, rolls back one step
 and checks what was reverted.
 
@@ -230,9 +237,10 @@ and checks what was reverted.
   Grants last at most 24 hours, but legacy approvals that renew themselves
   have to be counted first.
 - Before that drop, the same migration copies every legacy per-service
-  approval, live or revoked, into `access_legacy_approvals`: the assignment
-  ID, its service and sandbox, `approved_by`, `approved_at` and
-  `revoked_at`. It has no foreign keys and is never pruned, so ADR-103's
+  approval, live or revoked, into `access_legacy_approvals`: every column
+  the assignments table has, including `service_version` and `expires_at`,
+  so the row can be rebuilt as it was. It has no foreign keys and is never
+  pruned, so ADR-103's
   rule that consent history is kept still holds once the assignments
   table is gone, and that phase's `down` rebuilds the assignments from it.
   Grant rows cannot carry this: their `created_by` and `created_at` are the
