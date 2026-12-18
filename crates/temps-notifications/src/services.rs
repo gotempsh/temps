@@ -3,9 +3,11 @@
 
 use crate::error::{config_parse_reason, webhook_url_display, NotificationError, Result};
 use crate::telegram::{TelegramError, TelegramProvider, TELEGRAM_PROVIDER_TYPE};
-use crate::types::{Notification, NotificationPriority, NotificationSeverity, NotificationType};
+use crate::types::{
+    Notification, NotificationPriority, NotificationSeverity, NotificationSource, NotificationType,
+};
 use crate::{
-    NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService,
+    NotificationRouteError, NotificationRouteTestResult, NotificationRoutingService, RouteQuery,
     RouteTestDelivery, RouteTestDeliveryStatus,
 };
 use async_trait::async_trait;
@@ -2379,10 +2381,37 @@ impl NotificationService {
         }
     }
 
+    /// Notifications that differ in project or source can go to different
+    /// routes, so one must never be throttled as a repeat of the other. A
+    /// scoped key starts with its scope, before the type: an unscoped key
+    /// starts with the type, so no free-form title can spell another scope.
     fn get_batch_key(notification: &Notification) -> String {
-        format!(
+        let base = format!(
             "{}:{}:{}",
             notification.notification_type, notification.priority, notification.title
+        );
+        if notification.project_id.is_none()
+            && notification.environment_id.is_none()
+            && notification.sources().is_empty()
+        {
+            return base;
+        }
+        let part = |value: Option<String>| value.unwrap_or_else(|| "-".to_string());
+        format!(
+            "scope[project={},environment={},source={}]:{base}",
+            part(notification.project_id.map(|id| id.to_string())),
+            part(notification.environment_id.map(|id| id.to_string())),
+            part(
+                Some(
+                    notification
+                        .sources()
+                        .iter()
+                        .map(NotificationSource::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
+                .filter(|sources| !sources.is_empty())
+            ),
         )
     }
 
@@ -2392,7 +2421,10 @@ impl NotificationService {
     ) -> Result<Vec<Box<dyn NotificationProvider>>, NotificationRouteError> {
         let db_providers = self
             .routing_service
-            .resolve_provider_models(notification.effective_severity())
+            .resolve_provider_models(
+                notification.effective_severity(),
+                &RouteQuery::for_notification(notification),
+            )
             .await?;
         let mut providers = vec![];
         for db_provider in db_providers {
@@ -3554,14 +3586,63 @@ impl NotificationService {
 
     /// Destinations a notification at `severity` would reach with the current
     /// configuration: enabled providers on enabled routes covering that
-    /// severity, plus Temps Cloud when it delivers.
+    /// severity, plus Temps Cloud when it delivers. The caller names no
+    /// project or source, so routes filtered on them count as reachable.
     pub async fn destination_count(
         &self,
         severity: NotificationSeverity,
     ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(severity, &RouteQuery::any()).await
+    }
+
+    /// Destinations a notification at `severity` about exactly `scope` would
+    /// reach: routes filtered on another project, environment or source do
+    /// not count, nor do ones filtered on any when `scope` has none.
+    pub async fn scoped_destination_count(
+        &self,
+        severity: NotificationSeverity,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(severity, &RouteQuery::exactly(scope))
+            .await
+    }
+
+    /// Whether a notification about exactly `scope`, at some severity, would
+    /// reach a destination: Temps Cloud, or an enabled provider on a route
+    /// whose project and source filters accept it.
+    pub async fn is_configured_for(
+        &self,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> std::result::Result<bool, NotificationRouteError> {
+        if self.cloud_notifications_enabled() {
+            return Ok(true);
+        }
+        self.routing_service
+            .has_routable_provider_for(&RouteQuery::exactly(scope))
+            .await
+    }
+
+    /// Destinations this exact notification would reach: routes filtered on
+    /// another project, environment or source do not count.
+    pub async fn notification_destination_count(
+        &self,
+        notification: &Notification,
+    ) -> std::result::Result<usize, NotificationRouteError> {
+        self.destinations_for(
+            notification.effective_severity(),
+            &RouteQuery::for_notification(notification),
+        )
+        .await
+    }
+
+    async fn destinations_for(
+        &self,
+        severity: NotificationSeverity,
+        query: &RouteQuery,
+    ) -> std::result::Result<usize, NotificationRouteError> {
         let routed = self
             .routing_service
-            .resolve_provider_models(severity)
+            .resolve_provider_models(severity, query)
             .await?
             .len();
         Ok(routed + usize::from(self.cloud_notifications_enabled()))
@@ -3685,6 +3766,7 @@ impl CoreNotificationService for NotificationService {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         match self.send_notification(notification).await {
@@ -3815,12 +3897,22 @@ impl CoreNotificationService for NotificationService {
     async fn destination_count(
         &self,
         severity: &str,
+        scope: &temps_core::notifications::NotificationScope,
     ) -> Result<Option<usize>, CoreNotificationError> {
         let severity = NotificationRoutingService::parse_severity(severity)
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))?;
-        self.destination_count(severity)
+        self.scoped_destination_count(severity, scope)
             .await
             .map(Some)
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
+    }
+
+    async fn is_configured_for(
+        &self,
+        scope: &temps_core::notifications::NotificationScope,
+    ) -> Result<bool, CoreNotificationError> {
+        self.is_configured_for(scope)
+            .await
             .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))
     }
 }
@@ -3892,6 +3984,10 @@ fn notification_from_core(notification_data: NotificationData) -> Notification {
         timestamp: notification_data.timestamp,
         metadata: notification_data.metadata,
         bypass_throttling: notification_data.bypass_throttling,
+        project_id: notification_data.project_id,
+        environment_id: notification_data.environment_id,
+        source: notification_data.source,
+        extra_sources: notification_data.extra_sources,
     }
 }
 
@@ -4271,6 +4367,7 @@ mod tests {
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         }
     }
 
@@ -4506,6 +4603,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: Default::default(),
             bypass_throttling: false,
+            ..Default::default()
         };
         let failing = service(MockManagedNotificationSender::failing());
         let working = service(MockManagedNotificationSender::new(true, true));
@@ -4658,8 +4756,16 @@ mod tests {
             let log = Arc::try_unwrap(db)
                 .expect("notification service released the mock database")
                 .into_transaction_log();
+            // One snapshot transaction that only reads the routes.
             assert_eq!(log.len(), 1, "provider discovery must be read-only");
-            let sql = &log[0].statements()[0].sql;
+            let statements: Vec<&str> = log[0]
+                .statements()
+                .iter()
+                .map(|statement| statement.sql.as_str())
+                .filter(|sql| !matches!(*sql, "BEGIN" | "COMMIT"))
+                .collect();
+            assert_eq!(statements.len(), 1, "{statements:?}");
+            let sql = statements[0];
             assert!(sql.starts_with("SELECT"));
             assert!(sql.contains("notification_routes"));
             assert!(!sql.contains("INSERT"));
@@ -5002,6 +5108,51 @@ mod tests {
         let notification = create_test_notification();
         let key = NotificationService::get_batch_key(&notification);
         assert_eq!(key, "Info:Normal:Test Notification");
+    }
+
+    #[test]
+    fn batch_keys_keep_projects_and_sources_apart() {
+        let base = create_test_notification();
+        let project_a = create_test_notification()
+            .with_project(1, Some(10))
+            .with_source(crate::types::NotificationSource::Uptime);
+        let project_b = create_test_notification()
+            .with_project(2, Some(10))
+            .with_source(crate::types::NotificationSource::Uptime);
+        let other_source = create_test_notification()
+            .with_project(1, Some(10))
+            .with_source(crate::types::NotificationSource::ErrorTracking);
+        let keys: std::collections::HashSet<String> =
+            [&base, &project_a, &project_b, &other_source]
+                .into_iter()
+                .map(NotificationService::get_batch_key)
+                .collect();
+        assert_eq!(
+            keys.len(),
+            4,
+            "a notification routed elsewhere must not be throttled as a repeat: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn a_title_cannot_spell_another_notifications_scope() {
+        let scoped = create_test_notification()
+            .with_project(1, None)
+            .with_source(crate::types::NotificationSource::Uptime);
+        let mut forged = create_test_notification();
+        forged.title = format!("{}:project=1:source=uptime", forged.title);
+        let mut forged_prefix = create_test_notification();
+        forged_prefix.title =
+            "scope[project=1,environment=-,source=uptime]:Test Notification".into();
+        let keys: std::collections::HashSet<String> = [&scoped, &forged, &forged_prefix]
+            .into_iter()
+            .map(NotificationService::get_batch_key)
+            .collect();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert_eq!(
+            NotificationService::get_batch_key(&scoped),
+            "scope[project=1,environment=-,source=uptime]:Info:Normal:Test Notification"
+        );
     }
 
     /// Helper: assert `actual` falls within `expected ± tolerance_secs`.
@@ -5992,6 +6143,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6032,6 +6184,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6070,6 +6223,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6124,6 +6278,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata,
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6167,6 +6322,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -6212,6 +6368,7 @@ mod tests {
             timestamp: Utc::now(),
             metadata: std::collections::HashMap::new(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let html = EmailProvider::render_notification_email(&notification);
@@ -7003,6 +7160,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_counts_leave_out_routes_filtered_on_another_project_or_source() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "notification-scoped-destination-count-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        let provider = service
+            .add_provider(
+                "Uptime channel".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/TEST/TEST/scoped",
+                    "channel": "#uptime"
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        let routing = NotificationRoutingService::new(test_db.connection_arc());
+        let route = routing
+            .list(1, 20)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|route| route.provider_ids == vec![provider.id])
+            .unwrap();
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["uptime".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let database_down = temps_core::notifications::NotificationScope {
+            project_id: Some(4),
+            environment_id: None,
+            source: Some(temps_core::notifications::NotificationSource::Platform),
+        };
+        let uptime = temps_core::notifications::NotificationScope {
+            source: Some(temps_core::notifications::NotificationSource::Uptime),
+            ..database_down
+        };
+
+        assert_eq!(
+            service
+                .destination_count(NotificationSeverity::Critical)
+                .await
+                .unwrap(),
+            1,
+            "a caller that names no scope still counts the uptime route"
+        );
+        assert_eq!(
+            service
+                .scoped_destination_count(NotificationSeverity::Critical, &database_down)
+                .await
+                .unwrap(),
+            0,
+            "a platform alarm never reaches an uptime-only route"
+        );
+        assert!(!service.is_configured_for(&database_down).await.unwrap());
+        assert_eq!(
+            service
+                .scoped_destination_count(NotificationSeverity::Critical, &uptime)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(service.is_configured_for(&uptime).await.unwrap());
+
+        test_db.cleanup_all_tables().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn destination_count_only_counts_enabled_providers_routed_for_the_severity() {
         let test_db = test_database_or_skip!();
         let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
@@ -7064,6 +7298,7 @@ mod tests {
                     min_severity: Some("debug".to_string()),
                     max_severity: Some("warning".to_string()),
                     provider_ids: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -7087,6 +7322,39 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+
+        // A route narrowed to error tracking counts only for notifications of that source.
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["error_tracking".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let alert = Notification::new("Error alert", "An error happened")
+            .with_severity(NotificationSeverity::Warning)
+            .with_source(crate::types::NotificationSource::ErrorTracking);
+        let uptime = Notification::new("Monitor down", "The monitor is down")
+            .with_severity(NotificationSeverity::Warning)
+            .with_source(crate::types::NotificationSource::Uptime);
+        assert_eq!(
+            service
+                .notification_destination_count(&alert)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service
+                .notification_destination_count(&uptime)
+                .await
+                .unwrap(),
+            0,
+            "a route filtered on another source is not a destination of this notification"
         );
     }
 
@@ -7152,7 +7420,7 @@ mod tests {
 
         for severity in [NotificationSeverity::Debug, NotificationSeverity::Emergency] {
             let resolved = routing
-                .resolve_provider_models(severity)
+                .resolve_provider_models(severity, &RouteQuery::any())
                 .await
                 .expect("catch-all route should resolve at both severity bounds");
             assert_eq!(resolved.len(), 1);
@@ -7172,7 +7440,7 @@ mod tests {
             .expect("disabled provider should be enableable")
             .expect("disabled provider should still exist");
         let resolved = routing
-            .resolve_provider_models(NotificationSeverity::Debug)
+            .resolve_provider_models(NotificationSeverity::Debug, &RouteQuery::any())
             .await
             .expect("the existing catch-all route should activate with its provider");
         assert_eq!(
@@ -8043,6 +8311,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_notification_route_assignment()
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let visible_keys: std::collections::HashSet<&str> = notification
@@ -8118,6 +8387,7 @@ FOR EACH ROW EXECUTE FUNCTION reject_notification_route_assignment()
             .into_iter()
             .collect(),
             bypass_throttling: false,
+            ..Default::default()
         };
 
         let visible_keys: std::collections::HashSet<&str> = notification

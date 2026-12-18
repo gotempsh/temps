@@ -1169,6 +1169,7 @@ impl temps_core::notifications::NotificationService for StaticNotificationServic
     async fn destination_count(
         &self,
         _severity: &str,
+        _scope: &temps_core::notifications::NotificationScope,
     ) -> Result<Option<usize>, temps_core::notifications::NotificationError> {
         Ok(self.destinations)
     }

@@ -5,6 +5,7 @@
 
 import {
   deleteNotificationRouteMutation,
+  getProjectsOptions,
   listNotificationProvidersOptions,
   listNotificationRoutesOptions,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -28,6 +29,8 @@ import { withReturnTo } from '@/lib/safe-return-to'
 import { toast } from 'sonner'
 import {
   configuredSlackChannel,
+  routeProjectsLabel,
+  routeSourcesLabel,
   severityRangeLabel,
 } from './notificationRouteUtils'
 import { RouteTestButton } from './RouteTestButton'
@@ -59,6 +62,13 @@ export function NotificationRoutesManagement({
   } = useQuery({
     ...listNotificationProvidersOptions({ query: { page_size: 100 } }),
   })
+  // Names for project filters; an unlisted project falls back to its id.
+  const { data: projectPage } = useQuery({
+    ...getProjectsOptions({ query: { per_page: 100 } }),
+  })
+  const projectName = (projectId: number) =>
+    projectPage?.projects.find((project) => project.id === projectId)?.name ??
+    `Project ${projectId}`
   // Creating a route or provider is offered to administrators only; for
   // anyone else it would just lead to a refusal.
   const canManage = useIsInstanceAdmin()
@@ -117,8 +127,8 @@ export function NotificationRoutesManagement({
         <div>
           <h2 className="text-base font-semibold">Routes</h2>
           <p className="text-sm text-muted-foreground">
-            Routes apply to all projects: every alert whose severity is in a
-            route&apos;s range goes to that route&apos;s providers.
+            Every alert whose severity is in a route&apos;s range, and that
+            matches its project and type filters, goes to its providers.
           </p>
         </div>
         {canManage &&
@@ -199,7 +209,22 @@ export function NotificationRoutesManagement({
                         route.max_severity
                       )}
                     </Badge>
-                    <Badge variant="outline">All projects</Badge>
+                    <Badge
+                      variant={
+                        route.project_filter && route.projects.length === 0
+                          ? 'destructive'
+                          : 'outline'
+                      }
+                    >
+                      {routeProjectsLabel(
+                        route.project_filter,
+                        route.projects,
+                        projectName
+                      )}
+                    </Badge>
+                    <Badge variant="outline">
+                      {routeSourcesLabel(route.sources)}
+                    </Badge>
                     {!route.enabled && (
                       <Badge variant="outline">Disabled</Badge>
                     )}

@@ -163,6 +163,7 @@ pub mod node_ssh_enrollments;
 pub mod nodes;
 pub mod notification_preferences;
 pub mod notification_providers;
+pub mod notification_route_projects;
 pub mod notification_route_providers;
 pub mod notification_routes;
 pub mod notifications;

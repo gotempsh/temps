@@ -5,8 +5,9 @@ use crate::digest::DigestService;
 use crate::error::NotificationError;
 use crate::routing::{
     CreateNotificationRoute, NotificationRoute, NotificationRouteCoverage, NotificationRouteError,
-    NotificationRoutePage, NotificationRouteTestResult, NotificationRoutingService,
-    RouteTestDelivery, RouteTestDeliveryStatus, UpdateNotificationRoute,
+    NotificationRoutePage, NotificationRouteProject, NotificationRouteTestResult,
+    NotificationRoutingService, RouteQuery, RouteTestDelivery, RouteTestDeliveryStatus,
+    UpdateNotificationRoute,
 };
 use crate::services::{
     NotificationPreferences, NotificationPreferencesError, NotificationPreferencesService,
@@ -23,8 +24,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_authz::permission_guard;
 use temps_authz::RequireAuth;
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
@@ -32,12 +33,17 @@ use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
+#[derive(Clone)]
 pub struct NotificationState {
     notification_service: Arc<NotificationService>,
     notification_routing_service: Arc<NotificationRoutingService>,
     notification_preferences_service: Arc<NotificationPreferencesService>,
     digest_service: Arc<DigestService>,
     pub audit_service: Arc<dyn AuditLogger>,
+    /// Team-based project access, when a plugin provides it. A route
+    /// filtered to a project forwards that project's notifications, so
+    /// naming one in a route needs access to it.
+    project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
 }
 
 impl NotificationState {
@@ -54,8 +60,39 @@ impl NotificationState {
             notification_preferences_service,
             digest_service,
             audit_service,
+            project_access_checker: None,
         }
     }
+
+    /// Checks route project filters against `checker`, which a plugin
+    /// registers; without one, team membership restricts nothing.
+    pub fn with_project_access_checker(
+        mut self,
+        checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    ) -> Self {
+        self.project_access_checker = checker;
+        self
+    }
+}
+
+/// Refuses a route project filter, or a coverage question, about a project
+/// the caller cannot access: a route filtered to a project sends that
+/// project's notifications to the route's destinations, so a caller confined
+/// to some projects (a plugin's grant, a team membership) must not name
+/// another, nor edit a route that already forwards one.
+async fn authorize_route_projects(
+    auth: &temps_authz::AuthContext,
+    checker: &Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+    project_ids: impl IntoIterator<Item = i32>,
+) -> Result<(), Problem> {
+    let mut project_ids: Vec<i32> = project_ids.into_iter().collect();
+    project_ids.sort_unstable();
+    project_ids.dedup();
+    for project_id in project_ids {
+        project_scope_guard!(auth, project_id);
+        project_access_guard!(auth, project_id, *checker);
+    }
+    Ok(())
 }
 // ── Audit types ──────────────────────────────────────────────────────────────
 
@@ -207,6 +244,8 @@ fn make_audit_context(auth: &temps_authz::AuthContext, metadata: &RequestMetadat
             UpdateProviderRequest,
             TestProviderResponse,
             NotificationRoute,
+            NotificationRouteProject,
+            temps_core::notifications::NotificationSource,
             NotificationRoutePage,
             CreateNotificationRouteRequest,
             UpdateNotificationRouteRequest,
@@ -2272,7 +2311,7 @@ async fn trigger_weekly_digest(
         .generate_and_send_weekly_digest(preferences.digest_sections)
         .await
     {
-        Ok(_) => {
+        Ok(outcome) => {
             let audit = NotificationPreferencesAudit {
                 context: make_audit_context(&auth, &metadata),
                 action: "WEEKLY_DIGEST_TRIGGERED".to_string(),
@@ -2281,11 +2320,8 @@ async fn trigger_weekly_digest(
                 error!("Failed to create audit log: {}", e);
             }
 
-            info!("Weekly digest generated and sent successfully");
-            Ok(Json(TriggerDigestResponse {
-                success: true,
-                message: "Weekly digest generated and sent successfully".to_string(),
-            }))
+            info!(?outcome, "Weekly digest triggered");
+            Ok(Json(TriggerDigestResponse::from(outcome)))
         }
         Err(e) => {
             error!("Failed to generate weekly digest: {}", e);
@@ -2303,6 +2339,33 @@ pub struct TriggerDigestResponse {
     pub message: String,
 }
 
+impl From<crate::digest::DigestOutcome> for TriggerDigestResponse {
+    fn from(outcome: crate::digest::DigestOutcome) -> Self {
+        use crate::digest::DigestOutcome;
+        match outcome {
+            DigestOutcome::Sent { destinations } => Self {
+                success: true,
+                message: format!(
+                    "Weekly digest generated and sent to {destinations} destination{}",
+                    if destinations == 1 { "" } else { "s" }
+                ),
+            },
+            DigestOutcome::NoData => Self {
+                success: false,
+                message: "No activity in the last week, so no weekly digest was sent".to_string(),
+            },
+            DigestOutcome::Undelivered => Self {
+                success: false,
+                message: "The weekly digest was generated but no destination received it. It \
+                          belongs to no project and has no source, so a route filtered by \
+                          project or source skips it: add a route without filters, or check \
+                          the providers' delivery errors."
+                    .to_string(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreateNotificationRouteRequest {
     pub name: String,
@@ -2318,6 +2381,17 @@ pub struct CreateNotificationRouteRequest {
     /// Providers that receive the matching notifications; at least one.
     /// Duplicates are ignored and the stored list is sorted.
     pub provider_ids: Vec<i32>,
+    /// Forward only these projects, each optionally narrowed to one of its
+    /// environments. Empty or absent: every project, and notifications that
+    /// belong to no project.
+    #[serde(default)]
+    pub projects: Vec<NotificationRouteProject>,
+    /// Forward only these kinds of notification: uptime, http_check,
+    /// cron_monitor, error_tracking, metric_alert, deployment or platform.
+    /// Empty or absent: every kind.
+    #[serde(default)]
+    #[schema(example = json!(["uptime"]))]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2333,6 +2407,10 @@ pub struct UpdateNotificationRouteRequest {
     /// Replacement provider list; at least one when given. Duplicates are
     /// ignored and the stored list is sorted.
     pub provider_ids: Option<Vec<i32>>,
+    /// Replacement project filter; an empty list forwards every project.
+    pub projects: Option<Vec<NotificationRouteProject>>,
+    /// Replacement source filter; an empty list forwards every kind.
+    pub sources: Option<Vec<String>>,
 }
 
 fn notification_route_problem(error: NotificationRouteError) -> Problem {
@@ -2343,8 +2421,18 @@ fn notification_route_problem(error: NotificationRouteError) -> Problem {
         | NotificationRouteError::InvalidMaximumSeverity { .. }
         | NotificationRouteError::InvalidSeverityRange { .. }
         | NotificationRouteError::NoProviders
-        | NotificationRouteError::ProviderNotFound { .. } => {
+        | NotificationRouteError::ProviderNotFound { .. }
+        | NotificationRouteError::ProjectNotFound { .. }
+        | NotificationRouteError::EnvironmentNotFound { .. }
+        | NotificationRouteError::TooManyProjects { .. } => {
             (StatusCode::BAD_REQUEST, "Invalid notification route")
+        }
+        NotificationRouteError::InvalidSource { .. } => {
+            (StatusCode::BAD_REQUEST, "Invalid notification source")
+        }
+        NotificationRouteError::EnvironmentWithoutProject { .. }
+        | NotificationRouteError::EnvironmentAndNoEnvironment { .. } => {
+            (StatusCode::BAD_REQUEST, "Invalid notification scope")
         }
         NotificationRouteError::InvalidSeverity { .. } => {
             (StatusCode::BAD_REQUEST, "Invalid notification severity")
@@ -2450,6 +2538,12 @@ async fn create_notification_route(
     Json(request): Json<CreateNotificationRouteRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    authorize_route_projects(
+        &auth,
+        &app_state.project_access_checker,
+        request.projects.iter().map(|row| row.project_id),
+    )
+    .await?;
     let route = app_state
         .notification_routing_service
         .create(CreateNotificationRoute {
@@ -2458,6 +2552,8 @@ async fn create_notification_route(
             min_severity: request.min_severity,
             max_severity: request.max_severity,
             provider_ids: request.provider_ids,
+            projects: request.projects,
+            sources: request.sources,
         })
         .await
         .map_err(notification_route_problem)?;
@@ -2495,6 +2591,23 @@ async fn update_notification_route(
     Json(request): Json<UpdateNotificationRouteRequest>,
 ) -> Result<Json<NotificationRoute>, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    // Both the projects the route forwards now (its destinations or filters
+    // may change) and the ones it is given.
+    let current = app_state
+        .notification_routing_service
+        .get(id)
+        .await
+        .map_err(notification_route_problem)?;
+    authorize_route_projects(
+        &auth,
+        &app_state.project_access_checker,
+        current
+            .projects
+            .iter()
+            .chain(request.projects.iter().flatten())
+            .map(|row| row.project_id),
+    )
+    .await?;
     let route = app_state
         .notification_routing_service
         .update(
@@ -2505,6 +2618,8 @@ async fn update_notification_route(
                 min_severity: request.min_severity,
                 max_severity: request.max_severity,
                 provider_ids: request.provider_ids,
+                projects: request.projects,
+                sources: request.sources,
             },
         )
         .await
@@ -2560,6 +2675,22 @@ pub struct NotificationDeliveryCoverageQuery {
     /// Severity of the notification to check: debug, info, warning, error,
     /// critical or emergency.
     pub severity: String,
+    /// Project the notification would be about. Absent: routes filtered by
+    /// project count as covering it.
+    pub project_id: Option<i32>,
+    /// Environment of `project_id` the notification would be about. Absent:
+    /// routes narrowed to an environment count as covering it, unless
+    /// `without_environment` is set.
+    pub environment_id: Option<i32>,
+    /// The notification is known to carry no environment (metric alerts
+    /// never do), so routes narrowed to an environment do not cover it.
+    /// Cannot be combined with `environment_id`.
+    #[serde(default)]
+    pub without_environment: bool,
+    /// Kind of notification: uptime, http_check, cron_monitor,
+    /// error_tracking, metric_alert, deployment or platform. Absent: routes
+    /// filtered by source count as covering it.
+    pub source: Option<String>,
 }
 
 /// Whether a notification of one severity would reach anyone, with the
@@ -2634,11 +2765,32 @@ async fn get_notification_delivery_coverage(
     Query(query): Query<NotificationDeliveryCoverageQuery>,
 ) -> Result<Json<NotificationDeliveryCoverageResponse>, Problem> {
     permission_guard!(auth, NotificationProvidersRead);
+    authorize_route_projects(&auth, &app_state.project_access_checker, query.project_id).await?;
     let severity = NotificationRoutingService::parse_severity(&query.severity)
         .map_err(notification_route_problem)?;
+    let source = query
+        .source
+        .as_deref()
+        .map(NotificationRoutingService::parse_source)
+        .transpose()
+        .map_err(notification_route_problem)?;
+    if let (None, Some(environment_id)) = (query.project_id, query.environment_id) {
+        return Err(notification_route_problem(
+            NotificationRouteError::EnvironmentWithoutProject { environment_id },
+        ));
+    }
+    if let (true, Some(environment_id)) = (query.without_environment, query.environment_id) {
+        return Err(notification_route_problem(
+            NotificationRouteError::EnvironmentAndNoEnvironment { environment_id },
+        ));
+    }
+    let mut route_query = RouteQuery::partial(query.project_id, query.environment_id, source);
+    if query.without_environment {
+        route_query = route_query.without_environment();
+    }
     let coverage = app_state
         .notification_routing_service
-        .coverage(severity)
+        .coverage(severity, &route_query)
         .await
         .map_err(notification_route_problem)?;
     Ok(Json(delivery_coverage_response(
@@ -2786,6 +2938,56 @@ mod tests {
     use temps_test_containers::TestContainerExt;
     use temps_test_utils::TestDatabase;
     use testcontainers::{core::ContainerPort, runners::AsyncRunner, ContainerAsync, GenericImage};
+
+    /// A digest whose data cannot be read answers 500, not "no activity".
+    #[tokio::test]
+    async fn a_digest_whose_data_cannot_be_read_answers_500() {
+        use sea_orm::ConnectionTrait;
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments RENAME TO deployments_unavailable")
+            .await
+            .expect("table should rename");
+        let (status, problem) = outcome(
+            trigger_weekly_digest(
+                State(state.clone()),
+                RequireAuth(test_auth_context()),
+                Extension(test_request_metadata()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("digest deployments")),
+            "{problem}"
+        );
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments_unavailable RENAME TO deployments")
+            .await
+            .expect("table should rename back");
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    #[test]
+    fn a_digest_that_reached_nobody_is_not_reported_as_sent() {
+        let undelivered = TriggerDigestResponse::from(crate::digest::DigestOutcome::Undelivered);
+        assert!(!undelivered.success);
+        assert!(!undelivered.message.contains("sent successfully"));
+        assert!(undelivered.message.contains("no destination received it"));
+        let no_data = TriggerDigestResponse::from(crate::digest::DigestOutcome::NoData);
+        assert!(!no_data.success);
+        let sent =
+            TriggerDigestResponse::from(crate::digest::DigestOutcome::Sent { destinations: 2 });
+        assert!(sent.success);
+        assert!(sent.message.contains("2 destinations"));
+    }
 
     #[test]
     fn invalid_preferences_answer_400_naming_the_field() {
@@ -3762,6 +3964,7 @@ mod tests {
                 min_severity: "error".to_string(),
                 max_severity: "critical".to_string(),
                 provider_ids: ids.clone(),
+                ..Default::default()
             })
             .await
             .expect("route should be created");
@@ -3808,6 +4011,7 @@ mod tests {
                 min_severity: "error".to_string(),
                 max_severity: "critical".to_string(),
                 provider_ids: vec![first],
+                ..Default::default()
             })
             .await
             .expect("route should be created");
@@ -3878,6 +4082,343 @@ mod tests {
         let (status, problem) = delete(first).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
         assert_eq!(problem["provider_id"], first);
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    fn reader_auth_context() -> temps_authz::AuthContext {
+        let user = test_auth_context().user.expect("a session user");
+        temps_authz::AuthContext::new_session(user, temps_authz::Role::Reader)
+    }
+
+    async fn create_route(
+        state: &Arc<NotificationState>,
+        auth: temps_authz::AuthContext,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let request: CreateNotificationRouteRequest =
+            serde_json::from_value(body).expect("create route request should parse");
+        outcome(
+            create_notification_route(
+                State(state.clone()),
+                RequireAuth(auth),
+                Extension(test_request_metadata()),
+                Json(request),
+            )
+            .await,
+        )
+        .await
+    }
+
+    async fn route_coverage(
+        state: &Arc<NotificationState>,
+        query: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let query: NotificationDeliveryCoverageQuery =
+            serde_json::from_value(query).expect("coverage query should parse");
+        outcome(
+            get_notification_delivery_coverage(
+                State(state.clone()),
+                RequireAuth(test_auth_context()),
+                Query(query),
+            )
+            .await,
+        )
+        .await
+    }
+
+    /// #2496: routes carry project and source filters through the API, refuse
+    /// unknown ones with a 400, and coverage answers for a project and source.
+    #[tokio::test]
+    async fn route_filters_are_validated_and_reported_by_coverage() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (project_id, environment_id) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "shop").await;
+        let (_, provider) = create_webhook(
+            &state,
+            serde_json::json!({"name": "status", "config": {"url": "https://hooks.example.com/x"}}),
+        )
+        .await;
+        let provider_id = provider["id"].as_i64().expect("an id");
+
+        let (status, route) = create_route(
+            &state,
+            test_auth_context(),
+            serde_json::json!({
+                "name": "Shop uptime",
+                "min_severity": "debug",
+                "max_severity": "emergency",
+                "provider_ids": [provider_id],
+                "projects": [{"project_id": project_id, "environment_id": environment_id}],
+                "sources": ["uptime"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{route}");
+        assert_eq!(route["project_filter"], true);
+        assert_eq!(route["sources"], serde_json::json!(["uptime"]));
+        assert_eq!(
+            route["projects"],
+            serde_json::json!([{"project_id": project_id, "environment_id": environment_id}])
+        );
+
+        for (body, expected) in [
+            (
+                serde_json::json!({"sources": ["backup"]}),
+                "Notification source 'backup' is invalid",
+            ),
+            (
+                serde_json::json!({"projects": [{"project_id": 999_999}]}),
+                "Project 999999 assigned to the route was not found",
+            ),
+            (
+                serde_json::json!({"projects": [{"project_id": project_id, "environment_id": 999_999}]}),
+                "Environment 999999 was not found",
+            ),
+        ] {
+            let mut request = serde_json::json!({
+                "name": "Refused",
+                "min_severity": "debug",
+                "max_severity": "emergency",
+                "provider_ids": [provider_id],
+            });
+            for (key, value) in body.as_object().expect("an object") {
+                request[key] = value.clone();
+            }
+            let (status, problem) = create_route(&state, test_auth_context(), request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {problem}");
+            assert_eq!(problem["type"], NOTIFICATION_ROUTE_PROBLEM_TYPE);
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains(expected)),
+                "{problem}"
+            );
+        }
+
+        let (status, problem) = create_route(
+            &state,
+            reader_auth_context(),
+            serde_json::json!({
+                "name": "Reader route",
+                "min_severity": "debug",
+                "max_severity": "emergency",
+                "provider_ids": [provider_id],
+                "sources": ["uptime"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+
+        let (status, covered) = route_coverage(
+            &state,
+            serde_json::json!({"severity": "error", "project_id": project_id, "source": "uptime"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{covered}");
+        assert_eq!(covered["configured"], true);
+        assert!(
+            covered["route_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&route["id"])),
+            "{covered}"
+        );
+        let (status, uncovered) = route_coverage(
+            &state,
+            serde_json::json!({"severity": "error", "project_id": project_id, "source": "platform"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{uncovered}");
+        // The provider's catch-all route still covers it, but the uptime-only route does not
+        assert!(
+            uncovered["route_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.contains(&route["id"])),
+            "{uncovered}"
+        );
+        let (status, without_environment) = route_coverage(
+            &state,
+            serde_json::json!({
+                "severity": "error",
+                "project_id": project_id,
+                "source": "uptime",
+                "without_environment": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{without_environment}");
+        // The route is narrowed to one environment, so a notification without one misses it
+        assert!(
+            without_environment["route_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.contains(&route["id"])),
+            "{without_environment}"
+        );
+        for query in [
+            serde_json::json!({"severity": "error", "source": "backup"}),
+            serde_json::json!({"severity": "error", "environment_id": environment_id}),
+            serde_json::json!({
+                "severity": "error",
+                "project_id": project_id,
+                "environment_id": environment_id,
+                "without_environment": true,
+            }),
+        ] {
+            let (status, problem) = route_coverage(&state, query.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {problem}");
+        }
+
+        test_db.cleanup_all_tables().await.ok();
+    }
+
+    struct AllowedProjects(Vec<i32>);
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for AllowedProjects {
+        async fn user_can_access_project(
+            &self,
+            _user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(self.0.contains(&project_id))
+        }
+    }
+
+    fn member_auth_context() -> temps_authz::AuthContext {
+        let user = test_auth_context().user.expect("a session user");
+        temps_authz::AuthContext::new_session(user, temps_authz::Role::User)
+    }
+
+    /// A route filtered to a project sends that project's notifications to
+    /// the route's destinations: a member confined to some projects by their
+    /// team must not name, edit or ask coverage about another one.
+    #[tokio::test]
+    async fn route_project_filters_need_access_to_each_project() {
+        let Some((test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (own_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "own").await;
+        let (other_project, _) =
+            crate::routing::tests::insert_project(test_db.db.as_ref(), "other").await;
+        let state = Arc::new(
+            state
+                .as_ref()
+                .clone()
+                .with_project_access_checker(Some(Arc::new(AllowedProjects(vec![own_project])))),
+        );
+        let (_, provider) = create_webhook(
+            &state,
+            serde_json::json!({"name": "member hook", "config": {"url": "https://hooks.example.com/m"}}),
+        )
+        .await;
+        let provider_id = provider["id"].as_i64().expect("an id");
+        let route_body = |projects: serde_json::Value| {
+            serde_json::json!({
+                "name": format!("Route for {projects}"),
+                "min_severity": "debug",
+                "max_severity": "emergency",
+                "provider_ids": [provider_id],
+                "projects": projects,
+            })
+        };
+
+        let (status, problem) = create_route(
+            &state,
+            member_auth_context(),
+            route_body(
+                serde_json::json!([{"project_id": own_project}, {"project_id": other_project}]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(
+            problem["type"],
+            "https://temps.sh/probs/project-access-denied"
+        );
+
+        let (status, own_route) = create_route(
+            &state,
+            member_auth_context(),
+            route_body(serde_json::json!([{"project_id": own_project}])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{own_route}");
+
+        // Widening their own route to the other project is refused too.
+        let own_route_id = own_route["id"].as_i64().expect("an id") as i32;
+        let update = |auth: temps_authz::AuthContext, id: i32, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let request: UpdateNotificationRouteRequest =
+                    serde_json::from_value(body).expect("update request should parse");
+                outcome(
+                    update_notification_route(
+                        State(state),
+                        Path(id),
+                        RequireAuth(auth),
+                        Extension(test_request_metadata()),
+                        Json(request),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        let (status, problem) = update(
+            member_auth_context(),
+            own_route_id,
+            serde_json::json!({"projects": [{"project_id": other_project}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+
+        // An admin's route for the other project cannot be redirected by the member.
+        let (status, other_route) = create_route(
+            &state,
+            test_auth_context(),
+            route_body(serde_json::json!([{"project_id": other_project}])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{other_route}");
+        let other_route_id = other_route["id"].as_i64().expect("an id") as i32;
+        let (status, problem) = update(
+            member_auth_context(),
+            other_route_id,
+            serde_json::json!({"name": "Redirected"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        let unchanged = state
+            .notification_routing_service
+            .get(other_route_id)
+            .await
+            .expect("route loads");
+        assert_ne!(unchanged.name, "Redirected");
+
+        // Coverage about a project the member cannot see is refused; their own answers.
+        let coverage = |project_id: i32| {
+            let state = state.clone();
+            async move {
+                let query: NotificationDeliveryCoverageQuery = serde_json::from_value(
+                    serde_json::json!({"severity": "error", "project_id": project_id}),
+                )
+                .expect("coverage query should parse");
+                outcome(
+                    get_notification_delivery_coverage(
+                        State(state),
+                        RequireAuth(member_auth_context()),
+                        Query(query),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        assert_eq!(coverage(other_project).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(coverage(own_project).await.0, StatusCode::OK);
 
         test_db.cleanup_all_tables().await.ok();
     }
@@ -4421,6 +4962,12 @@ mod tests {
         for (method, uri) in [
             ("POST", "/notification-routes/1/test"),
             ("GET", "/notification-routes/coverage?severity=warning"),
+            (
+                "GET",
+                "/notification-routes/coverage?severity=warning&project_id=1&source=uptime",
+            ),
+            ("POST", "/notification-routes"),
+            ("PUT", "/notification-routes/1"),
         ] {
             let app = configure_routes().with_state(setup.notification_state.clone());
             let request = Request::builder()
@@ -4469,6 +5016,7 @@ mod tests {
                 min_severity: "error".to_string(),
                 max_severity: "emergency".to_string(),
                 provider_ids: vec![enabled.id, disabled.id],
+                ..Default::default()
             })
             .await?;
 

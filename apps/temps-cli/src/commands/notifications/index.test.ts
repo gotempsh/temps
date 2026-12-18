@@ -14,6 +14,8 @@ import {
   parseHeaderFlags,
   withHeaderHint,
   parseProviderIds,
+  parseRouteProjects,
+  parseRouteSources,
   hasTelegramConfigChanges,
   parseTopicId,
   buildTelegramConfigUpdate,
@@ -271,6 +273,30 @@ describe('parseProviderIds', () => {
   })
 })
 
+describe('route filter flags', () => {
+  test('parses whole projects and project:environment pairs', () => {
+    expect(parseRouteProjects('3, 4:12,')).toEqual([
+      { project_id: 3 },
+      { project_id: 4, environment_id: 12 },
+    ])
+  })
+
+  test('an empty value clears the project filter', () => {
+    expect(parseRouteProjects('')).toEqual([])
+  })
+
+  test('refuses entries that are not project or project:environment IDs', () => {
+    for (const value of ['shop', '3:x', '3:4:5', '0', '-1:2']) {
+      expect(() => parseRouteProjects(value)).toThrow('Invalid --projects entry')
+    }
+  })
+
+  test('parses sources and drops empty segments', () => {
+    expect(parseRouteSources(' uptime,,error_tracking ')).toEqual(['uptime', 'error_tracking'])
+    expect(parseRouteSources('')).toEqual([])
+  })
+})
+
 describe('telegram helpers', () => {
   test('hasTelegramConfigChanges: true only when a telegram flag is present', () => {
     expect(hasTelegramConfigChanges({})).toBe(false)
@@ -389,5 +415,89 @@ describe('notifications add credential sources', () => {
       { 'POST /notification-providers/telegram': { id: 1, name: 'tg', provider_type: 'telegram', enabled: true, config: {}, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' } })
     expect(run.error).toBeUndefined()
     expect(JSON.stringify(credentialBody(run, 'POST /notification-providers/telegram'))).toContain(`"bot_token":"${CREDENTIAL_SENTINEL}"`)
+  })
+})
+
+describe('notification routes against a server without route filters', () => {
+  // What a server older than route filters returns: no `projects`,
+  // `project_filter` or `sources`, because it dropped them from the request.
+  const legacyRoute = {
+    id: 5,
+    name: 'ops',
+    enabled: false,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [2],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
+  const filteredRoute = { ...legacyRoute, projects: [{ project_id: 3, environment_id: null }], project_filter: true, sources: [] }
+
+  test('show prints a legacy route instead of crashing on the missing filters', async () => {
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'show', '--id', '5'], {
+      'GET /notification-routes/5': legacyRoute,
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('Sources')
+    expect(run.stdout).toContain('Status')
+  })
+
+  const createArgs = ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '--projects', '3', '-y']
+  const output = (run: { error?: Error; stderr: string; stdout: string }) => `${run.error?.message ?? ''}${run.stderr}${run.stdout}`
+
+  test('create sends the final enabled state in one call, so a create-only key needs nothing else', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      'POST /notification-routes': { ...filteredRoute, enabled: true },
+    })
+    expect(run.error).toBeUndefined()
+    const created = run.bodies.find((entry) => entry.request === 'POST /notification-routes')?.body as { enabled?: boolean }
+    expect(created.enabled).toBe(true)
+    expect(run.requests).toEqual(['POST /notification-routes'])
+    expect(run.stdout).toContain('created successfully')
+  })
+
+  test('create on a server without filters removes the unfiltered route it made', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      'POST /notification-routes': { ...legacyRoute, enabled: true },
+      'DELETE /notification-routes/5': new Response(null, { status: 204 }),
+    })
+    expect(run.requests).toContain('DELETE /notification-routes/5')
+    expect(output(run)).toContain('does not support filtering')
+    expect(output(run)).toContain('was removed')
+    expect(run.stdout).not.toContain('created successfully')
+  })
+
+  test('create on a server without filters disables the route when it may not remove it', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      'POST /notification-routes': { ...legacyRoute, enabled: true },
+      'DELETE /notification-routes/5': new Response(JSON.stringify({ title: 'Forbidden' }), { status: 403, headers: { 'Content-Type': 'application/json' } }),
+      'PUT /notification-routes/5': legacyRoute,
+    })
+    const disabled = run.bodies.find((entry) => entry.request === 'PUT /notification-routes/5')?.body
+    expect(disabled).toEqual({ enabled: false })
+    expect(output(run)).toContain('was disabled')
+  })
+
+  test('update with --sources sends one update without reading the route first', async () => {
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime'], {
+      'PUT /notification-routes/5': { ...filteredRoute, sources: ['uptime'] },
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['PUT /notification-routes/5'])
+  })
+
+  test('update with --sources on a server without filters disables the widened route', async () => {
+    let puts = 0
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime', '--enabled', 'true'], {
+      'PUT /notification-routes/5': () => {
+        puts += 1
+        return { ...legacyRoute, enabled: puts === 1 }
+      },
+    })
+    const bodies = run.bodies.filter((entry) => entry.request === 'PUT /notification-routes/5').map((entry) => entry.body)
+    expect(bodies[1]).toEqual({ enabled: false })
+    expect(run.requests.some((request) => request.startsWith('GET '))).toBe(false)
+    expect(output(run)).toContain('does not support filtering')
+    expect(output(run)).toContain('was disabled')
   })
 })

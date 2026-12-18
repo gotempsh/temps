@@ -121,6 +121,7 @@ import {
 import { alertPresetFromParams } from '@/lib/release-health'
 import { useGoBack } from '@/hooks/useGoBack'
 import { NotificationCoverageNotice } from '@/components/monitoring/NotificationCoverageNotice'
+import { metricRuleCoverageEnvironment } from '@/components/monitoring/notificationRouteUtils'
 import {
   clearFormDraft,
   mergeFormDraft,
@@ -897,8 +898,14 @@ function AlertFormBody({
         />
       )}
 
+      {/* Coverage for the environment the rule's alerts carry: none for a
+          rule created here, new or reopened; a rule a deployment's config
+          declares carries that deployment's environment. */}
       <NotificationCoverageNotice
         severity={watchedSeverity}
+        projectId={project.id}
+        environment={metricRuleCoverageEnvironment(existing)}
+        source="metric_alert"
         onLeave={() => {
           saveFormDraft(draftKey, form.getValues())
           if (stashedMetricFields.current) {

@@ -104,8 +104,17 @@ impl DigestScheduler {
                 .generate_and_send_weekly_digest(preferences.digest_sections.clone())
                 .await
             {
-                Ok(_) => {
-                    info!("Successfully sent weekly digest");
+                Ok(super::digest_service::DigestOutcome::Sent { destinations }) => {
+                    info!(destinations, "Successfully sent weekly digest");
+                }
+                Ok(super::digest_service::DigestOutcome::NoData) => {
+                    info!("Weekly digest skipped: no activity this week");
+                }
+                Ok(super::digest_service::DigestOutcome::Undelivered) => {
+                    warn!(
+                        "Weekly digest reached no destination; add a notification route without \
+                         project or source filters to receive it"
+                    );
                 }
                 Err(e) => {
                     error!("Failed to send weekly digest: {}", e);

@@ -377,6 +377,10 @@ impl OutageDetectionService {
                 .into_iter()
                 .collect(),
                 bypass_throttling: false,
+                project_id: Some(monitor.project_id),
+                environment_id: monitor.environment_id,
+                source: Some(NotificationSource::Uptime),
+                extra_sources: Vec::new(),
             })
             .await
             .map_err(|e| OutageError::Notification {

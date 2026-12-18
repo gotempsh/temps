@@ -110,10 +110,15 @@ export function extractCommandInfo(cmd: Command, parentName = ''): CommandInfo {
   }
 }
 
-function escapeForMdx(text: string): string {
+export function escapeForMdx(text: string): string {
   // Wrap substrings containing curly braces in backticks so MDX
   // doesn't interpret them as JSX expressions.
-  return text.replace(/('[^']*\{[^']*')/g, '`$1`')
+  const wrapped = text.replace(/('[^']*\{[^']*')/g, '`$1`')
+  // Outside code spans, a bare `<name>` placeholder would open a JSX tag.
+  return wrapped
+    .split(/(`[^`]*`)/)
+    .map((part) => (part.startsWith('`') ? part : part.replace(/</g, '&lt;')))
+    .join('')
 }
 
 export function generateMarkdown(
@@ -131,7 +136,7 @@ export function generateMarkdown(
     md += `${heading} \`${cmd.name}${cmd.arguments ? ` ${cmd.arguments}` : ''}\`${aliasText}\n\n`
 
     if (cmd.description) {
-      md += `${cmd.description}\n\n`
+      md += `${format === 'mdx' ? escapeForMdx(cmd.description) : cmd.description}\n\n`
     }
 
     if (cmd.options.length > 0) {
@@ -157,7 +162,9 @@ export function generateMarkdown(
       for (const sub of cmd.subcommands) {
         const subAliases =
           sub.aliases.length > 0 ? ` (\`${sub.aliases.join('`, `')}\`)` : ''
-      md += `- \`${sub.name.split(' ').pop()}\`${subAliases}${sub.description ? ` - ${sub.description}` : ''}\n`
+        const subDescription =
+          format === 'mdx' ? escapeForMdx(sub.description) : sub.description
+      md += `- \`${sub.name.split(' ').pop()}\`${subAliases}${subDescription ? ` - ${subDescription}` : ''}\n`
       }
       md += '\n'
 

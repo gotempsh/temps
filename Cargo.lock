@@ -14949,6 +14949,7 @@ dependencies = [
  "sea-orm 1.1.20",
  "sea-orm-migration 1.1.20",
  "sqlx 0.8.6",
+ "temps-core",
  "temps-entities",
  "temps-test-containers",
  "temps-test-utils",

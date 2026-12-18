@@ -37,7 +37,7 @@ export function Notifications() {
     <div className="w-full min-w-0 space-y-6">
       <PageHeader
         title="Channels"
-        description="Providers and routes apply to all projects on this instance. Alert rules are set per project and deliver through these routes."
+        description="Providers apply to all projects on this instance; a route can forward only some projects and notification types. Alert rules are set per project and deliver through these routes."
         actions={
           returnTo ? (
             <Button onClick={() => navigate(returnTo, returnNavigation())}>

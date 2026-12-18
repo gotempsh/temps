@@ -21966,11 +21966,28 @@
           "name": {
             "type": "string"
           },
+          "projects": {
+            "description": "Forward only these projects, each optionally narrowed to one of its\nenvironments. Empty or absent: every project, and notifications that\nbelong to no project.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteProject"
+            },
+            "type": "array"
+          },
           "provider_ids": {
             "description": "Providers that receive the matching notifications; at least one.\nDuplicates are ignored and the stored list is sorted.",
             "items": {
               "format": "int32",
               "type": "integer"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "description": "Forward only these kinds of notification: uptime, http_check,\ncron_monitor, error_tracking, metric_alert, deployment or platform.\nEmpty or absent: every kind.",
+            "example": [
+              "uptime"
+            ],
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -60869,10 +60886,28 @@
           "name": {
             "type": "string"
           },
+          "project_filter": {
+            "description": "Whether the route forwards only `projects`. Still true when every one\nof them was deleted: the route then forwards nothing.",
+            "type": "boolean"
+          },
+          "projects": {
+            "description": "Projects the route forwards. Empty with `project_filter` false: every\nproject, and notifications that belong to no project.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteProject"
+            },
+            "type": "array"
+          },
           "provider_ids": {
             "items": {
               "format": "int32",
               "type": "integer"
+            },
+            "type": "array"
+          },
+          "sources": {
+            "description": "Kinds of notification the route forwards; empty means every kind.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationSource"
             },
             "type": "array"
           },
@@ -60888,6 +60923,9 @@
           "min_severity",
           "max_severity",
           "provider_ids",
+          "projects",
+          "project_filter",
+          "sources",
           "created_at",
           "updated_at"
         ],
@@ -60925,6 +60963,27 @@
         ],
         "type": "object"
       },
+      "NotificationRouteProject": {
+        "description": "A project a route forwards, optionally narrowed to one of its environments.",
+        "properties": {
+          "environment_id": {
+            "description": "`None` (or absent) forwards every environment of the project.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
       "NotificationRouteTestResult": {
         "properties": {
           "deliveries": {
@@ -60957,6 +61016,19 @@
           "deliveries"
         ],
         "type": "object"
+      },
+      "NotificationSource": {
+        "description": "What raised a notification, for routes that forward only some kinds.\n\nA closed set: a new sender picks the closest existing kind, or adds one\nhere and to the `notification_routes.sources` CHECK constraint.",
+        "enum": [
+          "uptime",
+          "http_check",
+          "cron_monitor",
+          "error_tracking",
+          "metric_alert",
+          "deployment",
+          "platform"
+        ],
+        "type": "string"
       },
       "NpsSummary": {
         "properties": {
@@ -62716,6 +62788,14 @@
           },
           "enabled": {
             "type": "boolean"
+          },
+          "environment_id": {
+            "description": "The environment the rule watches and its alerts carry, which routes\nnarrowed to an environment match on. `None` for a rule created through\nthe API or console: its alerts carry no environment. A rule a\ndeployment's config declares is scoped to that deployment's environment.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "firing_series": {
             "description": "Currently-firing series for a dynamic rule, snapshotted from the evaluator's\nin-memory firing map at read time. Empty for static/aggregate rules or when\nnothing is firing.",
@@ -99935,11 +100015,31 @@
               "null"
             ]
           },
+          "projects": {
+            "description": "Replacement project filter; an empty list forwards every project.",
+            "items": {
+              "$ref": "#/components/schemas/NotificationRouteProject"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "provider_ids": {
             "description": "Replacement provider list; at least one when given. Duplicates are\nignored and the stored list is sorted.",
             "items": {
               "format": "int32",
               "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "sources": {
+            "description": "Replacement source filter; an empty list forwards every kind.",
+            "items": {
+              "type": "string"
             },
             "type": [
               "array",
@@ -157612,6 +157712,53 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Project the notification would be about. Absent: routes filtered by\nproject count as covering it.",
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Environment of `project_id` the notification would be about. Absent:\nroutes narrowed to an environment count as covering it, unless\n`without_environment` is set.",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The notification is known to carry no environment (metric alerts\nnever do), so routes narrowed to an environment do not cover it.\nCannot be combined with `environment_id`.",
+            "in": "query",
+            "name": "without_environment",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Kind of notification: uptime, http_check, cron_monitor,\nerror_tracking, metric_alert, deployment or platform. Absent: routes\nfiltered by source count as covering it.",
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           }
         ],

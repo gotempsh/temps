@@ -85,6 +85,10 @@ export function registerNotificationsEndpoints(program: Command): void {
     description: "Check whether a notification of the given severity would be delivered",
     query: {
       severity: { kind: 'string!', help: "Severity of the notification to check: debug, info, warning, error, critical or emergency" },
+      project_id: { kind: 'int', help: "Project the notification would be about; absent, routes filtered by project count as covering it" },
+      environment_id: { kind: 'int', help: "Environment of the project the notification would be about" },
+      without_environment: { kind: 'bool', help: "The notification carries no environment (metric alerts never do), so routes narrowed to an environment do not cover it" },
+      source: { kind: 'string', help: "Kind of notification: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment or platform" },
     },
   })
 

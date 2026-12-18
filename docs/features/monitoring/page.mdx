@@ -396,8 +396,12 @@ The header file holds one `Name: value` per line, so secrets stay out of your sh
 Alerts reach people through two instance-wide pieces and one per-project piece:
 
 - **Providers** (Settings → Notifications → Providers) are destinations: email, Slack, webhook, or Cloudflare Email. They apply to **all projects**. Adding a provider also creates a route that sends it every notification.
-- **Routes** (Settings → Notifications → Routes) decide which severities go to which providers. They also apply to **all projects**.
-- **Alert rules** (a project's error alert rules and metric alerts, or Monitoring → Alert rules with a project picked) belong to **one project**. A rule fires at a severity, and every enabled route whose range contains that severity delivers it.
+- **Routes** (Settings → Notifications → Routes) decide which severities go to which providers. A route applies to **all projects** and every kind of notification unless you narrow it:
+  - **Projects**: only the selected projects, each optionally narrowed to some of its environments. Notifications that belong to no project (TLS, disk, nodes, backups) skip a route narrowed to projects. If every selected project is deleted, the route forwards nothing until you edit it.
+  - **Notification types**: only uptime, HTTP checks, cron monitors, error tracking, metric alerts, deployments or platform notifications, as selected.
+
+  For example, one route sends uptime of one project's production environment to a status channel, another sends cron monitors and error tracking of a second project to its team's channel, and a third sends platform notifications to an infrastructure channel.
+- **Alert rules** (a project's error alert rules and metric alerts, or Monitoring → Alert rules with a project picked) belong to **one project**. A rule fires at a severity, and every enabled route whose range contains that severity, and whose projects and types (if any) include it, delivers it.
 
 When you create or edit an alert rule, the form checks whether its severity would reach anyone. If no enabled route sends that severity to an enabled provider, it shows **"This rule won't notify anyone yet"** with a link to add a provider or review routes. Setup pages reached from that link bring you back to the form afterwards, and a new rule keeps what you had typed.
 

@@ -4,8 +4,18 @@
 import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { describe, expect, it } from 'bun:test'
 import {
+  applyDraftEdit,
+  applyProviderToggles,
   configuredSlackChannel,
+  metricRuleCoverageEnvironment,
+  routeProjectsLabel,
+  routeCreateBody,
+  routeUpdateBody,
+  routeSourcesLabel,
   severityRangeLabel,
+  toggleRouteEnvironment,
+  toggleRouteProject,
+  toggleSource,
 } from './notificationRouteUtils'
 
 const provider = (
@@ -41,5 +51,238 @@ describe('notification route presentation', () => {
     expect(configuredSlackChannel(provider('slack', { channel: null }))).toBe(
       undefined
     )
+  })
+
+  it('describes a route project filter, including one whose projects are gone', () => {
+    const name = (id: number) => `project-${id}`
+    expect(routeProjectsLabel(false, [], name)).toBe('All projects')
+    expect(routeProjectsLabel(true, [], name)).toBe('No projects left')
+    expect(
+      routeProjectsLabel(
+        true,
+        [{ project_id: 1 }, { project_id: 2, environment_id: 5 }],
+        name
+      )
+    ).toBe('project-1, project-2')
+    expect(
+      routeProjectsLabel(
+        true,
+        [
+          { project_id: 1 },
+          { project_id: 2 },
+          { project_id: 3 },
+          { project_id: 4 },
+        ],
+        name
+      )
+    ).toBe('project-1, project-2 +2')
+  })
+
+  it('describes a route source filter', () => {
+    expect(routeSourcesLabel([])).toBe('All notification types')
+    expect(routeSourcesLabel(['uptime', 'cron_monitor'])).toBe(
+      'Uptime, Cron monitors'
+    )
+  })
+
+  it('toggles sources without duplicates', () => {
+    expect(toggleSource(['uptime'], 'uptime', true)).toEqual(['uptime'])
+    expect(toggleSource(['uptime'], 'platform', true)).toEqual([
+      'uptime',
+      'platform',
+    ])
+    expect(toggleSource(['uptime', 'platform'], 'uptime', false)).toEqual([
+      'platform',
+    ])
+  })
+
+  it('selects a whole project and narrows it to environments', () => {
+    const selected = toggleRouteProject([], 1, true)
+    expect(selected).toEqual([{ project_id: 1 }])
+    const narrowed = toggleRouteEnvironment(selected, 1, 10, true)
+    expect(narrowed).toEqual([{ project_id: 1, environment_id: 10 }])
+    const two = toggleRouteEnvironment(narrowed, 1, 11, true)
+    expect(two).toEqual([
+      { project_id: 1, environment_id: 10 },
+      { project_id: 1, environment_id: 11 },
+    ])
+    expect(toggleRouteEnvironment(narrowed, 1, 10, false)).toEqual([
+      { project_id: 1 },
+    ])
+    expect(toggleRouteProject(two, 1, false)).toEqual([])
+  })
+
+  it('updates a route without its filters unless they changed', () => {
+    const saved = {
+      name: 'Shop alerts',
+      enabled: true,
+      min_severity: 'debug',
+      max_severity: 'emergency',
+      provider_ids: [1],
+      project_filter: true,
+      projects: [],
+      sources: ['uptime'],
+    }
+    // A route whose projects were all deleted keeps its filter when only the name changes.
+    expect(routeUpdateBody(saved, { ...saved, name: 'Renamed' })).toEqual({
+      name: 'Renamed',
+    })
+    const narrowed = {
+      ...saved,
+      projects: [{ project_id: 2, environment_id: 20 }, { project_id: 1 }],
+      sources: ['uptime', 'platform'],
+      project_filter: true,
+    }
+    expect(
+      routeUpdateBody(narrowed, {
+        ...narrowed,
+        projects: [{ project_id: 1 }, { project_id: 2, environment_id: 20 }],
+        sources: ['platform', 'uptime'],
+        enabled: false,
+      })
+    ).not.toHaveProperty('projects')
+    expect(
+      routeUpdateBody(narrowed, {
+        ...narrowed,
+        projects: [],
+        project_filter: false,
+        sources: [],
+      })
+    ).toMatchObject({ projects: [], sources: [] })
+  })
+
+  it('lifts the filter of a route whose projects were deleted when every project is chosen', () => {
+    const deleted = {
+      name: 'Shop alerts',
+      provider_ids: [1],
+      project_filter: true,
+      projects: [],
+      sources: [],
+    }
+    // Selecting a project and deselecting it again ends on the same empty list, but not the same filter.
+    const reselected = { ...deleted, projects: [], project_filter: false }
+    expect(routeUpdateBody(deleted, reselected)).toEqual({
+      projects: [],
+    })
+    expect(routeUpdateBody(deleted, { ...deleted, name: 'Renamed' })).toEqual({
+      name: 'Renamed',
+    })
+  })
+
+  it('creates a route without the draft-only filter state', () => {
+    expect(
+      routeCreateBody({
+        name: 'Shop alerts',
+        project_filter: true,
+        projects: [{ project_id: 1 }],
+        sources: [],
+      })
+    ).toEqual({
+      name: 'Shop alerts',
+      projects: [{ project_id: 1 }],
+      sources: [],
+    })
+  })
+})
+
+describe('editing a route while another operator changes it', () => {
+  const unrestricted = {
+    name: 'Ops',
+    enabled: true,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [1],
+    project_filter: false,
+    projects: [] as { project_id: number; environment_id?: number | null }[],
+    sources: [] as string[],
+  }
+
+  it('a rename saved after a refetch keeps the restriction another operator added', () => {
+    const changes = applyDraftEdit(unrestricted, {}, (current) => ({
+      ...current,
+      name: 'Ops on call',
+    }))
+    expect(changes).toEqual({ name: 'Ops on call' })
+
+    // The page refetches and now sees the route narrowed to project 7 and one source.
+    const refetched = {
+      ...unrestricted,
+      project_filter: true,
+      projects: [{ project_id: 7, environment_id: null }],
+      sources: ['uptime'],
+    }
+    const body = routeUpdateBody(refetched, { ...refetched, ...changes })
+    expect(body.name).toBe('Ops on call')
+    expect('projects' in body).toBe(false)
+    expect('sources' in body).toBe(false)
+  })
+
+  it('keeps every field the user did edit, across several edits', () => {
+    let changes = applyDraftEdit(unrestricted, {}, (current) => ({
+      ...current,
+      sources: ['uptime'],
+    }))
+    changes = applyDraftEdit(unrestricted, changes, (current) => ({
+      ...current,
+      name: 'Uptime',
+    }))
+    expect(changes).toEqual({ sources: ['uptime'], name: 'Uptime' })
+  })
+})
+
+describe('saving a route another operator changed meanwhile', () => {
+  const saved = {
+    name: 'Ops',
+    enabled: true,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [1, 2],
+    project_filter: false,
+    projects: [] as { project_id: number; environment_id?: number | null }[],
+    sources: [] as string[],
+  }
+
+  it('sends only what the user changed, never the enabled state or destinations as loaded', () => {
+    // Loaded enabled with destinations 1 and 2; meanwhile it was disabled and 2 removed.
+    const refetched = { ...saved, enabled: false, provider_ids: [1] }
+    const changes = applyDraftEdit(refetched, {}, (current) => ({
+      ...current,
+      name: 'Ops on call',
+    }))
+    expect(routeUpdateBody(refetched, { ...refetched, ...changes })).toEqual({
+      name: 'Ops on call',
+    })
+  })
+
+  it('applies the user ticks over the saved destinations, not over the ones first loaded', () => {
+    // The user ticked destination 3; another operator removed 2 meanwhile.
+    const toggles = { 3: true }
+    expect(applyProviderToggles(saved.provider_ids, toggles)).toEqual([1, 2, 3])
+    expect(applyProviderToggles([1], toggles)).toEqual([1, 3])
+    expect(applyProviderToggles([1, 3], { 1: false })).toEqual([3])
+    const refetched = { ...saved, provider_ids: [1] }
+    expect(
+      routeUpdateBody(refetched, {
+        ...refetched,
+        provider_ids: applyProviderToggles(refetched.provider_ids, toggles),
+      })
+    ).toEqual({ provider_ids: [1, 3] })
+  })
+
+  it('treats the same destinations in another order as unchanged', () => {
+    expect(routeUpdateBody(saved, { ...saved, provider_ids: [2, 1] })).toEqual(
+      {}
+    )
+  })
+})
+
+describe('metric rule coverage environment', () => {
+  it('a new rule and a reopened console rule carry no environment, as their alerts do', () => {
+    expect(metricRuleCoverageEnvironment(null)).toBe('none')
+    expect(metricRuleCoverageEnvironment({ environment_id: null })).toBe('none')
+  })
+
+  it("a rule a deployment's config declares carries that environment", () => {
+    expect(metricRuleCoverageEnvironment({ environment_id: 31 })).toBe(31)
   })
 })

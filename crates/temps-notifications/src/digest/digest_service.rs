@@ -5,7 +5,7 @@
 
 use super::digest_data::*;
 use crate::error::{NotificationError, Result};
-use crate::services::NotificationService;
+use crate::services::{NotificationOutcome, NotificationService};
 use crate::types::{Notification, NotificationPriority, NotificationType};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use temps_entities::{
     deployments, error_events, error_groups, events, funnel_steps, funnels, projects,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Ids of projects that are not deleted.
 ///
@@ -30,6 +30,19 @@ fn live_project_ids() -> sea_orm::sea_query::SelectStatement {
         .from(projects::Entity)
         .and_where(projects::Column::IsDeleted.eq(false))
         .to_owned()
+}
+
+/// What became of a weekly digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestOutcome {
+    /// `destinations` accepted it.
+    Sent { destinations: usize },
+    /// The week had no activity, so nothing was sent.
+    NoData,
+    /// It was sent, but no destination accepted it: none is routed (the
+    /// digest belongs to no project and has no source, so a route filtered on
+    /// either skips it) or every routed one failed.
+    Undelivered,
 }
 
 pub struct DigestService {
@@ -49,7 +62,10 @@ impl DigestService {
     }
 
     /// Generate and send weekly digest for the previous week
-    pub async fn generate_and_send_weekly_digest(&self, sections: DigestSections) -> Result<()> {
+    pub async fn generate_and_send_weekly_digest(
+        &self,
+        sections: DigestSections,
+    ) -> Result<DigestOutcome> {
         let now = Utc::now();
         let week_end = now;
         let week_start = now - Duration::days(7);
@@ -67,12 +83,10 @@ impl DigestService {
         // Only send if there's meaningful data
         if !digest_data.has_data() {
             info!("No data available for weekly digest, skipping send");
-            return Ok(());
+            return Ok(DigestOutcome::NoData);
         }
 
-        self.send_digest_email(digest_data).await?;
-
-        Ok(())
+        self.send_digest_email(digest_data).await
     }
 
     /// Aggregate all digest data from various services
@@ -84,37 +98,33 @@ impl DigestService {
     ) -> Result<WeeklyDigestData> {
         let mut digest = WeeklyDigestData::new(week_start, week_end);
 
-        // Get project name (if available)
-        digest.project_name = self.get_project_name().await.ok();
+        // A section whose query fails fails the digest: dropping it would
+        // report the week as having no activity (and the scheduler would log a
+        // normal skip) when the data could not be read at all.
+        digest.project_name = Some(self.get_project_name().await?);
 
         // Aggregate data for each enabled section
         if sections.performance {
-            digest.performance = self
-                .aggregate_performance_data(week_start, week_end)
-                .await
-                .ok();
+            digest.performance = Some(
+                self.aggregate_performance_data(week_start, week_end)
+                    .await?,
+            );
         }
 
         if sections.deployments {
-            digest.deployments = self
-                .aggregate_deployment_data(week_start, week_end)
-                .await
-                .ok();
+            digest.deployments = Some(self.aggregate_deployment_data(week_start, week_end).await?);
         }
 
         if sections.errors {
-            digest.errors = self.aggregate_error_data(week_start, week_end).await.ok();
+            digest.errors = Some(self.aggregate_error_data(week_start, week_end).await?);
         }
 
         if sections.funnels {
-            digest.funnels = self.aggregate_funnel_data(week_start, week_end).await.ok();
+            digest.funnels = Some(self.aggregate_funnel_data(week_start, week_end).await?);
         }
 
         if sections.projects {
-            digest.projects = self
-                .aggregate_project_data(week_start, week_end)
-                .await
-                .unwrap_or_default();
+            digest.projects = self.aggregate_project_data(week_start, week_end).await?;
         }
 
         // Build executive summary
@@ -1016,7 +1026,7 @@ impl DigestService {
     }
 
     /// Send digest email using notification service
-    async fn send_digest_email(&self, digest: WeeklyDigestData) -> Result<()> {
+    async fn send_digest_email(&self, digest: WeeklyDigestData) -> Result<DigestOutcome> {
         let subject = format!(
             "📊 Weekly Digest - {} to {}",
             digest.week_start.format("%b %d"),
@@ -1037,10 +1047,12 @@ impl DigestService {
             timestamp: Utc::now(),
             metadata: [("text_body".to_string(), text_body)].into_iter().collect(),
             bypass_throttling: true, // Weekly digest should always send
+            ..Default::default()
         };
 
-        self.notification_service
-            .send_notification(notification)
+        let outcome = self
+            .notification_service
+            .deliver_notification(notification)
             .await
             .map_err(|e| {
                 error!("Failed to send weekly digest email: {}", e);
@@ -1049,8 +1061,21 @@ impl DigestService {
                 }
             })?;
 
-        info!("Weekly digest email sent successfully");
-        Ok(())
+        Ok(match outcome {
+            NotificationOutcome::Delivered { destinations } => {
+                info!(destinations, "Weekly digest sent");
+                DigestOutcome::Sent { destinations }
+            }
+            // The digest bypasses throttling, so it is never held back; were
+            // it, this send reached nobody.
+            NotificationOutcome::Throttled | NotificationOutcome::Undelivered => {
+                warn!(
+                    "Weekly digest reached no destination: no enabled route without a project \
+                     or source filter has an enabled provider, or every provider failed"
+                );
+                DigestOutcome::Undelivered
+            }
+        })
     }
 }
 
@@ -1095,6 +1120,92 @@ mod tests {
                 }
             }
         };
+    }
+
+    /// A section that cannot be read fails the digest instead of being left
+    /// out, which would report the week as having no activity.
+    #[tokio::test]
+    async fn a_failing_section_query_fails_the_digest() {
+        use sea_orm::ConnectionTrait;
+        let (service, mut test_db) = setup_test_service_or_skip!();
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments RENAME TO deployments_unavailable")
+            .await
+            .expect("table should rename");
+
+        let result = service
+            .generate_and_send_weekly_digest(DigestSections::default())
+            .await;
+        let error = result.expect_err("an unreadable section must fail the digest");
+        assert!(
+            error.to_string().contains("digest deployments"),
+            "the error says which section failed: {error}"
+        );
+
+        // Without that section the digest is generated as before.
+        service
+            .generate_and_send_weekly_digest(DigestSections {
+                deployments: false,
+                ..DigestSections::default()
+            })
+            .await
+            .expect("the other sections still read");
+
+        test_db
+            .db
+            .execute_unprepared("ALTER TABLE deployments_unavailable RENAME TO deployments")
+            .await
+            .expect("table should rename back");
+        test_db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn a_digest_no_route_forwards_is_reported_undelivered() {
+        let (service, mut test_db) = setup_test_service_or_skip!();
+        let provider = service
+            .notification_service
+            .add_provider(
+                "Uptime channel".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/TEST/TEST/digest",
+                    "channel": "#uptime"
+                }),
+                true,
+            )
+            .await
+            .expect("provider should be added");
+        // The provider's only route forwards uptime alerts; the digest has
+        // no source, so it skips that route.
+        let routing = crate::NotificationRoutingService::new(test_db.connection_arc());
+        let route = routing
+            .list(1, 20)
+            .await
+            .expect("routes should list")
+            .items
+            .into_iter()
+            .find(|route| route.provider_ids == vec![provider.id])
+            .expect("adding a provider routes it");
+        routing
+            .update(
+                route.id,
+                crate::UpdateNotificationRoute {
+                    sources: Some(vec!["uptime".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("route should narrow");
+
+        let now = Utc::now();
+        let outcome = service
+            .send_digest_email(WeeklyDigestData::new(now - Duration::days(7), now))
+            .await
+            .expect("an undelivered digest is not an error");
+        assert_eq!(outcome, DigestOutcome::Undelivered);
+
+        test_db.cleanup().await;
     }
 
     #[tokio::test]

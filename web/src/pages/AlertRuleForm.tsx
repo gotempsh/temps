@@ -221,6 +221,10 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
     control: form.control,
     name: 'notification_priority',
   })
+  const watchedEnvironment = useWatch({
+    control: form.control,
+    name: 'environment_filter',
+  })
 
   const createMutation = useMutation({
     ...createAlertRuleMutation(),
@@ -353,6 +357,9 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
         <CardContent className="space-y-6">
           <NotificationCoverageNotice
             severity={errorRulePrioritySeverity(watchedPriority)}
+            projectId={projectId}
+            environment={watchedEnvironment ?? undefined}
+            source="error_tracking"
             onLeave={() => saveFormDraft(draftKey, form.getValues())}
           />
           <Form {...form}>

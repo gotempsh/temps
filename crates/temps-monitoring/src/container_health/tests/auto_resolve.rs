@@ -9,6 +9,7 @@
 use super::*;
 use chrono::{Duration, Utc};
 use sea_orm::ActiveModelTrait;
+use temps_core::notifications::NotificationSource;
 use temps_entities::alarms;
 
 /// Records every notification, to count recovery messages per container.
@@ -323,7 +324,7 @@ async fn a_cpu_alarm_clears_after_as_many_healthy_checks_as_it_took_to_fire() {
 }
 
 #[tokio::test]
-async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification() {
+async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification_with_both_sources() {
     let Some(fixture) = exit_fixture().await else {
         return;
     };
@@ -344,6 +345,7 @@ async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification() {
 
     assert_eq!(fixture.alarm_row(oom.id).await.status, "resolved");
     assert_eq!(fixture.alarm_row(memory.id).await.status, "resolved");
+    // One recovery carrying both sources: a destination taking both gets it once.
     let sent = notifications.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(
@@ -355,6 +357,19 @@ async fn lifecycle_and_resource_recovery_on_one_poll_send_one_notification() {
         sent[0].message.contains("Memory back"),
         "{}",
         sent[0].message
+    );
+    let mut sources: Vec<NotificationSource> = sent[0]
+        .source
+        .into_iter()
+        .chain(sent[0].extra_sources.iter().copied())
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(
+        sources,
+        vec![
+            NotificationSource::MetricAlert,
+            NotificationSource::Deployment
+        ]
     );
 
     // Both stretches are marked cleared: the next poll resolves nothing.

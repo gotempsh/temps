@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-15
+> Generated on: 2026-12-17
 
 ## Installation
 
@@ -2355,6 +2355,8 @@ Create a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id> (default: every project) | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform (default: every kind) | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false, default: true) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -2372,6 +2374,8 @@ Update a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs (replaces the current set) | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>; replaces the current filter, "" forwards every project | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
 | `--json` | Output in JSON format | - | No |
 

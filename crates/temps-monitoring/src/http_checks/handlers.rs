@@ -331,7 +331,7 @@ pub async fn capabilities(
     permission_guard!(auth, EnvironmentsRead);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    Ok(Json(state.service.capabilities().await))
+    Ok(Json(state.service.capabilities(project_id).await))
 }
 #[utoipa::path(patch,path="/projects/{project_id}/http-checks/{check_id}",tag="HTTP Checks",operation_id="setHttpCheckEnabled",params(("project_id"=i32,Path),("check_id"=i32,Path)),request_body=SetHttpCheckEnabled,responses((status=200,description="Updated check",body=HttpCheckView),(status=401,description="Unauthorized"),(status=403,description="Forbidden"),(status=404,description="Not found"),(status=500,description="Internal error")),security(("bearer_auth"=[])))]
 pub async fn set_enabled(
