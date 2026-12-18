@@ -64,6 +64,33 @@ export function branchMismatch(ws: WorkspaceIdentity, sandboxId: string): string
   )
 }
 
+/**
+ * Why `sandboxId`'s changes must not be applied to the checkout `ws`, or
+ * null when they may: the sandbox is linked to this very directory and
+ * revision. A sandbox linked nowhere (created with `--no-upload`, or by
+ * another machine) has no sync point to pull from.
+ */
+export function explicitSandboxMismatch(
+  state: Record<string, WorkspaceRecord>,
+  sandboxId: string,
+  ws: WorkspaceIdentity,
+): string | null {
+  const entry = Object.entries(state).find(([, r]) => r.sandboxId === sandboxId)
+  if (!entry) {
+    return (
+      `Sandbox ${sandboxId} is not linked to a directory on this machine, so there is nothing to sync from it. ` +
+      'Only a sandbox `temps run` created and uploaded a checkout to can be pulled.'
+    )
+  }
+  const [key, rec] = entry
+  if (key === ws.key) return null
+  const revision = rec.branch ? `branch ${rec.branch}` : 'a detached HEAD'
+  return (
+    `Sandbox ${sandboxId} holds work for ${rec.root} on ${revision}, not for this checkout ` +
+    `(${ws.root}${ws.branch ? ` on branch ${ws.branch}` : ''}). Switch to it there and run the pull again.`
+  )
+}
+
 /** Where the CLI remembers which sandbox serves which directory. */
 export function stateFile(): string {
   return join(process.env.HOME || homedir(), '.temps', 'run-sandboxes.json')
@@ -386,6 +413,31 @@ function listFiles(root: string, isGit: boolean): Buffer | null {
   })
 }
 
+/**
+ * `url` without credentials, so the sandbox's `.git/config` never keeps a
+ * token from the local origin (`https://user:token@host/repo`). For http(s)
+ * the user name goes too, since it is often the token itself; for other
+ * schemes (`ssh://git@host/repo`) only a password is removed. scp-style
+ * remotes (`git@host:repo`) carry no secret and are kept. Returns null when
+ * the URL looks like it holds credentials but cannot be parsed, so the
+ * caller leaves the remote out rather than copy them.
+ */
+export function sanitizeRemoteUrl(url: string): string | null {
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return url
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    const authority = url.replace(/^[^:]+:\/\//, '').split('/')[0] ?? ''
+    return authority.includes('@') ? null : url
+  }
+  const http = u.protocol === 'http:' || u.protocol === 'https:'
+  if (!u.password && !(http && u.username)) return url
+  u.password = ''
+  if (http) u.username = ''
+  return u.toString()
+}
+
 /** Whether a directory entry exists, without following a symlink. */
 export function entryExists(path: string): boolean {
   try {
@@ -425,7 +477,15 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
         .filter((p) => p !== '' && entryExists(join(id.root, p)))
       const list = join(scratch, 'files')
       writeFileSync(list, existing.join('\0'))
-      execFileSync('tar', ['-czf', tree, '--null', '-T', list], { cwd: id.root, stdio: ['ignore', 'ignore', 'inherit'] })
+      // `--no-recursion`: a listed directory (a populated submodule, or a
+      // tracked file replaced by a directory) is archived as an empty
+      // directory, never with its contents, which `ls-files` did not select
+      // and may be ignored. The empty directory keeps the submodule's
+      // gitlink from looking deleted in the sandbox.
+      execFileSync('tar', ['-czf', tree, '--no-recursion', '--null', '-T', list], {
+        cwd: id.root,
+        stdio: ['ignore', 'ignore', 'inherit'],
+      })
     } else {
       execFileSync('tar', ['-czf', tree, '.'], { cwd: id.root, stdio: ['ignore', 'ignore', 'inherit'] })
     }
@@ -433,7 +493,11 @@ export function buildUploadBundle(id: WorkspaceIdentity): UploadBundle {
     let gitDir: string | null = null
     if (id.isGit) {
       const clone = join(scratch, 'clone')
-      const origin = git(id.root, ['remote', 'get-url', 'origin'])
+      const rawOrigin = git(id.root, ['remote', 'get-url', 'origin'])
+      const origin = rawOrigin ? sanitizeRemoteUrl(rawOrigin) : null
+      if (rawOrigin && origin === null) {
+        process.stderr.write('temps run: the origin URL holds credentials that could not be removed; the sandbox clone has no origin remote\n')
+      }
       if (git(id.root, ['rev-parse', '-q', '--verify', 'HEAD']) !== null) {
         const args = ['clone', '--quiet', '--no-checkout', '--depth', '1']
         if (id.branch) args.push('--branch', id.branch)

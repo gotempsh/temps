@@ -111,16 +111,27 @@ export async function syncOnce(ops: SandboxOps, o: SyncOptions): Promise<boolean
     if (!o.quiet || header.size > 0) o.log(`temps run: ${applied.message}`)
     if (!applied.ok) return false
     if (header.size > 0) {
-      const adv = await ops.exec(advanceScript(o.workDir, header.tree))
-      if (adv.exit_code !== 0) {
-        mkdirSync(dirname(o.pendingFile), { recursive: true, mode: 0o700 })
-        writeFileSync(o.pendingFile, `${header.tree}\n`, { mode: 0o600 })
-        o.log(
-          `temps run: the changes were applied, but the sync point could not be recorded in ${o.sandboxId} ` +
-            `(${adv.stderr.trim()}); it is recorded before the next sync.`,
-        )
-        return false
+      // Record the pending sync point before asking the sandbox to move it,
+      // and drop it only once the sandbox confirms: a thrown request (lost
+      // connection, timeout) must not leave the applied patch to come back.
+      mkdirSync(dirname(o.pendingFile), { recursive: true, mode: 0o700 })
+      writeFileSync(o.pendingFile, `${header.tree}\n`, { mode: 0o600 })
+      let failure: string
+      try {
+        const adv = await ops.exec(advanceScript(o.workDir, header.tree))
+        if (adv.exit_code === 0) {
+          rmSync(o.pendingFile, { force: true })
+          return true
+        }
+        failure = adv.stderr.trim()
+      } catch (e) {
+        failure = e instanceof Error ? e.message : String(e)
       }
+      o.log(
+        `temps run: the changes were applied, but the sync point could not be recorded in ${o.sandboxId} ` +
+          `(${failure}); it is recorded before the next sync.`,
+      )
+      return false
     }
     return true
   } finally {

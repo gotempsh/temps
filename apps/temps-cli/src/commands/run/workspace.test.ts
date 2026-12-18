@@ -33,6 +33,7 @@ import {
   pullScript,
   READY_MARKER,
   readState,
+  sanitizeRemoteUrl,
   remoteDir,
   shq,
   takeOverStale,
@@ -304,6 +305,34 @@ describe('upload and pull round trip', () => {
     ).toBe('https://git.example.test/org/repo.git')
   })
 
+  test('never copies credentials from the origin URL into the sandbox clone', () => {
+    const root = gitRepo()
+    execFileSync('git', ['remote', 'set-url', 'origin', 'https://user:s3cret-token@git.example.test/org/repo.git'], {
+      cwd: root,
+    })
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(
+      execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: box, encoding: 'utf8' }).trim(),
+    ).toBe('https://git.example.test/org/repo.git')
+    expect(readFileSync(join(box, '.git', 'config'), 'utf8')).not.toContain('s3cret-token')
+  })
+
+  test('a tracked path that is now a directory is uploaded without its contents', () => {
+    const root = gitRepo()
+    rmSync(join(root, 'a.txt'))
+    mkdirSync(join(root, 'a.txt'))
+    writeFileSync(join(root, 'a.txt', 'secret.env'), 'TOKEN=1\n')
+    writeFileSync(join(root, '.gitignore'), 'node_modules/\nsecret.env\n')
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(lstatSync(join(box, 'a.txt')).isDirectory()).toBe(true)
+    expect(existsSync(join(box, 'a.txt', 'secret.env'))).toBe(false)
+    expect(readFileSync(join(box, 'src', 'b.txt'), 'utf8')).toBe('two\n')
+  })
+
   test("brings the agent's edits, new files and deletions back, once", () => {
     const root = gitRepo()
     writeFileSync(join(root, 'a.txt'), 'local edit before upload\n')
@@ -505,6 +534,17 @@ describe('upload and pull round trip', () => {
   })
 })
 
+test('sanitizeRemoteUrl removes credentials and keeps everything else', () => {
+  expect(sanitizeRemoteUrl('https://user:tok@host.test/o/r.git')).toBe('https://host.test/o/r.git')
+  expect(sanitizeRemoteUrl('https://ghp_token@host.test/o/r.git')).toBe('https://host.test/o/r.git')
+  expect(sanitizeRemoteUrl('https://host.test/o/r.git')).toBe('https://host.test/o/r.git')
+  expect(sanitizeRemoteUrl('ssh://git@host.test/o/r.git')).toBe('ssh://git@host.test/o/r.git')
+  expect(sanitizeRemoteUrl('ssh://git:pw@host.test/o/r.git')).toBe('ssh://git@host.test/o/r.git')
+  expect(sanitizeRemoteUrl('git@host.test:o/r.git')).toBe('git@host.test:o/r.git')
+  expect(sanitizeRemoteUrl('/srv/repos/r.git')).toBe('/srv/repos/r.git')
+  expect(sanitizeRemoteUrl('https://us er:tok@[bad/o/r.git')).toBeNull()
+})
+
 test('filePieces reads a file in pieces and never yields nothing', () => {
   const d = scratch()
   writeFileSync(join(d, 'ten'), Buffer.alloc(10, 7))
@@ -516,7 +556,9 @@ test('filePieces reads a file in pieces and never yields nothing', () => {
 
 describe('syncOnce', () => {
   /** A local directory standing in for the sandbox. */
-  function setup(opts: { failAdvance?: () => boolean; tamper?: (piece: Buffer) => Buffer } = {}) {
+  function setup(
+    opts: { failAdvance?: () => boolean; throwAdvance?: () => boolean; tamper?: (piece: Buffer) => Buffer } = {},
+  ) {
     const root = gitRepo()
     const ws = identifyWorkspace(root, 'u')
     const box = join(scratch(), 'workspace')
@@ -525,6 +567,9 @@ describe('syncOnce', () => {
     expect(sh(box, baselineScript(box)).code).toBe(0)
     const ops: SandboxOps = {
       exec: async (script) => {
+        if (script.includes('commit-tree') && opts.throwAdvance?.()) {
+          throw new Error('request timed out after 120s')
+        }
         if (script.includes('commit-tree') && opts.failAdvance?.()) {
           return { exit_code: 6, stdout: '', stderr: 'could not record the sync point (disk full)' }
         }
@@ -573,6 +618,22 @@ describe('syncOnce', () => {
     expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\n')
 
     failing = false
+    expect(await t.sync()).toBe(true)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
+  })
+
+  test('a sync point request that throws keeps the pending sync point', async () => {
+    let throwing = true
+    const t = setup({ throwAdvance: () => throwing })
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\n')
+    expect(await t.sync()).toBe(false)
+    expect(t.logs.join('\n')).toContain('timed out')
+
+    writeFileSync(join(t.box, 'a.txt'), 'one\nfirst\nsecond\n')
+    await t.sync().catch(() => false)
+    expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\n')
+
+    throwing = false
     expect(await t.sync()).toBe(true)
     expect(readFileSync(join(t.root, 'a.txt'), 'utf8')).toBe('one\nfirst\nsecond\n')
   })

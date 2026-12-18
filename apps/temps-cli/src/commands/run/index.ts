@@ -38,6 +38,7 @@ import {
   baselineScript,
   buildRemoteCommand,
   buildUploadBundle,
+  explicitSandboxMismatch,
   filePieces,
   identifyWorkspace,
   LockTimeoutError,
@@ -262,11 +263,21 @@ async function findOrCreate(
     )
     return { sbx, managed: false }
   }
+  // The directory is linked to it only once it is ready to use. Until then
+  // nothing would ever reuse or remove it, so a failure in either step
+  // removes it and lets the next run start clean.
   try {
     await upload(a, sbx, ws)
+    await updateState((state) => {
+      state[ws.key] = {
+        sandboxId: sbx.id,
+        root: ws.root,
+        branch: ws.branch,
+        apiUrl: a.baseUrl,
+        createdAt: new Date().toISOString(),
+      }
+    })
   } catch (err) {
-    // The directory is not linked to it yet, so nothing would ever reuse
-    // or remove it: remove it now and let the next run start clean.
     // Same call as `temps sandbox rm`.
     const removed = await request(a, `/${encodeURIComponent(sbx.id)}/stop`, { method: 'POST' }).then(
       () => true,
@@ -277,16 +288,6 @@ async function findOrCreate(
       : `Could not remove the new sandbox ${sbx.id}; remove it with \`temps sandbox rm ${sbx.id}\`.`
     throw new Error(`${(err as Error).message}\n${tail}`)
   }
-  // Linked only once it is ready to use.
-  await updateState((state) => {
-    state[ws.key] = {
-      sandboxId: sbx.id,
-      root: ws.root,
-      branch: ws.branch,
-      apiUrl: a.baseUrl,
-      createdAt: new Date().toISOString(),
-    }
-  })
   return { sbx, managed: true }
 }
 
@@ -336,6 +337,21 @@ function inboundPaths(gitRoot: string, logical: string, remote: string): Rewrite
   return new RewriteChain(roots.map((root) => new PathRewriter(root, remote)))
 }
 
+/** Largest delay `setInterval` honours; anything above it fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
+/** `--sync-every` in seconds, or 0 when not given. */
+export function parseSyncEvery(raw: string | undefined): number {
+  if (raw === undefined) return 0
+  const secs = Number(raw)
+  if (raw.trim() === '' || !Number.isFinite(secs) || secs < 2 || secs * 1000 > MAX_TIMER_MS) {
+    throw new Error(
+      `--sync-every must be a number of seconds from 2 to ${Math.floor(MAX_TIMER_MS / 1000)} (got ${JSON.stringify(raw)})`,
+    )
+  }
+  return secs
+}
+
 export async function runAction(agent: string, args: string[], opts: RunOptions): Promise<void> {
   const a = await api()
   // A launcher may start us from its own directory and name the workspace
@@ -349,12 +365,13 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   const warning = missingCredentialWarning(agent, spec, env)
   if (warning) log(`temps run: ${warning}`)
 
+  // Checked before anything is created: a bad option must not leave a
+  // sandbox behind or replace this directory's link.
+  const syncSecs = parseSyncEvery(opts.syncEvery)
   const { sbx, managed } = await resolveSandbox(a, ws, opts)
   const tab = opts.tab ?? newTabId()
   const tty = process.stdin.isTTY === true && process.stdout.isTTY === true
   const mapPaths = !tty && opts.pathMap !== false && ws.root !== sbx.cwd
-  const syncSecs = opts.syncEvery ? Number(opts.syncEvery) : 0
-  if (opts.syncEvery && !(syncSecs >= 2)) throw new Error('--sync-every must be at least 2 seconds')
   let syncing = false
   const syncTimer =
     managed && ws.isGit && syncSecs > 0
@@ -423,7 +440,15 @@ export async function pullAction(opts: { sandbox?: string }): Promise<void> {
   const a = await api()
   const ws = identifyWorkspace(process.cwd(), a.baseUrl)
   if (!ws.isGit) throw new Error('temps sandbox pull needs a git checkout')
-  const id = opts.sandbox ?? readState()[ws.key]?.sandboxId
+  const state = readState()
+  let id = state[ws.key]?.sandboxId
+  if (opts.sandbox) {
+    // The sandbox holds work for the directory and revision that created
+    // it; applying it anywhere else would put that work on the wrong branch.
+    const problem = explicitSandboxMismatch(state, opts.sandbox, ws)
+    if (problem) throw new Error(problem)
+    id = opts.sandbox
+  }
   if (!id) throw new Error('No sandbox is linked to this directory; run `temps run <agent>` first or pass --sandbox')
   const sbx = await getSandbox(a, id)
   if (!sbx) throw new Error(`Sandbox ${id} not found`)

@@ -3,20 +3,30 @@
 
 import { afterAll, afterEach, beforeEach, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { resolveSandbox } from './index.js'
-import { identifyWorkspace, readState, stateFile } from './workspace.js'
+import { parseSyncEvery, resolveSandbox } from './index.js'
+import { explicitSandboxMismatch, identifyWorkspace, readState, stateFile } from './workspace.js'
 
 // A sandbox API that creates sandboxes and records every call.
 const calls: string[] = []
 const server = createServer((req: IncomingMessage, res) => {
   calls.push(`${req.method} ${req.url}`)
   req.resume()
+  if (req.method === 'POST' && /^\/v1\/sandboxes\/sbx_new\/(fs\/write|stop)$/.test(req.url ?? '')) {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end('{}')
+    return
+  }
+  if (req.method === 'POST' && req.url === '/v1/sandboxes/sbx_new/exec') {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ exit_code: 0, stdout: '', stderr: '' }))
+    return
+  }
   if (req.method === 'POST' && req.url === '/v1/sandboxes') {
     res.writeHead(201, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ sandbox: { id: 'sbx_new', status: 'running', cwd: '/home/temps/workspace' } }))
@@ -68,4 +78,58 @@ test('a sandbox created with --no-upload is not linked to the directory or synce
   expect(readState()[ws.key]).toBeUndefined()
   expect(existsSync(stateFile())).toBe(false)
   expect(errors.join('')).toContain('not linked to this directory')
+})
+
+/** Run `fn` with stderr captured. */
+async function quietly<T>(fn: () => Promise<T>): Promise<{ result?: T; error?: Error; stderr: string }> {
+  const out: string[] = []
+  const realErr = process.stderr.write.bind(process.stderr)
+  process.stderr.write = ((c: string | Uint8Array) => {
+    out.push(Buffer.from(c).toString())
+    return true
+  }) as typeof process.stderr.write
+  try {
+    return { result: await fn(), stderr: out.join('') }
+  } catch (e) {
+    return { error: e as Error, stderr: out.join('') }
+  } finally {
+    process.stderr.write = realErr
+  }
+}
+
+test('a sandbox whose link cannot be saved is removed', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  writeFileSync(join(repo, 'a.txt'), 'one\n')
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  // A directory where the state file should be: saving the link fails.
+  mkdirSync(stateFile(), { recursive: true })
+
+  const r = await quietly(() => resolveSandbox(api, ws, {}))
+  expect(r.error?.message).toContain('Removed the new sandbox sbx_new')
+  expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+})
+
+test('--sync-every is validated as a timer delay', () => {
+  expect(parseSyncEvery(undefined)).toBe(0)
+  expect(parseSyncEvery('2')).toBe(2)
+  expect(parseSyncEvery('2.5')).toBe(2.5)
+  for (const bad of ['1', '0', '-5', '', 'abc', '10s', 'Infinity', '1e9']) {
+    expect(() => parseSyncEvery(bad)).toThrow('--sync-every')
+  }
+})
+
+test('pulling an explicit sandbox needs it to be linked to this checkout and revision', () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const onMain = identifyWorkspace(repo, api.baseUrl)
+  const state = {
+    [onMain.key]: { sandboxId: 'sbx_main', root: onMain.root, branch: 'main', apiUrl: api.baseUrl, createdAt: '' },
+  }
+  expect(explicitSandboxMismatch(state, 'sbx_main', onMain)).toBeNull()
+
+  execFileSync('git', ['-C', repo, 'checkout', '-q', '-b', 'other'])
+  const onOther = identifyWorkspace(repo, api.baseUrl)
+  expect(explicitSandboxMismatch(state, 'sbx_main', onOther)).toContain('on branch main, not for this checkout')
+  expect(explicitSandboxMismatch(state, 'sbx_unknown', onOther)).toContain('not linked to a directory')
 })
