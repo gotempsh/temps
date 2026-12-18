@@ -1008,6 +1008,19 @@ impl ChSpanStatsRow {
     }
 }
 
+/// The predicate selecting one environment's spans, with two binds: the
+/// environment's deployment ids, then its lowercased name and slug
+/// ([`crate::storage::timescaledb::EnvironmentSpanScope`], resolved from
+/// Postgres, which ClickHouse cannot join). The rule of the Postgres
+/// backend's `environment_filter_sql`: a span of one of the environment's
+/// deployments, or a span with no deployment (`NULL`, or the `0` path
+/// ingest once stored) whose `deployment_environment` is the environment's
+/// name or slug, ignoring case. Qualified with the table, because the
+/// trace-summary queries alias aggregates under the column names.
+const ENVIRONMENT_SPAN_FILTER_SQL: &str = "(has(?, spans.deployment_id) \
+     OR ((spans.deployment_id IS NULL OR spans.deployment_id = 0) \
+     AND has(?, lower(spans.deployment_environment))))";
+
 /// A value bound into a ClickHouse query, in placeholder order.
 #[derive(Clone, Debug)]
 pub(crate) enum ChBind {
@@ -1536,6 +1549,28 @@ impl ClickHouseOtelStorage {
         }
         Ok(())
     }
+
+    /// What selects `environment_id`'s spans in `project_id`, resolved
+    /// from Postgres through the inner store, or `None` when the query has
+    /// no environment filter. Spans in ClickHouse carry no environment id,
+    /// only their deployment and `deployment_environment` label; see
+    /// [`ENVIRONMENT_SPAN_FILTER_SQL`]. The deployment list grows with the
+    /// environment's deployments and is bound as one array literal, well
+    /// within ClickHouse's query size limit for any realistic history.
+    async fn environment_span_scope(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> StorageResult<Option<crate::storage::timescaledb::EnvironmentSpanScope>> {
+        match environment_id {
+            Some(environment_id) => Ok(Some(
+                self.inner
+                    .environment_span_scope(project_id, environment_id)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    }
 }
 
 impl ClickHouseOtelStorage {
@@ -1856,6 +1891,9 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// params are used for all filter values; only `ORDER BY` direction is
     /// interpolated (from a fixed enum — injection-safe).
     async fn query_spans(&self, query: TraceQuery) -> StorageResult<Vec<SpanRecord>> {
+        let environment = self
+            .environment_span_scope(query.project_id, query.environment_id)
+            .await?;
         let limit = query.limit.unwrap_or(50).min(100);
         let offset = query.offset.unwrap_or(0);
 
@@ -1879,6 +1917,8 @@ impl OtelStorage for ClickHouseOtelStorage {
             I64(i64),
             F64(f64),
             Str(String),
+            I32s(Vec<i32>),
+            Strs(Vec<String>),
         }
         let mut binds: Vec<Bv> = vec![Bv::I32(query.project_id)];
 
@@ -1921,11 +1961,12 @@ impl OtelStorage for ClickHouseOtelStorage {
             where_sql.push_str(" AND deployment_id = ?");
             binds.push(Bv::I32(did));
         }
-        // environment_id: CH has no JOIN to deployments; filter delegated when
-        // environment_id is set by falling back to inner (see module note).
-        // In Phase 1 we use the denormalized deployment_environment column
-        // for the common case; environment_id is not resolvable in CH without
-        // a separate Postgres lookup, so we skip that filter here.
+        if let Some(scope) = environment {
+            where_sql.push_str(" AND ");
+            where_sql.push_str(ENVIRONMENT_SPAN_FILTER_SQL);
+            binds.push(Bv::I32s(scope.deployment_ids));
+            binds.push(Bv::Strs(scope.labels));
+        }
         let (attribute_sql, attribute_binds) = self.span_attribute_filters(&query);
         where_sql.push_str(&attribute_sql);
         binds.extend(attribute_binds.into_iter().map(Bv::Str));
@@ -2049,6 +2090,8 @@ impl OtelStorage for ClickHouseOtelStorage {
                 Bv::I64(v) => q.bind(v),
                 Bv::F64(v) => q.bind(v),
                 Bv::Str(v) => q.bind(v),
+                Bv::I32s(v) => q.bind(v),
+                Bv::Strs(v) => q.bind(v),
             };
         }
 
@@ -2191,11 +2234,13 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// again and `argMax` can no longer tie between divergent copies.
     ///
     /// `deployment_environment` is a denormalized LowCardinality column at
-    /// ingest time; there is no CH→Postgres JOIN for environment names. The
-    /// `environment_id` filter in `TraceQuery` is therefore ignored here
-    /// (CH has no access to the `environments` Postgres table). This mirrors
-    /// the trade-off documented in ADR-016 §Consequences → Relational JOINs.
+    /// ingest time and there is no CH→Postgres JOIN (ADR-016 §Consequences →
+    /// Relational JOINs), so an `environment_id` filter is resolved from
+    /// Postgres first and applied as [`ENVIRONMENT_SPAN_FILTER_SQL`].
     async fn query_trace_summaries(&self, query: TraceQuery) -> StorageResult<Vec<TraceSummary>> {
+        let environment = self
+            .environment_span_scope(query.project_id, query.environment_id)
+            .await?;
         let limit = query.limit.unwrap_or(50).min(100);
         let offset = query.offset.unwrap_or(0);
 
@@ -2208,6 +2253,8 @@ impl OtelStorage for ClickHouseOtelStorage {
             I64(i64),
             F64(f64),
             Str(String),
+            I32s(Vec<i32>),
+            Strs(Vec<String>),
         }
 
         let mut where_parts: Vec<String> = vec!["project_id = ?".to_owned()];
@@ -2242,7 +2289,11 @@ impl OtelStorage for ClickHouseOtelStorage {
             where_parts.push("deployment_id = ?".to_owned());
             binds.push(Bv::I32(did));
         }
-        // environment_id: skipped — no Postgres JOIN in CH (see doc comment).
+        if let Some(scope) = environment {
+            where_parts.push(ENVIRONMENT_SPAN_FILTER_SQL.to_owned());
+            binds.push(Bv::I32s(scope.deployment_ids));
+            binds.push(Bv::Strs(scope.labels));
+        }
         if let Some(ref attrs) = query.attributes {
             // Load the facet cache once for this query (lock-free ArcSwap read).
             // If no cache is installed (facet feature disabled) we get an empty
@@ -2375,6 +2426,8 @@ impl OtelStorage for ClickHouseOtelStorage {
                 Bv::I64(v) => q.bind(v),
                 Bv::F64(v) => q.bind(v),
                 Bv::Str(v) => q.bind(v),
+                Bv::I32s(v) => q.bind(v),
+                Bv::Strs(v) => q.bind(v),
             };
         }
 
@@ -2462,11 +2515,16 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// `status = OK` direction cannot misreport at all: `= 0` means no copy is
     /// ERROR, so the winning copy is not either.
     async fn count_traces(&self, query: TraceQuery) -> StorageResult<u64> {
+        let environment = self
+            .environment_span_scope(query.project_id, query.environment_id)
+            .await?;
         enum Bv {
             I32(i32),
             I64(i64),
             F64(f64),
             Str(String),
+            I32s(Vec<i32>),
+            Strs(Vec<String>),
         }
 
         let mut where_parts: Vec<String> = vec!["project_id = ?".to_owned()];
@@ -2500,6 +2558,11 @@ impl OtelStorage for ClickHouseOtelStorage {
         if let Some(did) = query.deployment_id {
             where_parts.push("deployment_id = ?".to_owned());
             binds.push(Bv::I32(did));
+        }
+        if let Some(scope) = environment {
+            where_parts.push(ENVIRONMENT_SPAN_FILTER_SQL.to_owned());
+            binds.push(Bv::I32s(scope.deployment_ids));
+            binds.push(Bv::Strs(scope.labels));
         }
         if let Some(ref attrs) = query.attributes {
             for (key, value) in attrs {
@@ -2551,6 +2614,8 @@ impl OtelStorage for ClickHouseOtelStorage {
                 Bv::I64(v) => q.bind(v),
                 Bv::F64(v) => q.bind(v),
                 Bv::Str(v) => q.bind(v),
+                Bv::I32s(v) => q.bind(v),
+                Bv::Strs(v) => q.bind(v),
             };
         }
 

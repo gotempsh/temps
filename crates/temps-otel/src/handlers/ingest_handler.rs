@@ -502,6 +502,14 @@ async fn resolve_ingest_context(
 /// for a path-based route, the path's environment, live, in its project and
 /// its deployment in that environment.
 ///
+/// A token bound to an environment (an environment-scoped deployment
+/// token) is held to the same rule without a path: its environment must
+/// still be live, or the token is refused with 403. Deleting an environment
+/// deactivates its API keys but not its deployment tokens, and telemetry
+/// from such a token would otherwise be filed under an environment nobody
+/// can see, or, for spans, under whichever live environment carries the
+/// exporter's own label.
+///
 /// The project's rate limit is spent before the path is looked up, so a
 /// sender naming paths it may not write to is throttled like any other,
 /// and costs at most one (cached) query per allowed request.
@@ -510,16 +518,18 @@ async fn resolve_scoped_ingest_context(
     auth: ProjectAuth,
     path_ids: Option<(i32, i32, i32)>,
 ) -> Result<IngestContext, OtelError> {
+    let token_bound_to_environment = auth.environment_id.is_some();
     let context = resolve_authenticated_ingest_context(auth, path_ids)?;
     state.otel_service.check_rate_limit(context.project_id)?;
-    if path_ids.is_some() {
+    if path_ids.is_some() || token_bound_to_environment {
         if let Some(environment_id) = context.environment_id {
             if !state
                 .otel_service
                 .path_target_exists(context.project_id, environment_id, context.deployment_id)
                 .await?
             {
-                return Err(path_target_outside_project(
+                return Err(ingest_target_not_live(
+                    if path_ids.is_some() { "path" } else { "token" },
                     context.project_id,
                     environment_id,
                     context.deployment_id,
@@ -530,9 +540,11 @@ async fn resolve_scoped_ingest_context(
     Ok(context)
 }
 
-/// The 403 for a path whose environment is not in its project, or whose
-/// deployment is not in that environment.
-fn path_target_outside_project(
+/// The 403 for an ingest target (named by the request's `source`, its path
+/// or its token) whose environment is not a live environment of its
+/// project, or whose deployment is not in that environment.
+fn ingest_target_not_live(
+    source: &str,
     project_id: i32,
     environment_id: i32,
     deployment_id: Option<i32>,
@@ -540,11 +552,11 @@ fn path_target_outside_project(
     OtelError::OutsideTokenScope {
         reason: match deployment_id {
             Some(deployment_id) => format!(
-                "path deployment {deployment_id} is not a deployment of environment \
+                "{source} deployment {deployment_id} is not a deployment of environment \
                  {environment_id} in project {project_id}"
             ),
             None => format!(
-                "path environment {environment_id} is not a live environment of project \
+                "{source} environment {environment_id} is not a live environment of project \
                  {project_id}: it belongs to another project, or was deleted"
             ),
         },
@@ -836,13 +848,18 @@ async fn do_ingest_traces(
     // `deployment.environment` label. When the request authenticated for an
     // environment (its path, or an environment-scoped token), that one is
     // the label, whatever the sender wrote, as logs carry it.
+    // The environment was checked live when the context was resolved; if it
+    // was deleted since, refuse rather than keep the sender's label.
     let environment = match (ctx.environment_id, ctx.deployment_id) {
-        (Some(environment_id), None) => {
+        (Some(environment_id), None) => Some(
             state
                 .otel_service
                 .live_environment_name(ctx.project_id, environment_id)
                 .await?
-        }
+                .ok_or_else(|| {
+                    ingest_target_not_live("token", ctx.project_id, environment_id, None)
+                })?,
+        ),
         _ => None,
     };
 

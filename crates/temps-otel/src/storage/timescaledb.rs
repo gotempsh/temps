@@ -63,6 +63,17 @@ fn environment_filter_sql(alias: &str, param_idx: u32) -> String {
     )
 }
 
+/// One environment's spans, resolved from Postgres for a backend that
+/// cannot join it ([`TimescaleDbStorage::environment_span_scope`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvironmentSpanScope {
+    /// The environment's deployments in the project.
+    pub deployment_ids: Vec<i32>,
+    /// Its name and slug, lowercased: what a span with no deployment
+    /// carries as `deployment_environment`, compared ignoring case.
+    pub labels: Vec<String>,
+}
+
 /// The SQL predicate selecting one environment's logs, with the environment
 /// id bound at `$param_idx`.
 ///
@@ -3854,6 +3865,57 @@ impl TimescaleDbStorage {
         Ok(match result {
             Some(row) => row.try_get::<i64>("", "total_bytes").unwrap_or(0) as u64,
             None => 0,
+        })
+    }
+
+    /// What selects environment `environment_id`'s spans in project
+    /// `project_id`, for a backend that cannot join the Postgres
+    /// `deployments` and `environments` tables (ClickHouse): the ids of the
+    /// environment's deployments in the project, and the lowercased name
+    /// and slug a span with no deployment carries as its
+    /// `deployment_environment`. The same rule as [`environment_filter_sql`].
+    /// An environment that is not one of the project's selects nothing: no
+    /// deployments and no labels.
+    pub(crate) async fn environment_span_scope(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> StorageResult<EnvironmentSpanScope> {
+        let deployment_ids = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM deployments WHERE environment_id = $1 AND project_id = $2 \
+                 ORDER BY id",
+                [environment_id.into(), project_id.into()],
+            ))
+            .await?
+            .iter()
+            .map(|row| row.try_get::<i32>("", "id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let labels = match self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT lower(name) AS name, lower(slug) AS slug FROM environments \
+                 WHERE id = $1 AND project_id = $2",
+                [environment_id.into(), project_id.into()],
+            ))
+            .await?
+        {
+            Some(row) => {
+                let mut labels = vec![row.try_get::<String>("", "name")?];
+                let slug = row.try_get::<String>("", "slug")?;
+                if !labels.contains(&slug) {
+                    labels.push(slug);
+                }
+                labels
+            }
+            None => Vec::new(),
+        };
+        Ok(EnvironmentSpanScope {
+            deployment_ids,
+            labels,
         })
     }
 

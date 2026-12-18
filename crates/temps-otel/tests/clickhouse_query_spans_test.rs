@@ -55,6 +55,13 @@ type Harness = (
 );
 
 async fn setup() -> Option<Harness> {
+    // query_spans reads ClickHouse only; the inner Postgres store is never hit.
+    setup_with_postgres(MockDatabase::new(DatabaseBackend::Postgres)).await
+}
+
+/// [`setup`] with the inner Postgres store answering from `postgres`, for
+/// reads that resolve something there first (an environment filter).
+async fn setup_with_postgres(postgres: MockDatabase) -> Option<Harness> {
     use testcontainers::{
         core::{wait::HttpWaitStrategy, ContainerPort, WaitFor},
         runners::AsyncRunner,
@@ -123,9 +130,8 @@ async fn setup() -> Option<Harness> {
         .await
         .expect("apply_migrations failed against testcontainer ClickHouse");
 
-    // query_spans reads ClickHouse only; the inner Postgres store is never hit.
     let inner = Arc::new(TimescaleDbStorage::new(
-        Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        Arc::new(postgres.into_connection()),
         None,
     ));
     let storage = ClickHouseOtelStorage::new(
@@ -267,6 +273,130 @@ async fn seeded() -> Option<Harness> {
 
 fn ids(spans: &[SpanRecord]) -> Vec<String> {
     spans.iter().map(|s| s.span_id.clone()).collect()
+}
+
+/// The Postgres rows `environment_span_scope` reads for one environment:
+/// its deployments in the project, then its name and slug.
+fn environment_rows(
+    deployment_ids: &[i32],
+    name: &str,
+    slug: &str,
+) -> [Vec<BTreeMap<&'static str, sea_orm::Value>>; 2] {
+    [
+        deployment_ids
+            .iter()
+            .map(|id| BTreeMap::from([("id", sea_orm::Value::from(*id))]))
+            .collect(),
+        vec![BTreeMap::from([
+            ("name", sea_orm::Value::from(name.to_lowercase())),
+            ("slug", sea_orm::Value::from(slug.to_lowercase())),
+        ])],
+    ]
+}
+
+/// An environment filter selects that environment's spans on ClickHouse as
+/// on Postgres: spans of its deployments, and spans with no deployment
+/// (`NULL`, or the `0` path ingest once stored) labelled with its name or
+/// slug in any case. A span of another environment's deployment is not
+/// one of them, whatever label its exporter set. The span list, the trace
+/// summaries and the trace count all apply it, before this they returned
+/// every environment's traces.
+#[tokio::test]
+async fn an_environment_filter_selects_only_that_environments_spans() {
+    const PRODUCTION_DEPLOYMENT: i32 = 7;
+    const STAGING_DEPLOYMENT: i32 = 8;
+    let mut postgres = MockDatabase::new(DatabaseBackend::Postgres);
+    // Production for the span list, the summaries and the count, then
+    // staging (with no deployments) for one more span list.
+    for _ in 0..3 {
+        postgres = postgres.append_query_results(environment_rows(
+            &[PRODUCTION_DEPLOYMENT],
+            "Production",
+            "prod",
+        ));
+    }
+    postgres = postgres.append_query_results(environment_rows(&[], "Staging", "staging"));
+    let Some((storage, _probe, _c)) = setup_with_postgres(postgres).await else {
+        return;
+    };
+
+    let labelled = |trace: &str, deployment_id: Option<i32>, label: &str| {
+        let mut record = span(
+            PROJECT,
+            trace,
+            &format!("{trace}-root"),
+            None,
+            "GET /",
+            "web",
+            SpanStatusCode::Ok,
+            5,
+            10.0,
+            deployment_id,
+            &[],
+        );
+        record.resource.deployment_environment = Some(label.into());
+        record
+    };
+    storage
+        .store_spans(vec![
+            labelled("e1000001", Some(PRODUCTION_DEPLOYMENT), "whatever"),
+            // A staging deployment whose exporter claims production.
+            labelled("e1000002", Some(STAGING_DEPLOYMENT), "production"),
+            labelled("e1000003", None, "PRODUCTION"),
+            labelled("e1000004", None, "prod"),
+            labelled("e1000005", Some(0), "production"),
+            labelled("e1000006", None, "staging"),
+        ])
+        .await
+        .expect("store spans");
+
+    let query = |environment_id: i32| TraceQuery {
+        project_id: PROJECT,
+        environment_id: Some(environment_id),
+        start_time: Some(Utc::now() - Duration::hours(1)),
+        limit: Some(100),
+        ..Default::default()
+    };
+    let production = ["e1000001", "e1000003", "e1000004", "e1000005"];
+
+    let mut spans: Vec<String> = storage
+        .query_spans(query(1))
+        .await
+        .expect("span list")
+        .into_iter()
+        .map(|span| span.trace_id)
+        .collect();
+    spans.sort();
+    assert_eq!(spans, production, "span list");
+
+    let mut traces: Vec<String> = storage
+        .query_trace_summaries(query(1))
+        .await
+        .expect("trace summaries")
+        .into_iter()
+        .map(|summary| summary.trace_id)
+        .collect();
+    traces.sort();
+    assert_eq!(traces, production, "trace summaries");
+
+    assert_eq!(
+        storage.count_traces(query(1)).await.expect("trace count"),
+        production.len() as u64,
+        "trace count"
+    );
+
+    let staging: Vec<String> = storage
+        .query_spans(query(2))
+        .await
+        .expect("staging span list")
+        .into_iter()
+        .map(|span| span.trace_id)
+        .collect();
+    assert_eq!(
+        staging,
+        ["e1000006"],
+        "an environment with no deployments matches by label alone"
+    );
 }
 
 /// The two-stage path: no trace_id, so ordering and the LIMIT are resolved

@@ -1521,6 +1521,84 @@ async fn test_e2e_path_ingest_refuses_a_deleted_environment() {
     }
 }
 
+/// A deployment token bound to an environment stops ingesting once that
+/// environment is deleted, on the header-only routes too (no path to
+/// check), so its spans are never filed under the exporter's own
+/// `deployment.environment` label, which another live environment may
+/// carry. Deleting an environment does not deactivate its deployment
+/// tokens, so the ingest path refuses them itself.
+#[tokio::test]
+async fn test_e2e_environment_token_refused_once_its_environment_is_deleted() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let retired = insert_environment(conn, project_id, "retired").await;
+    // A live environment carrying the label the exporter sends.
+    insert_environment(conn, project_id, "production").await;
+    let token = insert_deployment_token(
+        conn,
+        project_id,
+        retired,
+        "dt_RetiredEnvironmentToken0123456789abcdef",
+        true,
+        None,
+    )
+    .await;
+    conn.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE environments SET deleted_at = now() WHERE id = $1",
+        [retired.into()],
+    ))
+    .await
+    .expect("delete the environment");
+
+    for (uri, body) in [
+        (
+            "/otel/v1/traces",
+            build_trace_request(&[0xDC; 16], "retired-app").encode_to_vec(),
+        ),
+        (
+            "/otel/v1/metrics",
+            build_metrics_request("retired-app").encode_to_vec(),
+        ),
+        (
+            "/otel/v1/logs",
+            build_logs_request("retired-app", "retired log line", 5).encode_to_vec(),
+        ),
+    ] {
+        let (status, body) = post_otlp(&router, uri, &format!("Bearer {token}"), body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["title"], "Outside Token Scope", "{uri}: {body}");
+        let detail = format!(
+            "token environment {retired} is not a live environment of project {project_id}"
+        );
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|text| text.contains(&detail)),
+            "{uri}: expected detail containing {detail:?}, got {body}"
+        );
+    }
+
+    let stored: i64 = conn
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM otel_spans WHERE project_id = $1",
+            [project_id.into()],
+        ))
+        .await
+        .expect("count spans")
+        .expect("a row")
+        .try_get("", "n")
+        .expect("count");
+    assert_eq!(
+        stored, 0,
+        "no span from the retired environment's token is stored"
+    );
+}
+
 /// A path the token may not write to spends the project's rate limit like
 /// any other request, so naming invalid paths is throttled (and each costs
 /// at most one cached lookup) instead of being free.
