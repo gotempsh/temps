@@ -157,8 +157,8 @@ CREATE INDEX IF NOT EXISTS access_vault_services_service ON access_vault_service
 
 CREATE OR REPLACE FUNCTION access_consumer_for_sandbox() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
- INSERT INTO access_consumers(id, kind, sandbox_id)
-  VALUES ('consumer_sandbox_' || NEW.id, 'sandbox', NEW.id)
+ INSERT INTO access_consumers(id, kind, sandbox_id, created_at)
+  VALUES ('consumer_sandbox_' || NEW.id, 'sandbox', NEW.id, NEW.created_at)
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
@@ -219,8 +219,8 @@ CREATE TRIGGER access_vault_services_sync
 
 -- Backfill after the triggers exist: CREATE TRIGGER holds a lock that blocks
 -- writers until this transaction commits, so no write falls between the two.
-INSERT INTO access_consumers(id, kind, sandbox_id)
- SELECT 'consumer_sandbox_' || id, 'sandbox', id FROM sandboxes
+INSERT INTO access_consumers(id, kind, sandbox_id, created_at)
+ SELECT 'consumer_sandbox_' || id, 'sandbox', id, created_at FROM sandboxes
  ON CONFLICT DO NOTHING;
 
 INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
@@ -439,6 +439,11 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
     const VAULT_SERVICES: &str = "SELECT vault_id || ' ' || service_id || ' ' || (added_at IS NOT NULL)::text \
          FROM access_vault_services ORDER BY 1";
     const CONSUMERS: &str = "SELECT id FROM access_consumers WHERE sandbox_id >= 9941 ORDER BY 1";
+    const CONSUMER_DATES: &str = "SELECT c.id || ' ' || c.created_at::text FROM access_consumers c \
+         WHERE c.sandbox_id >= 9941 ORDER BY 1";
+    /// Sandbox consumers not dated by their sandbox's creation.
+    const CONSUMERS_MISDATED: &str = "SELECT c.id FROM access_consumers c \
+         JOIN sandboxes s ON s.id = c.sandbox_id WHERE c.created_at IS DISTINCT FROM s.created_at";
 
     #[tokio::test]
     async fn existing_access_data_is_mirrored_and_kept_in_step() {
@@ -472,6 +477,8 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             rows(&db, CONSUMERS).await,
             ["consumer_sandbox_9941", "consumer_sandbox_9942"]
         );
+        assert_eq!(rows(&db, CONSUMERS_MISDATED).await, Vec::<String>::new());
+        let consumer_dates = rows(&db, CONSUMER_DATES).await;
         assert_eq!(
             rows(&db, SERVICE_REVISIONS).await,
             [
@@ -498,6 +505,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         Migration.down(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
         assert_eq!(rows(&db, BUNDLE_REVISIONS).await.len(), 2);
+        assert_eq!(rows(&db, CONSUMER_DATES).await, consumer_dates);
 
         // New sandboxes become consumers, deleted ones stop being.
         db.execute_unprepared(
@@ -511,6 +519,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             rows(&db, CONSUMERS).await,
             ["consumer_sandbox_9941", "consumer_sandbox_9943"]
         );
+        assert_eq!(rows(&db, CONSUMERS_MISDATED).await, Vec::<String>::new());
 
         // Deleting sandbox 9942 took grant_v2 with it, the only source of
         // the recovered svc_one revision 2: a downgrade would lose it.
