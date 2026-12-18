@@ -1902,57 +1902,12 @@ impl WorkflowExecutionService {
                 // gains a caller.
             }
             temps_entities::types::PipelineStatus::Failed => {
-                // Best-effort labels used only for failure telemetry. Keep the
-                // lookup inside this arm so other status transitions do not pay
-                // for an unrelated project query.
-                let (telemetry_source_type, telemetry_preset, telemetry_template_slug) =
-                    match projects::Entity::find_by_id(updated_deployment.project_id)
-                        .one(self.db.as_ref())
-                        .await
-                    {
-                        Ok(Some(project)) => (
-                            Some(project.source_type.to_string()),
-                            Some(temps_presets::runtime_slug(
-                                project.preset,
-                                project.preset_config.as_ref(),
-                            )),
-                            project.template_slug,
-                        ),
-                        _ => (None, None, None),
-                    };
-
-                let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
-                    deployment_id: updated_deployment.id,
-                    project_id: updated_deployment.project_id,
-                    environment_id: updated_deployment.environment_id,
-                    environment_name: environment.name.clone(),
-                    error_message: cancelled_reason.clone().map(|s| s.to_string()),
-                });
-                if let Err(e) = self.queue.send(event).await {
-                    error!("Failed to send DeploymentFailed event: {}", e);
-                } else {
-                    debug!(
-                        "Sent DeploymentFailed event for deployment {}",
-                        deployment_id
-                    );
-                }
-
-                // Anonymous telemetry: terminal failure point. The raw
-                // `cancelled_reason` may contain build logs / paths / repo
-                // names, so it is NEVER sent — only fixed allowlisted stage,
-                // code, and legacy category labels. preset/source_type are
-                // included so we can compare failure rates by build type.
-                let mut failed_event = deploy_failed_telemetry_event(
-                    cancelled_reason.as_deref(),
-                    telemetry_source_type.clone(),
-                    telemetry_preset.clone(),
-                    telemetry_template_slug.clone(),
+                self.announce_deployment_failed(
+                    &updated_deployment,
+                    environment.name.clone(),
+                    cancelled_reason.clone(),
                 )
-                .with("trigger", deploy_trigger(&updated_deployment).as_str());
-                if let Some(elapsed) = deploy_elapsed(&updated_deployment) {
-                    failed_event = failed_event.with_duration(elapsed);
-                }
-                self.telemetry().report(failed_event);
+                .await;
             }
             temps_entities::types::PipelineStatus::Cancelled => {
                 let event = Job::DeploymentCancelled(temps_core::DeploymentCancelledJob {
@@ -1999,6 +1954,68 @@ impl WorkflowExecutionService {
         }
 
         Ok(())
+    }
+
+    /// Announce that `updated_deployment` failed with `cancelled_reason`:
+    /// publish `DeploymentFailed` (webhooks, notifications) and report the
+    /// anonymous failure telemetry. Best-effort: a failed send is logged.
+    pub(crate) async fn announce_deployment_failed(
+        &self,
+        updated_deployment: &deployments::Model,
+        environment_name: String,
+        cancelled_reason: Option<String>,
+    ) {
+        // Best-effort labels used only for failure telemetry. Only a failure
+        // looks the project up, so other status transitions do not pay for
+        // an unrelated query.
+        let (telemetry_source_type, telemetry_preset, telemetry_template_slug) =
+            match projects::Entity::find_by_id(updated_deployment.project_id)
+                .one(self.db.as_ref())
+                .await
+            {
+                Ok(Some(project)) => (
+                    Some(project.source_type.to_string()),
+                    Some(temps_presets::runtime_slug(
+                        project.preset,
+                        project.preset_config.as_ref(),
+                    )),
+                    project.template_slug,
+                ),
+                _ => (None, None, None),
+            };
+
+        let event = Job::DeploymentFailed(temps_core::DeploymentFailedJob {
+            deployment_id: updated_deployment.id,
+            project_id: updated_deployment.project_id,
+            environment_id: updated_deployment.environment_id,
+            environment_name,
+            error_message: cancelled_reason.clone(),
+        });
+        if let Err(e) = self.queue.send(event).await {
+            error!("Failed to send DeploymentFailed event: {}", e);
+        } else {
+            debug!(
+                "Sent DeploymentFailed event for deployment {}",
+                updated_deployment.id
+            );
+        }
+
+        // Anonymous telemetry: terminal failure point. The raw
+        // `cancelled_reason` may contain build logs / paths / repo
+        // names, so it is NEVER sent — only fixed allowlisted stage,
+        // code, and legacy category labels. preset/source_type are
+        // included so we can compare failure rates by build type.
+        let mut failed_event = deploy_failed_telemetry_event(
+            cancelled_reason.as_deref(),
+            telemetry_source_type.clone(),
+            telemetry_preset.clone(),
+            telemetry_template_slug.clone(),
+        )
+        .with("trigger", deploy_trigger(updated_deployment).as_str());
+        if let Some(elapsed) = deploy_elapsed(updated_deployment) {
+            failed_event = failed_event.with_duration(elapsed);
+        }
+        self.telemetry().report(failed_event);
     }
 
     async fn teardown_deployer_for_node(
@@ -4398,14 +4415,16 @@ pub(crate) mod tests {
 
     /// A service built on `db` whose own queries (status changes included)
     /// then go to `refusing_db`, for tests of what a caller does when the
-    /// executor's writes fail.
+    /// executor's writes fail. It publishes to `queue`.
     pub(crate) async fn service_writing_to(
         db: Arc<DbConnection>,
         refusing_db: Arc<DbConnection>,
+        queue: Arc<dyn temps_core::JobQueue>,
     ) -> Result<WorkflowExecutionService, Box<dyn std::error::Error>> {
         let service = service_with_docker_handle(db, disabled_docker_handle()).await?;
         Ok(WorkflowExecutionService {
             db: refusing_db,
+            queue,
             ..service
         })
     }

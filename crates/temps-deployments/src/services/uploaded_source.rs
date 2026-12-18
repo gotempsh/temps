@@ -12,8 +12,8 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, TransactionTrait};
 use temps_deployment_logs::LogService;
 use temps_entities::types::JobStatus;
-use temps_entities::{deployment_jobs, deployments, source_bundles};
-use tracing::error;
+use temps_entities::{deployment_jobs, deployments, environments, source_bundles};
+use tracing::{error, warn};
 
 use super::workflow_execution_service::{WorkflowExecutionError, WorkflowExecutionService};
 use super::DeploymentJobTracker;
@@ -160,15 +160,15 @@ fn never_started_context(context_vars: Option<serde_json::Value>) -> serde_json:
 
 /// The fallback when [`fail_kept_source_upload`] fails partway: in one
 /// transaction, close the job rows still `Pending` and record the deployment
-/// failed and never started, with `reason`. Nothing is published; the row
-/// only has to keep answering for its `upload_request_id` with what
-/// happened.
+/// failed and never started, with `reason`. Returns the deployment as
+/// recorded; [`kept_as_failed`] announces the failure once it is committed.
 async fn record_kept_source_upload_failed(
     db: &DatabaseConnection,
     deployment: &deployments::Model,
     reason: &str,
-) -> Result<(), DbErr> {
+) -> Result<deployments::Model, DbErr> {
     let now = chrono::Utc::now();
+    let context_vars = never_started_context(deployment.context_vars.clone());
     let transaction = db.begin().await?;
     deployment_jobs::Entity::update_many()
         .col_expr(
@@ -192,18 +192,66 @@ async fn record_kept_source_upload_failed(
         )
         .col_expr(
             deployments::Column::ContextVars,
-            Expr::value(never_started_context(deployment.context_vars.clone())),
+            Expr::value(context_vars.clone()),
         )
         .col_expr(deployments::Column::FinishedAt, Expr::value(now))
         .col_expr(deployments::Column::UpdatedAt, Expr::value(now))
         .filter(deployments::Column::Id.eq(deployment.id))
         .exec(&transaction)
         .await?;
-    transaction.commit().await
+    transaction.commit().await?;
+    Ok(deployments::Model {
+        state: "failed".to_string(),
+        cancelled_reason: Some(reason.to_string()),
+        context_vars: Some(context_vars),
+        finished_at: Some(now),
+        updated_at: now,
+        ..deployment.clone()
+    })
+}
+
+/// Publish `DeploymentFailed` for a kept upload the fallback recorded
+/// failed, as the full settlement would have. Every way the full settlement
+/// fails comes before it publishes, so this is the only announcement. When
+/// the environment's name cannot be read the failure stays recorded and only
+/// the announcement is lost, which is logged.
+async fn announce_recorded_failure(
+    db: &DatabaseConnection,
+    workflow_executor: &WorkflowExecutionService,
+    recorded: &deployments::Model,
+    reason: String,
+) {
+    let environment_name = match environments::Entity::find_by_id(recorded.environment_id)
+        .one(db)
+        .await
+    {
+        Ok(Some(environment)) => environment.name,
+        Ok(None) => {
+            warn!(
+                deployment_id = recorded.id,
+                environment_id = recorded.environment_id,
+                "Environment of the kept source deployment not found; DeploymentFailed not published"
+            );
+            return;
+        }
+        Err(error) => {
+            warn!(
+                deployment_id = recorded.id,
+                environment_id = recorded.environment_id,
+                %error,
+                "Could not read the environment of the kept source deployment; DeploymentFailed not published"
+            );
+            return;
+        }
+    };
+    workflow_executor
+        .announce_deployment_failed(recorded, environment_name, Some(reason))
+        .await;
 }
 
 /// Settle a kept upload as failed: the full settlement, else the direct
-/// fallback. `false` when neither could be written.
+/// fallback, which then publishes `DeploymentFailed` itself. `false` when
+/// neither could be written.
 async fn kept_as_failed(
     db: &Arc<DatabaseConnection>,
     log_service: &Arc<LogService>,
@@ -229,7 +277,10 @@ async fn kept_as_failed(
         ),
     }
     match record_kept_source_upload_failed(db, deployment, &reason).await {
-        Ok(()) => true,
+        Ok(recorded) => {
+            announce_recorded_failure(db, workflow_executor, &recorded, reason).await;
+            true
+        }
         Err(error) => {
             error!(
                 deployment_id = deployment.id,
@@ -296,6 +347,8 @@ mod tests {
         db: Arc<DatabaseConnection>,
         log_service: Arc<LogService>,
         workflow_executor: WorkflowExecutionService,
+        /// The queue the workflow executor publishes to.
+        queue: Arc<dyn temps_core::JobQueue>,
         /// What the workflow executor publishes.
         events: Box<dyn temps_core::JobReceiver>,
         deployment: deployments::Model,
@@ -411,7 +464,7 @@ mod tests {
         let workflow_executor =
             crate::services::workflow_execution_service::tests::service_publishing_to(
                 db.clone(),
-                queue,
+                queue.clone(),
             )
             .await
             .expect("workflow executor");
@@ -421,6 +474,7 @@ mod tests {
             db,
             log_service,
             workflow_executor,
+            queue,
             events,
             deployment,
             neighbour_job_id: neighbour_job.id,
@@ -521,10 +575,11 @@ mod tests {
     /// failed-status write, on a database that refuses every query), after a
     /// retry may already hold the upload's ID. The deployment is still kept
     /// under that ID, recorded failed with every planned job closed, instead
-    /// of being deleted so the ID answers 404.
+    /// of being deleted so the ID answers 404. Its failure is still
+    /// announced, once.
     #[tokio::test]
     async fn a_failed_settlement_still_keeps_the_upload_under_its_id() {
-        let Some(fixture) = fixture().await else {
+        let Some(mut fixture) = fixture().await else {
             return;
         };
         insert_job(&fixture.db, fixture.deployment.id, "download_repo", 0).await;
@@ -535,6 +590,7 @@ mod tests {
             crate::services::workflow_execution_service::tests::service_writing_to(
                 fixture.db.clone(),
                 refusing_db,
+                fixture.queue.clone(),
             )
             .await
             .expect("workflow executor");
@@ -580,6 +636,41 @@ mod tests {
             .expect("read the neighbour job")
             .expect("the neighbour job exists");
         assert_eq!(neighbour.status, EntityJobStatus::Pending);
+
+        // CodeRabbit on #2572: webhooks and notifications hear of a failure
+        // the fallback recorded, as they would of the full settlement's.
+        let failed = next_deployment_failed(&mut fixture, std::time::Duration::from_secs(5))
+            .await
+            .expect("DeploymentFailed within 5s");
+        assert_eq!(failed.deployment_id, fixture.deployment.id);
+        assert_eq!(failed.project_id, fixture.deployment.project_id);
+        assert_eq!(failed.environment_id, fixture.deployment.environment_id);
+        assert_eq!(failed.environment_name, "Production");
+        assert_eq!(failed.error_message.as_deref(), Some(reason));
+        assert!(
+            next_deployment_failed(&mut fixture, std::time::Duration::from_millis(300))
+                .await
+                .is_none(),
+            "the failure of deployment {} was announced twice",
+            fixture.deployment.id
+        );
+    }
+
+    /// The next `DeploymentFailed` published within `wait`, skipping other
+    /// events.
+    async fn next_deployment_failed(
+        fixture: &mut Fixture,
+        wait: std::time::Duration,
+    ) -> Option<temps_core::DeploymentFailedJob> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, fixture.events.recv()).await {
+                Err(_elapsed) => return None,
+                Ok(Ok(temps_core::Job::DeploymentFailed(event))) => return Some(event),
+                Ok(Ok(_)) => continue,
+                Ok(Err(error)) => panic!("the event queue failed: {error}"),
+            }
+        }
     }
 
     /// A stored source bundle of the fixture's project: its row and an
@@ -663,6 +754,7 @@ mod tests {
                     sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                         .into_connection(),
                 ),
+                fixture.queue.clone(),
             )
             .await
             .expect("workflow executor");
