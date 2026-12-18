@@ -27,8 +27,8 @@ use crate::storage::LogStorage;
 use crate::store::manifest::ManifestRepo;
 
 /// Longest one chunk's write to the line index may take before it is given
-/// up, well inside the deadline its write intent holds a forget off for
-/// ([`crate::store::manifest::INDEX_WRITE_DEADLINE`]).
+/// up, well inside the deadline after which the forget sweeper settles its
+/// write intent ([`crate::store::manifest::INDEX_WRITE_DEADLINE`]).
 const INDEX_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Chunks examined per [`ReindexService::run_once`] call.
@@ -394,8 +394,8 @@ mod tests {
 
     /// Rows written for a chunk withdrawn meanwhile must be forgotten even
     /// when the check after the write fails: the intent recorded before the
-    /// write stays queued, and once its deadline passes the forget sweeper
-    /// sees it, since the chunk is not live.
+    /// write stays, and once its deadline passes the forget sweeper turns it
+    /// into a forget request, since the chunk is not live.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_failed_check_after_the_write_keeps_the_forget_owed() {
@@ -446,15 +446,16 @@ mod tests {
             "not due while a write may still land"
         );
 
-        // The write's deadline passes.
+        // The write's deadline passes, and the sweeper settles its intent.
         conn.execute(sea_orm::Statement::from_sql_and_values(
             sea_orm::DatabaseBackend::Postgres,
-            "UPDATE log_line_forget_backlog \
-             SET requested_at = now() - interval '1 minute' WHERE chunk_seq = $1",
+            "UPDATE log_line_index_intents \
+             SET deadline = now() - interval '1 minute' WHERE chunk_seq = $1",
             [seq.into()],
         ))
         .await
         .unwrap();
+        assert_eq!(manifests.settle_abandoned_index_intents().await.unwrap(), 1);
         assert!(
             manifests.pending_forgets(10).await.unwrap().contains(&seq),
             "the withdrawn chunk's late rows are still owed a forget"

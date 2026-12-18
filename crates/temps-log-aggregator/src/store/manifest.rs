@@ -221,13 +221,13 @@ pub struct MergeState {
     pub unfinished: bool,
 }
 
-/// The `log_chunks` manifest repository.
 /// Longest a reindexer write of one chunk's rows may take
 /// ([`crate::services::reindexer`] gives up on it sooner), and so how long its
-/// write intent holds off any forget of the chunk
+/// write intent waits before the sweeper settles it
 /// ([`ManifestRepo::record_index_intent`]).
 pub const INDEX_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// The `log_chunks` manifest repository.
 pub struct ManifestRepo {
     db: Arc<DatabaseConnection>,
 }
@@ -1169,8 +1169,7 @@ impl ManifestRepo {
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) \
                  SELECT seq FROM log_chunks WHERE id = $1 \
-                 ON CONFLICT (chunk_seq) DO UPDATE \
-                     SET requested_at = GREATEST(log_line_forget_backlog.requested_at, now()) \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
                  RETURNING chunk_seq",
                 [Value::from(id)],
             ))
@@ -1218,8 +1217,7 @@ impl ManifestRepo {
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) \
                  SELECT seq FROM log_chunks WHERE id = $1 \
-                 ON CONFLICT (chunk_seq) DO UPDATE \
-                     SET requested_at = GREATEST(log_line_forget_backlog.requested_at, now()) \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
                  RETURNING chunk_seq",
                 [Value::from(id)],
             ))
@@ -1559,23 +1557,24 @@ impl ManifestRepo {
     /// Record, before the reindexer writes chunk `seq`'s rows, that the
     /// chunk must be forgotten if it turns out not to be live once the write
     /// is over: a withdrawal, purge or retention may tombstone it, and have
-    /// its forget run, before those rows land. The request is due only after
-    /// [`INDEX_WRITE_DEADLINE`], by which time the write has landed or
-    /// failed: until then no forget can resolve it ([`Self::resolve_forgets`]),
-    /// and a request for the chunk made meanwhile keeps that deadline.
-    /// [`Self::finish_index_write`] withdraws or brings it forward; if that
-    /// never runs (a database error, a stop), the forget sweeper forgets the
-    /// chunk after the deadline if it is no longer live, and otherwise drops
-    /// the request ([`Self::drop_abandoned_index_intents`]).
+    /// its forget run, before those rows land. [`Self::finish_index_write`]
+    /// settles the intent; if that never runs (a database error, a stop),
+    /// the forget sweeper settles it after [`INDEX_WRITE_DEADLINE`], by which
+    /// time the write has landed or failed
+    /// ([`Self::settle_abandoned_index_intents`]).
+    ///
+    /// The intent is kept in `log_line_index_intents`, not as a future-dated
+    /// forget request: the forget sweeper of an older release, still running
+    /// during a rolling upgrade or back after a rollback, forgets every
+    /// request it finds, and would hide the lines of a chunk that is live.
     pub async fn record_index_intent(&self, seq: i64) -> Result<(), LogAggregatorError> {
         self.db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "INSERT INTO log_line_forget_backlog (chunk_seq, requested_at) \
+                "INSERT INTO log_line_index_intents (chunk_seq, deadline) \
                  VALUES ($1, now() + make_interval(secs => $2)) \
                  ON CONFLICT (chunk_seq) DO UPDATE \
-                     SET requested_at = GREATEST(log_line_forget_backlog.requested_at, \
-                                                 EXCLUDED.requested_at)",
+                     SET deadline = GREATEST(log_line_index_intents.deadline, EXCLUDED.deadline)",
                 [seq.into(), (INDEX_WRITE_DEADLINE.as_secs() as f64).into()],
             ))
             .await
@@ -1586,10 +1585,10 @@ impl ManifestRepo {
     /// Settle chunk `seq`'s write intent ([`Self::record_index_intent`]) once
     /// the reindexer's write is over, and return whether the chunk is still
     /// live. A live chunk's intent is dropped, and the chunk marked indexed
-    /// if `rows_written`. For a chunk tombstoned meanwhile the request
-    /// becomes due now, after the rows landed, so a forget that starts from
-    /// here on covers them. Under the chunk's row lock, so a withdrawal
-    /// committing at the same moment is seen either way.
+    /// if `rows_written`. For a chunk tombstoned meanwhile the intent becomes
+    /// a forget request made now, after the rows landed, so a forget that
+    /// starts from here on covers them. Under the chunk's row lock, so a
+    /// withdrawal committing at the same moment is seen either way.
     pub async fn finish_index_write(
         &self,
         seq: i64,
@@ -1610,15 +1609,18 @@ impl ManifestRepo {
             ))
             .await?
             .is_some();
-        let settle = if live {
-            "DELETE FROM log_line_forget_backlog WHERE chunk_seq = $1"
-        } else {
-            "INSERT INTO log_line_forget_backlog (chunk_seq) VALUES ($1) \
-             ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now()"
-        };
+        if !live {
+            txn.execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO log_line_forget_backlog (chunk_seq) VALUES ($1) \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now()",
+                [seq.into()],
+            ))
+            .await?;
+        }
         txn.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            settle,
+            "DELETE FROM log_line_index_intents WHERE chunk_seq = $1",
             [seq.into()],
         ))
         .await?;
@@ -1626,23 +1628,34 @@ impl ManifestRepo {
         Ok(live)
     }
 
-    /// Drop write intents ([`Self::record_index_intent`]) that are past their
-    /// deadline while their chunk is still live: the write is long over, and
-    /// a live chunk is never forgotten. A forget request for a chunk that is
-    /// not live is never dropped here. Returns how many were dropped.
-    pub async fn drop_abandoned_index_intents(&self) -> Result<u64, LogAggregatorError> {
-        let result = self
-            .db
-            .execute(Statement::from_string(
-                DatabaseBackend::Postgres,
-                "DELETE FROM log_line_forget_backlog b \
-                 WHERE b.requested_at <= now() \
-                   AND EXISTS (SELECT 1 FROM log_chunks c \
-                               WHERE c.seq = b.chunk_seq AND c.deleted_at IS NULL)",
-            ))
-            .await
-            .map_err(LogAggregatorError::Database)?;
-        Ok(result.rows_affected())
+    /// Settle the write intents ([`Self::record_index_intent`]) past their
+    /// deadline, whose reindexer never got to settle them: each one of a
+    /// chunk that is no longer live becomes a forget request made now, after
+    /// any rows of its write landed, and each one of a live chunk is
+    /// dropped, since a live chunk is never forgotten. Returns how many were
+    /// settled.
+    pub async fn settle_abandoned_index_intents(&self) -> Result<u64, LogAggregatorError> {
+        let rows = self
+            .query_all(
+                "WITH due AS ( \
+                     DELETE FROM log_line_index_intents WHERE deadline <= now() \
+                     RETURNING chunk_seq), \
+                 owed AS ( \
+                     INSERT INTO log_line_forget_backlog (chunk_seq) \
+                     SELECT d.chunk_seq FROM due d \
+                     WHERE NOT EXISTS (SELECT 1 FROM log_chunks c \
+                                       WHERE c.seq = d.chunk_seq AND c.deleted_at IS NULL) \
+                     ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
+                     RETURNING chunk_seq) \
+                 SELECT COUNT(*)::bigint AS n FROM due"
+                    .to_string(),
+                vec![],
+            )
+            .await?;
+        match rows.first() {
+            Some(row) => Ok(row.try_get::<i64>("", "n")?.max(0) as u64),
+            None => Ok(0),
+        }
     }
 
     /// Live manifests not yet in the line index, newest first (ADR-047 §6:
@@ -1779,8 +1792,8 @@ impl ManifestRepo {
     }
 
     /// Oldest-first page of chunks still waiting to be forgotten from the
-    /// line index: requests that are due, of chunks that are not live. A
-    /// live chunk's entry is a reindex write's intent, never forgotten.
+    /// line index, of chunks that are not live: a live chunk is never
+    /// forgotten.
     pub async fn pending_forgets(&self, limit: u32) -> Result<Vec<i64>, LogAggregatorError> {
         let rows = self
             .query_all(
@@ -2509,9 +2522,38 @@ mod tests {
         assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
     }
 
+    /// How the forget sweeper of the release before write intents picks
+    /// its work: every backlog row, whatever its time and whether or not
+    /// its chunk is live.
+    const OLDER_RELEASE_FORGET_SWEEP: &str =
+        "SELECT chunk_seq FROM log_line_forget_backlog ORDER BY requested_at ASC LIMIT 100";
+
+    async fn older_release_forget_sweep(repo: &ManifestRepo) -> Vec<i64> {
+        repo.query_all(OLDER_RELEASE_FORGET_SWEEP.to_string(), vec![])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get::<i64>("", "chunk_seq").unwrap())
+            .collect()
+    }
+
+    /// Moves every write intent's deadline into the past.
+    async fn pass_intent_deadlines(repo: &ManifestRepo) {
+        repo.query_all(
+            "UPDATE log_line_index_intents SET deadline = now() - interval '1 minute' \
+             RETURNING chunk_seq"
+                .to_string(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    }
+
     /// A reindex write's intent for a chunk that is still live is never
-    /// handed to the forget sweeper, which would mask the live chunk's rows:
-    /// it is not due before its deadline, and past it, it is dropped.
+    /// handed to a forget sweep, which would hide the live chunk's lines:
+    /// not to this release's before or after its deadline (past it, it is
+    /// dropped), and not to an older release's, which forgets every request
+    /// it finds, during a rolling upgrade or after a rollback.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_live_chunks_write_intent_is_dropped_not_forgotten() {
@@ -2532,31 +2574,59 @@ mod tests {
             .unwrap();
         repo.record_index_intent(seq).await.unwrap();
         assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
-        assert_eq!(repo.drop_abandoned_index_intents().await.unwrap(), 0);
+        assert!(
+            !older_release_forget_sweep(&repo).await.contains(&seq),
+            "an older release's sweep never sees a write intent"
+        );
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 0);
 
         // Its deadline passes with the chunk still live.
-        repo.query_all(
-            "UPDATE log_line_forget_backlog SET requested_at = now() - interval '1 minute' \
-             WHERE chunk_seq = $1 RETURNING chunk_seq"
-                .to_string(),
-            vec![seq.into()],
-        )
-        .await
-        .unwrap();
+        pass_intent_deadlines(&repo).await;
+        assert!(!older_release_forget_sweep(&repo).await.contains(&seq));
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
         assert!(
             !repo.pending_forgets(10).await.unwrap().contains(&seq),
             "a live chunk is never forgotten"
         );
+        assert!(!older_release_forget_sweep(&repo).await.contains(&seq));
         assert_eq!(repo.forget_backlog_size().await.unwrap(), 0);
-        assert_eq!(repo.drop_abandoned_index_intents().await.unwrap(), 1);
-        assert!(repo
-            .query_all(
-                "SELECT chunk_seq FROM log_line_forget_backlog WHERE chunk_seq = $1".to_string(),
-                vec![seq.into()],
-            )
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 0);
+    }
+
+    /// A write intent whose reindexer never settled it, for a chunk
+    /// withdrawn meanwhile, becomes a forget request once its deadline
+    /// passes, made after any rows of that write landed.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_abandoned_write_intent_of_a_withdrawn_chunk_is_forgotten() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping write intent test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("write intent test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_013, "container-write-intent-withdrawn");
+        let seq = repo.insert(&meta).await.unwrap();
+        repo.record_index_intent(seq).await.unwrap();
+        // The withdrawal's own forget runs and is confirmed before the
+        // write lands.
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], at).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 0);
+        pass_intent_deadlines(&repo).await;
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert!(
+            repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "the rows the write may have landed are still owed a forget"
+        );
     }
 
     #[tokio::test]

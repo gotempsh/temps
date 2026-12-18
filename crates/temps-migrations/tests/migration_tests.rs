@@ -14751,3 +14751,86 @@ async fn unfinished_merges_index_count(db: &DatabaseConnection) -> anyhow::Resul
         .expect("a count")
         .try_get::<i64>("", "n")?)
 }
+
+/// `log_line_index_intents` is a new, empty table: an intent can be
+/// recorded once it exists, `down` drops it and nothing else, and `up`
+/// creates it again.
+#[tokio::test]
+async fn test_log_line_index_intents_is_created_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261218_000002_log_line_index_intents";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping log line index intents migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    db.execute_unprepared(
+        "INSERT INTO log_line_index_intents (chunk_seq, deadline) VALUES (7, now()); \
+         INSERT INTO log_line_forget_backlog (chunk_seq) VALUES (8)",
+    )
+    .await?;
+
+    roll_back_through(&db, MIGRATION).await?;
+    assert_eq!(
+        tables_named(&db, "log_line_index_intents").await?,
+        0,
+        "the table is dropped"
+    );
+    let backlog = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM log_line_forget_backlog".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(
+        backlog.try_get::<i64>("", "n")?,
+        1,
+        "forget requests are kept"
+    );
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(tables_named(&db, "log_line_index_intents").await?, 1);
+    Ok(())
+}
+
+/// How many tables named `name` exist.
+async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64> {
+    Ok(db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = $1",
+            [name.into()],
+        ))
+        .await?
+        .expect("a count")
+        .try_get::<i64>("", "n")?)
+}

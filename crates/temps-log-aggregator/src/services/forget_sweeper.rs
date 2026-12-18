@@ -85,16 +85,16 @@ impl ForgetSweeper {
             warn!(error = %e, "forget sweep: writing index rollups failed; retried next interval");
         }
 
-        match self.manifests.drop_abandoned_index_intents().await {
+        match self.manifests.settle_abandoned_index_intents().await {
             Ok(0) => {}
-            Ok(dropped) => {
+            Ok(settled) => {
                 debug!(
-                    dropped,
-                    "forget sweep: dropped reindex write intents of live chunks"
+                    settled,
+                    "forget sweep: settled reindex write intents past their deadline"
                 )
             }
             Err(e) => {
-                warn!(error = %e, "forget sweep: could not drop abandoned reindex write intents")
+                warn!(error = %e, "forget sweep: could not settle abandoned reindex write intents")
             }
         }
         let seqs = match self.manifests.pending_forgets(batch).await {
