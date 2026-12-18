@@ -26,6 +26,7 @@ import { basename, dirname, join } from 'node:path'
 
 import {
   advanceScript,
+  SNAPSHOT_INDEX,
   applyPatch,
   baselineScript,
   branchMismatch,
@@ -505,6 +506,71 @@ describe('upload and pull round trip', () => {
     expect(out.code).toBe(0)
     expect(applyPatch(root, out.patch).ok).toBe(true)
     expect(readFileSync(join(root, 'node_modules', 'patched.js'), 'utf8')).toBe('v2\n')
+  })
+
+  // Proof that unchanged files are not read again: one made unreadable
+  // after the first snapshot (ctime ignored, so its cached metadata still
+  // matches) would fail `git add` if it were. Root reads it regardless.
+  test.skipIf(process.getuid?.() === 0)('a later snapshot reuses the cached index instead of re-reading unchanged files', () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    execFileSync('git', ['-C', box, 'config', 'core.trustctime', 'false'])
+    // Older than the cache, or git re-reads it as "racily clean" anyway.
+    const old = new Date('2020-01-01T00:00:00Z')
+    utimesSync(join(box, 'src', 'b.txt'), old, old)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    expect(existsSync(join(box, '.git', SNAPSHOT_INDEX))).toBe(true)
+
+    chmodSync(join(box, 'src', 'b.txt'), 0o000)
+    try {
+      writeFileSync(join(box, 'a.txt'), 'changed\n')
+      const out = pullFrom(box)
+      expect(out.stderr).toBe('')
+      expect(out.code).toBe(0)
+      expect(out.patch.toString()).toContain('diff --git a/a.txt')
+      expect(out.patch.toString()).not.toContain('b.txt')
+    } finally {
+      chmodSync(join(box, 'src', 'b.txt'), 0o644)
+    }
+  })
+
+  test('a damaged snapshot cache is rebuilt and the snapshot stays exact', () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+    writeFileSync(join(box, '.git', SNAPSHOT_INDEX), 'not an index')
+    writeFileSync(join(box, 'a.txt'), 'changed\n')
+    rmSync(join(box, 'src', 'b.txt'))
+    const out = pullFrom(box)
+    expect(out.code).toBe(0)
+    expect(applyPatch(root, out.patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('changed\n')
+    expect(existsSync(join(root, 'src', 'b.txt'))).toBe(false)
+  })
+
+  test('a cached snapshot follows the sync point: synced edits are not sent twice, later ones are', () => {
+    const root = gitRepo()
+    const box = join(scratch(), 'workspace')
+    mkdirSync(box)
+    unpack(buildUploadBundle(identifyWorkspace(root, 'u')), box)
+    expect(sh(box, baselineScript(box)).code).toBe(0)
+
+    writeFileSync(join(box, 'a.txt'), 'two\n')
+    const first = pullFrom(box)
+    expect(applyPatch(root, first.patch).ok).toBe(true)
+    expect(sh(box, advanceScript(box, first.tree)).code).toBe(0)
+    expect(pullFrom(box).patch.length).toBe(0)
+
+    // A file that becomes ignored after being synced stays in the snapshot.
+    writeFileSync(join(box, '.gitignore'), 'node_modules/\na.txt\n')
+    writeFileSync(join(box, 'a.txt'), 'three\n')
+    const second = pullFrom(box)
+    expect(applyPatch(root, second.patch).ok).toBe(true)
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('three\n')
   })
 
   test('a snapshot fails when listing the forced files fails, instead of leaving them out', () => {

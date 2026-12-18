@@ -8,8 +8,18 @@ import { createServer, type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { WebSocketServer } from 'ws'
 
-import { parseSyncEvery, plaintextCredentialProblem, processControl, remoteAgentName, resolveSandbox, runAction, unpackScript } from './index.js'
+import {
+  parseSyncEvery,
+  plaintextCredentialProblem,
+  processControl,
+  remoteAgentName,
+  resolveSandbox,
+  runAction,
+  settleLostCreate,
+  unpackScript,
+} from './index.js'
 import {
   buildUploadBundle,
   explicitSandboxMismatch,
@@ -31,6 +41,13 @@ let onUploadWrite: (() => void) | undefined
 let failWrites = false
 /** Delay before answering a sandbox create. */
 let createDelayMs = 0
+/**
+ * Sandbox creates that lose their answer: `drop` cuts the connection, `reject`
+ * answers 400. `creation` is what the creation lookup then reports (null: 404).
+ */
+let createFails: 'drop' | 'reject' | undefined
+let creation: { sandbox_id: string | null; status: string } | null = null
+let createBodies: Array<Record<string, unknown>> = []
 /** The scripts run through `/exec`. */
 const execScripts: string[] = []
 const server = createServer((req: IncomingMessage, res) => {
@@ -48,6 +65,21 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
   if (failWrites && req.url?.endsWith('/fs/write')) {
     res.writeHead(500)
     res.end()
+    return
+  }
+  if (req.method === 'POST' && req.url === '/v1/sandboxes') createBodies.push(JSON.parse(body) as Record<string, unknown>)
+  if (req.method === 'POST' && req.url === '/v1/sandboxes' && createFails === 'drop') {
+    req.socket.destroy()
+    return
+  }
+  if (req.method === 'POST' && req.url === '/v1/sandboxes' && createFails === 'reject') {
+    res.writeHead(400, { 'Content-Type': 'application/problem+json' })
+    res.end(JSON.stringify({ title: 'Invalid image' }))
+    return
+  }
+  if (req.method === 'GET' && req.url?.startsWith('/v1/sandboxes/creations/')) {
+    res.writeHead(creation ? 200 : 404, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(creation ?? { title: 'not found' }))
     return
   }
   if (req.method === 'GET' && req.url === '/v1/sandboxes/sbx_new') {
@@ -80,11 +112,23 @@ function route(req: IncomingMessage, res: import('node:http').ServerResponse, bo
   res.writeHead(500)
   res.end()
 }
-// The terminal endpoint: the connection breaks during the upgrade.
-server.on('upgrade', (req: IncomingMessage, socket) => {
+// The terminal endpoint: by default the connection breaks during the
+// upgrade; with `launchThenDrop` the tab opens and the connection is then lost.
+let launchThenDrop = false
+const wss = new WebSocketServer({ noServer: true })
+server.on('upgrade', (req: IncomingMessage, socket, head) => {
   calls.push(`UPGRADE ${req.url?.replace(/^\/api(?=\/)/, '').split('?')[0]}`)
   upgradeUrls.push(req.url ?? '')
-  socket.destroy()
+  if (!launchThenDrop) {
+    socket.destroy()
+    return
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    ws.once('message', () => {
+      ws.send(JSON.stringify({ type: 'ready', existed: false }))
+      setTimeout(() => ws.terminate(), 50)
+    })
+  })
 })
 await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
 const api = { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, apiKey: 'tk_test' }
@@ -101,6 +145,10 @@ beforeEach(() => {
   onUploadWrite = undefined
   failWrites = false
   createDelayMs = 0
+  launchThenDrop = false
+  createFails = undefined
+  creation = null
+  createBodies = []
 })
 afterEach(() => {
   process.env.HOME = savedHome
@@ -231,7 +279,7 @@ test('switching branches while the sandbox is set up discards it instead of seed
   expect(readState()[ws.key]).toBeUndefined()
 })
 
-test('a connection error during the session still runs the final sync, then reports the error', async () => {
+test('a connection that never launches the agent syncs nothing, removes the staged command and reports the error', async () => {
   const repo = join(home, 'repo')
   execFileSync('git', ['init', '-q', '-b', 'main', repo])
   const apiUrl = `${api.baseUrl}/api`
@@ -254,10 +302,11 @@ test('a connection error during the session still runs the final sync, then repo
     expect(decodeURIComponent(url)).toContain('/home/temps/.cache/temps-run/cmd/')
     // The command never ran, so its file is removed for it.
     expect(execScripts.some((sc) => /^rm -f '\/home\/temps\/\.cache\/temps-run\/cmd\/run-[^']+\.sh'$/.test(sc))).toBe(true)
-    const upgrade = calls.indexOf('UPGRADE /v1/sandboxes/sbx_new/terminal')
-    expect(upgrade).toBeGreaterThan(-1)
-    // The final sync ran after the session broke.
-    expect(calls.slice(upgrade + 1)).toContain('POST /v1/sandboxes/sbx_new/exec')
+    expect(calls).toContain('UPGRADE /v1/sandboxes/sbx_new/terminal')
+    // The agent never ran: the only command is the cleanup, no sync that
+    // could bring an earlier run's changes into the checkout.
+    expect(execScripts).toHaveLength(1)
+    expect(r.stderr).toContain('the agent never started in sbx_new; nothing was synced')
   } finally {
     process.env.TEMPS_API_URL = saved.url
     process.env.TEMPS_TOKEN = saved.token
@@ -438,4 +487,74 @@ test('credentials are not sent over plain HTTP to another host', () => {
   expect(plaintextCredentialProblem('http://localhost/api', ['X'])).toBeNull()
   expect(plaintextCredentialProblem('http://[::1]:80/api', ['X'])).toBeNull()
   expect(plaintextCredentialProblem('http://10.0.0.5/api', [])).toBeNull()
+})
+
+test('a connection lost after the agent launched still runs the final sync', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const apiUrl = `${api.baseUrl}/api`
+  const ws = identifyWorkspace(repo, apiUrl)
+  writeState({ [ws.key]: { sandboxId: 'sbx_new', root: ws.root, branch: 'main', apiUrl, createdAt: '' } })
+  launchThenDrop = true
+  const saved = { url: process.env.TEMPS_API_URL, token: process.env.TEMPS_TOKEN }
+  process.env.TEMPS_API_URL = apiUrl
+  process.env.TEMPS_TOKEN = api.apiKey
+  try {
+    const r = await quietly(() => runAction('sh', ['-c', 'true'], { workspace: repo }))
+    expect(r.stderr).not.toContain('never started')
+    // The cleanup, then the final sync's snapshot.
+    expect(execScripts.length).toBeGreaterThan(1)
+    expect(execScripts.slice(1).some((sc) => sc.includes('refs/temps-run/baseline'))).toBe(true)
+  } finally {
+    process.env.TEMPS_API_URL = saved.url
+    process.env.TEMPS_TOKEN = saved.token
+    if (saved.url === undefined) delete process.env.TEMPS_API_URL
+    if (saved.token === undefined) delete process.env.TEMPS_TOKEN
+  }
+})
+
+test('a create whose answer is lost is found by its creation id and removed', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const ws = identifyWorkspace(repo, api.baseUrl)
+  createFails = 'drop'
+  creation = { sandbox_id: 'sbx_new', status: 'succeeded' }
+
+  const r = await quietly(() => resolveSandbox(api, ws, {}))
+  const id = createBodies[0]?.creation_id as string
+  expect(id).toMatch(/^temps-run-[0-9a-f]{24}$/)
+  expect(calls).toContain(`GET /v1/sandboxes/creations/${id}`)
+  expect(calls).toContain('POST /v1/sandboxes/sbx_new/stop')
+  expect(r.error?.message).toContain('Removed the new sandbox sbx_new')
+  expect(readState()[ws.key]).toBeUndefined()
+})
+
+test('a lost create the server never recorded is reported as creating nothing', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  createFails = 'drop'
+  creation = null
+  const r = await quietly(() => resolveSandbox(api, identifyWorkspace(repo, api.baseUrl), {}))
+  expect(r.error?.message).toContain('No sandbox was created')
+  expect(calls.some((c) => c.endsWith('/stop'))).toBe(false)
+})
+
+test('a lost create still running past the wait is reported with how to remove it', async () => {
+  createFails = 'drop'
+  creation = { sandbox_id: null, status: 'running' }
+  const msg = await settleLostCreate({ ...api, baseUrl: `${api.baseUrl}/api` }, 'temps-run-0123456789ab', {
+    waitMs: 50,
+    pollMs: 10,
+  })
+  expect(msg).toContain('temps sandbox rm')
+  expect(calls.some((c) => c.endsWith('/stop'))).toBe(false)
+})
+
+test('a create the server turned down is not looked up', async () => {
+  const repo = join(home, 'repo')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  createFails = 'reject'
+  const r = await quietly(() => resolveSandbox(api, identifyWorkspace(repo, api.baseUrl), {}))
+  expect(r.error?.message).toContain('Invalid image')
+  expect(calls.some((c) => c.includes('/creations/'))).toBe(false)
 })

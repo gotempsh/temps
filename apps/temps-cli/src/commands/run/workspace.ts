@@ -792,9 +792,20 @@ export const BASELINE_REF = 'refs/temps-run/baseline'
  * even if the agent's `.gitignore` now ignores it (otherwise the patch would
  * delete the local copy). Files the sandbox's index tracks although ignored
  * (`git add -f`) are added too.
+ *
+ * The previous snapshot's index is kept in the git directory as
+ * {@link SNAPSHOT_INDEX} and merged onto the sync point with
+ * `read-tree -m`, which keeps the cached file metadata of every entry whose
+ * contents match. `git add -A` then reads only files that changed, so a
+ * periodic sync of an idle checkout does not re-hash it. A missing or
+ * unusable cache falls back to a plain `read-tree`: slower, same result.
  */
+export const SNAPSHOT_INDEX = 'temps-run-snapshot.index'
+
 const SNAPSHOT_TREE = [
-  'idx=$(mktemp) || exit 4',
+  `cache=$(git rev-parse --git-path ${SNAPSHOT_INDEX}) || { echo "could not snapshot the sandbox working tree (no git directory)" >&2; exit 4; }`,
+  // Next to the cache, so the final rename is atomic; unique per run.
+  'idx="$cache.$$.tmp"',
   'rm -f "$idx"',
   // Built from a tree, never copied from the agent's index: flags such as
   // assume-unchanged in it would hide edits from `git add`.
@@ -802,7 +813,11 @@ const SNAPSHOT_TREE = [
   "elif b=$(git rev-parse -q --verify 'HEAD^{tree}'); then :;",
   'else b=""; fi',
   'if [ -n "$b" ]; then',
-  '  GIT_INDEX_FILE="$idx" git read-tree "$b" || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git read-tree failed)" >&2; exit 4; }',
+  '  if [ -s "$cache" ] && cp "$cache" "$idx" 2>/dev/null && GIT_INDEX_FILE="$idx" git read-tree -m "$b" 2>/dev/null; then :;',
+  '  else',
+  '    rm -f "$idx"',
+  '    GIT_INDEX_FILE="$idx" git read-tree "$b" || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git read-tree failed)" >&2; exit 4; }',
+  '  fi',
   'fi',
   'GIT_INDEX_FILE="$idx" git add -A >/dev/null || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git add failed)" >&2; exit 4; }',
   // Listed into a file first: on the left of a pipe a failed listing would
@@ -812,7 +827,8 @@ const SNAPSHOT_TREE = [
   'GIT_INDEX_FILE="$idx" git update-index -z --add --remove --stdin < "$lst" || { rm -f "$idx" "$lst"; echo "could not snapshot the sandbox working tree (git update-index failed)" >&2; exit 4; }',
   'rm -f "$lst"',
   'now=$(GIT_INDEX_FILE="$idx" git write-tree) || { rm -f "$idx"; echo "could not snapshot the sandbox working tree (git write-tree failed)" >&2; exit 4; }',
-  'rm -f "$idx"',
+  // Kept for the next snapshot; losing it only costs speed.
+  'mv -f "$idx" "$cache" 2>/dev/null || rm -f "$idx"',
 ]
 
 /** Shell that records the tree in `$now` as the sync point. */

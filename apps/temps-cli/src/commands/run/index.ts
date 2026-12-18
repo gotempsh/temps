@@ -21,13 +21,14 @@
  * shim on PATH — can point at it unchanged.
  */
 
+import { randomBytes } from 'node:crypto'
 import { realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import type { Command } from 'commander'
 
 import { credentials, config, requireAuth } from '../../config/store.js'
 import { normalizeApiUrl } from '../../lib/api-client.js'
-import { readApiError, sandboxUrl } from '../sandbox/index.js'
+import { readApiError, SandboxApiError, sandboxUrl } from '../sandbox/index.js'
 import { agentArgs, agentSpec, missingCredentialWarning, sessionEnv } from './agents.js'
 import { CREATE_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, fetchWithDeadline, TRANSFER_TIMEOUT_MS } from './deadline.js'
 import { PathRewriter, RewriteChain, sameInJsonString } from './path-map.js'
@@ -330,6 +331,51 @@ async function removeNewSandbox(a: Api, id: string): Promise<string> {
     : `Could not remove the new sandbox ${id}; remove it with \`temps sandbox rm ${id}\`.`
 }
 
+/** How long to wait for a create whose answer was lost before giving up on removing it. */
+export const LOST_CREATE_WAIT_MS = 60_000
+const LOST_CREATE_POLL_MS = 2_000
+
+interface CreationStatus {
+  sandbox_id?: string | null
+  status?: 'running' | 'succeeded' | 'failed'
+}
+
+/**
+ * Find the sandbox a create made after its answer was lost, by the
+ * `creation_id` this run sent, and remove it: it was never linked, so
+ * nothing would ever use or remove it otherwise. Waits (bounded) for a
+ * create still running, since a sandbox cannot be removed mid-create.
+ * Returns what happened, for the error report.
+ */
+export async function settleLostCreate(
+  a: Api,
+  creationId: string,
+  opts: { waitMs?: number; pollMs?: number } = {},
+): Promise<string> {
+  const deadline = Date.now() + (opts.waitMs ?? LOST_CREATE_WAIT_MS)
+  const unknown =
+    'The server may still have created the sandbox; if `temps sandbox list` shows one you did not expect, ' +
+    'remove it with `temps sandbox rm <id>`.'
+  let last: CreationStatus | undefined
+  for (;;) {
+    // api-coverage: GET /v1/sandboxes/creations/{creation_id}
+    const seen = await request<CreationStatus>(a, `/creations/${encodeURIComponent(creationId)}`).then(
+      (r) => r,
+      () => undefined,
+    )
+    // Only an answer saying so means nothing was created; a failed lookup
+    // says nothing either way.
+    if (seen === null) return `No sandbox was created (the server has no record of create ${creationId}).`
+    if (seen) last = seen
+    if ((last && last.status !== 'running') || Date.now() >= deadline) break
+    await new Promise((r) => setTimeout(r, opts.pollMs ?? LOST_CREATE_POLL_MS))
+  }
+  if (!last) return unknown
+  if (last.status === 'failed' && !last.sandbox_id) return 'The create failed on the server; no sandbox was left.'
+  if (!last.sandbox_id) return unknown
+  return removeNewSandbox(a, last.sandbox_id)
+}
+
 /** Exits the process; replaced in tests. */
 export const processControl = {
   exit(code: number): void {
@@ -385,15 +431,28 @@ async function createAndSeed(
   const body: Record<string, unknown> = { lifecycle: 'workspace', name: sandboxName(ws) }
   if (opts.image) body.image = opts.image
   if (opts.backend) body.backend = opts.backend
+  // Ours alone (random, and creates are tracked per user), so a create
+  // whose answer never arrived can still be found and removed.
+  const creationId = `temps-run-${randomBytes(12).toString('hex')}`
+  body.creation_id = creationId
   const creating = request<{ sandbox: SandboxInfo }>(
     a,
     '',
     { method: 'POST', body: JSON.stringify(body) },
     CREATE_TIMEOUT_MS,
-  ).then((created) => {
-    setup.created = created?.sandbox
-    return created
-  })
+  ).then(
+    (created) => {
+      setup.created = created?.sandbox
+      return created
+    },
+    async (err: Error) => {
+      // A request the server turned down created nothing. Anything else (a
+      // timeout, a dropped connection, a gateway error) may have: the
+      // server finishes a create even when its caller is gone.
+      if (err instanceof SandboxApiError && err.status >= 400 && err.status < 500) throw err
+      throw new Error(`${err.message}\n${await settleLostCreate(a, creationId)}`)
+    },
+  )
   setup.creating = creating
   const created = await creating
   if (!created) throw new Error('Creating the sandbox returned 404; is this server new enough?')
@@ -622,26 +681,30 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
   const staged = commandFile(tab)
   await writeFile(a, sbx.id, staged, Buffer.from(commandScript(cmd)))
 
-  // Started only now that the agent is about to run, so no sync touches the
-  // checkout for a run that never started. Nothing between here and
+  // Started only once the sandbox confirms the agent launched, so no sync
+  // touches the checkout for a run that never started (a refused
+  // connection, a handshake still pending). Nothing between here and
   // `clearInterval` below throws: the session's own errors are caught.
   let syncing = false
-  const syncTimer =
-    managed && ws.isGit && syncSecs > 0
-      ? setInterval(() => {
-          if (syncing) return
-          syncing = true
-          void pull(a, sbx, ws, { quiet: true, automatic: true })
-            .catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
-            .finally(() => {
-              syncing = false
-            })
-        }, syncSecs * 1000)
-      : null
+  let syncTimer: ReturnType<typeof setInterval> | null = null
+  let launched = false
+  const onLaunched = () => {
+    launched = true
+    if (syncTimer || !(managed && ws.isGit && syncSecs > 0)) return
+    syncTimer = setInterval(() => {
+      if (syncing) return
+      syncing = true
+      void pull(a, sbx, ws, { quiet: true, automatic: true })
+        .catch((e: Error) => log(`temps run: sync failed: ${e.message}`))
+        .finally(() => {
+          syncing = false
+        })
+    }, syncSecs * 1000)
+  }
 
   // A transport error ends the session like a lost connection: the
-  // periodic sync stops and the final one still runs, then the error is
-  // reported.
+  // periodic sync stops and, if the agent had started, the final one still
+  // runs; then the error is reported.
   let sessionError: Error | undefined
   const result = await runAgentSession({
     baseUrl: a.baseUrl,
@@ -652,6 +715,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     env,
     log,
     readyMarker: tty ? undefined : READY_MARKER,
+    onLaunched,
     mapIn: mapPaths ? inboundPaths(ws.root, logicalRoot(cwd, ws.root), sbx.cwd) : undefined,
     mapOut: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
     mapErr: mapPaths ? new PathRewriter(sbx.cwd, logicalRoot(cwd, ws.root)) : undefined,
@@ -663,7 +727,7 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     },
   }).catch((e: Error): SessionResult => {
     sessionError = e
-    return { code: 1, programExited: false, detached: false, lost: true }
+    return { code: 1, programExited: false, detached: false, lost: true, launched }
   })
 
   if (syncTimer) clearInterval(syncTimer)
@@ -679,6 +743,13 @@ export async function runAction(agent: string, args: string[], opts: RunOptions)
     log(`temps run: detached; the agent keeps running in ${sbx.id} (tab ${tab}).`)
   } else if (syncing) {
     log(`temps run: a sync of ${sbx.id} is still running; skipping the final one. Run \`temps sandbox pull\` later.`)
+  } else if (!result.launched) {
+    // The agent never ran, so nothing it did needs bringing back; changes an
+    // earlier run left (say with --no-pull) stay in the sandbox until a
+    // deliberate `temps sandbox pull`.
+    if (managed && ws.isGit && opts.pull !== false) {
+      log(`temps run: the agent never started in ${sbx.id}; nothing was synced.`)
+    }
   } else if (managed && ws.isGit && opts.pull !== false) {
     // After a lost connection too: what the agent changed so far comes back,
     // and a later pull picks up the rest.

@@ -124,6 +124,11 @@ export interface SessionOptions {
   mapIn?: StreamRewriter
   mapOut?: StreamRewriter
   mapErr?: StreamRewriter
+  /**
+   * Called once the sandbox shows the agent's tab is running (its `ready`
+   * event, output, or exit status). Before that the run may never start.
+   */
+  onLaunched?: () => void
   /** Override {@link STOP_GRACE_MS} (tests). */
   stopGraceMs?: number
   /** Override {@link READY_TIMEOUT_MS} (tests). */
@@ -141,6 +146,8 @@ export interface SessionResult {
   detached: boolean
   /** The connection ended before the agent exited and nobody asked it to. */
   lost: boolean
+  /** The sandbox confirmed the agent's tab started (see {@link SessionOptions.onLaunched}). */
+  launched: boolean
 }
 
 export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
@@ -173,6 +180,12 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
     let ready = !piped
     let readyTimer: ReturnType<typeof setTimeout> | undefined
     let startTimedOut = false
+    let launched = false
+    const markLaunched = () => {
+      if (launched) return
+      launched = true
+      opts.onLaunched?.()
+    }
     let preReady = Buffer.alloc(0)
     const marker = opts.readyMarker ? Buffer.from(opts.readyMarker, 'utf8') : null
     const frames = new FrameDecoder()
@@ -369,7 +382,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
             `it may still be running (tab ${opts.tab}).`,
         )
       }
-      resolve({ code: lost ? code || 1 : code, programExited, detached, lost })
+      resolve({ code: lost ? code || 1 : code, programExited, detached, lost, launched })
     }
 
     for (const s of signals) process.on(s, onSignal)
@@ -408,6 +421,7 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
       // tab's other session.
       if (rejectedReattach) return
       if (isBinary) {
+        markLaunched()
         if (!piped) {
           // Same bound as piped output: a slow terminal pauses the socket.
           write(process.stdout, undefined, data)
@@ -453,8 +467,11 @@ export function runAgentSession(opts: SessionOptions): Promise<SessionResult> {
           detached = true
           code = 1
           socket.close()
+        } else {
+          markLaunched()
         }
       } else if (event.type === 'exit') {
+        markLaunched()
         // Exited before the helper started (a missing directory or perl):
         // what it printed explains why.
         if (!ready && preReady.length > 0) process.stderr.write(preReady)

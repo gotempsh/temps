@@ -86,7 +86,7 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     })
     expect(r.stdout).toBe('{"type":"result"}\n')
     expect(r.stderr).toBe('warning: something\n')
-    expect(r.result).toEqual({ code: 7, programExited: true, detached: false, lost: false })
+    expect(r.result).toEqual({ code: 7, programExited: true, detached: false, lost: false, launched: true })
   })
 
   test('a connection that drops before the agent exits is a failure, not a detach', async () => {
@@ -212,6 +212,45 @@ describe.skipIf(process.stdin.isTTY === true)('piped session', () => {
     expect(r.logs.join('\n')).toContain('already running')
     expect(r.stdout).toBe('')
     expect(stops).toBe(0)
+    // Someone else's run: this one never launched anything.
+    expect(r.result.launched).toBe(false)
+  })
+
+  test('a tab the server refuses to open is not reported as launched', async () => {
+    let launches = 0
+    const r = await session(
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'error', message: 'too many terminals' }))
+        ws.close()
+      },
+      { onLaunched: () => launches++ },
+    )
+    expect(r.result.code).toBe(1)
+    expect(r.result.launched).toBe(false)
+    expect(launches).toBe(0)
+  })
+
+  test("the server's ready event reports the launch once, before any output", async () => {
+    const seen: string[] = []
+    const r = await session(
+      (ws) => {
+        ws.send(JSON.stringify({ type: 'ready', existed: false }))
+        ws.send(Buffer.from(READY_MARKER))
+        ws.send(encodeOutputFrame(FRAME_EXIT, 0, Buffer.from('0')))
+        ws.send(JSON.stringify({ type: 'exit', code: 0 }))
+        ws.close()
+      },
+      {
+        onLaunched: () => seen.push('launched'),
+        stdoutWrite: () => {
+          seen.push('output')
+          return true
+        },
+      },
+    )
+    expect(r.result.launched).toBe(true)
+    expect(seen.filter((s) => s === 'launched')).toEqual(['launched'])
+    expect(seen[0]).toBe('launched')
   })
 })
 
