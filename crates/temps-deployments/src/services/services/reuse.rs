@@ -505,6 +505,59 @@ impl DeploymentService {
         builder
     }
 
+    /// Publish `DeploymentFailed` for a promotion or rollback that failed,
+    /// as the build pipeline does for its deployments, so the failure
+    /// reaches the alarm listener, webhooks and pull request comments. Call
+    /// it once, where the deployment is marked failed. The event carries
+    /// the classified cause, not `reason`: that can hold container output or
+    /// a probed URL with a credential, and webhooks and plugins forward the
+    /// event as it is. A lookup or queue failure is logged: the deployment
+    /// still shows as failed.
+    pub(super) async fn publish_reuse_failure(&self, deployment_id: i32, reason: &str) {
+        let found = deployments::Entity::find_by_id(deployment_id)
+            .find_also_related(environments::Entity)
+            .one(self.db.as_ref())
+            .await;
+        let (deployment, environment) = match found {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                warn!(
+                    deployment_id,
+                    "Failed promotion or rollback deployment disappeared; DeploymentFailed not published"
+                );
+                return;
+            }
+            Err(error) => {
+                warn!(
+                    deployment_id,
+                    error = %error,
+                    "Could not load the failed promotion or rollback deployment; DeploymentFailed not published"
+                );
+                return;
+            }
+        };
+        let event = temps_core::Job::DeploymentFailed(temps_core::DeploymentFailedJob {
+            deployment_id,
+            project_id: deployment.project_id,
+            environment_id: deployment.environment_id,
+            environment_name: environment
+                .map(|environment| environment.name)
+                .unwrap_or_default(),
+            error_message: crate::services::failure_classifier::describe_failure(
+                Some(reason),
+                Some(deployment.project_id),
+            )
+            .map(|failure| failure.title),
+        });
+        if let Err(error) = self.queue_service.send(event).await {
+            warn!(
+                deployment_id,
+                error = %error,
+                "Failed to publish DeploymentFailed for a failed promotion or rollback"
+            );
+        }
+    }
+
     pub(super) async fn fail_reuse_deployment(
         &self,
         deployment_id: i32,
@@ -531,7 +584,10 @@ impl DeploymentService {
             .await;
 
         match update {
-            Ok(result) if result.rows_affected == 1 => DeploymentError::Other(reason),
+            Ok(result) if result.rows_affected == 1 => {
+                self.publish_reuse_failure(deployment_id, &reason).await;
+                DeploymentError::Other(reason)
+            }
             Ok(_) => match deployments::Entity::find_by_id(deployment_id)
                 .one(self.db.as_ref())
                 .await
@@ -542,6 +598,9 @@ impl DeploymentService {
                         "cancelled" | "stopped" | "completed" | "deployed" | "failed"
                     ) =>
                 {
+                    // Whoever recorded the terminal state published it: a
+                    // failed deploy step does, and so does an earlier call
+                    // of this function for the same promotion or rollback.
                     DeploymentError::Other(format!(
                         "{reason}; terminal state '{}' was preserved{}",
                         deployment.state,

@@ -1399,6 +1399,18 @@ impl AlarmService {
         self.resolve_firing_alarms(alarms, alarm_type).await
     }
 
+    /// [`Self::resolve_open_alarms`] without the recovery notification, for
+    /// alarms fired with [`Self::fire_alarm_silent`] whose opening nobody
+    /// was told about. `Job::AlarmResolved` is still emitted.
+    pub async fn resolve_open_alarms_silent(
+        &self,
+        alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.close_firing_alarms(alarms, alarm_type, None, false)
+            .await
+    }
+
     /// Whether a firing or acknowledged alarm of `alarm_type` is open for
     /// `node_id`, so a monitor raises a condition once, not every pass.
     pub async fn has_open_node_alarm(
@@ -1459,6 +1471,20 @@ impl AlarmService {
         firing_alarms: Vec<alarms::Model>,
         alarm_type: AlarmType,
         condition: Option<AlarmCondition>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        self.close_firing_alarms(firing_alarms, alarm_type, condition, true)
+            .await
+    }
+
+    /// Close `firing_alarms` (those also matching `condition`), emitting
+    /// `Job::AlarmResolved` for each one closed and, when `notify`, its
+    /// recovery notification.
+    async fn close_firing_alarms(
+        &self,
+        firing_alarms: Vec<alarms::Model>,
+        alarm_type: AlarmType,
+        condition: Option<AlarmCondition>,
+        notify: bool,
     ) -> Result<Vec<i32>, AlarmError> {
         if firing_alarms.is_empty() {
             return Ok(Vec::new());
@@ -1531,7 +1557,9 @@ impl AlarmService {
                 );
             }
 
-            self.send_resolved_notification(alarm, None).await;
+            if notify {
+                self.send_resolved_notification(alarm, None).await;
+            }
         }
 
         Ok(resolved.into_iter().map(|alarm| alarm.id).collect())

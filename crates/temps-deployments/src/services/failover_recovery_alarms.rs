@@ -12,7 +12,10 @@
 //! trigger is `failover_recovery` raises a critical `DeploymentFailed` alarm
 //! naming the environment, the deployment it replaced and why it failed. A
 //! later successful deployment of the environment closes it, together with
-//! any "can't fail over" alarm about the environment.
+//! any "can't fail over" alarm about the environment. The alarms
+//! [`super::DeploymentFailureAlarms`] raised for the environment's other
+//! failed deployments are left to that listener, which closes only those of
+//! deployments no newer than the one that succeeded.
 //!
 //! Event-driven on purpose: a periodic scan for failed recoveries would read
 //! the deployments table every tick with no index to bound it. One lookup per
@@ -22,21 +25,19 @@
 
 use std::sync::Arc;
 
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
 use temps_core::retry::RetryConfig;
 use temps_core::{DeploymentFailedJob, DeploymentSucceededJob, Job, JobQueue, QueueError};
-use temps_entities::{deployments, projects};
+use temps_entities::{alarms, deployments, projects};
 use temps_monitoring::alarm_service::{
     AlarmError, AlarmService, AlarmSeverity, AlarmType, FireAlarmRequest,
 };
 use tracing::{debug, error, info, warn};
 
+use super::failure_classifier::describe_failure;
+
 /// `context_vars.trigger` of a deployment queued by failover recovery.
 const FAILOVER_RECOVERY_TRIGGER: &str = "failover_recovery";
-
-/// Longest failure reason quoted in an alarm; the deployment's logs have the
-/// rest.
-const MAX_REASON_CHARS: usize = 500;
 
 /// Attempts per event: a database blip must not lose an alarm, and a
 /// database that stays down must not hold up the events behind it for long
@@ -99,7 +100,7 @@ pub struct FailoverRecoveryAlarms {
 }
 
 /// The deployment a failover recovery replaced, when `deployment` is one.
-fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
+pub(crate) fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
     let context = deployment.context_vars.as_ref()?;
     if context.get("trigger").and_then(serde_json::Value::as_str) != Some(FAILOVER_RECOVERY_TRIGGER)
     {
@@ -112,17 +113,9 @@ fn recovery_of(deployment: &deployments::Model) -> Option<Option<i64>> {
     )
 }
 
-fn shortened(reason: &str) -> String {
-    let reason = reason.trim();
-    if reason.chars().count() <= MAX_REASON_CHARS {
-        return reason.to_string();
-    }
-    let mut short: String = reason.chars().take(MAX_REASON_CHARS).collect();
-    short.push('…');
-    short
-}
-
-/// The alarm for a failed recovery deployment.
+/// The alarm for a failed recovery deployment. It names the classified
+/// cause and its fix, never the raw reason: that can hold container output
+/// or a probed URL, and credentials in them.
 pub(crate) fn failed_recovery_alarm(
     deployment: &deployments::Model,
     replaced_deployment_id: Option<i64>,
@@ -135,9 +128,15 @@ pub(crate) fn failed_recovery_alarm(
         .cancelled_reason
         .as_deref()
         .or(event_reason)
-        .filter(|reason| !reason.trim().is_empty())
-        .map(shortened)
-        .unwrap_or_else(|| "no reason was recorded".to_string());
+        .filter(|reason| !reason.trim().is_empty());
+    let cause = match describe_failure(reason, Some(deployment.project_id)) {
+        Some(failure) => format!(
+            ": {}. {}",
+            failure.title.trim_end_matches('.'),
+            failure.remediation
+        ),
+        None => "; no reason was recorded.".to_string(),
+    };
     let replaced = replaced_deployment_id
         .map(|id| format!(" to replace deployment {id}"))
         .unwrap_or_default();
@@ -152,8 +151,8 @@ pub(crate) fn failed_recovery_alarm(
         title: format!("Failover recovery of {label} failed"),
         message: format!(
             "A node went offline and Temps redeployed {label}{replaced}, but the recovery \
-             deployment {id} failed: {reason}. Nothing retries it: {label} may have no running \
-             replica until it is redeployed. Read the deployment's logs at \
+             deployment {id} failed{cause} Nothing retries it: {label} may have no running \
+             replica until it is redeployed. Read the full error in the deployment's logs at \
              /projects/{project_slug}/deployments/{id}, fix the cause (for example a placement \
              that only allows offline nodes), then redeploy.",
             id = deployment.id,
@@ -297,6 +296,34 @@ impl FailoverRecoveryAlarms {
         Ok(true)
     }
 
+    /// The open failed-recovery alarms of the environment `event` names:
+    /// its `DeploymentFailed` alarms that [`super::DeploymentFailureAlarms`]
+    /// did not raise. That listener closes its own, only up to the
+    /// deployment that succeeded; this one handles the events on its own
+    /// schedule, and could otherwise close a newer deployment's failure with
+    /// an older success.
+    async fn resolve_recovery_alarms(
+        &self,
+        event: &DeploymentSucceededJob,
+    ) -> Result<Vec<i32>, AlarmError> {
+        let open: Vec<alarms::Model> = alarms::Entity::find()
+            .filter(alarms::Column::ProjectId.eq(event.project_id))
+            .filter(alarms::Column::EnvironmentId.eq(event.environment_id))
+            .filter(alarms::Column::AlarmType.eq(AlarmType::DeploymentFailed.as_str()))
+            .filter(alarms::Column::Status.is_in(["firing", "acknowledged"]))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .filter(|alarm| !super::deployment_failure_alarms::raised_by_failure_alarms(alarm))
+            .collect();
+        if open.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.alarm_service
+            .resolve_open_alarms(open, AlarmType::DeploymentFailed)
+            .await
+    }
+
     /// A successful deployment ends the environment's failed-recovery and
     /// "can't fail over" alarms: it runs again.
     pub async fn on_deployment_succeeded(
@@ -304,16 +331,24 @@ impl FailoverRecoveryAlarms {
         event: &DeploymentSucceededJob,
     ) -> Result<(), FailoverRecoveryAlarmError> {
         for alarm_type in [AlarmType::DeploymentFailed, AlarmType::NodeFailover] {
-            let closed = self
-                .alarm_service
-                .resolve_environment_alarms(event.project_id, event.environment_id, alarm_type)
-                .await
-                .map_err(|source| FailoverRecoveryAlarmError::Resolve {
-                    project_id: event.project_id,
-                    environment_id: event.environment_id,
-                    deployment_id: event.deployment_id,
-                    source,
-                })?;
+            let closed = match alarm_type {
+                AlarmType::DeploymentFailed => self.resolve_recovery_alarms(event).await,
+                _ => {
+                    self.alarm_service
+                        .resolve_environment_alarms(
+                            event.project_id,
+                            event.environment_id,
+                            alarm_type,
+                        )
+                        .await
+                }
+            }
+            .map_err(|source| FailoverRecoveryAlarmError::Resolve {
+                project_id: event.project_id,
+                environment_id: event.environment_id,
+                deployment_id: event.deployment_id,
+                source,
+            })?;
             if !closed.is_empty() {
                 info!(
                     project_id = event.project_id,
@@ -479,7 +514,13 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("to replace deployment 41"), "{sql}");
-        assert!(sql.contains("is listed in"), "the failure reason: {sql}");
+        let failure = describe_failure(deployment(42, None).cancelled_reason.as_deref(), Some(3))
+            .expect("classified");
+        assert!(sql.contains(&failure.title), "the classified cause: {sql}");
+        assert!(
+            !sql.contains("worker-2"),
+            "the raw reason stays in the logs: {sql}"
+        );
         assert!(
             jobs.iter().any(|job| matches!(job, Job::AlarmFired(_))),
             "the alarm reaches notifications and webhooks"
@@ -586,14 +627,19 @@ mod tests {
     }
 
     #[test]
-    fn the_alarm_falls_back_to_the_event_reason_and_shortens_long_ones() {
+    fn the_alarm_falls_back_to_the_event_reason_and_never_quotes_it() {
         let mut failed = deployment(42, None);
         failed.cancelled_reason = None;
-        let long = "x".repeat(MAX_REASON_CHARS + 50);
-        let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some(&long));
-        assert!(alarm
-            .message
-            .contains(&format!("{}…", "x".repeat(MAX_REASON_CHARS))));
+        let event_reason = "Required job 'pull_external_image' failed: Failed to pull image \
+                            registry.example.test/team/app:missing: manifest unknown";
+        let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some(event_reason));
+        let failure = describe_failure(Some(event_reason), Some(3)).expect("classified");
+        assert!(alarm.message.contains(&failure.title), "{}", alarm.message);
+        assert!(
+            !alarm.message.contains("manifest unknown"),
+            "{}",
+            alarm.message
+        );
         assert!(!alarm.message.contains("to replace deployment"));
 
         let alarm = failed_recovery_alarm(&failed, None, "shop", "production", Some("  "));
@@ -604,6 +650,33 @@ mod tests {
         );
         assert_eq!(alarm.deployment_id, Some(42));
         assert_eq!(alarm.environment_id, Some(7));
+    }
+
+    /// Container output or a probed URL in the failure reason can carry a
+    /// credential the masking does not know; the critical notification
+    /// never quotes the reason.
+    #[test]
+    fn a_credential_in_the_failure_reason_never_reaches_the_recovery_alarm() {
+        let secret = "s3cr3t-T0ken-value";
+        for reason in [
+            format!(
+                "Required job 'deploy_compose' failed: service web is not ready: container \
+                 exited (1); last output:\n{secret}\nlistening failed"
+            ),
+            format!(
+                "Required job 'deploy_container' failed: health check timed out probing \
+                 /ready?token={secret}"
+            ),
+        ] {
+            let mut failed = deployment(42, None);
+            failed.cancelled_reason = Some(reason.clone());
+            let alarm =
+                failed_recovery_alarm(&failed, Some(41), "shop", "production", Some(&reason));
+            let metadata = alarm.metadata.expect("metadata").to_string();
+            for text in [&alarm.title, &alarm.message, &metadata] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
     }
 
     #[test]
@@ -624,6 +697,54 @@ mod tests {
             Some(None),
             "a source-bundle recovery may carry no source id"
         );
+    }
+
+    /// The other listener's alarm for a newer deployment's failure stays
+    /// open: this listener may handle an older success after that failure.
+    #[tokio::test]
+    async fn a_success_leaves_the_ordinary_failure_alarms_alone() {
+        let mut recovery = inserted_alarm(5);
+        recovery.status = "firing".to_string();
+        let mut ordinary = inserted_alarm(6);
+        ordinary.status = "firing".to_string();
+        ordinary.deployment_id = Some(44);
+        ordinary.metadata = Some(serde_json::json!({ "failure_kind": "deployment" }));
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![recovery, ordinary]])
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "id",
+                    sea_orm::Value::from(5),
+                )])]])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .append_query_results([Vec::<alarms::Model>::new()])
+                .into_connection(),
+        );
+        let alarms = Arc::new(AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            Arc::new(RecordingQueue::default()),
+        ));
+        FailoverRecoveryAlarms::new(db.clone(), alarms)
+            .on_deployment_succeeded(&DeploymentSucceededJob {
+                deployment_id: 43,
+                project_id: 3,
+                environment_id: 7,
+                environment_name: "production".to_string(),
+                commit_sha: None,
+                url: None,
+                health_check_path: None,
+            })
+            .await
+            .expect("resolved");
+        let log = Arc::try_unwrap(db)
+            .unwrap_or_else(|_| panic!("db still has owners"))
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("WHERE id IN (5)"), "{sql}");
+        assert!(!sql.contains("WHERE id IN (5, 6)"), "{sql}");
+        assert!(!sql.contains("WHERE id IN (6)"), "{sql}");
     }
 
     #[tokio::test]

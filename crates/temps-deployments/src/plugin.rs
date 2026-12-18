@@ -1056,6 +1056,14 @@ impl TempsPlugin for DeploymentsPlugin {
                 context.require_service::<temps_monitoring::AlarmService>(),
             ))
             .spawn(context.require_service::<dyn temps_core::JobQueue>());
+            // Every other failed deployment notifies through the alarm
+            // service, as the notification preferences ask.
+            std::sync::Arc::new(crate::services::DeploymentFailureAlarms::new(
+                context.require_service::<sea_orm::DatabaseConnection>(),
+                context.require_service::<temps_monitoring::AlarmService>(),
+                context.require_service::<temps_notifications::NotificationPreferencesService>(),
+            ))
+            .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
