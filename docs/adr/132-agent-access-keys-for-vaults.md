@@ -78,7 +78,10 @@ A key starts ordinary ADR-103 access sessions:
 - the session's consumer is the key's row in `access_consumers` (§7), and
   its link is the one created when the key was issued;
 - the bundle version is pinned at session start, and the lifetime is capped
-  by the bundle's `ttl_seconds`;
+  by the bundle's `ttl_seconds`, each service's maximum lifetime and the
+  key's own `expires_at`: a session's expiry is set to the earliest of them
+  when it starts, so no session outlives its key, whether or not it is
+  renewed;
 - the CLI renews a session before it expires; a renewal is refused once the
   key is revoked or expired;
 - revoking the key revokes its live sessions in the same transaction.
@@ -175,13 +178,25 @@ hypertable, `vault_access_events`, for sandboxes and agents alike:
 | `at`, `action`, `outcome`, `vault_id`, `target` | The event as emitted |
 | `session_id` | The event's session |
 | `consumer_kind`, `consumer_id` | The session: a sandbox ID or an API key ID |
-| `detail` | The event's details, which tokenless guarantees carry no secret material |
+| `detail` | The event's details, with the request path redacted (below) |
 
 "Who accessed it" is the session's consumer. For an agent, that is the key,
-joined at read time to its name and to the user who issued it.
+joined at read time to its name and to the user who issued it. Deleting an
+API key deletes its consumer row, so the name and the issuer are also kept
+in `access_consumer_attributions` (§7), which has no foreign key: events of a
+deleted key still say whose they were.
+
+- **Paths are redacted before they are stored.** Tokenless event details
+  carry no header, body or query string, but a path segment can carry a
+  secret (`/v1/<token>/...`). The shipper keeps a segment only when it is at
+  most 24 characters of lower-case ASCII letters, digits, `.`, `-` and `_`,
+  with at most 4 digits (`v1`, `messages`, `chat`, `completions`), and
+  replaces every other segment with `*`. Identifiers and tokens therefore
+  never reach the table; a test covers it.
 
 - The data plane already batches events. The shipper inserts each batch in
-  one statement through a bounded channel. When the channel is full it drops
+  one statement through a bounded channel, with `ON CONFLICT (event_id, at)
+  DO NOTHING`, so a retried batch adds no duplicate rows. When the channel is full it drops
   the batch, counts it in a metric and logs a warning; the proxy is never
   slowed.
 - Retention: 30 days, through a TimescaleDB retention policy.
@@ -278,6 +293,7 @@ outcome     text        NOT NULL,  -- success | denied | failure
 target      text,                  -- upstream host
 detail      jsonb       NOT NULL DEFAULT '{}'
 -- indexes: (vault_id, at DESC), (consumer_id, at DESC)
+-- unique: (event_id, at); a hypertable's unique index includes its time column
 ```
 
 No foreign keys, so deleting a key or a sandbox keeps its history; consumer
@@ -285,6 +301,19 @@ IDs are deterministic (`consumer_sandbox_<id>`, `consumer_api_key_<id>`), so
 old rows still say who they were. The existing `access_vault_audit_events`
 does not fit: it indexes management entries in `audit_logs` by vault, one
 row per admin action, not one per brokered request.
+
+**New: `access_consumer_attributions`**, the name and issuer of an agent
+key's consumer, kept after the key is deleted:
+
+```sql
+consumer_id text        PRIMARY KEY,  -- consumer_api_key_<id>, no foreign key
+name        text        NOT NULL,     -- the key's name, updated on rename
+issued_by   integer,                  -- api_keys.created_by_user_id
+recorded_at timestamptz NOT NULL DEFAULT now()
+```
+
+A trigger on `api_keys` writes it when a `tkv_` key is inserted or renamed.
+The access log reads the live key first and this row when the key is gone.
 
 **Changed: `api_keys`**
 

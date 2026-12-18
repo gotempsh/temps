@@ -27,8 +27,11 @@
 //! this) amends its recorded revision; the strict "revisions never change"
 //! rule arrives with the code that reads them (ADR-131, phase 2).
 //!
-//! `down` drops the tables. It refuses once a revision recorded after the
-//! upgrade exists, because that history cannot be rebuilt.
+//! `down` drops the tables. It refuses when `up` could not rebuild what it
+//! would drop: a revision recorded after the upgrade; a recovered revision
+//! whose source grant or session is gone (a sandbox deletion cascades its
+//! grants away) or no longer matches; or a vault whose membership rows no
+//! longer match its `service_ids`.
 
 use sea_orm_migration::prelude::*;
 
@@ -195,20 +198,57 @@ INSERT INTO access_vault_services(vault_id, service_id)
 
 const DOWN: &str = r#"
 DO $$
-DECLARE services_recorded bigint := 0; bundles_recorded bigint := 0;
+DECLARE
+ services_recorded bigint := 0; bundles_recorded bigint := 0;
+ services_lost bigint := 0; bundles_lost bigint := 0; vaults_lost bigint := 0;
 BEGIN
  IF to_regclass('access_service_revisions') IS NOT NULL THEN
   SELECT count(*) INTO services_recorded FROM access_service_revisions r
    JOIN sandbox_access_services s ON s.id = r.service_id
    WHERE NOT r.recovered AND r.revision <> s.version;
+  -- `up` recovers a revision from its earliest grant's snapshot.
+  SELECT count(*) INTO services_lost FROM access_service_revisions r
+   WHERE r.recovered AND r.policy IS DISTINCT FROM (
+    SELECT g.policy_snapshot FROM sandbox_service_grants g
+    JOIN sandbox_access_services s ON s.id = g.service_id
+    WHERE g.service_id = r.service_id AND g.service_version = r.revision
+      AND g.service_version < s.version
+    ORDER BY g.created_at, g.id LIMIT 1);
  END IF;
  IF to_regclass('access_bundle_revisions') IS NOT NULL THEN
   SELECT count(*) INTO bundles_recorded FROM access_bundle_revisions r
    JOIN access_bundles b ON b.id = r.bundle_id
    WHERE NOT r.recovered AND r.revision <> b.version;
+  -- `up` recovers a revision from its earliest session: its name, vault,
+  -- and the services of that session's grants.
+  SELECT count(*) INTO bundles_lost FROM access_bundle_revisions r
+   JOIN access_bundles b ON b.id = r.bundle_id
+   LEFT JOIN LATERAL (
+    SELECT s.bundle_name, s.vault_id, s.grant_ids FROM access_sessions s
+    WHERE s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
+      AND s.bundle_version < b.version
+    ORDER BY s.created_at, s.id LIMIT 1) first_session ON true
+   WHERE r.recovered AND (
+    first_session.grant_ids IS NULL
+    OR first_session.bundle_name IS DISTINCT FROM r.name
+    OR first_session.vault_id IS DISTINCT FROM r.vault_id
+    OR ARRAY(SELECT DISTINCT g.service_id FROM sandbox_service_grants g
+             WHERE g.id = ANY (first_session.grant_ids) ORDER BY 1)
+       IS DISTINCT FROM
+       ARRAY(SELECT m.service_id FROM access_bundle_revision_services m
+             WHERE m.bundle_id = r.bundle_id AND m.revision = r.revision ORDER BY 1));
+ END IF;
+ IF to_regclass('access_vault_services') IS NOT NULL THEN
+  SELECT count(*) INTO vaults_lost FROM access_vaults v
+   WHERE ARRAY(SELECT DISTINCT x FROM unnest(v.service_ids) AS x ORDER BY 1)
+     IS DISTINCT FROM
+     ARRAY(SELECT m.service_id FROM access_vault_services m WHERE m.vault_id = v.id ORDER BY 1);
  END IF;
  IF services_recorded > 0 OR bundles_recorded > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service and % bundle revisions were recorded since the upgrade and cannot be rebuilt', services_recorded, bundles_recorded;
+ END IF;
+ IF services_lost > 0 OR bundles_lost > 0 OR vaults_lost > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service and % bundle revisions recovered at the upgrade, and the membership of % vaults, no longer match the grants, sessions and vaults they were rebuilt from', services_lost, bundles_lost, vaults_lost;
  END IF;
 END $$;
 DROP TRIGGER IF EXISTS access_vault_services_sync ON access_vaults;
@@ -351,6 +391,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             ["consumer_sandbox_9941", "consumer_sandbox_9943"]
         );
 
+        // Deleting sandbox 9942 took grant_v2 with it, the only source of
+        // the recovered svc_one revision 2: a downgrade would lose it.
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("1 service and 0 bundle revisions recovered at the upgrade, and the membership of 0 vaults"),
+            "{refused}"
+        );
+        assert_eq!(rows(&db, SERVICE_REVISIONS).await.len(), 4, "nothing was dropped");
+
         // Edits through the service code always move the version: each one
         // is a new revision and leaves the earlier ones as they were.
         db.execute_unprepared(
@@ -392,6 +441,63 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "{refused}"
         );
 
+        test.cleanup().await;
+    }
+
+    /// A recovered bundle revision whose session or grants are gone, and a
+    /// vault whose membership rows disagree with its array, are refused.
+    #[tokio::test]
+    async fn recovered_bundle_history_and_membership_that_cannot_be_rebuilt_are_refused() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model downgrade: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+
+        // The grant of the session bundle_a revision 1 was rebuilt from goes:
+        // that revision's services, and svc_one revision 1, are lost.
+        db.execute_unprepared("DELETE FROM sandbox_service_grants WHERE id = 'grant_v1'")
+            .await
+            .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("1 service and 1 bundle revisions recovered at the upgrade"),
+            "{refused}"
+        );
+
+        // The session itself goes: the revision cannot be rebuilt at all.
+        db.execute_unprepared("DELETE FROM access_sessions WHERE id = 'session_v1'")
+            .await
+            .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(refused.contains("1 bundle revisions recovered"), "{refused}");
+
+        // Membership rows written outside the array (by newer code) cannot be
+        // rebuilt from it either.
+        db.execute_unprepared(
+            "DELETE FROM access_bundle_revisions WHERE recovered; \
+             DELETE FROM access_service_revisions WHERE recovered; \
+             INSERT INTO access_vault_services(vault_id, service_id) VALUES ('vault_a', 'svc_three')",
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(refused.contains("the membership of 1 vaults"), "{refused}");
+
+        // Back in step, the downgrade goes through.
+        db.execute_unprepared("DELETE FROM access_vault_services WHERE service_id = 'svc_three'")
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
         test.cleanup().await;
     }
 }
