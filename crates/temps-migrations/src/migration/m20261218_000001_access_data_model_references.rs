@@ -193,6 +193,9 @@ END $$;
 fn down_sql() -> String {
     format!(
         r#"
+-- Hold off new consumers until the downgrade is done, so none is created
+-- between the check and the drop of the column it needs.
+LOCK TABLE access_consumers IN SHARE ROW EXCLUSIVE MODE;
 DO $$ DECLARE agents bigint; BEGIN
  SELECT count(*) INTO agents FROM access_consumers WHERE kind = 'api_key';
  IF agents > 0 THEN
@@ -509,6 +512,30 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
         // Without it, down restores the previous schema and up is repeatable.
         db.execute_unprepared("DELETE FROM api_keys WHERE id=9951").await.unwrap();
         assert!(strings(&db, "SELECT id FROM access_consumers WHERE kind='api_key'").await.is_empty());
+
+        // One created while the downgrade runs is seen by its check, not
+        // left behind without the column that names its key.
+        {
+            use sea_orm::TransactionTrait;
+            let creation = db.begin().await.unwrap();
+            creation
+                .execute_unprepared(
+                    "INSERT INTO api_keys(id,name,key_hash,key_prefix,user_id,role_type) VALUES(9952,'Racing agent','hash-refs-race','tk_race',9951,'admin'); \
+                     INSERT INTO access_consumers(id,kind,api_key_id) VALUES('consumer_api_key_9952','api_key',9952)",
+                )
+                .await
+                .unwrap();
+            let downgrade = tokio::spawn({
+                let db = db.clone();
+                async move { Migration.down(&SchemaManager::new(db.as_ref())).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(!downgrade.is_finished(), "the downgrade waits for the new consumer");
+            creation.commit().await.unwrap();
+            let refused = downgrade.await.unwrap().unwrap_err().to_string();
+            assert!(refused.contains("1 API key consumers exist"), "{refused}");
+            db.execute_unprepared("DELETE FROM api_keys WHERE id=9952").await.unwrap();
+        }
         Migration.down(&manager).await.unwrap();
         assert_eq!(relkind(&db, "sandbox_service_grants").await, "r");
         assert_eq!(relkind(&db, "access_grants").await, "-");
