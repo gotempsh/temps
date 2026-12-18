@@ -381,14 +381,35 @@ fn repository_root_path(
     if provider.provider_type.eq_ignore_ascii_case("github") {
         String::new()
     } else {
-        base.path().trim_end_matches('/').to_ascii_lowercase()
+        base.path().trim_end_matches('/').to_string()
     }
+}
+
+/// Does `provider` resolve repository paths without regard to case? GitHub
+/// (github.com and GitHub Enterprise Server) and GitLab.com document owner
+/// and repository names as case-insensitive. Any other server -- a generic
+/// git server, a self-hosted GitLab, Gitea or Bitbucket Server -- may serve
+/// `acme/api` and `Acme/API` as two repositories, so its paths are compared
+/// exactly.
+fn repository_paths_ignore_case(
+    provider: &temps_entities::git_providers::Model,
+    base: &url::Url,
+) -> bool {
+    if provider.provider_type.eq_ignore_ascii_case("github") {
+        return true;
+    }
+    provider.provider_type.eq_ignore_ascii_case("gitlab")
+        && base
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("gitlab.com"))
 }
 
 /// Does `clone_url` address exactly the repository `owner/name` at
 /// `provider`? Same origin as the provider, path `<repository root>/<owner>/
 /// <name>` with an optional `.git` ([`repository_root_path`]), no query or
-/// fragment, compared without case as providers resolve paths.
+/// fragment. The path is compared without case only on a provider that
+/// documents it as case-insensitive ([`repository_paths_ignore_case`]);
+/// elsewhere it must match exactly.
 ///
 /// It confirms an address Temps already has for the project's repository --
 /// the one its provider answered with, or the one stored on a project whose
@@ -417,15 +438,19 @@ pub(super) fn clone_url_names_repository(
     {
         return false;
     }
-    let path = clone.path().trim_end_matches('/').to_ascii_lowercase();
-    let path = path.strip_suffix(".git").unwrap_or(&path);
+    let path = clone.path().trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
     let expected = format!(
         "{}/{}/{}",
         repository_root_path(provider, &base),
-        owner.trim_matches('/').to_ascii_lowercase(),
-        name.trim_matches('/').to_ascii_lowercase()
+        owner.trim_matches('/'),
+        name.trim_matches('/')
     );
-    path == expected
+    if repository_paths_ignore_case(provider, &base) {
+        path.eq_ignore_ascii_case(&expected)
+    } else {
+        path == expected
+    }
 }
 
 /// Where a project's workspace clones from, as a deployment of it would.
@@ -584,15 +609,33 @@ impl ProjectRepositoryGrant {
 }
 
 /// The HTTP-Basic pair for cloning with a connection's stored token: the
-/// username the provider expects with it (`oauth2` for GitLab, `x-token-auth`
-/// for Bitbucket, `x-access-token` otherwise), as a deployment of the same
-/// repository sends. The token goes in the password slot and is injected via
+/// username configured with a username-and-password credential when there
+/// is one, otherwise the username the provider type expects with a token
+/// (`oauth2` for GitLab, `x-token-auth` for Bitbucket, `x-access-token`
+/// otherwise). The token goes in the password slot and is injected via
 /// GIT_ASKPASS (never argv, never URL).
-pub(super) fn connection_clone_credentials(provider_type: &str, token: String) -> (String, String) {
-    (
-        GitProviderManager::clone_username_for_provider_type(provider_type).to_string(),
-        token,
-    )
+pub(super) fn connection_clone_credentials(
+    provider_type: &str,
+    basic_auth_username: Option<&str>,
+    token: String,
+) -> (String, String) {
+    let username = basic_auth_username
+        .map(str::trim)
+        .filter(|username| !username.is_empty())
+        .unwrap_or_else(|| GitProviderManager::clone_username_for_provider_type(provider_type));
+    (username.to_string(), token)
+}
+
+/// The username stored with `provider`'s username-and-password credential
+/// (`auth_method = "basic"`), if it has one. A server configured for Basic
+/// auth may accept only that username with the password.
+fn basic_auth_username(auth_config: serde_json::Value) -> Option<String> {
+    match serde_json::from_value::<temps_git::services::git_provider::AuthMethod>(auth_config) {
+        Ok(temps_git::services::git_provider::AuthMethod::BasicAuth { username, .. }) => {
+            Some(username)
+        }
+        _ => None,
+    }
 }
 
 /// Which rule let a stored connection authenticate a seed.
@@ -1115,8 +1158,33 @@ impl SandboxService {
                 reason: format!("resolve git token: {}", e),
             })?;
 
+        let basic_username = if provider.auth_method.eq_ignore_ascii_case("basic") {
+            let auth_config = self
+                .git_provider_manager
+                .decrypt_sensitive_data(&provider.auth_config)
+                .await
+                .map_err(|error| SandboxError::Validation {
+                    message: format!(
+                        "Git provider {} for connection {} has an unreadable credential: {}",
+                        provider.id, connection_id, error
+                    ),
+                })?;
+            let username = basic_auth_username(auth_config);
+            if username.is_none() {
+                tracing::warn!(
+                    provider_id = provider.id,
+                    connection_id,
+                    "git provider uses basic auth but stores no username; cloning with the \
+                     provider type's default username"
+                );
+            }
+            username
+        } else {
+            None
+        };
         Ok(ConnectionCreds::Resolved(connection_clone_credentials(
             &provider.provider_type,
+            basic_username.as_deref(),
             token,
         )))
     }

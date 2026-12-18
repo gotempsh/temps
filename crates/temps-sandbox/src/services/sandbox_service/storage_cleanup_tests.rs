@@ -2132,6 +2132,77 @@ fn a_clone_url_names_a_repository_beneath_the_providers_repository_root() {
     }
 }
 
+#[test]
+fn a_clone_url_path_ignores_case_only_where_the_provider_does() {
+    // GitHub and GitLab.com treat owner and repository names as
+    // case-insensitive.
+    for provider in [
+        git_provider("github", None),
+        git_provider("github", Some("https://git.example.test")),
+        git_provider("gitlab", None),
+        git_provider("gitlab", Some("https://gitlab.com")),
+    ] {
+        let host = provider
+            .base_url
+            .as_deref()
+            .unwrap_or(if provider.provider_type == "github" {
+                "https://github.com"
+            } else {
+                "https://gitlab.com"
+            })
+            .to_string();
+        assert!(
+            clone_url_names_repository(&format!("{host}/Acme/API.git"), &provider, "acme", "api"),
+            "{host}"
+        );
+    }
+
+    // A generic or self-hosted server may serve `acme/api` and `Acme/API`
+    // as two repositories: only the exact path is the project's.
+    for provider in [
+        git_provider("generic", Some("https://git.example.test")),
+        git_provider("gitlab", Some("https://git.example.test")),
+        git_provider("gitea", Some("https://git.example.test")),
+    ] {
+        assert!(
+            clone_url_names_repository(
+                "https://git.example.test/acme/api.git",
+                &provider,
+                "acme",
+                "api"
+            ),
+            "{}",
+            provider.provider_type
+        );
+        for url in [
+            "https://git.example.test/Acme/api.git",
+            "https://git.example.test/acme/API.git",
+            "https://git.example.test/ACME/API",
+        ] {
+            assert!(
+                !clone_url_names_repository(url, &provider, "acme", "api"),
+                "{url} {}",
+                provider.provider_type
+            );
+        }
+    }
+
+    // A base path is matched exactly on a case-sensitive server too.
+    let served_under_path = git_provider("generic", Some("https://git.example.test/Git"));
+    assert!(clone_url_names_repository(
+        "https://git.example.test/Git/acme/api.git",
+        &served_under_path,
+        "acme",
+        "api"
+    ));
+    assert!(!clone_url_names_repository(
+        "https://git.example.test/git/acme/api.git",
+        &served_under_path,
+        "acme",
+        "api"
+    ));
+}
+
 /// A Git project with no connection, cloning `git_url` if it has one.
 fn project_without_connection(git_url: Option<&str>) -> projects::Model {
     let mut project = project_row(git_url);
@@ -2240,11 +2311,64 @@ fn a_connection_token_clones_with_the_username_its_provider_expects() {
         ("gitea", "x-access-token"),
     ] {
         assert_eq!(
-            connection_clone_credentials(provider_type, "repo-token".to_string()),
+            connection_clone_credentials(provider_type, None, "repo-token".to_string()),
             (username.to_string(), "repo-token".to_string()),
             "{provider_type}"
         );
     }
+}
+
+#[test]
+fn a_basic_auth_connection_clones_with_its_configured_username() {
+    for provider_type in ["generic", "bitbucket", "gitlab"] {
+        assert_eq!(
+            connection_clone_credentials(
+                provider_type,
+                Some("deploy-user"),
+                "app-password".to_string()
+            ),
+            ("deploy-user".to_string(), "app-password".to_string()),
+            "{provider_type}"
+        );
+    }
+    // A blank stored username falls back to the provider type's default.
+    assert_eq!(
+        connection_clone_credentials("generic", Some("  "), "app-password".to_string()),
+        ("x-access-token".to_string(), "app-password".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_generic_basic_auth_connection_resolves_its_stored_username() {
+    let mut provider = git_provider("generic", Some("https://git.example.test"));
+    provider.auth_method = "basic".to_string();
+    provider.auth_config =
+        serde_json::to_value(temps_git::services::git_provider::AuthMethod::BasicAuth {
+            username: "deploy-user".into(),
+            password: "unused-constructor-password".into(),
+        })
+        .expect("auth method serializes");
+    let connection = git_connection(Some(1), "app-password");
+    let data_root = unique_data_root("basic-auth-username");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // The connection and its provider for authorization, then
+        // get_connection_token's connection, provider and provider service.
+        .append_query_results([vec![connection.clone()]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![connection]])
+        .append_query_results([vec![provider.clone()]])
+        .append_query_results([vec![provider]])
+        .into_connection();
+
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let (username, password) = service
+        .resolve_connection_creds(1, 3, "https://git.example.test/acme/api.git", None)
+        .await
+        .expect("the caller's own basic-auth connection");
+
+    assert_eq!(username, "deploy-user");
+    assert_eq!(password, "app-password");
+    let _ = std::fs::remove_dir_all(&data_root);
 }
 
 #[test]
