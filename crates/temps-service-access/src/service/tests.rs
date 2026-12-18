@@ -476,6 +476,47 @@ async fn revoke_is_scoped_versioned_and_idempotent() {
         Err(AccessError::Conflict { .. })
     ));
 }
+/// The revocation commits before the policy is read for the response, so a
+/// failed read answers with the grant's copied policy instead of undoing it.
+#[tokio::test]
+async fn revoke_commits_when_the_service_revision_cannot_be_read() {
+    let mut revoked = grant();
+    revoked.version = 2;
+    revoked.revoked_at = Some(Utc::now());
+    let mock = db()
+        .append_query_results([vec![sandbox()]])
+        .append_query_results([vec![grant()]])
+        .append_query_results([vec![row()]])
+        .append_query_results([vec![revoked]])
+        .append_query_errors([DbErr::Custom("revision read error".into())]);
+    let connection = Arc::new(mock.into_connection());
+    let s = ServiceAccessService::new(
+        connection.clone(),
+        encryption(),
+        Arc::new(UnavailableTokenlessBroker),
+    );
+    let response = s
+        .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
+        .await
+        .unwrap();
+    assert_eq!(response.status, ServiceGrantStatus::Revoked);
+    assert_eq!(response.enforcement, GrantEnforcement::Stopping);
+    assert_eq!(response.version, 2);
+    assert_eq!(response.policy, policy());
+    drop(s);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(connection).unwrap().into_transaction_log()
+    );
+    let committed = log.find("COMMIT").expect("the revocation committed");
+    let read = log
+        .find("access_service_revisions")
+        .expect("the revision was read");
+    assert!(
+        committed < read,
+        "the revision is read after the commit: {log}"
+    );
+}
 #[tokio::test]
 async fn list_services_uses_bounded_page_and_stable_order() {
     let s = service(

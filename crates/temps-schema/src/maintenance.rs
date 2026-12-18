@@ -17,7 +17,9 @@ mod access_vault_indexes;
 mod audit_scope_indexes;
 mod vault_audit_backfill;
 
-pub use access_consumer_backfill::{run_access_consumer_backfill, AccessConsumerBackfillSummary};
+pub use access_consumer_backfill::{
+    run_access_consumer_backfill, run_access_consumer_backfill_until, AccessConsumerBackfillSummary,
+};
 pub(crate) use access_vault_indexes::prepare_consumer_constraints;
 pub use vault_audit_backfill::{run_vault_audit_backfill, VaultAuditBackfillSummary};
 

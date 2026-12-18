@@ -102,34 +102,53 @@ fn resolve_independent_proxy_gates(
 /// phase 2, in committed batches, retrying until it completes. Readers derive
 /// it from the sandbox meanwhile, so this only has to finish eventually.
 ///
-/// Scoped like the other maintenance tasks: a successor does not write before
-/// it is released, and the task stops when this process hands over.
+/// Sequenced by the handoff like the other maintenance tasks: a successor does
+/// not write before it is released. It is not dropped at handover, which could
+/// leave a batch's `COMMIT` in flight after the hold is gone; it watches the
+/// stop signal and returns between batches, so the hold lasts until the batch
+/// under way has committed or rolled back.
 fn access_consumer_backfill(
     gates: &temps_core::HandoffGates,
     db: Arc<sea_orm::DatabaseConnection>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
-    self_update::handoff::scoped(gates, "access consumer reference backfill", async move {
+    const NAME: &str = "access consumer reference backfill";
+    let stop = gates.stop.clone();
+    self_update::handoff::gated(gates, NAME, async move {
+        let stopping = || stop.is_fired();
         let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
         loop {
-            match temps_schema::run_access_consumer_backfill(db.as_ref()).await {
+            match temps_schema::run_access_consumer_backfill_until(db.as_ref(), &stopping).await {
                 Ok(summary) => {
                     if summary.sessions > 0 || summary.grants > 0 {
                         tracing::info!(
                             batches = summary.batches,
                             sessions = summary.sessions,
                             grants = summary.grants,
+                            stopped = summary.stopped,
                             "Filled the consumer reference of existing access sessions and grants"
                         );
                     }
-                    break;
+                    if summary.stopped {
+                        tracing::info!(
+                            task = NAME,
+                            "Stopped between batches so the new version can take it over"
+                        );
+                    }
+                    return;
                 }
                 Err(e) => {
+                    if stop.is_fired() {
+                        return;
+                    }
                     tracing::warn!(
                         retry_in = ?retry_delay,
                         error = %e,
                         "Access consumer reference backfill failed; retrying"
                     );
-                    tokio::time::sleep(retry_delay).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(retry_delay) => {}
+                        () = stop.wait() => return,
+                    }
                     retry_delay = next_post_migration_index_retry(retry_delay);
                 }
             }
@@ -2659,6 +2678,35 @@ mod post_migration_tests {
             .await
             .expect("the backfill stops when this process hands over")
             .unwrap();
+        assert!(
+            gates.stop.outstanding().is_empty(),
+            "it released its hold by returning"
+        );
+    }
+
+    /// Stopped before it starts a batch, the backfill returns on its own
+    /// without touching the database: it is never dropped mid-batch.
+    #[tokio::test]
+    async fn the_access_consumer_backfill_returns_between_batches_at_handover() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "present".to_string(),
+                    sea_orm::Value::from(true),
+                )])]])
+                .into_connection(),
+        );
+        let gates = temps_core::HandoffGates::successor();
+        gates.stop.fire();
+        let task = tokio::spawn(access_consumer_backfill(&gates, db.clone()));
+        gates.start.fire();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the backfill returns once it sees the stop")
+            .unwrap();
+        assert!(gates.stop.outstanding().is_empty());
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(!log.contains("BEGIN"), "no batch was started: {log}");
     }
 
     #[test]

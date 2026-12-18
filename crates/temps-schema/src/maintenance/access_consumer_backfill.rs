@@ -19,3 +19,14 @@ pub async fn run_access_consumer_backfill(
         .await
         .map_err(|source| SchemaError::AccessConsumerBackfill { source })
 }
+
+/// Like [`run_access_consumer_backfill`], but stops between batches once
+/// `stop` says so, after the batch under way commits or rolls back.
+pub async fn run_access_consumer_backfill_until(
+    db: &DatabaseConnection,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> SchemaResult<AccessConsumerBackfillSummary> {
+    temps_migrations::backfill_access_consumer_references_until(db, stop)
+        .await
+        .map_err(|source| SchemaError::AccessConsumerBackfill { source })
+}

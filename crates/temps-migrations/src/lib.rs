@@ -23,7 +23,8 @@ pub use error_tracking_backfill::{
 };
 mod access_consumer_backfill;
 pub use access_consumer_backfill::{
-    backfill_access_consumer_references, AccessConsumerBackfillSummary,
+    backfill_access_consumer_references, backfill_access_consumer_references_until,
+    AccessConsumerBackfillSummary,
 };
 mod general_vault_backfill;
 pub use general_vault_backfill::backfill_legacy_vault_links;

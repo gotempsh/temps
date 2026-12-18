@@ -512,15 +512,33 @@ impl ServiceAccessService {
         } else {
             grant
         };
-        let policies = Self::grant_policies(&tx, &[&grant], project_id).await?;
-        let policy = enforced_policy(&policies, &grant)?;
+        tx.commit()
+            .await
+            .map_err(|e| AccessError::database("commit request revocation", project_id, e))?;
+        // The policy is read for the response only, after the revocation
+        // commits, so a failure to read it cannot undo the revocation. Then
+        // the response shows the policy the grant copied when it was saved.
+        let policy = match Self::grant_policies(self.db.as_ref(), &[&grant], project_id)
+            .await
+            .and_then(|policies| enforced_policy(&policies, &grant))
+        {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(
+                    project_id,
+                    grant_id,
+                    service_id = %grant.service_id,
+                    service_version = grant.service_version,
+                    error = %error,
+                    "Revoked a grant but could not read its service revision; answering with the policy copied on the grant"
+                );
+                grant.policy_snapshot.clone()
+            }
+        };
         let mut result = grant_response(grant, policy, &service, sandbox_id, now)?;
         // This mutation acknowledges intent only. The list endpoint resolves
         // whether the worker has removed it or its signed lease has expired.
         result.enforcement = GrantEnforcement::Stopping;
-        tx.commit()
-            .await
-            .map_err(|e| AccessError::database("commit request revocation", project_id, e))?;
         Ok(result)
     }
 }

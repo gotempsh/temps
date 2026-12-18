@@ -356,8 +356,11 @@ The access log reads the live key first and this row when the key is gone.
 
 **Changed: `access_consumers`** (from ADR-131)
 
-- New: `api_key_id integer NULL UNIQUE REFERENCES api_keys(id) ON DELETE
-  CASCADE`.
+- New: `api_key_id integer NULL REFERENCES api_keys(id) ON DELETE CASCADE`,
+  with a plain lookup index. It needs no `UNIQUE`: a consumer's ID, its
+  primary key, is derived from it (`consumer_api_key_<id>`), so a second
+  consumer for the same key would collide on the primary key. Phase 2
+  issuing must not add a redundant unique index.
 - The kind check allows `api_key`, with exactly one target matching the
   kind.
 - Issuing a `tkv_` key creates its consumer and its link to the bundle's

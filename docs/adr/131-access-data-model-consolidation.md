@@ -229,9 +229,10 @@ and checks what was reverted.
   phase 1's, so an approval writing a session and then its grants, or a
   writer that locked an API key first, cannot deadlock with it.
   The table has a row per sandbox, so its new foreign key and checks are
-  added `NOT VALID` and its `api_key_id` index is built concurrently, both
-  by the post-migration maintenance. The column needs no unique index: the
-  consumer ID, the primary key, is derived from it.
+  added `NOT VALID`: every write is checked from the migration on, and the
+  post-migration maintenance validates them against existing rows and
+  builds the `api_key_id` index concurrently. The column needs no unique
+  index: the consumer ID, the primary key, is derived from it.
 
 **Phase 3: arrays become derived.**
 - The service code stops writing `service_ids` and `grant_ids`.
