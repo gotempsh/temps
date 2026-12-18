@@ -209,7 +209,13 @@ and checks what was reverted.
   still runs against the new schema (during a rolling upgrade, or after a
   binary-only rollback) that step logs a warning and retries. Serving is not
   affected, and the new binary builds and validates the same objects on the
-  renamed tables; a binary rollback should also roll the schema back.
+  renamed tables; a binary rollback should also roll the schema back. The
+  upgrade runs while the previous binary still serves, and an approval
+  there locks a service before it reads the grants. The upgrade therefore
+  takes every relation it renames, alters, replaces or points a foreign key
+  at, in `ACCESS EXCLUSIVE` mode before its first step. It takes them all
+  at once or not at all, retrying for up to 30 seconds, instead of renaming
+  the grants while it waits for the services.
 - Revisions become strict: a content change without a new version is
   refused (SQLSTATE 23000), from the service code and from manual SQL alike.
 - ADR-132's API key consumers land here, as a second kind in
@@ -292,11 +298,11 @@ and checks what was reverted.
   batches.
 - **Phase 2** (in the migration's test, against a real database): the old
   names read, insert (with `RETURNING`), lock and update rows; rows written
-  through them get their consumer; the batched backfill fills history and
-  is idempotent; the revision references validate on existing history; a
+  through them get their consumer; the batched backfill fills history, and
+  a second run walks no batch; the revision references validate on existing history; a
   same-version content change is refused; a downgrade refuses while an API
-  key consumer exists and otherwise restores the previous schema, and does
-  not deadlock with an approval under way. Starting from `main`'s schema,
+  key consumer exists and otherwise restores the previous schema; neither
+  the upgrade nor the downgrade deadlocks with an approval under way. Starting from `main`'s schema,
   upgrading and rolling back one step reverts this phase's migration. The
   previous release's access test suite also runs against the new schema;
   the only test it fails is one whose fixture edits a bundle with manual SQL
