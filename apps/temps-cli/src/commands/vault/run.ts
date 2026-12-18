@@ -33,10 +33,49 @@ const CREDENTIAL_ENV = ['TEMPS_API_KEY', 'TEMPS_TOKEN', 'TEMPS_API_TOKEN']
 /** How long ending the sessions may take once the command exits. */
 const END_TIMEOUT_MS = 5_000
 
+/** Signals this close together are one interrupt delivered twice. */
+export const DUPLICATE_SIGNAL_MS = 500
+/** A second interrupt this soon after the first one kills the command. */
+export const FORCE_WINDOW_MS = 3_000
+
+/**
+ * What an interrupt does to the command. The first one is passed on. The
+ * same interrupt delivered twice (the terminal signals the whole process
+ * group, and a dependency re-raises the signal it caught) is ignored. A
+ * second Ctrl+C within a few seconds forces the command to stop. A later
+ * one is passed on again, so a command that handles Ctrl+C itself (a REPL
+ * cancelling a line) keeps doing so for its whole run.
+ */
+export function interruptAction(
+  previousAt: number | undefined,
+  now: number,
+): 'forward' | 'ignore' | 'kill' {
+  if (previousAt === undefined) return 'forward'
+  const gap = now - previousAt
+  if (gap < DUPLICATE_SIGNAL_MS) return 'ignore'
+  return gap < FORCE_WINDOW_MS ? 'kill' : 'forward'
+}
+
+/** The problem title Temps answers a renewal of an ended session with. */
+const SESSION_ENDED_TITLE = 'Agent session has ended'
+
+/**
+ * A renewal Temps will never accept: the key is revoked or expired (401,
+ * 403), the session or key is gone (404), or the session ended. Anything
+ * else (a full proxy, the per-key session cap, a disabled service, a
+ * network error) can clear, so renewal is retried until the session ends.
+ */
+export function renewalRefused(error: unknown): boolean {
+  if (!(error instanceof AgentApiError)) return false
+  if ([401, 403, 404].includes(error.status)) return true
+  return error.status === 409 && error.title === SESSION_ENDED_TITLE
+}
+
 export class AgentApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly title?: string,
   ) {
     super(message)
     this.name = 'AgentApiError'
@@ -88,13 +127,19 @@ export class AgentSessionApi {
     const text = await response.text()
     if (!response.ok) {
       let detail = text.slice(0, 300)
+      let title: string | undefined
       try {
         const problem = JSON.parse(text) as { detail?: string; title?: string }
+        title = problem.title
         detail = problem.detail ?? problem.title ?? detail
       } catch {
         // Not problem+json: keep the excerpt.
       }
-      throw new AgentApiError(`${method} ${path} failed (${response.status}): ${detail}`, response.status)
+      throw new AgentApiError(
+        `${method} ${path} failed (${response.status}): ${detail}`,
+        response.status,
+        title,
+      )
     }
     return (text ? JSON.parse(text) : undefined) as T
   }
@@ -225,9 +270,7 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
         schedule(lifetime(current) * RENEW_AT)
       } catch (error) {
         const remaining = lifetime(current)
-        const refused =
-          error instanceof AgentApiError && [401, 403, 404, 409].includes(error.status)
-        if (refused || remaining <= 0) {
+        if (renewalRefused(error) || remaining <= 0) {
           log(
             `temps vault run: cannot renew the session (${error instanceof Error ? error.message : String(error)}); it ends at ${current.expires_at}`,
           )
@@ -239,10 +282,13 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
     }
     schedule(lifetime(current) * RENEW_AT)
 
-    let interrupts = 0
+    let interruptedAt: number | undefined
     const interrupt = (signal: NodeJS.Signals) => {
-      interrupts += 1
-      child.kill(interrupts > 1 ? 'SIGKILL' : signal)
+      const now = Date.now()
+      const action = interruptAction(interruptedAt, now)
+      if (action === 'ignore') return
+      interruptedAt = now
+      child.kill(action === 'kill' ? 'SIGKILL' : signal)
     }
     const onSigint = () => interrupt('SIGINT')
     const onSigterm = () => interrupt('SIGTERM')
@@ -268,10 +314,15 @@ export async function runUnderVault(options: RunOptions): Promise<number> {
     if (renewal) clearTimeout(renewal)
     await proxy?.close()
     const ending = Promise.allSettled(started.map((session) => api.end(session.session_id)))
+    let giveUp: ReturnType<typeof setTimeout> | undefined
     const ended = await Promise.race([
       ending.then((results) => results.every((result) => result.status === 'fulfilled')),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), END_TIMEOUT_MS)),
+      new Promise<boolean>((resolve) => {
+        giveUp = setTimeout(() => resolve(false), END_TIMEOUT_MS)
+      }),
     ])
+    // A pending timer would keep the process alive after the command exited.
+    clearTimeout(giveUp)
     if (!ended) log('temps vault run: could not end every session; they expire on their own')
     await rm(directory, { recursive: true, force: true })
   }

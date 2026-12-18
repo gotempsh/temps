@@ -219,7 +219,11 @@ function relay(socket: net.Socket, head: string, rest: Buffer, target: RelayTarg
     }
   })
   socket.on('close', () => upstream.destroy())
-  upstream.on('close', () => socket.destroy())
+  // After a clean end, `pipe` ends the socket once its queued bytes are
+  // written; destroying it here would drop the tail of the response.
+  upstream.on('close', () => {
+    if (!upstream.readableEnded) socket.destroy()
+  })
 }
 
 function reply(

@@ -110343,6 +110343,9 @@
           "409": {
             "description": "A key with this name exists"
           },
+          "428": {
+            "description": "Recent MFA verification is required first"
+          },
           "500": {
             "description": "Storage failure"
           }
@@ -125470,6 +125473,9 @@
           },
           "404": {
             "description": "Not found"
+          },
+          "409": {
+            "description": "An agent key: issue a new one and revoke it instead"
           },
           "428": {
             "description": "Recent MFA verification required"

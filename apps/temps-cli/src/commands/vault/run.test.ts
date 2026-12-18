@@ -7,7 +7,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import tls from 'node:tls'
-import { childEnvironment, normalizeBaseUrl, runUnderVault } from './run'
+import {
+  AgentApiError,
+  DUPLICATE_SIGNAL_MS,
+  FORCE_WINDOW_MS,
+  childEnvironment,
+  interruptAction,
+  normalizeBaseUrl,
+  renewalRefused,
+  runUnderVault,
+} from './run'
 
 const KEY = 'tkv_agent-key-for-tests'
 const SERVER_NAME = 'vault-agent-proxy.temps.invalid'
@@ -33,6 +42,8 @@ interface FakeTemps {
   /** Lifetime of each session it starts, in milliseconds. */
   lifetimeMs: number
   renewStatus: number
+  /** Answers given to the next renewals, before `renewStatus` applies. */
+  renewQueue: Array<{ status: number; title: string }>
   close(): void
 }
 
@@ -73,6 +84,7 @@ async function fakeTemps(): Promise<FakeTemps> {
     heads,
     lifetimeMs: 600_000,
     renewStatus: 201,
+    renewQueue: [],
     close: () => {
       api.stop(true)
       listener.close()
@@ -109,6 +121,10 @@ async function fakeTemps(): Promise<FakeTemps> {
         return Response.json(session(await request.json()), { status: 201 })
       }
       if (request.method === 'POST' && path.endsWith('/renew')) {
+        const queued = state.renewQueue.shift()
+        if (queued) {
+          return Response.json({ title: queued.title, detail: queued.title }, { status: queued.status })
+        }
         if (state.renewStatus !== 201) {
           return Response.json({ detail: 'Agent key 5 is revoked or expired' }, { status: state.renewStatus })
         }
@@ -319,5 +335,127 @@ describe('temps vault run', () => {
     } finally {
       temps.close()
     }
+  })
+  test.skipIf(!withOpenssl())('retries a renewal refused for a reason that clears', async () => {
+    const temps = await fakeTemps()
+    temps.lifetimeMs = 2_000
+    temps.renewQueue.push({ status: 409, title: 'Agent key has too many live sessions' })
+    const logged: string[] = []
+    try {
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agentScript(scratch, 2_200), join(scratch, 'retry.json')],
+        stdio: 'ignore',
+        log: (message) => logged.push(message),
+      })
+      expect(code).toBe(7)
+      expect(temps.calls.map((call) => call.split(' ').slice(0, 2).join(' '))).toEqual([
+        'POST /api/vault-agent/sessions',
+        'POST /api/vault-agent/sessions/session_1/renew',
+        'POST /api/vault-agent/sessions/session_1/renew',
+        'DELETE /api/vault-agent/sessions/session_1',
+        'DELETE /api/vault-agent/sessions/session_2',
+      ])
+      expect(logged.join('\n')).toContain('renewal failed, retrying')
+    } finally {
+      temps.close()
+    }
+  })
+
+  test.skipIf(!withOpenssl())('one interrupt delivered twice lets the command stop on its own', async () => {
+    const temps = await fakeTemps()
+    const out = join(scratch, 'trapped.log')
+    const agent = join(scratch, 'trap-agent.ts')
+    writeFileSync(
+      agent,
+      `
+import { appendFileSync } from 'node:fs'
+process.on('SIGINT', () => {
+  appendFileSync(${JSON.stringify(out)}, 'SIGINT\\n')
+  setTimeout(() => { appendFileSync(${JSON.stringify(out)}, 'cleaned\\n'); process.exit(0) }, 300)
+})
+setInterval(() => {}, 1000)
+`,
+    )
+    try {
+      setTimeout(() => {
+        // The same interrupt twice, as when a dependency re-raises it.
+        process.kill(process.pid, 'SIGINT')
+        process.kill(process.pid, 'SIGINT')
+      }, 1_000)
+      const code = await runUnderVault({
+        baseUrl: temps.url,
+        apiKey: KEY,
+        command: [process.execPath, agent],
+        stdio: 'ignore',
+        log: () => {},
+      })
+      expect(code).toBe(0)
+      expect(readFileSync(out, 'utf8')).toBe('SIGINT\ncleaned\n')
+      expect(temps.calls.at(-1)).toStartWith('DELETE /api/vault-agent/sessions/session_1')
+    } finally {
+      temps.close()
+    }
+  })
+
+  test('exits as soon as the command does', () => {
+    const script = join(scratch, 'quick-exit.ts')
+    const session = {
+      session_id: 'session_1',
+      token: 'tvs_token_1',
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+      vault_id: 'vault_test',
+      bundle_id: 'bundle_test',
+      bundle_version: 1,
+      proxy: { host: '127.0.0.1', port: 9, server_name: SERVER_NAME, certificate_pem: 'unused' },
+      ca_certificate_pem: 'unused',
+      placeholders: [],
+      services: [],
+    }
+    writeFileSync(
+      script,
+      `
+import { runUnderVault } from ${JSON.stringify(join(import.meta.dir, 'run.ts'))}
+const session = ${JSON.stringify(session)}
+const fetchImpl = async (_url, init) =>
+  init.method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json(session, { status: 201 })
+process.exitCode = await runUnderVault({
+  baseUrl: 'http://127.0.0.1:9',
+  apiKey: ${JSON.stringify(KEY)},
+  command: ['true'],
+  stdio: 'ignore',
+  fetchImpl,
+  log: () => {},
+})
+`,
+    )
+    const started = Date.now()
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 20_000 })
+    expect(result.stderr).toBe('')
+    expect(result.status).toBe(0)
+    expect(Date.now() - started).toBeLessThan(3_000)
+  })
+})
+
+describe('interrupts', () => {
+  test('pass the first on, ignore a duplicate, force on a quick second, pass a late one on', () => {
+    expect(interruptAction(undefined, 1_000)).toBe('forward')
+    expect(interruptAction(1_000, 1_000)).toBe('ignore')
+    expect(interruptAction(1_000, 1_000 + DUPLICATE_SIGNAL_MS - 1)).toBe('ignore')
+    expect(interruptAction(1_000, 1_000 + DUPLICATE_SIGNAL_MS)).toBe('kill')
+    expect(interruptAction(1_000, 1_000 + FORCE_WINDOW_MS)).toBe('forward')
+  })
+})
+
+describe('renewal refusals', () => {
+  test('only a revoked key, a missing session or an ended one stop renewing', () => {
+    expect(renewalRefused(new AgentApiError('x', 401))).toBe(true)
+    expect(renewalRefused(new AgentApiError('x', 403))).toBe(true)
+    expect(renewalRefused(new AgentApiError('x', 404))).toBe(true)
+    expect(renewalRefused(new AgentApiError('x', 409, 'Agent session has ended'))).toBe(true)
+    expect(renewalRefused(new AgentApiError('x', 409, 'Agent key has too many live sessions'))).toBe(false)
+    expect(renewalRefused(new AgentApiError('x', 503, 'Agent proxy is full'))).toBe(false)
+    expect(renewalRefused(new TypeError('fetch failed'))).toBe(false)
   })
 })

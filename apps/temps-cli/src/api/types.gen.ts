@@ -52276,6 +52276,10 @@ export type IssueAgentKeyErrors = {
      */
     409: unknown;
     /**
+     * Recent MFA verification is required first
+     */
+    428: unknown;
+    /**
      * Storage failure
      */
     500: unknown;
@@ -60375,6 +60379,10 @@ export type RotateApiKeyErrors = {
      * Not found
      */
     404: unknown;
+    /**
+     * An agent key: issue a new one and revoke it instead
+     */
+    409: unknown;
     /**
      * Recent MFA verification required
      */
