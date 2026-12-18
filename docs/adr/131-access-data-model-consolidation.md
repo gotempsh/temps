@@ -208,8 +208,8 @@ and checks what was reverted.
 - ADR-132's API key consumers land here, as a second kind in
   `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
   issues one until ADR-132 phase 2. The downgrade refuses while one exists.
-  It takes every table it alters, and every table their foreign keys point
-  at, in `ACCESS EXCLUSIVE` mode up front, all at once or not at all like
+  It takes every table and view it alters or drops, and every table their
+  foreign keys point at, in `ACCESS EXCLUSIVE` mode up front, all at once or not at all like
   phase 1's, so an approval writing a session and then its grants, or a
   writer that locked an API key first, cannot deadlock with it.
   The table has a row per sandbox, so its new foreign key and checks are
