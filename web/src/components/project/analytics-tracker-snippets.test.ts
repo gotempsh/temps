@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { withCookielessTracker } from './analytics-tracker-snippets'
+import {
+  trackerIsCookieless,
+  withCookielessTracker,
+} from './analytics-tracker-snippets'
 
 const PROVIDER_MULTI_LINE = `<TempsAnalyticsProvider
   basePath="https://analytics.example.test"
@@ -77,5 +80,36 @@ describe('withCookielessTracker', () => {
       true
     )
     expect(twice.match(/data-cookieless/g)?.length).toBe(1)
+  })
+})
+
+describe('cookieless in a prop value', () => {
+  test('a host name containing the word still gets the prop and attribute', () => {
+    const react = `<TempsAnalyticsProvider
+  basePath="https://cookieless.example.test/api/_temps"
+  ingestKey="pa_example"
+>
+  {children}
+</TempsAnalyticsProvider>`
+    expect(withCookielessTracker(react, true)).toContain(
+      '  ingestKey="pa_example"\n  cookieless\n>'
+    )
+    const script = `<script
+  defer
+  data-base-path="https://data-cookieless=.example.test"
+  src="https://cdn.example.test/temps.min.js">
+</script>`
+    expect(withCookielessTracker(script, true)).toContain(
+      '\n  data-cookieless="true"\n  src='
+    )
+  })
+})
+
+describe('trackerIsCookieless', () => {
+  test('only a project known to be persistent gets the persistent snippet', () => {
+    expect(trackerIsCookieless('persistent')).toBe(false)
+    expect(trackerIsCookieless('cookieless')).toBe(true)
+    // Still loading, or the settings could not be read.
+    expect(trackerIsCookieless(undefined)).toBe(true)
   })
 })

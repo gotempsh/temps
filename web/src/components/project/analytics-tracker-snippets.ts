@@ -17,7 +17,8 @@ const PROVIDER_TAG = /<TempsAnalyticsProvider\b([^>]*)>/g
 const TRACKER_SCRIPT = /<script\b([^>]*\bdata-base-path=[^>]*)>/g
 
 function withProviderProp(props: string): string {
-  if (/\bcookieless\b/.test(props)) return props
+  // The prop itself, not the word inside a value such as a host name.
+  if (/(^|\s)cookieless(?=[\s=]|$)/.test(props)) return props
   // A multi-line tag keeps one prop per line, at the props' indentation.
   const multiLine = props.match(/\n([ \t]+)\S[^]*?(\n[ \t]*)$/)
   if (multiLine) {
@@ -28,7 +29,7 @@ function withProviderProp(props: string): string {
 }
 
 function withScriptAttribute(attributes: string): string {
-  if (/\bdata-cookieless=/.test(attributes)) return attributes
+  if (/(^|\s)data-cookieless=/.test(attributes)) return attributes
   // Before `src`, at the attributes' indentation, when there is one per line.
   const srcLine = attributes.match(/\n([ \t]*)src=/)
   if (srcLine) {
@@ -57,4 +58,14 @@ export function withCookielessTracker(
       TRACKER_SCRIPT,
       (_tag, attributes: string) => `<script${withScriptAttribute(attributes)}>`
     )
+}
+
+/**
+ * Whether the snippets tell the tracker to store nothing, for the project's
+ * saved identity `mode`. Only a project known to be persistent gets the
+ * persistent snippet: while the mode loads, or if it cannot be read, a copied
+ * snippet errs on storing nothing, the default for a new project.
+ */
+export function trackerIsCookieless(mode: string | undefined): boolean {
+  return mode !== 'persistent'
 }

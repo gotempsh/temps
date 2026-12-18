@@ -43,7 +43,10 @@ import {
   rotateAnalyticsIngestKeyMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { useAnalyticsCheck } from './use-analytics-check'
-import { withCookielessTracker } from './analytics-tracker-snippets'
+import {
+  trackerIsCookieless,
+  withCookielessTracker,
+} from './analytics-tracker-snippets'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
 import { VisitorGlobePage } from '@/components/analytics/VisitorGlobe'
@@ -1049,13 +1052,14 @@ function renderBaseUrlNote(source: IngestBaseUrlSource, readFailed: boolean) {
 
 /**
  * Whether the project's tracker snippets must tell the tracker to store
- * nothing on the device. New projects start cookieless.
+ * nothing on the device. New projects start cookieless, and a mode not yet
+ * read counts as cookieless (see `trackerIsCookieless`).
  */
 function useCookielessTracker(projectId: number): boolean {
   const identity = useQuery(
     getAnalyticsIdentitySettingsOptions({ path: { project_id: projectId } })
   )
-  return identity.data?.mode === 'cookieless'
+  return trackerIsCookieless(identity.data?.mode)
 }
 
 function IngestKeySetup({ project }: ProjectAnalyticsProps) {
