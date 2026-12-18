@@ -68,6 +68,10 @@ pub(super) const MAX_OPEN_ALARMS_READ: u64 = 32_768;
 /// open alarms. Past it the alarm is raised anyway: a possible duplicate is
 /// better than an alarm never raised.
 pub(super) const OPEN_ALARMS_HOLD: Duration = Duration::from_secs(600);
+/// Most credential rejections kept to count toward their service's alarm
+/// while their grants cannot be looked up (each a few hundred bytes, without
+/// its path, host or details). Far above the alarm's threshold of 10.
+pub(super) const MAX_UNRESOLVED_REJECTIONS: usize = 1024;
 
 /// Events the log has lost and not yet reported with a gap row, and the
 /// running total for the process.
@@ -203,6 +207,7 @@ fn spawn(
         feedback: Arc::clone(&feedback),
         alarms: Arc::clone(&alarms),
         open_alarms: OpenAlarmsRead::default(),
+        unresolved_rejections: Vec::new(),
         upstream_seen: upstream(),
         upstream,
     };
@@ -222,7 +227,8 @@ pub enum AlarmFeedback {
     /// raise's attempt, so a late failure leaves a newer raise of the same
     /// alarm tracked.
     FireFailed((VaultAlarm, Option<i32>), u64),
-    /// Not closed: keep it open, so the next quiet window closes it again.
+    /// Not closed, or raised by a slow change only after its resolution ran:
+    /// keep it open, so the next quiet window closes it again.
     ResolveFailed((VaultAlarm, Option<i32>)),
 }
 
@@ -357,6 +363,10 @@ pub(super) struct Writer {
     /// Read only for the alarms left open before a restart.
     pub(super) alarms: Arc<dyn AlarmSink>,
     pub(super) open_alarms: OpenAlarmsRead,
+    /// Credential rejections stored while their grants could not be looked
+    /// up. Only a grant names the service the alarm is about, so they are
+    /// counted once a later lookup works, instead of never.
+    pub(super) unresolved_rejections: Vec<AccessEvent>,
     /// Events the proxy dropped before shipping, and how many of them the
     /// log has already counted.
     pub(super) upstream: UpstreamDrops,
@@ -519,29 +529,44 @@ impl Writer {
     /// last write), then counts it toward the alarms.
     pub(super) async fn flush(&mut self, buffer: &mut Vec<AccessEvent>) {
         let unreported = self.dropped.take_unreported();
-        if buffer.is_empty() && unreported == 0 {
+        let retrying = std::mem::take(&mut self.unresolved_rejections);
+        if buffer.is_empty() && unreported == 0 && retrying.is_empty() {
             return;
         }
         let events = std::mem::take(buffer);
-        let grant_ids = events.iter().filter_map(|e| e.grant_id.clone());
+        let grant_ids = events
+            .iter()
+            .chain(&retrying)
+            .filter_map(|e| e.grant_id.clone());
         let grants = match with_deadline(self.grants.resolve(self.db.as_ref(), grant_ids)).await {
-            Ok(Ok(grants)) => grants,
+            Ok(Ok(grants)) => Some(grants),
             Ok(Err(error)) => {
                 // Stored anyway, with what the event itself says.
-                tracing::warn!(%error, events = events.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
-                Default::default()
+                tracing::warn!(%error, events = events.len(), unresolved_rejections = retrying.len(), "Vault access log stores a batch without its grants' sandbox, service and vault");
+                None
             }
             Err(TimedOut) => {
-                tracing::warn!(events = events.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
-                Default::default()
+                tracing::warn!(events = events.len(), unresolved_rejections = retrying.len(), deadline_secs = DB_DEADLINE.as_secs(), "Resolving grants for the vault access log timed out; the batch is stored without its grants' sandbox, service and vault");
+                None
             }
         };
+        let now = Utc::now();
+        let mut actions = Vec::new();
+        match &grants {
+            // Counted late, in the window open now.
+            Some(grants) => {
+                for event in retrying {
+                    let event = StoredEvent::resolve(event, grants);
+                    actions.extend(self.window.observe(&event, now));
+                }
+            }
+            None => self.keep_unresolved_rejections(retrying, &events),
+        }
+        let grants = grants.unwrap_or_default();
         let stored: Vec<StoredEvent> = events
             .into_iter()
             .map(|event| StoredEvent::resolve(event, &grants))
             .collect();
-        let now = Utc::now();
-        let mut actions = Vec::new();
         for event in &stored {
             actions.extend(self.window.observe(event, now));
         }
@@ -569,6 +594,37 @@ impl Writer {
         }
         self.dropped.add(lost);
         self.dropped.restore_unreported(unreported);
+    }
+
+    /// Keeps the credential rejections of a batch whose grants could not be
+    /// looked up, up to [`MAX_UNRESOLVED_REJECTIONS`], without what counting
+    /// them does not need.
+    fn keep_unresolved_rejections(&mut self, retrying: Vec<AccessEvent>, batch: &[AccessEvent]) {
+        let mut kept = retrying;
+        let mut lost = 0usize;
+        for event in batch
+            .iter()
+            .filter(|e| e.is_credential_rejection() && e.grant_id.is_some())
+        {
+            if kept.len() >= MAX_UNRESOLVED_REJECTIONS {
+                lost += 1;
+                continue;
+            }
+            kept.push(AccessEvent {
+                host: None,
+                path: None,
+                detail: Default::default(),
+                ..event.clone()
+            });
+        }
+        if lost > 0 {
+            tracing::warn!(
+                lost,
+                cap = MAX_UNRESOLVED_REJECTIONS,
+                "Too many vault credential rejections wait for their grants to be looked up; these are stored but not counted toward the rejection alarm"
+            );
+        }
+        self.unresolved_rejections = kept;
     }
 
     /// Raises the held alarms once [`OPEN_ALARMS_HOLD`] has passed without a
@@ -671,8 +727,11 @@ pub(super) async fn with_deadline<T>(
 /// not cancelled half done: it finishes on its own and reports back, while
 /// this loop moves on. A change waits for a slow earlier change to the same
 /// alarm and project, so a resolution never runs before the raise it closes
-/// has stored its alarm; other alarms do not wait. Changes are rare (one per
-/// alarm and window at most), so the tasks left running stay few.
+/// has stored its alarm; other alarms do not wait. The wait is bounded by
+/// [`EARLIER_CHANGE_DEADLINE`]: a resolution that stops waiting keeps watching
+/// the raise, and if it stores its alarm after all, reports the alarm open
+/// again so the next quiet window closes it. Changes are rare (one per alarm
+/// and window at most), so the tasks left running stay few.
 pub(super) async fn run_alarms(
     mut rx: mpsc::Receiver<AlertAction>,
     alarms: Arc<dyn AlarmSink>,
@@ -680,7 +739,8 @@ pub(super) async fn run_alarms(
     feedback: Arc<AlarmFeedbackBox>,
 ) {
     // Changes still running past the deadline, by alarm and project.
-    let mut slow: HashMap<(VaultAlarm, Option<i32>), JoinHandle<()>> = HashMap::new();
+    // Each change's task answers whether it stored a new alarm.
+    let mut slow: HashMap<(VaultAlarm, Option<i32>), JoinHandle<bool>> = HashMap::new();
     while let Some(action) = rx.recv().await {
         slow.retain(|_, change| !change.is_finished());
         let key = action.key();
@@ -689,9 +749,11 @@ pub(super) async fn run_alarms(
         let db = Arc::clone(&db);
         let feedback = Arc::clone(&feedback);
         let mut change = tokio::spawn(async move {
-            if let Some(earlier) = earlier {
-                // Its outcome was reported by itself; only the order matters.
-                if tokio::time::timeout(EARLIER_CHANGE_DEADLINE, earlier)
+            // A failed outcome was reported by the change itself; here only
+            // the order matters, and whether a raise stored its alarm late.
+            let mut still_running = None;
+            if let Some(mut earlier) = earlier {
+                if tokio::time::timeout(EARLIER_CHANGE_DEADLINE, &mut earlier)
                     .await
                     .is_err()
                 {
@@ -701,6 +763,7 @@ pub(super) async fn run_alarms(
                         deadline_secs = EARLIER_CHANGE_DEADLINE.as_secs(),
                         "An earlier vault access alarm change is still running; this one goes ahead"
                     );
+                    still_running = Some(earlier);
                 }
             }
             // Taken once every earlier change to this alarm is done, and
@@ -708,12 +771,32 @@ pub(super) async fn run_alarms(
             // before it and never one after it.
             let decided_at = Utc::now();
             let mut action = action;
+            let resolving = matches!(action, AlertAction::Resolve { .. });
             if let AlertAction::Fire(fire) = &mut action {
                 name_sandbox(db.as_ref(), fire).await;
             }
-            if let Some(failed) = apply_alarm(alarms.as_ref(), action, decided_at).await {
+            let failed = apply_alarm(alarms.as_ref(), action, decided_at).await;
+            let stored = !resolving && failed.is_none();
+            if let Some(failed) = failed {
                 feedback.report(failed);
             }
+            if let (true, Some(earlier)) = (resolving, still_running) {
+                // This resolution did not close a raise that had not stored
+                // its alarm yet. If it does, that alarm is open with nothing
+                // tracking it: report it, so the next quiet window closes it
+                // (with a cutoff after it was stored).
+                tokio::spawn(async move {
+                    if earlier.await.unwrap_or(false) {
+                        tracing::warn!(
+                            alarm = ?key.0,
+                            project_id = ?key.1,
+                            "A slow vault access alarm raise stored its alarm after the resolution that was to close it; the next quiet window closes it"
+                        );
+                        feedback.report(AlarmFeedback::ResolveFailed(key));
+                    }
+                });
+            }
+            stored
         });
         if tokio::time::timeout(ALARM_DEADLINE, &mut change)
             .await

@@ -931,6 +931,7 @@ fn writer_with_queue(
             feedback: Arc::clone(&feedback),
             alarms: Arc::new(RecordingAlarms::default()),
             open_alarms: OpenAlarmsRead::default(),
+            unresolved_rejections: Vec::new(),
             upstream: Arc::new(|| 0),
             upstream_seen: 0,
         },
@@ -1643,4 +1644,122 @@ async fn a_hung_change_holds_later_changes_to_its_alarm_only_for_a_while() {
     assert_eq!(*alarms.resolved.lock().unwrap(), 0, "waits for the raise");
     tokio::time::sleep(super::writer::EARLIER_CHANGE_DEADLINE).await;
     assert_eq!(*alarms.resolved.lock().unwrap(), 1, "then goes ahead");
+}
+
+/// A raise that stores its alarm only after `delay`; records resolutions.
+struct LateAlarms {
+    delay: std::time::Duration,
+    resolved: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl AlarmSink for LateAlarms {
+    async fn fire(&self, _: FireAlarmRequest) -> Result<Option<i32>, AlarmError> {
+        tokio::time::sleep(self.delay).await;
+        Ok(Some(1))
+    }
+    async fn resolve(
+        &self,
+        _: Option<i32>,
+        _: AlarmType,
+        _: chrono::DateTime<Utc>,
+    ) -> Result<Vec<i32>, AlarmError> {
+        *self.resolved.lock().unwrap() += 1;
+        Ok(Vec::new())
+    }
+    async fn open_projects(&self, _: AlarmType, _: u64) -> Result<Vec<Option<i32>>, AlarmError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_raise_stored_after_its_resolution_gave_up_waiting_is_closed_again() {
+    let key = (VaultAlarm::CredentialRejected, Some(7));
+    let run = |delay| async move {
+        let alarms = Arc::new(LateAlarms {
+            delay,
+            resolved: Mutex::new(0),
+        });
+        let feedback = Arc::new(AlarmFeedbackBox::default());
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(fire(key.0, key.1)).await.unwrap();
+        tx.send(AlertAction::Resolve {
+            alarm: key.0,
+            project_id: key.1,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        run_alarms(rx, alarms.clone(), mock_db(), feedback.clone()).await;
+        tokio::time::sleep(delay * 2).await;
+        assert_eq!(*alarms.resolved.lock().unwrap(), 1);
+        feedback.take()
+    };
+
+    let late = super::writer::EARLIER_CHANGE_DEADLINE * 2;
+    assert_eq!(
+        run(late).await,
+        [AlarmFeedback::ResolveFailed(key)],
+        "the raise stored its alarm after the resolution ran: it is open again"
+    );
+    let in_time = super::writer::EARLIER_CHANGE_DEADLINE / 2;
+    assert_eq!(
+        run(in_time).await,
+        [],
+        "the resolution waited for the raise and closed its alarm"
+    );
+}
+
+#[tokio::test]
+async fn rejections_stored_while_grants_cannot_be_looked_up_still_raise_their_alarm() {
+    let grant_row = std::collections::BTreeMap::from([
+        ("grant_id", sea_orm::Value::from(grant_of_rule())),
+        ("sandbox_id", 42i32.into()),
+        ("project_id", Some(7i32).into()),
+        ("service_id", "svc_model".into()),
+        ("service_name", Some("Model API".to_owned()).into()),
+        ("session_id", Some("session_1".to_owned()).into()),
+        ("vault_id", Some("vault_1".to_owned()).into()),
+    ]);
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // The batch's lookup fails; the next one works.
+            .append_query_errors([sea_orm::DbErr::Custom("database unavailable".into())])
+            .append_query_results([vec![grant_row]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: REJECTED_THRESHOLD as u64,
+            }])
+            .into_connection(),
+    );
+    let (mut writer, _, mut alarm_rx) = writer(db);
+    let mut batch: Vec<AccessEvent> = (0..REJECTED_THRESHOLD)
+        .map(|_| AccessEvent::from_audit(&brokered("proxy.response").detail("status", "401")))
+        .collect();
+
+    writer.flush(&mut batch).await;
+    assert!(
+        alarm_rx.try_recv().is_err(),
+        "no service to count them against yet"
+    );
+    assert_eq!(
+        writer.unresolved_rejections.len(),
+        REJECTED_THRESHOLD as usize
+    );
+    assert!(
+        writer
+            .unresolved_rejections
+            .iter()
+            .all(|e| e.path.is_none() && e.detail.is_empty()),
+        "kept without what counting does not need"
+    );
+
+    writer.flush(&mut Vec::new()).await;
+    let Ok(AlertAction::Fire(fire)) = alarm_rx.try_recv() else {
+        panic!("the rejections are counted once their grant is looked up");
+    };
+    assert_eq!(fire.alarm, VaultAlarm::CredentialRejected);
+    assert_eq!(fire.project_id, Some(7));
+    assert_eq!(fire.subject, "svc_model");
+    assert!(writer.unresolved_rejections.is_empty());
 }
