@@ -446,7 +446,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     startSpinner(candidate.isStatic ? 'Uploading static site...' : 'Uploading source and starting deployment...')
     const deployForm = new FormData()
     deployForm.append('file', archive, 'source.zip')
-    let deployment: { id: number; slug: string }
+    let deployment: StartedDeployment
     if (candidate.isStatic) {
       const upload = await fetch(`${apiUrl}/projects/${target.id}/upload/static`, {
         method: 'POST', headers, body: deployForm,
@@ -471,8 +471,18 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
         uploadRequestId: randomUUID(),
       })
     }
+    const dashboard = `${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`
+    if (deploymentEndedUnsuccessfully(deployment)) {
+      // A lost answer recovered by lookup can find the upload's deployment
+      // already ended: it failed before it started. Report it, `--no-wait`
+      // included, instead of calling it running.
+      failSpinner(`Deployment ${deployment.slug} ${deployment.state} before it started`)
+      info(`Dashboard: ${dashboard}`)
+      process.exitCode = 1
+      return
+    }
     succeedSpinner(`Deployment started: ${deployment.slug}`)
-    info(`Dashboard: ${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`)
+    info(`Dashboard: ${dashboard}`)
     if (options.wait !== false) {
       const result = await watchDeployment({
         projectId: target.id,
@@ -487,21 +497,61 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     }
   } catch (error) {
     failSpinner('Drop failed')
-    if (projectId) {
-      const deleted = await deleteProject({ client, path: { id: projectId } })
-      if (deleted.error) warning(`Could not remove incomplete project ${projectId}`)
-      else info(`Removed incomplete project ${projectId}`)
-    }
+    if (projectId) await removeIncompleteProject(projectId, error)
     throw error
   } finally {
     await cleanup()
   }
 }
 
+/**
+ * After a failed drop, remove the project this command created for it,
+ * unless the upload's outcome is unknown: the upload may have started a
+ * deployment there, which removing the project would remove too.
+ */
+export async function removeIncompleteProject(
+  projectId: number,
+  error: unknown,
+  remove: (id: number) => Promise<{ error?: unknown }> = (id) =>
+    deleteProject({ client, path: { id } }),
+): Promise<void> {
+  if (error instanceof UploadOutcomeUnknownError) {
+    warning(
+      `Kept project ${projectId}: the upload's outcome is unknown, and it may have started a deployment there. Check the project before dropping again.`
+    )
+    return
+  }
+  const deleted = await remove(projectId)
+  if (deleted.error) warning(`Could not remove incomplete project ${projectId}`)
+  else info(`Removed incomplete project ${projectId}`)
+}
+
+/** A deployment a drop started, as the server reports it. */
+export type StartedDeployment = { id: number; slug: string; state?: string }
+
 type SourceUploadResult = {
-  data?: { id: number; slug: string }
+  data?: StartedDeployment
   error?: unknown
   response?: { status: number }
+}
+
+/** Whether `deployment` has already ended without succeeding. */
+export function deploymentEndedUnsuccessfully(deployment: StartedDeployment): boolean {
+  return deployment.state === 'failed' || deployment.state === 'cancelled'
+}
+
+/**
+ * The upload's answer was lost and no lookup could tell whether it started a
+ * deployment: it may have, or not. Nothing it may have created is removed.
+ */
+export class UploadOutcomeUnknownError extends Error {
+  constructor(readonly uploadRequestId: string, cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    super(
+      `The source upload's answer was lost (${reason}) and the server could not be asked whether upload ${uploadRequestId} started a deployment`
+    )
+    this.name = 'UploadOutcomeUnknownError'
+  }
 }
 
 export interface DeployUploadedSourceOptions {
@@ -527,7 +577,7 @@ export interface DeployUploadedSourceOptions {
       upload_request_id: string
     },
     signal: AbortSignal
-  ) => Promise<{ data?: { id: number; slug: string } }>
+  ) => Promise<{ data?: StartedDeployment; response?: { status: number } }>
 }
 
 /**
@@ -566,7 +616,7 @@ async function withDeadline<T>(
  */
 export async function deployUploadedSource(
   options: DeployUploadedSourceOptions
-): Promise<{ id: number; slug: string }> {
+): Promise<StartedDeployment> {
   const upload =
     options.upload ??
     (async ({ projectId, environmentId, archive, uploadRequestId }) =>
@@ -579,8 +629,12 @@ export async function deployUploadedSource(
   const lookup =
     options.lookup ??
     (async (path, signal) => {
-      const { data } = await getSourceDeploymentByUploadRequestId({ client, path, signal })
-      return { data }
+      const { data, response } = await getSourceDeploymentByUploadRequestId({
+        client,
+        path,
+        signal,
+      })
+      return { data, response: response ? { status: response.status } : undefined }
     })
 
   let result: SourceUploadResult | undefined
@@ -601,6 +655,9 @@ export async function deployUploadedSource(
   const attempts = options.attempts ?? 4
   const delayMs = options.delayMs ?? 3_000
   const lookupTimeoutMs = options.lookupTimeoutMs ?? 15_000
+  // Whether any lookup got the server's answer that this upload started
+  // nothing (404): only then is the upload known to have failed.
+  let notFound = false
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
     // A lookup that does not answer in time counts as a failed one.
@@ -617,6 +674,8 @@ export async function deployUploadedSource(
       lookupTimeoutMs
     )
     if (found?.data) return found.data
+    if (found?.response?.status === 404) notFound = true
   }
+  if (!notFound) throw new UploadOutcomeUnknownError(options.uploadRequestId, failure)
   throw failure instanceof Error ? failure : new Error(String(failure))
 }

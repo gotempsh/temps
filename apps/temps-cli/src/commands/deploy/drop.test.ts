@@ -16,6 +16,9 @@ import {
   collectDropFiles,
   describeSkipped,
   deployUploadedSource,
+  deploymentEndedUnsuccessfully,
+  removeIncompleteProject,
+  UploadOutcomeUnknownError,
 } from './drop'
 import { spawnSync } from 'node:child_process'
 
@@ -383,6 +386,46 @@ describe('source upload request id', () => {
     expect(aborted).toEqual([true])
   })
 
+  test('a recovered deployment that already failed is reported as failed, not running', async () => {
+    const deployment = await deployUploadedSource({
+      ...base,
+      upload: async () => {
+        throw new TypeError('fetch failed: socket hang up')
+      },
+      lookup: async () => ({ data: { id: 34, slug: 'app-34', state: 'failed' } }),
+    })
+    expect(deployment.state).toBe('failed')
+    expect(deploymentEndedUnsuccessfully(deployment)).toBe(true)
+    expect(deploymentEndedUnsuccessfully({ id: 35, slug: 'app-35', state: 'pending' })).toBe(false)
+    expect(deploymentEndedUnsuccessfully({ id: 36, slug: 'app-36' })).toBe(false)
+  })
+
+  test('an outcome no lookup could learn is unknown, so nothing it may have created is removed', async () => {
+    const outcome = deployUploadedSource({
+      ...base,
+      attempts: 2,
+      upload: async () => {
+        throw new TypeError('fetch failed: socket hang up')
+      },
+      lookup: async () => ({ response: { status: 502 } }),
+    })
+    await expect(outcome).rejects.toBeInstanceOf(UploadOutcomeUnknownError)
+    await expect(outcome).rejects.toThrow('socket hang up')
+  })
+
+  test('a server that says the upload started nothing makes the failure definite', async () => {
+    const outcome = deployUploadedSource({
+      ...base,
+      attempts: 2,
+      upload: async () => {
+        throw new TypeError('fetch failed: socket hang up')
+      },
+      lookup: async () => ({ response: { status: 404 } }),
+    })
+    await expect(outcome).rejects.toThrow('socket hang up')
+    await expect(outcome).rejects.not.toBeInstanceOf(UploadOutcomeUnknownError)
+  })
+
   test('when every lookup times out the original upload error is reported', async () => {
     await expect(
       deployUploadedSource({
@@ -394,6 +437,30 @@ describe('source upload request id', () => {
         },
         lookup: () => new Promise(() => {}),
       })
-    ).rejects.toThrow('socket hang up')
+    ).rejects.toBeInstanceOf(UploadOutcomeUnknownError)
+  })
+})
+
+describe('the project a failed drop created', () => {
+  test('is kept when the upload may have started a deployment in it', async () => {
+    const removed: number[] = []
+    await removeIncompleteProject(
+      9,
+      new UploadOutcomeUnknownError('attempt-1', new Error('socket hang up')),
+      async (id) => {
+        removed.push(id)
+        return {}
+      }
+    )
+    expect(removed).toEqual([])
+  })
+
+  test('is removed when the drop failed for any other reason', async () => {
+    const removed: number[] = []
+    await removeIncompleteProject(9, new Error('Invalid ZIP Archive'), async (id) => {
+      removed.push(id)
+      return {}
+    })
+    expect(removed).toEqual([9])
   })
 })
