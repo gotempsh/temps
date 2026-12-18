@@ -81,10 +81,12 @@ impl ReindexService {
 
         for m in page {
             match self.index_one(&m).await {
-                Ok(lines) => {
+                Ok(Some(lines)) => {
                     report.indexed += 1;
                     report.lines += lines;
                 }
+                // Skipped or withdrawn: nothing was indexed or marked.
+                Ok(None) => {}
                 Err(e) => {
                     warn!(seq = m.seq, storage_key = %m.storage_key, error = %e, "reindex: chunk failed");
                     report.failed += 1;
@@ -106,10 +108,13 @@ impl ReindexService {
         report
     }
 
+    /// Index one chunk, returning its line count when the index accepted
+    /// it and it is now marked, or `None` when nothing was indexed (an
+    /// indexed empty chunk is `Some(0)`).
     async fn index_one(
         &self,
         m: &crate::store::manifest::Manifest,
-    ) -> Result<u64, LogAggregatorError> {
+    ) -> Result<Option<u64>, LogAggregatorError> {
         let decoded = read_all_lines(self.storage.as_ref(), m).await?;
         let count = decoded.len() as u64;
         let lines: Vec<_> = decoded
@@ -124,9 +129,121 @@ impl ReindexService {
         {
             IndexOutcome::Indexed => {
                 self.manifests.mark_indexed(m.seq).await?;
-                Ok(count)
+                Ok(Some(count))
             }
-            IndexOutcome::Skipped => Ok(0),
+            // Withdrawn: the chunk is no longer live, so it is not listed
+            // again and there is nothing to mark.
+            IndexOutcome::Skipped | IndexOutcome::Withdrawn => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::ChunkLabels;
+    use crate::index::NoLineIndex;
+    use crate::types::{LogLevel, LogLine, LogStream};
+    use chrono::Utc;
+
+    /// Answers every `index_chunk` with the same outcome.
+    struct FixedOutcome(IndexOutcome);
+
+    #[async_trait::async_trait]
+    impl LineIndexSink for FixedOutcome {
+        async fn index_chunk(
+            &self,
+            _seq: i64,
+            _labels: &ChunkLabels,
+            _segments: &[Arc<Vec<LogLine>>],
+        ) -> Result<IndexOutcome, LogAggregatorError> {
+            Ok(self.0)
+        }
+
+        async fn forget_chunks(&self, _seqs: &[i64]) -> Result<(), LogAggregatorError> {
+            Ok(())
+        }
+    }
+
+    /// A chunk the index declines (withdrawn while it was read) is neither
+    /// counted as indexed nor marked, so it is not reported as progress.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn withdrawn_chunks_are_not_counted_as_indexed() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping reindex test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("reindex test database setup failed: {error}"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn LogStorage> =
+            Arc::new(crate::storage::FilesystemStorage::new(tmp.path().join("objects")).unwrap());
+        let manifests = Arc::new(ManifestRepo::new(db.connection_arc()));
+        let writer = crate::services::ChunkWriterService::open_with_index(
+            storage.clone(),
+            manifests.clone(),
+            Some(tmp.path().join("wal")),
+            None,
+            Arc::new(NoLineIndex::default()),
+        )
+        .await
+        .unwrap();
+        let container = "reindex-withdrawn-0000001";
+        let mut ts = Utc::now() - chrono::Duration::hours(1);
+        for chunk in 0..2 {
+            for i in 0..10 {
+                ts += chrono::Duration::milliseconds(5);
+                writer
+                    .write_line(LogLine {
+                        ts,
+                        stream: LogStream::Stdout,
+                        level: LogLevel::Info,
+                        msg: format!("chunk {chunk} line {i}"),
+                        fields: None,
+                        container_id: container.to_string(),
+                        service: "svc".into(),
+                        env: "prod".into(),
+                        project_id: 7,
+                        external_service_id: None,
+                        deploy_id: Some(1),
+                        node_id: None,
+                        node_name: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            writer.flush_all().await;
+        }
+
+        let withdrawn = ReindexService::new(
+            manifests.clone(),
+            storage.clone(),
+            Arc::new(FixedOutcome(IndexOutcome::Withdrawn)),
+        )
+        .run_once(DEFAULT_REINDEX_BATCH)
+        .await;
+        assert_eq!(
+            (withdrawn.indexed, withdrawn.lines, withdrawn.failed),
+            (0, 0, 0),
+            "{withdrawn:?}"
+        );
+
+        let indexed = ReindexService::new(
+            manifests,
+            storage,
+            Arc::new(FixedOutcome(IndexOutcome::Indexed)),
+        )
+        .run_once(DEFAULT_REINDEX_BATCH)
+        .await;
+        assert_eq!(
+            (indexed.indexed, indexed.lines, indexed.failed),
+            (2, 20, 0),
+            "{indexed:?}"
+        );
     }
 }

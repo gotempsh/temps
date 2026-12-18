@@ -736,7 +736,9 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &[
             "cancel_batch",
             "chat_completions",
+            "count_tokens",
             "create_batch",
+            "create_message",
             "create_response_json",
             "delete_file",
             "embeddings",
