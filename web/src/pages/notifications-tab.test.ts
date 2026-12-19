@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { channelsTab } from './Notifications'
+import { channelsTab } from './notifications-tab'
 
 test('the security events tab opens from its link', () => {
   expect(channelsTab('security')).toBe('security')

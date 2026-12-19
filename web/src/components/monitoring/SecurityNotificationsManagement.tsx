@@ -6,10 +6,7 @@ import {
   getSecurityNotificationsQueryKey,
   updateSecurityNotificationsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import type {
-  SecurityNotificationEventResponse,
-  SecurityNotificationsResponse,
-} from '@/api/client/types.gen'
+import type { SecurityNotificationEventResponse } from '@/api/client/types.gen'
 import { AdminOnlyNote } from '@/components/ui/admin-only-note'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent } from '@/components/ui/card'
@@ -24,45 +21,12 @@ import { Callout } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
+import {
+  securityNotificationLosses,
+  securityNotificationsGap,
+} from './security-notifications'
 
 const linkClass = 'font-medium underline underline-offset-4'
-
-/** Where the "add a provider" link goes when the server names no path. */
-const DEFAULT_SETUP_PATH = '/settings/notifications/new'
-
-/**
- * What the onboarding callout says when security notifications would reach
- * nobody, or `null` when every severity they use reaches a destination.
- */
-export function securityNotificationsGap(
-  data: SecurityNotificationsResponse
-): { reason: string; setupPath: string; addsProvider: boolean } | null {
-  if (data.configured) return null
-  const setupPath = data.setup_path ?? DEFAULT_SETUP_PATH
-  return {
-    reason: data.reason ?? 'No notification provider is configured',
-    setupPath,
-    addsProvider: setupPath.startsWith(DEFAULT_SETUP_PATH),
-  }
-}
-
-/**
- * Counts of events the notifier gave up on since the server started, as one
- * line, or `null` when there are none.
- */
-export function securityNotificationLosses(
-  data: SecurityNotificationsResponse
-): string | null {
-  const parts = [
-    data.dropped_events > 0 &&
-      `${data.dropped_events} dropped because the queue was full`,
-    data.undelivered_events > 0 &&
-      `${data.undelivered_events} reached no destination`,
-    data.failed_events > 0 && `${data.failed_events} failed with an error`,
-  ].filter((part): part is string => typeof part === 'string')
-  if (parts.length === 0) return null
-  return `Since the server started: ${parts.join(', ')}. The audit log still records every event.`
-}
 
 /**
  * The security events that notify the instance's administrators, each with
@@ -134,10 +98,12 @@ export function SecurityNotificationsManagement({
           tone="warning"
           title="Security notifications won't reach anyone yet"
         >
-          {gap.reason}. They are sent through the same providers and routes
-          as alerts.{' '}
+          {gap.reason}. They are sent through the same providers and routes as
+          alerts.{' '}
           <Link
-            to={returnTo ? withReturnTo(gap.setupPath, returnTo) : gap.setupPath}
+            to={
+              returnTo ? withReturnTo(gap.setupPath, returnTo) : gap.setupPath
+            }
             className={linkClass}
           >
             {gap.addsProvider ? 'Add a notification provider' : 'Review routes'}
@@ -151,7 +117,10 @@ export function SecurityNotificationsManagement({
         </Callout>
       )}
       {!canManage && (
-        <AdminOnlyNote action="turn security notifications on or off" role={currentRole} />
+        <AdminOnlyNote
+          action="turn security notifications on or off"
+          role={currentRole}
+        />
       )}
       <Card>
         <CardContent className="divide-y p-0">
@@ -183,7 +152,9 @@ export function SecurityNotificationsManagement({
               <Switch
                 checked={event.enabled}
                 onCheckedChange={(checked) => toggle(event, checked)}
-                disabled={!canManage || !event.can_be_turned_off || update.isPending}
+                disabled={
+                  !canManage || !event.can_be_turned_off || update.isPending
+                }
                 aria-label={`${event.enabled ? 'Turn off' : 'Turn on'} ${event.label}`}
               />
             </div>

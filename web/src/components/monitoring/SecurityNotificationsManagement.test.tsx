@@ -11,11 +11,11 @@ import type {
   UserResponse,
 } from '@/api/client/types.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
+import { SecurityNotificationsManagement } from './SecurityNotificationsManagement'
 import {
-  SecurityNotificationsManagement,
   securityNotificationLosses,
   securityNotificationsGap,
-} from './SecurityNotificationsManagement'
+} from './security-notifications'
 
 const key = getSecurityNotificationsOptions().queryKey
 
@@ -40,7 +40,8 @@ function response(
       {
         key: 'security_notification_settings_changed',
         label: 'Security notifications changed',
-        description: 'A security notification is turned on or off. Always sent.',
+        description:
+          'A security notification is turned on or off. Always sent.',
         severity: 'critical',
         enabled: true,
         can_be_turned_off: false,
@@ -104,7 +105,7 @@ test('without a provider the events stay listed under a callout that links to se
       setup_path: '/settings/notifications/new',
     })
   )
-  expect(html).toContain("Security notifications won&#x27;t reach anyone yet")
+  expect(html).toContain('Security notifications won&#x27;t reach anyone yet')
   expect(html).toContain('No notification provider is configured')
   expect(html).toContain('href="/settings/notifications/new"')
   expect(html).toContain('Add a notification provider')
@@ -122,15 +123,19 @@ test('the notification that reports setting changes is always on and its switch 
   expect(html).toContain('Always on')
   const switches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
   expect(switches).toHaveLength(2)
-  expect(switches[0]).not.toContain('disabled')
-  expect(switches[1]).toContain('disabled')
+  expect(switches[0]).not.toContain('disabled=""')
+  expect(switches[1]).toContain('disabled=""')
 })
 
 test('a non-administrator sees the events, cannot toggle them and is told why', () => {
   const html = render(response(), 'reader')
-  expect(html).toContain('Only administrators can turn security notifications on or off')
+  expect(html).toContain(
+    'Only administrators can turn security notifications on or off'
+  )
   const switches = html.match(/<button[^>]*role="switch"[^>]*>/g) ?? []
-  expect(switches.every((element) => element.includes('disabled'))).toBe(true)
+  expect(switches.every((element) => element.includes('disabled=""'))).toBe(
+    true
+  )
 })
 
 test('routes without a matching severity link to routes, not to a new provider', () => {

@@ -15,13 +15,7 @@ import { useEffect } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { returnNavigation, safeReturnTo } from '@/lib/safe-return-to'
 import { ALERTS_URL } from '@/lib/server-navigation'
-
-/** The tab a `?tab=` value opens; anything unknown opens Providers. */
-export function channelsTab(
-  tab: string | null
-): 'providers' | 'routes' | 'security' {
-  return tab === 'routes' || tab === 'security' ? tab : 'providers'
-}
+import { channelsTab } from './notifications-tab'
 
 export function Notifications() {
   const { setBreadcrumbs } = useBreadcrumbs()
