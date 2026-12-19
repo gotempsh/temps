@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod consent;
 /// ADR-045 §1–§3: the instance side of the console-proxy tunnel, on its own
 /// dedicated connection for the same reason [`heartbeat`] is split out.
 pub mod console_proxy;
@@ -41,6 +42,7 @@ pub mod state;
 pub mod status;
 pub mod status_provider;
 
+pub use consent::{AttributeConsent, ConsentLookupError, ConsentReprojector};
 pub use console_proxy::{
     ConsoleDispatchSlot, ConsoleDispatchTarget, ConsoleOidcSink, ConsoleProxyWorker,
     ConsoleRouterHandle, NoopConsoleOidcSink,
@@ -56,9 +58,7 @@ pub use outbox::{
     TelemetryOutboxError, DEAD_LETTER_PAYLOAD_RETENTION, DELIVERY_GAP_SEPARATION,
     OUTBOX_BATCH_SIZE, OUTBOX_MAX_ATTEMPTS,
 };
-pub use outbox_worker::{
-    ConsentLookupError, ConsentReprojector, DrainObserver, DrainOutcome, OutboxCapSource,
-};
+pub use outbox_worker::{DrainObserver, DrainOutcome, OutboxCapSource};
 pub use state::EnrollmentState;
 pub use status::{LinkStatus, MirrorHealth, TelemetryDurability};
 pub use status_provider::{StatusProvider, StatusSnapshot};

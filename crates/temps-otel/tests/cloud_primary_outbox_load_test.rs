@@ -58,17 +58,18 @@ use axum::{extract::State, routing::post, Json, Router};
 use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
 use temps_cloud_client::outbox_worker::drain_until_idle;
 
-/// Leaves every claimed span as enqueued: this test measures throughput, not
-/// consent, which `cloud_fidelity`'s re-projection tests cover.
+/// Answers every consent lookup without touching the database, allowing no
+/// attributes: this test measures throughput, not consent, which
+/// `cloud_fidelity`'s re-projection tests cover.
 struct KeepConsent;
 
 #[async_trait::async_trait]
 impl temps_cloud_client::ConsentReprojector for KeepConsent {
-    async fn reproject(
+    async fn current_consent(
         &self,
-        _spans: &mut [temps_cloud_client::ClaimedSpan],
-    ) -> Result<(), temps_cloud_client::ConsentLookupError> {
-        Ok(())
+        _project_ids: &[i32],
+    ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError> {
+        Ok(temps_cloud_client::AttributeConsent::default())
     }
 }
 use temps_cloud_client::{

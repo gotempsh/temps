@@ -20,9 +20,32 @@ use temps_cloud_protocol::SpanRecord;
 pub const DEFAULT_CAPACITY: usize = 10_000;
 pub const DEFAULT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
 
+/// One spooled span and the project it belongs to.
+///
+/// The project id never leaves the instance (the wire record carries only the
+/// pseudonymous `project_ref`); it is kept so the project's *current* consent
+/// can be applied when the span is finally shipped (ADR-040 §10). `None` means
+/// unknown, and such a span ships with no attributes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpooledSpan {
+    pub project_id: Option<i32>,
+    pub span: SpanRecord,
+}
+
+impl SpooledSpan {
+    /// A span whose project is not known; it ships with no attributes once a
+    /// consent is applied.
+    pub fn unattributed(span: SpanRecord) -> Self {
+        Self {
+            project_id: None,
+            span,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BufferedSpan {
-    span: SpanRecord,
+    spooled: SpooledSpan,
     bytes: usize,
 }
 
@@ -86,9 +109,9 @@ impl Spool {
     }
 
     /// Add spans, discarding the oldest if that would exceed the cap.
-    pub fn push(&mut self, spans: impl IntoIterator<Item = SpanRecord>) {
-        for span in spans {
-            let bytes = estimated_bytes(&span);
+    pub fn push(&mut self, spans: impl IntoIterator<Item = SpooledSpan>) {
+        for spooled in spans {
+            let bytes = estimated_bytes(&spooled.span);
             if bytes > self.capacity_bytes {
                 self.dropped += 1;
                 continue;
@@ -104,7 +127,7 @@ impl Spool {
                 }
             }
             self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
-            self.buffer.push_back(BufferedSpan { span, bytes });
+            self.buffer.push_back(BufferedSpan { spooled, bytes });
         }
     }
 
@@ -113,21 +136,21 @@ impl Spool {
     /// They are removed from the spool, so a caller that fails to ship MUST
     /// return them with [`Spool::requeue`]. That is deliberate: it makes losing
     /// data require an explicit mistake rather than a forgotten branch.
-    pub fn take(&mut self, max: usize) -> Vec<SpanRecord> {
+    pub fn take(&mut self, max: usize) -> Vec<SpooledSpan> {
         let n = max.min(self.buffer.len());
         self.buffer
             .drain(..n)
             .map(|buffered| {
                 self.buffered_bytes = self.buffered_bytes.saturating_sub(buffered.bytes);
-                buffered.span
+                buffered.spooled
             })
             .collect()
     }
 
     /// Put spans back at the front after a failed attempt, preserving order.
-    pub fn requeue(&mut self, spans: Vec<SpanRecord>) {
+    pub fn requeue(&mut self, spans: Vec<SpooledSpan>) {
         for s in spans.into_iter().rev() {
-            let bytes = estimated_bytes(&s);
+            let bytes = estimated_bytes(&s.span);
             if bytes > self.capacity_bytes {
                 self.dropped += 1;
                 continue;
@@ -145,7 +168,7 @@ impl Spool {
                 }
             }
             self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
-            self.buffer.push_front(BufferedSpan { span: s, bytes });
+            self.buffer.push_front(BufferedSpan { spooled: s, bytes });
         }
     }
 }
@@ -179,8 +202,8 @@ mod tests {
         }
     }
 
-    fn spans(range: std::ops::Range<i64>) -> Vec<SpanRecord> {
-        range.map(span).collect()
+    fn spans(range: std::ops::Range<i64>) -> Vec<SpooledSpan> {
+        range.map(|i| SpooledSpan::unattributed(span(i))).collect()
     }
 
     #[test]
@@ -189,7 +212,7 @@ mod tests {
         s.push(spans(0..3));
         let taken = s.take(10);
         assert_eq!(
-            taken.iter().map(|x| x.ts_millis).collect::<Vec<_>>(),
+            taken.iter().map(|x| x.span.ts_millis).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
         assert!(s.is_empty());
@@ -204,7 +227,10 @@ mod tests {
         assert_eq!(s.len(), 3);
         assert_eq!(s.dropped(), 2);
         assert_eq!(
-            s.take(3).iter().map(|x| x.ts_millis).collect::<Vec<_>>(),
+            s.take(3)
+                .iter()
+                .map(|x| x.span.ts_millis)
+                .collect::<Vec<_>>(),
             vec![2, 3, 4],
             "the newest spans should survive"
         );
@@ -227,7 +253,10 @@ mod tests {
         s.requeue(attempt);
 
         assert_eq!(
-            s.take(4).iter().map(|x| x.ts_millis).collect::<Vec<_>>(),
+            s.take(4)
+                .iter()
+                .map(|x| x.span.ts_millis)
+                .collect::<Vec<_>>(),
             vec![0, 1, 2, 3]
         );
     }
@@ -270,7 +299,7 @@ mod tests {
         let mut s = Spool::with_limits(10_000, 256);
         let mut oversized = span(1);
         oversized.name = "x".repeat(10_000);
-        s.push([oversized]);
+        s.push([SpooledSpan::unattributed(oversized)]);
 
         assert!(s.is_empty());
         assert_eq!(s.dropped(), 1);

@@ -1401,6 +1401,12 @@ impl TempsPlugin for OtelPlugin {
             // back to disk and would otherwise send them straight back out.
             let local_storage = storage.clone();
             let cloud_link = context.get_service::<temps_cloud_client::CloudLink>();
+            // Mirror batches re-apply each project's current attribute consent
+            // before they are sent, including a batch persisted before a
+            // restart (ADR-040 §10).
+            if let Some(link) = cloud_link.as_ref() {
+                link.set_consent_source(cloud_policy_cache.clone());
+            }
 
             // ── ADR-041 §3: the durable Cloud-primary span outbox ─────────
             //

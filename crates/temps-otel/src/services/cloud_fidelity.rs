@@ -447,50 +447,40 @@ impl CloudPolicyCache {
     }
 }
 
-/// Re-applies each project's current consent to Cloud-primary spans claimed
-/// from the outbox (ADR-040 §10). Reads the rows uncached: a key removed a
-/// moment ago must not be served from a cache entry filled before it.
+/// Each project's Cloud attribute consent as stored now, for the outbox
+/// worker and the mirror flush to apply before anything leaves (ADR-040 §10).
+/// Reads the rows uncached: a key removed a moment ago must not be served from
+/// a cache entry filled before it. A project below `queryable` allows no
+/// attribute; a project that no longer exists is absent, which allows none.
 #[async_trait::async_trait]
 impl temps_cloud_client::ConsentReprojector for CloudPolicyCache {
-    async fn reproject(
+    async fn current_consent(
         &self,
-        spans: &mut [temps_cloud_client::ClaimedSpan],
-    ) -> Result<(), temps_cloud_client::ConsentLookupError> {
-        let mut project_ids: Vec<i32> = spans.iter().map(|span| span.project_id).collect();
-        project_ids.sort_unstable();
-        project_ids.dedup();
+        project_ids: &[i32],
+    ) -> Result<temps_cloud_client::AttributeConsent, temps_cloud_client::ConsentLookupError> {
         if project_ids.is_empty() {
-            return Ok(());
+            return Ok(temps_cloud_client::AttributeConsent::default());
         }
         let generation = self.generation();
-        let rows = self
-            .fetch_policy_rows(&project_ids)
-            .await
-            .map_err(|error| temps_cloud_client::ConsentLookupError {
-                project_ids: project_ids.clone(),
+        let rows = self.fetch_policy_rows(project_ids).await.map_err(|error| {
+            temps_cloud_client::ConsentLookupError {
+                project_ids: project_ids.to_vec(),
                 reason: error.to_string(),
-            })?;
-        let policies: HashMap<i32, CloudTelemetryPolicy> =
-            self.cache_rows(&rows, generation).into_iter().collect();
-        for claimed in spans.iter_mut() {
-            reproject_attributes(&mut claimed.span, policies.get(&claimed.project_id));
-        }
-        Ok(())
-    }
-}
-
-/// Keep only the attributes `policy` allows now. No policy (the project
-/// vanished after the claim) or a fidelity below `queryable` allows none.
-/// Only ever removes: a key added since enqueue was never captured.
-fn reproject_attributes(
-    span: &mut temps_cloud_protocol::SpanRecord,
-    policy: Option<&CloudTelemetryPolicy>,
-) {
-    match policy {
-        Some(policy) if policy.fidelity.is_queryable() => span
-            .attributes
-            .retain(|key, _| policy.allows_attribute(key)),
-        _ => span.attributes.clear(),
+            }
+        })?;
+        Ok(temps_cloud_client::AttributeConsent::new(
+            self.cache_rows(&rows, generation)
+                .into_iter()
+                .map(|(project_id, policy)| {
+                    let keys = if policy.fidelity.is_queryable() {
+                        policy.attribute_allowlist.iter().cloned().collect()
+                    } else {
+                        Default::default()
+                    };
+                    (project_id, keys)
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -806,18 +796,13 @@ mod tests {
         );
     }
 
-    fn claimed(project_id: i32, attributes: &[(&str, &str)]) -> temps_cloud_client::ClaimedSpan {
-        temps_cloud_client::ClaimedSpan {
-            id: 1,
-            project_id,
-            span: temps_cloud_protocol::SpanRecord {
-                attributes: attributes
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-                ..Default::default()
-            },
-            bytes: 0,
+    fn wire_span(attributes: &[(&str, &str)]) -> temps_cloud_protocol::SpanRecord {
+        temps_cloud_protocol::SpanRecord {
+            attributes: attributes
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
         }
     }
 
@@ -841,17 +826,10 @@ mod tests {
         ]);
         assert!(cache.policy_for(7).await.allows_attribute("url.path"));
 
-        let mut spans = vec![claimed(
-            7,
-            &[("url.path", "/orders/42"), ("gen_ai.request.model", "m-1")],
-        )];
-        cache.reproject(&mut spans).await.expect("consent read");
-        let kept: Vec<&str> = spans[0]
-            .span
-            .attributes
-            .keys()
-            .map(String::as_str)
-            .collect();
+        let consent = cache.current_consent(&[7]).await.expect("consent read");
+        let mut span = wire_span(&[("url.path", "/orders/42"), ("gen_ai.request.model", "m-1")]);
+        consent.apply(Some(7), &mut span);
+        let kept: Vec<&str> = span.attributes.keys().map(String::as_str).collect();
         assert_eq!(kept, vec!["gen_ai.request.model"]);
     }
 
@@ -863,37 +841,28 @@ mod tests {
             CloudTelemetryFidelity::Metered,
             &["url.path"],
         )]]);
-        let mut spans = vec![
-            claimed(7, &[("url.path", "/orders/42")]),
-            claimed(8, &[("url.path", "/cart")]),
-        ];
-        cache.reproject(&mut spans).await.expect("consent read");
-        assert!(spans[0].span.attributes.is_empty(), "metered allows none");
-        assert!(
-            spans[1].span.attributes.is_empty(),
-            "a vanished project allows none"
-        );
+        let consent = cache.current_consent(&[7, 8]).await.expect("consent read");
+        let mut metered = wire_span(&[("url.path", "/orders/42")]);
+        consent.apply(Some(7), &mut metered);
+        assert!(metered.attributes.is_empty(), "metered allows none");
+        let mut gone = wire_span(&[("url.path", "/cart")]);
+        consent.apply(Some(8), &mut gone);
+        assert!(gone.attributes.is_empty(), "a vanished project allows none");
     }
 
     #[tokio::test]
-    async fn a_consent_that_cannot_be_read_fails_the_batch_instead_of_guessing() {
+    async fn a_consent_that_cannot_be_read_is_an_error_not_a_guess() {
         use temps_cloud_client::ConsentReprojector;
         let cache = CloudPolicyCache::new(Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_errors([DbErr::Custom("connection reset".into())])
                 .into_connection(),
         ));
-        let mut spans = vec![claimed(7, &[("url.path", "/orders/42")])];
         let error = cache
-            .reproject(&mut spans)
+            .current_consent(&[7])
             .await
             .expect_err("the lookup failed");
         assert_eq!(error.project_ids, vec![7]);
-        assert_eq!(
-            spans[0].span.attributes.len(),
-            1,
-            "the batch is not shipped, so it is left as it was"
-        );
     }
 
     #[tokio::test]

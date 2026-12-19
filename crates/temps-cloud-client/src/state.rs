@@ -28,6 +28,67 @@ const ENCRYPTED_STATE_VERSION: u8 = 1;
 pub(crate) struct PendingSubmission {
     pub submission_id: Uuid,
     pub spans: Vec<SpanRecord>,
+    /// The project of each span in `spans`, by position, so its current
+    /// consent can be applied at every attempt (ADR-040 §10). Never sent to
+    /// Cloud. Absent from a batch persisted before it existed; such a batch,
+    /// or one whose lengths disagree, has no known projects and ships with no
+    /// attributes rather than with what it was projected under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<Option<i32>>,
+}
+
+impl PendingSubmission {
+    /// A batch of spooled spans, keeping each span's project.
+    pub fn from_spooled(submission_id: Uuid, spooled: Vec<crate::spool::SpooledSpan>) -> Self {
+        let (project_ids, spans) = spooled
+            .into_iter()
+            .map(|spooled| (spooled.project_id, spooled.span))
+            .unzip();
+        Self {
+            submission_id,
+            spans,
+            project_ids,
+        }
+    }
+
+    /// The project of the span at `index`, or `None` when unknown.
+    pub fn project_of(&self, index: usize) -> Option<i32> {
+        if self.project_ids.len() != self.spans.len() {
+            return None;
+        }
+        self.project_ids.get(index).copied().flatten()
+    }
+
+    /// Back to spooled spans, for a batch that could not be persisted.
+    pub fn into_spooled(self) -> Vec<crate::spool::SpooledSpan> {
+        let project_ids: Vec<Option<i32>> = (0..self.spans.len())
+            .map(|index| self.project_of(index))
+            .collect();
+        self.spans
+            .into_iter()
+            .zip(project_ids)
+            .map(|(span, project_id)| crate::spool::SpooledSpan { project_id, span })
+            .collect()
+    }
+
+    /// The spans as they may leave now: each with only the attributes its
+    /// project allows under `consent`.
+    pub fn reprojected(&self, consent: &crate::consent::AttributeConsent) -> Vec<SpanRecord> {
+        self.spans
+            .iter()
+            .enumerate()
+            .map(|(index, span)| {
+                let mut span = span.clone();
+                consent.apply(self.project_of(index), &mut span);
+                span
+            })
+            .collect()
+    }
+
+    /// The distinct known projects in this batch.
+    pub fn projects(&self) -> Vec<i32> {
+        crate::consent::distinct_projects((0..self.spans.len()).map(|index| self.project_of(index)))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -753,5 +814,140 @@ mod tests {
                 "ciphertext {ciphertext:?}"
             );
         }
+    }
+
+    fn span_with(name: &str, attributes: &[(&str, &str)]) -> SpanRecord {
+        SpanRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: format!("span-{name}"),
+            name: name.into(),
+            ts_millis: 1,
+            duration_ms: 1.0,
+            attributes: attributes
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn allow_everything_for(project_id: i32) -> crate::consent::AttributeConsent {
+        crate::consent::AttributeConsent::new(std::collections::HashMap::from([(
+            project_id,
+            ["http.route", "user.tier"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )]))
+    }
+
+    #[test]
+    fn a_pending_batch_saved_before_project_ids_loads_and_ships_no_attributes() {
+        // A state file written by an earlier release has a pending batch with no
+        // `project_ids`. It must still load (the batch holds a reserved
+        // submission id), and since nothing says whose consent applies, every
+        // attribute is dropped rather than shipped as it was projected then.
+        let encryption = temps_core::EncryptionService::new_from_password("state-test-key");
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.token = Some("inst_secret_token".into());
+        let submission_id = Uuid::new_v4();
+        state.pending_submission = Some(PendingSubmission {
+            submission_id,
+            spans: vec![
+                span_with(
+                    "checkout",
+                    &[("http.route", "/checkout"), ("user.tier", "gold")],
+                ),
+                span_with("search", &[("http.route", "/search")]),
+            ],
+            project_ids: vec![Some(7), Some(7)],
+        });
+        let mut old_format = serde_json::to_value(&state).unwrap();
+        assert!(
+            old_format["pending_submission"]
+                .as_object_mut()
+                .unwrap()
+                .remove("project_ids")
+                .is_some(),
+            "the fixture must start from the current format"
+        );
+        let ciphertext = encryption.encrypt_string(&old_format.to_string()).unwrap();
+
+        let loaded =
+            EnrollmentState::from_encrypted_ciphertext(&ciphertext, &encryption, "old-state")
+                .expect("a state file without project ids must still load");
+        let pending = loaded
+            .pending_submission
+            .expect("the pending batch must survive the upgrade");
+
+        assert_eq!(pending.submission_id, submission_id);
+        assert_eq!(pending.project_of(0), None);
+        assert!(pending.projects().is_empty());
+        let shipped = pending.reprojected(&allow_everything_for(7));
+        assert_eq!(
+            shipped
+                .iter()
+                .map(|span| span.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["checkout", "search"],
+            "every span still ships"
+        );
+        assert!(
+            shipped.iter().all(|span| span.attributes.is_empty()),
+            "no consent-gated key may leave a batch of unknown projects: {shipped:?}"
+        );
+    }
+
+    #[test]
+    fn a_pending_batch_keeps_its_projects_across_a_save_and_reapplies_consent() {
+        let encryption = temps_core::EncryptionService::new_from_password("state-test-key");
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.pending_submission = Some(PendingSubmission {
+            submission_id: Uuid::new_v4(),
+            spans: vec![
+                span_with(
+                    "checkout",
+                    &[("http.route", "/checkout"), ("user.tier", "gold")],
+                ),
+                span_with("unattributed", &[("http.route", "/health")]),
+            ],
+            project_ids: vec![Some(7), None],
+        });
+        let ciphertext = state.to_encrypted_ciphertext(&encryption, "state").unwrap();
+
+        let pending = EnrollmentState::from_encrypted_ciphertext(&ciphertext, &encryption, "state")
+            .unwrap()
+            .pending_submission
+            .unwrap();
+        assert_eq!(pending.project_ids, vec![Some(7), None]);
+        assert_eq!(pending.projects(), vec![7]);
+
+        let consent = crate::consent::AttributeConsent::new(std::collections::HashMap::from([(
+            7,
+            std::iter::once("http.route".to_string()).collect(),
+        )]));
+        let shipped = pending.reprojected(&consent);
+        assert_eq!(
+            shipped[0].attributes,
+            std::collections::BTreeMap::from([("http.route".to_string(), "/checkout".to_string())])
+        );
+        assert!(shipped[1].attributes.is_empty());
+    }
+
+    #[test]
+    fn a_pending_batch_whose_project_ids_do_not_line_up_trusts_none_of_them() {
+        let pending = PendingSubmission {
+            submission_id: Uuid::new_v4(),
+            spans: vec![
+                span_with("a", &[("http.route", "/a")]),
+                span_with("b", &[("http.route", "/b")]),
+            ],
+            project_ids: vec![Some(7)],
+        };
+        assert!(pending.projects().is_empty());
+        assert!(pending
+            .reprojected(&allow_everything_for(7))
+            .iter()
+            .all(|span| span.attributes.is_empty()));
     }
 }

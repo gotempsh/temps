@@ -939,11 +939,18 @@ impl OtelService {
         }
 
         // The mirror projection for `Local` projects, unchanged from before.
-        let mirror: Vec<temps_cloud_protocol::SpanRecord> = local_spans
+        // Each record keeps its project, so the project's consent at send
+        // time decides which attributes leave (ADR-040 §10).
+        let mirror: Vec<temps_cloud_client::spool::SpooledSpan> = local_spans
             .iter()
             .filter_map(|span| {
                 let policy = policies.get(&span.project_id).unwrap_or(&metered);
-                cloud_span(link, span, policy)
+                cloud_span(link, span, policy).map(|projected| {
+                    temps_cloud_client::spool::SpooledSpan {
+                        project_id: Some(span.project_id),
+                        span: projected,
+                    }
+                })
             })
             .collect();
 
@@ -1031,7 +1038,7 @@ impl OtelService {
         spans: Vec<SpanRecord>,
         mirror: Option<(
             &Arc<temps_cloud_client::CloudLink>,
-            Vec<temps_cloud_protocol::SpanRecord>,
+            Vec<temps_cloud_client::spool::SpooledSpan>,
         )>,
     ) -> Result<u64, OtelError> {
         let count = spans.len() as u64;
@@ -1049,7 +1056,7 @@ impl OtelService {
             Ok(stored) => {
                 self.stats.spans_stored.fetch_add(stored, Ordering::Relaxed);
                 if let Some((link, mirror)) = mirror {
-                    link.record(mirror);
+                    link.record_for_projects(mirror);
                 }
                 Ok(stored)
             }

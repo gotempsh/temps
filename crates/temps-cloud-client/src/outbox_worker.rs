@@ -39,8 +39,9 @@ use std::time::Duration;
 use temps_cloud_protocol::Unavailable;
 use uuid::Uuid;
 
+use crate::consent::{distinct_projects, ConsentReprojector};
 use crate::link::{CloudLink, OutboxShipOutcome};
-use crate::outbox::{ClaimedSpan, SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
+use crate::outbox::{SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
 
 /// Poll interval when the queue was empty last cycle.
 ///
@@ -187,17 +188,30 @@ pub async fn drain_until_idle(
         // leaves, so an attribute key removed since then is not sent. When the
         // consent cannot be read, nothing ships: the rows go back unchanged and
         // without spending an attempt, since nothing was offered to Cloud.
-        let mut claimed = claimed;
-        if let Err(error) = consent.reproject(&mut claimed).await {
-            let _ = outbox.release_claim(&ids).await;
-            return DrainOutcome::Failed {
-                spans: shipped_spans,
-                batches: shipped_batches,
-                reason: error.to_string(),
-            };
-        }
-        let spans: Vec<temps_cloud_protocol::SpanRecord> =
-            claimed.iter().map(|row| row.span.clone()).collect();
+        let current = match consent
+            .current_consent(&distinct_projects(
+                claimed.iter().map(|row| Some(row.project_id)),
+            ))
+            .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                let _ = outbox.release_claim(&ids).await;
+                return DrainOutcome::Failed {
+                    spans: shipped_spans,
+                    batches: shipped_batches,
+                    reason: error.to_string(),
+                };
+            }
+        };
+        let spans: Vec<temps_cloud_protocol::SpanRecord> = claimed
+            .iter()
+            .map(|row| {
+                let mut span = row.span.clone();
+                current.apply(Some(row.project_id), &mut span);
+                span
+            })
+            .collect();
         let count = spans.len();
 
         // A fresh submission id per attempt-group. The rows themselves are the
@@ -302,29 +316,6 @@ pub trait OutboxCapSource: Send + Sync {
     /// silently widening or narrowing a data-loss boundary on a transient
     /// database blip is worse than being briefly stale.
     async fn outbox_max_bytes(&self) -> Option<u64>;
-}
-
-/// Why queued spans could not be checked against their projects' current
-/// Cloud consent.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Could not read the current Temps Cloud telemetry consent of projects \
-     {project_ids:?}, so their queued spans were not sent this cycle: {reason}"
-)]
-pub struct ConsentLookupError {
-    pub project_ids: Vec<i32>,
-    pub reason: String,
-}
-
-/// Re-applies each project's current Cloud consent to claimed spans before
-/// they ship (ADR-040 §10).
-///
-/// A trait for the same reason as [`OutboxCapSource`]: the consent lives on
-/// the project row, which this crate does not read. The host implements it,
-/// and may only remove what a project no longer allows, never add.
-#[async_trait::async_trait]
-pub trait ConsentReprojector: Send + Sync {
-    async fn reproject(&self, spans: &mut [ClaimedSpan]) -> Result<(), ConsentLookupError>;
 }
 
 /// Notified of every drain outcome.
@@ -519,9 +510,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConsentReprojector for UnreadableConsent {
-        async fn reproject(&self, spans: &mut [ClaimedSpan]) -> Result<(), ConsentLookupError> {
-            Err(ConsentLookupError {
-                project_ids: spans.iter().map(|span| span.project_id).collect(),
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<crate::consent::AttributeConsent, crate::consent::ConsentLookupError> {
+            Err(crate::consent::ConsentLookupError {
+                project_ids: project_ids.to_vec(),
                 reason: "connection reset".to_string(),
             })
         }
