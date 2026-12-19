@@ -764,7 +764,38 @@ impl CloudBulkActivationWorker {
             .await
             {
                 Ok(report) => report,
-                Err(error) => {
+                Err(failure) => {
+                    let crate::services::CloudBackfillWindowFailure {
+                        progress: partial,
+                        error,
+                    } = *failure;
+                    // Batches Cloud acknowledged before the stop are gone and
+                    // billed: keep them in the totals and move the cursor past
+                    // them, so a resume does not ship them again.
+                    if partial.batches > 0 {
+                        cursor = partial.final_cursor.clone();
+                        spans_shipped = spans_shipped.saturating_add(partial.spans_shipped);
+                        bytes_shipped =
+                            bytes_shipped.saturating_add(partial.estimated_metered_bytes);
+                        if let Err(persist_error) = self
+                            .jobs
+                            .record_project_progress(
+                                job_id,
+                                project_id,
+                                &cursor,
+                                spans_shipped,
+                                bytes_shipped,
+                            )
+                            .await
+                        {
+                            tracing::error!(
+                                %job_id, project_id, error = %persist_error,
+                                shipped_before_stop = partial.spans_shipped,
+                                "Could not persist the resume cursor of a chunk that stopped \
+                                 partway; a resume will ship its acknowledged batches again"
+                            );
+                        }
+                    }
                     return match self.classify(&error) {
                         Some(reason) => ProjectOutcome::Abort(reason),
                         None => {
@@ -777,7 +808,7 @@ impl CloudBulkActivationWorker {
                             )
                             .await
                         }
-                    }
+                    };
                 }
             };
 

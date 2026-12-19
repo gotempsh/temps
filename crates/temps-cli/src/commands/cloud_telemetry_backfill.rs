@@ -44,7 +44,8 @@ use temps_audit::AuditService;
 use temps_core::{AuditLogger, DBDateTime};
 use temps_geo::{GeoIpService, IpAddressService, MockGeoIpService};
 use temps_otel::services::cloud_backfill::{
-    backfill_cloud_telemetry_window, estimate_backfill, CloudBackfillCursor, CloudBackfillSource,
+    backfill_cloud_telemetry_window, estimate_backfill, AppliedBackfillPolicies,
+    CloudBackfillCursor, CloudBackfillReport, CloudBackfillSource, CloudBackfillWindowFailure,
     DEFAULT_BATCH_SIZE,
 };
 use temps_otel::services::cloud_backfill_audit::{
@@ -307,8 +308,14 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     record_backfill_audit(audit.as_ref(), &audit_event).await;
 
     let chunks = split_window(from, to, args.chunk_days);
-    let mut shipped_total = 0u64;
-    let mut bytes_total = 0u64;
+    let mut totals = RunTotals::default();
+    let checkpoint = args.resume.then_some(Checkpoint {
+        db: db.as_ref(),
+        stateless,
+        state_path: &state_path,
+        args: &args,
+        window: (from, to),
+    });
 
     for (index, (chunk_from, chunk_to)) in chunks.iter().copied().enumerate() {
         progress.set_message(format!(
@@ -326,7 +333,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
             }
         }
 
-        let already_shipped = shipped_total;
+        let already_shipped = totals.spans;
         let report = match backfill_cloud_telemetry_window(
             &source,
             &link,
@@ -344,7 +351,17 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         .await
         {
             Ok(report) => report,
-            Err(error) => {
+            Err(failure) => {
+                let CloudBackfillWindowFailure {
+                    progress: partial,
+                    error,
+                } = *failure;
+                // Batches Cloud acknowledged before the stop are gone and
+                // billed: count them, and move the checkpoint past them so a
+                // `--resume` does not ship them again.
+                totals
+                    .add_stopped(&partial, &mut cursor, checkpoint.as_ref())
+                    .await;
                 // Leave the shared record in a state that explains itself. A
                 // `running` row frozen forever is exactly the "spinner that
                 // never resolves" this feature exists to avoid.
@@ -353,7 +370,7 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
                     &shared
                         .fail(
                             args.project,
-                            shipped_total,
+                            totals.spans,
                             estimate.spans,
                             error.to_string(),
                         )
@@ -364,7 +381,12 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
                 // trail records the partial figure rather than nothing.
                 record_backfill_audit(
                     audit.as_ref(),
-                    &audit_event.failed(shipped_total, bytes_total, error.to_string()),
+                    &audit_event.failed(
+                        totals.spans,
+                        totals.bytes,
+                        &totals.policies,
+                        error.to_string(),
+                    ),
                 )
                 .await;
                 return Err(error.into());
@@ -372,38 +394,33 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         };
 
         cursor = report.final_cursor.clone();
-        shipped_total += report.spans_shipped;
-        bytes_total = bytes_total.saturating_add(report.estimated_metered_bytes);
-        progress.set_position(shipped_total);
+        totals.add(&report);
+        progress.set_position(totals.spans);
 
         // Same cadence as the local checkpoint: one cheap metadata UPDATE per
         // chunk, not per batch.
         report_progress(
             &shared
-                .record_progress(args.project, shipped_total, estimate.spans)
+                .record_progress(args.project, totals.spans, estimate.spans)
                 .await,
             "progress",
         );
 
-        if args.resume {
-            if stateless {
-                persist_postgres_checkpoint(db.as_ref(), &args, from, to, &cursor).await?;
-            } else {
-                persist_checkpoint(&state_path, &args, from, to, &cursor)?;
-            }
+        if let Some(checkpoint) = &checkpoint {
+            checkpoint.save(&cursor).await?;
         }
     }
 
     progress.finish_with_message("done");
     report_progress(
         &shared
-            .complete(args.project, shipped_total, estimate.spans)
+            .complete(args.project, totals.spans, estimate.spans)
             .await,
         "completion",
     );
     record_backfill_audit(
         audit.as_ref(),
-        &audit_event.succeeded(shipped_total, bytes_total),
+        &audit_event.succeeded(totals.spans, totals.bytes, &totals.policies),
     )
     .await;
 
@@ -411,11 +428,11 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     println!(
         "{} Backfill complete (this run): {} span(s) accepted by Temps Cloud",
         "✓".bright_green(),
-        shipped_total.to_string().bright_white().bold(),
+        totals.spans.to_string().bright_white().bold(),
     );
     println!(
         "    Estimated metered bytes: {}",
-        format_bytes(bytes_total).bright_cyan()
+        format_bytes(totals.bytes).bright_cyan()
     );
     println!(
         "    {}",
@@ -805,6 +822,81 @@ fn load_checkpoint_or_default(
             .map(|dt| dt.with_timezone(&chrono::Utc)),
         last_row_id: file.last_row_id,
         last_span_id: file.last_span_id,
+    }
+}
+
+/// What a run has shipped so far, across its chunks.
+#[derive(Default)]
+struct RunTotals {
+    spans: u64,
+    bytes: u64,
+    /// The policy is read again before every batch, so a run can ship under
+    /// several; the terminal audit entry lists them.
+    policies: AppliedBackfillPolicies,
+}
+
+impl RunTotals {
+    /// Count what one window had Cloud acknowledge, finished or not.
+    fn add(&mut self, window: &CloudBackfillReport) {
+        self.spans += window.spans_shipped;
+        self.bytes = self.bytes.saturating_add(window.estimated_metered_bytes);
+        self.policies.extend(&window.policies_applied);
+    }
+
+    /// Count a window that stopped partway, move `cursor` past the batches
+    /// it shipped, and save it for `--resume`.
+    async fn add_stopped(
+        &mut self,
+        window: &CloudBackfillReport,
+        cursor: &mut CloudBackfillCursor,
+        checkpoint: Option<&Checkpoint<'_>>,
+    ) {
+        if window.batches == 0 {
+            return;
+        }
+        *cursor = window.final_cursor.clone();
+        self.add(window);
+        if let Some(checkpoint) = checkpoint {
+            checkpoint
+                .save_after_stop(cursor, window.spans_shipped)
+                .await;
+        }
+    }
+}
+
+/// Where a `--resume` run keeps its resume point: the database in stateless
+/// mode, a local file otherwise.
+struct Checkpoint<'a> {
+    db: &'a sea_orm::DatabaseConnection,
+    stateless: bool,
+    state_path: &'a Path,
+    args: &'a CloudTelemetryBackfillArgs,
+    window: (DBDateTime, DBDateTime),
+}
+
+impl Checkpoint<'_> {
+    async fn save(&self, cursor: &CloudBackfillCursor) -> anyhow::Result<()> {
+        let (from, to) = self.window;
+        if self.stateless {
+            persist_postgres_checkpoint(self.db, self.args, from, to, cursor).await
+        } else {
+            persist_checkpoint(self.state_path, self.args, from, to, cursor)
+        }
+    }
+
+    /// Save the resume point of a chunk that stopped partway. The run is
+    /// already failing with its own error, so a failure here is reported
+    /// rather than replacing that error.
+    async fn save_after_stop(&self, cursor: &CloudBackfillCursor, acknowledged_spans: u64) {
+        if let Err(error) = self.save(cursor).await {
+            warn!(
+                project_id = self.args.project,
+                acknowledged_spans,
+                %error,
+                "Could not save the resume checkpoint of a chunk that stopped partway; \
+                 --resume will ship its acknowledged spans again"
+            );
+        }
     }
 }
 
