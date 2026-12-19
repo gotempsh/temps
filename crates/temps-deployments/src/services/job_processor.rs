@@ -782,6 +782,13 @@ impl JobProcessorService {
                 .exec(db)
                 .await
                 .map_err(|error| JobProcessorError::DatabaseError(error.to_string()))?;
+            crate::services::job_tracker::close_pending_jobs_of_ended_deployment(
+                db,
+                deployment_id,
+                "The deployment ended before it was admitted to run",
+            )
+            .await
+            .map_err(|error| JobProcessorError::DatabaseError(error.to_string()))?;
         }
 
         Ok(admitted)
@@ -5678,6 +5685,84 @@ mod tests {
             "a deployment denied admission must not receive a start timestamp"
         );
 
+        Ok(())
+    }
+
+    /// Astra on #2572: a deployment cancelled while it was being planned
+    /// still gets its job rows, and is then denied admission. Denial closes
+    /// them, or the stages view polls them forever. A running deployment's
+    /// pending rows are its executor's to run, and are left alone.
+    #[tokio::test]
+    async fn denied_admission_closes_the_pending_jobs_of_an_ended_deployment(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_entities::deployment_jobs;
+        use temps_entities::types::JobStatus;
+
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping denied admission integration test");
+            return Ok(());
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (deployment_id, _) = setup_test_data(db.as_ref()).await?;
+        let pending_job = |deployment_id: i32, job_id: &str| deployment_jobs::ActiveModel {
+            deployment_id: Set(deployment_id),
+            job_id: Set(job_id.to_string()),
+            job_type: Set("TestJob".to_string()),
+            name: Set(format!("Test job {job_id}")),
+            status: Set(JobStatus::Pending),
+            log_id: Set(format!("test-log-{deployment_id}-{job_id}")),
+            execution_order: Set(Some(1)),
+            ..Default::default()
+        };
+
+        let deployment = deployments::Entity::find_by_id(deployment_id)
+            .one(db.as_ref())
+            .await?
+            .expect("deployment should exist");
+        let mut cancelled: deployments::ActiveModel = deployment.clone().into();
+        cancelled.state = Set("cancelled".to_string());
+        cancelled.update(db.as_ref()).await?;
+        let planned = pending_job(deployment_id, "build")
+            .insert(db.as_ref())
+            .await?;
+
+        let running = deployments::ActiveModel {
+            project_id: Set(deployment.project_id),
+            environment_id: Set(deployment.environment_id),
+            slug: Set("admitted-elsewhere".to_string()),
+            state: Set("running".to_string()),
+            metadata: Set(Some(
+                temps_entities::deployments::DeploymentMetadata::default(),
+            )),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        let running_job = pending_job(running.id, "deploy")
+            .insert(db.as_ref())
+            .await?;
+
+        assert!(!JobProcessorService::try_admit_deployment(db.as_ref(), deployment_id).await?);
+        assert!(!JobProcessorService::try_admit_deployment(db.as_ref(), running.id).await?);
+
+        let planned = deployment_jobs::Entity::find_by_id(planned.id)
+            .one(db.as_ref())
+            .await?
+            .expect("job should exist");
+        assert_eq!(planned.status, JobStatus::Cancelled);
+        assert!(planned.finished_at.is_some());
+        let running_job = deployment_jobs::Entity::find_by_id(running_job.id)
+            .one(db.as_ref())
+            .await?
+            .expect("job should exist");
+        assert_eq!(
+            running_job.status,
+            JobStatus::Pending,
+            "a running deployment keeps its pending jobs"
+        );
         Ok(())
     }
 
