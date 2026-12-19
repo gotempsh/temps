@@ -2411,6 +2411,98 @@ fn a_blank_base_url_generic_connection_matches_beneath_its_stored_clone_url() {
     )
     .is_err());
 
+    // A sibling under the same nested owner shares the connection's root,
+    // whatever the repository's own name; it is matched only in that same
+    // directory.
+    let (provider, connection) =
+        blank_base_generic(Some(""), "https://git.example.test/group/sub/api.git");
+    let sibling =
+        provider_for_connection(provider.clone(), &connection, Some(("group/sub", "tools")));
+    assert_eq!(
+        sibling.base_url.as_deref(),
+        Some("https://git.example.test")
+    );
+    assert!(clone_url_names_repository(
+        "https://git.example.test/group/sub/tools.git",
+        &sibling,
+        "group/sub",
+        "tools"
+    ));
+    for url in [
+        "https://git.example.test/group/sub/api.git",
+        "https://git.example.test/group/other/tools.git",
+        "https://git.example.test/sub/tools.git",
+        "https://git.example.test/x/group/sub/tools.git",
+        "https://git.example.test/group/sub/tools/extra.git",
+        "https://elsewhere.example/group/sub/tools.git",
+    ] {
+        assert!(
+            !clone_url_names_repository(url, &sibling, "group/sub", "tools"),
+            "{url}"
+        );
+    }
+    // Under a path prefix, a sibling keeps that prefix.
+    let (prefixed, prefixed_connection) =
+        blank_base_generic(Some(""), "https://git.example.test/git/group/sub/api.git");
+    let prefixed_sibling =
+        provider_for_connection(prefixed, &prefixed_connection, Some(("group/sub", "tools")));
+    assert_eq!(
+        prefixed_sibling.base_url.as_deref(),
+        Some("https://git.example.test/git")
+    );
+    assert!(clone_url_names_repository(
+        "https://git.example.test/git/group/sub/tools.git",
+        &prefixed_sibling,
+        "group/sub",
+        "tools"
+    ));
+    assert!(!clone_url_names_repository(
+        "https://git.example.test/group/sub/tools.git",
+        &prefixed_sibling,
+        "group/sub",
+        "tools"
+    ));
+    // A trailing part of the owner is not the owner: `sub` alone is read
+    // beneath `/group`, as before.
+    let partial = provider_for_connection(provider, &connection, Some(("sub", "tools")));
+    assert_eq!(
+        partial.base_url.as_deref(),
+        Some("https://git.example.test/group")
+    );
+
+    // A single-segment clone URL has no `<owner>/<name>` to split: an
+    // explicit source still gets the connection's origin, while a project's
+    // repository is never matched beneath a guessed root.
+    let (provider, connection) =
+        blank_base_generic(Some(""), "https://git.example.test:8443/tools.git");
+    let explicit = provider_for_connection(provider.clone(), &connection, None);
+    assert_eq!(
+        explicit.base_url.as_deref(),
+        Some("https://git.example.test:8443")
+    );
+    assert!(
+        validate_connection_clone_origin("https://git.example.test:8443/tools.git", &explicit)
+            .is_ok()
+    );
+    for url in [
+        "https://git.example.test/tools.git",
+        "https://elsewhere.example:8443/tools.git",
+        "http://git.example.test:8443/tools.git",
+    ] {
+        assert!(
+            validate_connection_clone_origin(url, &explicit).is_err(),
+            "{url}"
+        );
+    }
+    let project = provider_for_connection(provider, &connection, Some(("acme", "tools")));
+    assert_eq!(project.base_url, None);
+    assert!(!clone_url_names_repository(
+        "https://git.example.test:8443/acme/tools.git",
+        &project,
+        "acme",
+        "tools"
+    ));
+
     // A configured base URL is kept, and other provider types are untouched.
     let (provider, connection) = blank_base_generic(
         Some("https://configured.example.test"),

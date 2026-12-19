@@ -348,10 +348,21 @@ fn effective_base_url(provider: &temps_entities::git_providers::Model) -> Option
 /// The repository root of a generic git connection, derived from the clone
 /// URL it was set up with (`metadata.clone_url`): its scheme, host and port,
 /// and the path before that repository's `<owner>/<name>`, so a server
-/// mounted under a path keeps its prefix. When that clone URL is the
-/// repository `repository` names (`owner` may be a nested `group/subgroup`),
-/// the prefix is what precedes its full owner path; otherwise the stored
-/// URL is read as `<prefix>/<owner>/<name>` with a single-segment owner.
+/// mounted under a path keeps its prefix.
+///
+/// When the directory holding that clone URL's repository ends with the
+/// owner `repository` names (`owner` may be a nested `group/subgroup`), the
+/// prefix is what precedes that owner, whatever the repository's own name:
+/// the connection's repository and its siblings under the same owner share
+/// one root, and a repository matched beneath it is always in that same
+/// directory. Otherwise the stored URL is read as `<prefix>/<owner>/<name>`
+/// with a single-segment owner.
+///
+/// Without a `repository` (an explicit source, whose clone is checked only
+/// against the connection's origin) the origin is derived even when the
+/// clone URL has no `<owner>/<name>` to split, and the prefix is then empty.
+/// With one, a clone URL too short to hold a prefix, an owner and a name
+/// yields `None`, so no repository is matched by guessing a root.
 /// `None` when the connection stores no usable clone URL.
 fn generic_repository_root(
     connection: &temps_entities::git_provider_connections::Model,
@@ -369,30 +380,40 @@ fn generic_repository_root(
         .path_segments()?
         .filter(|segment| !segment.is_empty())
         .collect();
-    let path = format!("/{}", segments.join("/"));
-    let path = path.strip_suffix(".git").unwrap_or(&path);
-    let own_repository = repository.and_then(|(owner, name)| {
-        let owner = owner.trim_matches('/');
-        let name = name.trim_matches('/');
-        if owner.is_empty() || name.is_empty() {
-            return None;
-        }
-        path.strip_suffix(&format!("/{owner}/{name}"))
-    });
-    let prefix = match own_repository {
-        Some(prefix) => prefix.to_string(),
-        None => {
-            let prefix_len = segments.len().checked_sub(2)?;
-            segments[..prefix_len]
-                .iter()
-                .map(|segment| format!("/{segment}"))
-                .collect()
-        }
-    };
     let mut root = format!("{}://{host}", url.scheme());
     if let Some(port) = url.port() {
         root.push_str(&format!(":{port}"));
     }
+    let joined = |segments: &[&str]| -> String {
+        segments
+            .iter()
+            .map(|segment| format!("/{segment}"))
+            .collect()
+    };
+    // The directory the connection's repository sits in: every segment but
+    // the repository's own name.
+    let directory = segments
+        .split_last()
+        .map(|(_, directory)| joined(directory))
+        .unwrap_or_default();
+    let owner_root = repository.and_then(|(owner, name)| {
+        let owner = owner.trim_matches('/');
+        if owner.is_empty() || name.trim_matches('/').is_empty() {
+            return None;
+        }
+        directory.strip_suffix(&format!("/{owner}"))
+    });
+    // `<prefix>/<owner>/<name>` with a single-segment owner.
+    let single_owner_prefix = segments
+        .len()
+        .checked_sub(2)
+        .map(|prefix_len| joined(&segments[..prefix_len]));
+    let prefix = match (owner_root, repository) {
+        (Some(prefix), _) => prefix.to_string(),
+        (None, Some(_)) => single_owner_prefix?,
+        // Only the origin is compared for an explicit source.
+        (None, None) => single_owner_prefix.unwrap_or_default(),
+    };
     root.push_str(&prefix);
     Some(root)
 }
