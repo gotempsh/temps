@@ -1253,15 +1253,13 @@ impl DatabaseCronConfigService {
                 message: e.to_string(),
             })?;
 
-        // Whether there is any occurrence left *after* now. Deliberately not
-        // an early return: a cron whose `next_run` is already due but whose
-        // expression has no further occurrence (a 7-field expression with a
-        // fixed year, say) still owes exactly one final run. Returning here —
-        // as this did — skipped that run entirely, persisted nothing, and left
-        // the row due forever so the scheduler re-selected it every minute.
-        let upcoming = schedule.upcoming(Utc).next();
-
+        // A cron whose `next_run` is already due but whose expression has no
+        // further occurrence (a 7-field expression with a fixed year, say)
+        // still owes exactly one final run, so having no occurrence left is
+        // not an early return: returning here, as this once did, skipped
+        // that run, persisted nothing and left the row due forever.
         let Some(due_at) = cron.next_run else {
+            let upcoming = schedule.upcoming(Utc).next();
             // Never scheduled before (a new cron, or a row predating
             // `next_run` being maintained). Seed the due time so it stops
             // being re-selected on every sweep, and let it fire at its next
@@ -1286,6 +1284,16 @@ impl DatabaseCronConfigService {
             // it runs the occurrence: another Temps server sharing this
             // database may have run it or recorded it as skipped, or a
             // redeploy may have changed the cron, since it was read.
+            // The occurrence after this one counts from the one being run,
+            // not from the clock: a run that waited into its next
+            // occurrence must not discard that one while it can still
+            // start in time.
+            let upcoming = occurrence_after_due(
+                &schedule,
+                due_at,
+                Utc::now(),
+                cron.starting_deadline_seconds,
+            );
             let (claimed_at, http_call) =
                 match self.claim_occurrence(cron, due_at, upcoming).await? {
                     Claim::Claimed { at, http_call } => (at, http_call),
@@ -2090,6 +2098,36 @@ fn request_failure(error: &reqwest::Error) -> String {
         described.push_str(" (timed out)");
     }
     described
+}
+
+/// The occurrence `next_run` moves to once the one due at `due_at` is
+/// claimed, at `clock`.
+///
+/// Normally the first occurrence after `clock`. But a run can wait for a
+/// slot (or a lock) into its next occurrence: with a starting deadline,
+/// the latest occurrence after `due_at` that has come by `clock` and can
+/// still start within that deadline is next instead, so the late run being
+/// skipped does not also discard it, nor retire a schedule whose last
+/// occurrence it is. At most that one occurrence is caught up; older ones
+/// past their deadline stay missed. Without a deadline a late run starts
+/// anyway, and the schedule resumes after `clock` as before.
+pub(crate) fn occurrence_after_due(
+    schedule: &Schedule,
+    due_at: DateTime<Utc>,
+    clock: DateTime<Utc>,
+    starting_deadline_seconds: Option<i32>,
+) -> Option<DateTime<Utc>> {
+    if let Some(deadline) = starting_deadline_seconds {
+        let deadline = chrono::Duration::seconds(i64::from(deadline.max(0)));
+        // `after(t).next_back()` is the latest occurrence before `t`.
+        let latest = schedule
+            .after(&(clock + chrono::Duration::nanoseconds(1)))
+            .next_back();
+        if let Some(latest) = latest.filter(|at| *at > due_at && clock - *at <= deadline) {
+            return Some(latest);
+        }
+    }
+    schedule.after(&clock).next()
 }
 
 #[cfg(test)]
