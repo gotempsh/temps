@@ -1223,15 +1223,19 @@ mod recreate_guard_docker {
             .expect("another free port");
 
         let provider = PostgresService::new(service.clone(), Arc::new(docker.clone()));
-        let err = provider
-            .init(ServiceConfig {
+        // An update of the running service: only a lifecycle intent replaces
+        // an existing container.
+        let err = crate::with_service_was_stopped(
+            false,
+            provider.init(ServiceConfig {
                 name: service.clone(),
                 service_type: ServiceType::Postgres,
                 version: None,
                 parameters: serde_json::to_value(config(edited, WALG_18)).expect("config"),
-            })
-            .await
-            .expect_err("a port change the guard refused is not applied");
+            }),
+        )
+        .await
+        .expect_err("a port change the guard refused is not applied");
 
         let EngineError::HostPortNotApplied { ports, .. } = &err else {
             panic!("expected HostPortNotApplied, got: {err:#}");

@@ -67,7 +67,7 @@ pub fn keep_original_when_untouched(
             tracing::warn!(
                 service = %service_name,
                 container = %container_name,
-                error = %guard.without_replacement_output(),
+                error = %guard,
                 "Not applying environment overrides; keeping the existing container unchanged"
             );
             Ok(())
@@ -114,7 +114,7 @@ pub fn env_recreate_on_start(
             tracing::warn!(
                 service = %service_name,
                 container = %container_name,
-                error = %guard.without_replacement_output(),
+                error = %guard,
                 "Environment overrides were not applied; starting the existing container \
                  unchanged and reporting why"
             );
@@ -160,12 +160,12 @@ pub fn env_overrides_not_applied(
 }
 
 /// The `reason` of a change that was saved but not applied, which reaches
-/// the HTTP response of anyone who may edit the service. A refusal is said in
-/// full: the guard builds it from the container's mounts and paths before
-/// touching anything. A rolled-back replacement is not: its diagnostic quotes
-/// the replacement's output, which can print a write-only value the image was
-/// given and the caller may not read. The server log says how it failed
-/// without that output ([`recreate_guard::RecreateGuardError::without_replacement_output`]).
+/// the HTTP response of anyone who may edit the service: whether the guard
+/// refused the replacement or it failed and was rolled back, then the guard's
+/// own account of it. That account never quotes the replacement's output
+/// ([`recreate_guard::ReplacementCause`]), so it says why (a refusal and how
+/// to keep the data, or that the port was in use) without a value the image
+/// may have printed.
 fn not_applied_reason(
     service_name: &str,
     container_name: &str,
@@ -177,10 +177,10 @@ fn not_applied_reason(
     tracing::warn!(
         service = %service_name,
         container = %container_name,
-        error = %guard.without_replacement_output(),
+        error = %guard,
         "The replacement container failed and the original was restored"
     );
-    format!("{NOT_APPLIED_ROLLED_BACK} (the server log says how it failed)")
+    format!("{NOT_APPLIED_ROLLED_BACK}: {guard}")
 }
 
 /// The error for a service whose edited host port could not be applied:
@@ -256,6 +256,34 @@ pub fn original_after_unapplied_port() -> OriginalAfterUnappliedPort {
     }
 }
 
+/// Whether the `init` running in this task may replace a service's existing
+/// container: to apply drift (changed environment overrides, an edited host
+/// port), a new image, or to refresh a stopped one. Only a lifecycle
+/// operation of the manager may, and it says so by running `init` in
+/// [`with_service_was_stopped`] (an update, a start, a create, a TLS or
+/// shared-memory change). Any other `init` only loads the configuration:
+/// resolving or previewing a project's environment (which a reader may ask
+/// for), provisioning. It must never replace, and with that start, a
+/// container: the engine leaves the existing one exactly as it found it
+/// ([`left_without_lifecycle_intent`]) and the drift stays for the next
+/// lifecycle operation to apply.
+pub fn may_replace_existing_container() -> bool {
+    original_after_unapplied_port() != OriginalAfterUnappliedPort::LeaveAsFound
+}
+
+/// Log that `init` found `container` in need of replacement (`why`) but ran
+/// without a lifecycle intent ([`may_replace_existing_container`]), so it
+/// was left as it was.
+pub fn left_without_lifecycle_intent(service_name: &str, container_name: &str, why: &str) {
+    tracing::info!(
+        service = %service_name,
+        container = %container_name,
+        why = %why,
+        "Not replacing the existing container: this only loads the service's configuration; \
+         the next update or start applies it"
+    );
+}
+
 /// Added to the `reason` of [`EngineError::HostPortNotApplied`] when no
 /// lifecycle intent was given ([`OriginalAfterUnappliedPort::LeaveAsFound`]).
 pub const NOT_APPLIED_LEFT_AS_FOUND: &str =
@@ -296,7 +324,7 @@ pub async fn finish_drift_recreate(
         service = %service_name,
         container = %container_name,
         ports = %ports,
-        error = %guard.without_replacement_output(),
+        error = %guard,
         "The edited host port was not applied; keeping the existing container on its previous port"
     );
     let mut error = host_port_not_applied(service_name, container_name, ports, &guard);
@@ -894,7 +922,7 @@ mod env_recreate_tests {
             service: "cache".to_string(),
             container: "redis-cache".to_string(),
             operation: "applying its environment overrides".to_string(),
-            reason: "container exited with code 1".to_string(),
+            cause: recreate_guard::ReplacementCause::classify("container exited with code 1"),
             rollback: String::new(),
             original_in_place,
         }
@@ -1021,7 +1049,9 @@ mod env_recreate_tests {
             service: "orders".to_string(),
             container: "postgres-orders".to_string(),
             operation: "applying its configuration".to_string(),
-            reason: format!("container exited with code 1: {printed}"),
+            cause: recreate_guard::ReplacementCause::classify(&format!(
+                "container exited with code 1: {printed}"
+            )),
             rollback: String::new(),
             original_in_place: true,
         };
@@ -1053,6 +1083,10 @@ mod env_recreate_tests {
             "{detail}"
         );
         assert!(detail.contains(NOT_APPLIED_ROLLED_BACK), "{detail}");
+        assert!(
+            detail.contains(&recreate_guard::ReplacementCause::DidNotStart.to_string()),
+            "the 409 says why, without the output: {detail}"
+        );
         assert!(!detail.contains("synthetic-token"), "{detail}");
         assert!(!detail.contains("exited with code 1"), "{detail}");
     }
@@ -1097,7 +1131,9 @@ mod env_recreate_tests {
             service: "orders".to_string(),
             container: "postgres-orders".to_string(),
             operation: "applying its configuration".to_string(),
-            reason: format!("container exited with code 1: {printed}"),
+            cause: recreate_guard::ReplacementCause::classify(&format!(
+                "container exited with code 1: {printed}"
+            )),
             rollback: "The original container was restored".to_string(),
             original_in_place,
         };

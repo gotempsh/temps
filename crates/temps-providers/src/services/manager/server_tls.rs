@@ -824,29 +824,76 @@ impl ExternalServiceManager {
         service_id: i32,
         mode: ServerTlsMode,
     ) -> Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError> {
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self.set_service_tls_mode_if(service_id, mode, always).await {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::set_service_tls_mode`] for a caller whose permission must
+    /// still hold once the change no longer waits for the service's lock:
+    /// `still_allowed` runs once the lock is held, before anything is read or
+    /// recorded, and its error is returned as is, outside the change's own
+    /// result. It runs on the change's own task, so it must be `'static`.
+    pub async fn set_service_tls_mode_if<E, F, Fut>(
+        &self,
+        service_id: i32,
+        mode: ServerTlsMode,
+        still_allowed: F,
+    ) -> Result<Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError>, E>
+    where
+        E: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), E>> + Send,
+    {
         let manager = self.clone();
-        tokio::spawn(async move { manager.change_service_tls_mode(service_id, mode).await })
-            .await
-            .map_err(|error| ServerTlsError::ChangeAborted {
+        let change = tokio::spawn(async move {
+            manager
+                .change_service_tls_mode(service_id, mode, still_allowed)
+                .await
+        })
+        .await;
+        match change {
+            Ok(result) => result,
+            Err(error) => Ok(Err(ServerTlsError::ChangeAborted {
                 service_id,
                 mode,
                 reason: error.to_string(),
-            })?
+            })),
+        }
     }
 
     /// The body of [`Self::set_service_tls_mode`], on its own task: record the
     /// mode under the service's TLS lock, apply it to what runs, and roll back
     /// on failure.
-    async fn change_service_tls_mode(
+    async fn change_service_tls_mode<E, Fut>(
         &self,
         service_id: i32,
         mode: ServerTlsMode,
-    ) -> Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError> {
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
         // One change (with its rollback) at a time per service, and never
         // while an apply pass runs: the mode read, written, applied and
         // restored below is always the latest one.
         let lock = self.service_tls_locks.for_service(service_id).await;
         let held = lock.lock().await;
+        still_allowed().await?;
+        Ok(self
+            .change_service_tls_mode_holding(service_id, mode, &held)
+            .await)
+    }
+
+    /// The change itself, with the service's TLS lock held by the caller.
+    async fn change_service_tls_mode_holding(
+        &self,
+        service_id: i32,
+        mode: ServerTlsMode,
+        held: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError> {
         let service = self.get_service(service_id).await.map_err(|e| match e {
             ExternalServiceError::ServiceNotFound { .. } => ServerTlsError::NotFound { service_id },
             other => ServerTlsError::Service(other),
@@ -881,7 +928,7 @@ impl ExternalServiceManager {
         let previous = tls.set_mode(service_id, mode).await?;
         if service.topology == "cluster" {
             if service.status == "running" {
-                self.apply_cluster_mode_change(&service, mode, previous, &held)
+                self.apply_cluster_mode_change(&service, mode, previous, held)
                     .await?;
             }
         } else if service.status == "running" {
@@ -889,7 +936,7 @@ impl ExternalServiceManager {
             // created, starting or stopped only records the mode, which its
             // initialization or next start applies: initializing it here
             // would race the creation or start in progress.
-            if let Err(error) = self.initialize_service_holding(service_id, &held).await {
+            if let Err(error) = self.initialize_service_holding(service_id, held).await {
                 warn!(
                     service_id,
                     mode = %mode,
@@ -903,7 +950,7 @@ impl ExternalServiceManager {
                 let (rollback, previous_recorded) = standalone_rollback(
                     tls.set_mode(service_id, previous),
                     !Self::is_recreate_guard_verdict(&error),
-                    || self.initialize_service_holding(service_id, &held),
+                    || self.initialize_service_holding(service_id, held),
                 )
                 .await;
                 warn!(service_id, previous = %previous, rollback = %rollback, "Server TLS mode rollback");
@@ -1303,6 +1350,31 @@ mod tests {
             true,
             Arc::new(temps_dns::DnsRegistry::new(db)),
         )
+    }
+
+    /// Review of #2555: a mode change checked its caller only before it
+    /// queued. One who lost the write while it waited (a key disabled, a
+    /// project unlinked) is refused once the lock is free, before the
+    /// service is read or a mode recorded.
+    #[tokio::test]
+    async fn a_queued_mode_change_rechecks_its_caller_once_the_lock_is_free() {
+        let manager = manager_without_data();
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+        let change = manager.set_service_tls_mode_if(7, ServerTlsMode::Off, || async {
+            Err::<(), _>("project 99 was unlinked")
+        });
+        tokio::pin!(change);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut change)
+                .await
+                .is_err(),
+            "the change waits for the lock before checking anything"
+        );
+        drop(held);
+        // The mock database has no rows: a change that read the service
+        // would answer with a lookup error, not the refusal.
+        assert!(matches!(change.await, Err("project 99 was unlinked")));
     }
 
     #[tokio::test]

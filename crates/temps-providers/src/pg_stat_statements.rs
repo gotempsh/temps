@@ -557,22 +557,41 @@ impl PgStatStatementsService {
         &self,
         service_id: i32,
     ) -> Result<(), PgStatStatementsError> {
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self.enable_pg_stat_statements_if(service_id, always).await {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::enable_pg_stat_statements`] for a caller whose permission must
+    /// still hold once the recreate no longer waits for the service's lock
+    /// (`still_allowed`, run once it holds it). Its error is returned as is,
+    /// outside the enable's own result.
+    pub async fn enable_pg_stat_statements_if<E, Fut>(
+        &self,
+        service_id: i32,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<(), PgStatStatementsError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
         // Load the service to check type and topology.
-        let service = self
-            .external_service_manager
-            .get_service(service_id)
-            .await
-            .map_err(|_| PgStatStatementsError::ServiceNotFound { service_id })?;
+        let Ok(service) = self.external_service_manager.get_service(service_id).await else {
+            return Ok(Err(PgStatStatementsError::ServiceNotFound { service_id }));
+        };
 
         if service.service_type != "postgres" {
-            return Err(PgStatStatementsError::NotAPostgresService {
+            return Ok(Err(PgStatStatementsError::NotAPostgresService {
                 service_id,
                 actual_type: service.service_type.clone(),
-            });
+            }));
         }
 
         if service.topology == "cluster" {
-            return Err(PgStatStatementsError::ClusteredServiceNotSupported { service_id });
+            return Ok(Err(PgStatStatementsError::ClusteredServiceNotSupported {
+                service_id,
+            }));
         }
 
         // `force_recreate_service_container` hydrates the engine's config
@@ -582,15 +601,14 @@ impl PgStatStatementsService {
         // service instance each call constructs has no in-memory config, so
         // start()'s drift-reconciliation would have nothing to build the new
         // container from once it detects drift.
-        self.external_service_manager
-            .force_recreate_service_container(service_id)
-            .await
+        Ok(self
+            .external_service_manager
+            .force_recreate_service_container_if(service_id, still_allowed)
+            .await?
             .map_err(|e| PgStatStatementsError::RestartFailed {
                 service_id,
                 reason: format!("recreate failed: {}", e),
-            })?;
-
-        Ok(())
+            }))
     }
 
     /// Clear all aggregate query statistics collected by

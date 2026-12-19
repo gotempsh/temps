@@ -684,10 +684,44 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<(), ExternalServiceError> {
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self
+            .force_recreate_service_container_if(service_id, always)
+            .await
+        {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::force_recreate_service_container`] for a caller whose
+    /// permission must still hold once the service's lock is taken:
+    /// `still_allowed` runs after any other change of the service finished
+    /// and before anything is read or recreated. Its error is returned as
+    /// is, outside the recreate's own result.
+    pub async fn force_recreate_service_container_if<E, Fut>(
+        &self,
+        service_id: i32,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<(), ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
         // Before the container's recreate lock, in the order a TLS mode
         // change takes them.
         let tls_lock = self.service_tls_locks.for_service(service_id).await;
-        let _held = tls_lock.lock().await;
+        let held = tls_lock.lock().await;
+        still_allowed().await?;
+        Ok(self
+            .force_recreate_service_container_locked(service_id, held)
+            .await)
+    }
+
+    async fn force_recreate_service_container_locked(
+        &self,
+        service_id: i32,
+        _held: TlsLockHeld<'_>,
+    ) -> Result<(), ExternalServiceError> {
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
@@ -1180,6 +1214,10 @@ impl ExternalServiceManager {
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
+                .await?;
+            // Pulled before saving or stopping anything: a tag that cannot
+            // be pulled must not leave the service stopped (#2555 review).
+            self.ensure_new_image_available(&service, &existing_params)
                 .await?;
         } else if let Some(port) =
             parameter_strategies::changed_port_parameter(&stored_params, &existing_params)

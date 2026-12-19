@@ -380,14 +380,14 @@ pub async fn update_service_tls(
     // only awaits: a client that hangs up mid-change still leaves the
     // change finished and audited, never applied without a record.
     let mode = request.mode;
-    let change = tokio::spawn(change_and_audit(app_state, id, mode, context));
+    let change = tokio::spawn(change_and_audit(app_state, auth, id, mode, context));
     let (previous, status) = change
         .await
         .map_err(|error| ServerTlsError::ChangeAborted {
             service_id: id,
             mode,
             reason: error.to_string(),
-        })??;
+        })???;
 
     Ok(Json(UpdateServiceTlsResponse {
         previous_mode: previous,
@@ -399,17 +399,32 @@ pub async fn update_service_tls(
 /// after a success, and after a failure that still left the new mode
 /// recorded (its rollback could not record the previous one again, or the
 /// resulting status could not be read).
+///
+/// The caller is checked again once the change holds the service's lock (a
+/// key disabled or a project unlinked while it waited); a caller who lost
+/// the write gets the 401 or 403 and nothing is recorded or applied.
 async fn change_and_audit(
     app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
     id: i32,
     mode: ServerTlsMode,
     context: AuditContext,
-) -> Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError> {
-    match app_state
-        .external_service_manager
-        .set_service_tls_mode(id, mode)
+) -> Result<Result<(ServerTlsMode, ServiceTlsStatus), ServerTlsError>, Problem> {
+    let recheck_state = app_state.clone();
+    let still_allowed = move || async move {
+        super::handlers::caller_may_still_change(
+            id,
+            &auth,
+            &recheck_state,
+            temps_auth::Permission::ExternalServicesWrite,
+        )
         .await
-    {
+    };
+    let changed = app_state
+        .external_service_manager
+        .set_service_tls_mode_if(id, mode, still_allowed)
+        .await?;
+    Ok(match changed {
         Ok((previous, status)) => {
             if previous != status.mode {
                 audit_mode_change(&app_state, id, previous, status.mode, context).await;
@@ -422,7 +437,7 @@ async fn change_and_audit(
             }
             Err(error)
         }
-    }
+    })
 }
 
 /// Audit-log a recorded change from `previous` to `recorded`. A failed write
@@ -554,8 +569,12 @@ mod tests {
     }
 
     fn auth(role: temps_auth::Role) -> AuthContext {
+        AuthContext::new_session(operator(), role)
+    }
+
+    fn operator() -> temps_entities::users::Model {
         let now = chrono::Utc::now();
-        let user = temps_entities::users::Model {
+        temps_entities::users::Model {
             id: 42,
             name: "Database Operator".to_string(),
             email: "operator@example.test".to_string(),
@@ -574,8 +593,7 @@ mod tests {
             oidc_provider_id: None,
             created_at: now,
             updated_at: now,
-        };
-        AuthContext::new_session(user, role)
+        }
     }
 
     fn metadata() -> RequestMetadata {
@@ -647,6 +665,20 @@ mod tests {
     fn owned(db: MockDatabase, service: &external_services::Model) -> MockDatabase {
         db.append_query_results([vec![service.clone()]])
             .append_query_results([Vec::<project_services::Model>::new()])
+    }
+
+    /// [`owned`], then what the change checks again once it holds the
+    /// service's lock: the operator is still there and still an admin, and
+    /// may still change the service (on the rebuilt grant, then on the
+    /// request's own).
+    fn owned_and_rechecked(service: &external_services::Model) -> MockDatabase {
+        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), service)
+            .append_query_results([vec![operator()]])
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::BigInt(Some(1)),
+            )])]]);
+        owned(owned(db, service), service)
     }
 
     fn state(db: MockDatabase, audit: RecordingAuditLogger) -> Arc<AppState> {
@@ -875,7 +907,7 @@ mod tests {
     async fn enabling_tls_on_a_stopped_service_records_and_audits_both_modes() {
         let audit = RecordingAuditLogger::default();
         let svc = service("postgres", "stopped");
-        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
+        let db = owned_and_rechecked(&svc)
             // set_service_tls_mode: service, parameters, active upgrades
             .append_query_results([vec![svc.clone()]])
             .append_query_results([vec![svc.clone()]])
@@ -928,7 +960,7 @@ mod tests {
     async fn a_change_whose_status_cannot_be_read_is_still_audited() {
         let audit = RecordingAuditLogger::default();
         let svc = service("postgres", "stopped");
-        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
+        let db = owned_and_rechecked(&svc)
             .append_query_results([vec![svc.clone()]])
             .append_query_results([vec![svc.clone()]])
             .append_query_results([Vec::<postgres_major_upgrades::Model>::new()])
@@ -979,7 +1011,7 @@ mod tests {
     async fn a_change_whose_request_is_dropped_is_still_audited() {
         let audit = RecordingAuditLogger::default();
         let svc = service("postgres", "stopped");
-        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
+        let db = owned_and_rechecked(&svc)
             .append_query_results([vec![svc.clone()]])
             .append_query_results([vec![svc.clone()]])
             .append_query_results([Vec::<postgres_major_upgrades::Model>::new()])
@@ -1060,7 +1092,7 @@ mod tests {
             member_row(1, "replica", "stopped"),
             member_row(2, "replica", "stopped"),
         ];
-        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
+        let db = owned_and_rechecked(&svc)
             // set_service_tls_mode: service, parameters, active upgrades
             .append_query_results([vec![svc.clone()]])
             .append_query_results([vec![svc.clone()]])
@@ -1118,8 +1150,7 @@ mod tests {
     async fn required_is_rejected_as_not_yet_supported() {
         let audit = RecordingAuditLogger::default();
         let svc = service("postgres", "running");
-        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
-            .append_query_results([vec![svc.clone()]]);
+        let db = owned_and_rechecked(&svc).append_query_results([vec![svc.clone()]]);
         let app = state(db, audit.clone());
         let (status, body) = body_json(
             update_service_tls(
@@ -1144,7 +1175,7 @@ mod tests {
     #[tokio::test]
     async fn an_engine_without_managed_tls_is_refused_with_the_reason() {
         let svc = service("redis", "running");
-        let db = owned(MockDatabase::new(DatabaseBackend::Postgres), &svc)
+        let db = owned_and_rechecked(&svc)
             .append_query_results([vec![svc.clone()]])
             .append_query_results([vec![svc.clone()]]);
         let app = state(db, RecordingAuditLogger::default());

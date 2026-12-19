@@ -2900,7 +2900,7 @@ impl ExternalService for MongodbService {
                         warn!(
                             service = %self.name,
                             container = %container_name,
-                            error = %e.without_replacement_output(),
+                            error = %e,
                             "Not enabling the replica set; starting the existing standalone container unchanged"
                         );
                         config.replica_set = None;
@@ -2916,8 +2916,7 @@ impl ExternalService for MongodbService {
                             format!(
                                 "The replica set of MongoDB service '{}' was not enabled; the \
                              standalone server was restored and is running: {}",
-                                self.name,
-                                e.without_replacement_output()
+                                self.name, e
                             ),
                         ));
                     }

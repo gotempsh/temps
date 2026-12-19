@@ -1191,11 +1191,23 @@ impl MariaDbService {
                     );
                     return Ok(());
                 };
+                if !super::may_replace_existing_container() {
+                    super::left_without_lifecycle_intent(&self.name, &container_name, &drift);
+                    return Ok(());
+                }
                 info!(
                     "Container {} has configuration drift ({}), recreating it",
                     container_name, drift
                 );
             } else {
+                if !super::may_replace_existing_container() {
+                    super::left_without_lifecycle_intent(
+                        &self.name,
+                        &container_name,
+                        &format!("its image is {existing_image}, not {}", config.docker_image),
+                    );
+                    return Ok(());
+                }
                 info!(
                     "Container {} already exists with different image (current: {}, requested: {}), recreating it",
                     container_name, existing_image, config.docker_image
@@ -5148,16 +5160,34 @@ mod tests {
         .await;
         let service = MariaDbService::new("orders".to_string(), Arc::new(docker.clone()));
 
-        // The fake daemon refuses the replacement's create, so the call ends
-        // in an error either way; what matters is that a replacement was
-        // attempted, and what it would have been created with.
-        let _ = service
+        // Without a lifecycle intent (an environment-variable preview, a
+        // connection lookup) the container is left exactly as found.
+        service
             .create_container(
                 &docker,
                 &port_test_config("3399"),
                 &ServiceResourceLimits::default(),
             )
-            .await;
+            .await
+            .expect("nothing is replaced without a lifecycle intent");
+        assert!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "no replacement is created without a lifecycle intent"
+        );
+
+        // An update of the running service replaces it. The fake daemon
+        // refuses the replacement's create, so the call ends in an error
+        // either way; what matters is that a replacement was attempted, and
+        // what it would have been created with.
+        let _ = crate::with_service_was_stopped(
+            false,
+            service.create_container(
+                &docker,
+                &port_test_config("3399"),
+                &ServiceResourceLimits::default(),
+            ),
+        )
+        .await;
 
         let creates = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let replacement = creates

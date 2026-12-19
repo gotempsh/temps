@@ -654,6 +654,14 @@ impl RedisService {
                     );
                     return Ok(());
                 };
+                if !super::may_replace_existing_container() {
+                    super::left_without_lifecycle_intent(
+                        &self.instance_name(),
+                        &container_name,
+                        &drift,
+                    );
+                    return Ok(());
+                }
                 info!(
                     "Container {} has configuration drift ({}), recreating it",
                     container_name, drift
@@ -680,6 +688,14 @@ impl RedisService {
                 .await;
             }
 
+            if !super::may_replace_existing_container() {
+                super::left_without_lifecycle_intent(
+                    &self.instance_name(),
+                    &container_name,
+                    &format!("its image is {existing_image}, not {}", config.docker_image),
+                );
+                return Ok(());
+            }
             info!(
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
                 container_name, existing_image, config.docker_image
@@ -946,14 +962,11 @@ impl RedisService {
                     || state.status == Some(bollard::models::ContainerStateStatusEnum::DEAD)
                 {
                     let exit_code = state.exit_code.unwrap_or(-1);
-                    return Err(self
-                        .redis_container_startup_error(
-                            docker,
-                            container_id,
-                            exit_code,
-                            info.restart_count,
-                        )
-                        .await);
+                    return Err(self.redis_container_startup_error(
+                        container_id,
+                        exit_code,
+                        info.restart_count,
+                    ));
                 }
 
                 // A container with restart_policy=always rarely remains EXITED long
@@ -965,14 +978,11 @@ impl RedisService {
                 if state.status == Some(bollard::models::ContainerStateStatusEnum::RESTARTING)
                     && restart_count > initial_restart_count
                 {
-                    return Err(self
-                        .redis_container_startup_error(
-                            docker,
-                            container_id,
-                            state.exit_code.unwrap_or(-1),
-                            info.restart_count,
-                        )
-                        .await);
+                    return Err(self.redis_container_startup_error(
+                        container_id,
+                        state.exit_code.unwrap_or(-1),
+                        info.restart_count,
+                    ));
                 }
             }
             sleep(delay).await;
@@ -983,67 +993,41 @@ impl RedisService {
         let info = docker
             .inspect_container(container_id, None::<InspectContainerOptions>)
             .await?;
-        Err(self
-            .redis_container_startup_error(
-                docker,
-                container_id,
-                info.state
-                    .as_ref()
-                    .and_then(|state| state.exit_code)
-                    .unwrap_or(-1),
-                info.restart_count,
-            )
-            .await)
+        Err(self.redis_container_startup_error(
+            container_id,
+            info.state
+                .as_ref()
+                .and_then(|state| state.exit_code)
+                .unwrap_or(-1),
+            info.restart_count,
+        ))
     }
 
-    async fn redis_container_startup_error(
+    /// The error for a Redis container that did not become healthy, logged
+    /// as well. Only its state is said: the exit code and restart count. Its
+    /// output is never read into a log line or an error: Redis prints its
+    /// configuration errors there, and an override value the image was given
+    /// (unkeyed, so no redactor recognises it) can be among them. The
+    /// operator reads it with `docker logs`, which the message names.
+    fn redis_container_startup_error(
         &self,
-        docker: &Docker,
         container_id: &str,
         exit_code: i64,
         restart_count: Option<i64>,
     ) -> EngineError {
-        use bollard::query_parameters::LogsOptions;
-        use futures::StreamExt;
-
-        let mut stream = docker.logs(
-            container_id,
-            Some(LogsOptions {
-                stdout: true,
-                stderr: true,
-                follow: false,
-                tail: "80".to_string(),
-                ..Default::default()
-            }),
-        );
-        let mut logs = String::new();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(chunk) => logs.push_str(&chunk.to_string()),
-                Err(error) => {
-                    logs.push_str(&format!("<failed to read Redis logs: {error}>"));
-                    break;
-                }
-            }
-        }
-
-        let logs = logs.trim();
-        let logs = if logs.is_empty() {
-            "<no container output>"
-        } else {
-            logs
-        };
+        let restart_count = restart_count.unwrap_or(0);
         error!(
             container_id,
-            exit_code,
-            restart_count = restart_count.unwrap_or(0),
-            recent_container_logs = logs,
-            "Redis container failed to become healthy"
+            exit_code, restart_count, "Redis container failed to become healthy"
         );
-        EngineError::failed(self.instance_name(), format!("Redis container '{}' failed to become healthy (exit code {}, restart count {}); inspect the server logs for the Redis startup error",
-            container_id,
-            exit_code,
-            restart_count.unwrap_or(0)))
+        EngineError::failed(
+            self.instance_name(),
+            format!(
+                "Redis container '{container_id}' failed to become healthy (exit code {exit_code}, \
+                 restart count {restart_count}); run `docker logs {container_id}` on its host to see \
+                 the Redis startup error"
+            ),
+        )
     }
 
     fn resource_mapping_key(resource_name: &str) -> String {
@@ -3666,6 +3650,28 @@ pub mod restore_swap;
 mod tests {
     use super::*;
 
+    /// Review of #2555: a Redis container that did not become healthy had
+    /// its last 80 output lines logged verbatim, where Redis prints its
+    /// configuration errors and with them an override value it was given.
+    /// The error now says the state and where to read the output, and
+    /// reading it is no longer possible here: the function is given no
+    /// Docker client.
+    #[test]
+    fn an_unhealthy_container_is_reported_by_its_state_not_its_output() {
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("docker client value");
+        let service = RedisService::new("cache".to_string(), Arc::new(docker));
+        let message = service
+            .redis_container_startup_error("redis-cache", 1, Some(3))
+            .to_string();
+        assert!(message.contains("exit code 1"), "{message}");
+        assert!(message.contains("restart count 3"), "{message}");
+        assert!(message.contains("docker logs redis-cache"), "{message}");
+    }
     #[test]
     fn dragonfly_is_recognised_from_the_repository_name_only() {
         for image in [
@@ -3884,10 +3890,19 @@ mod tests {
 
         // The fake daemon refuses the replacement's create, so the call ends
         // in an error either way; what matters is that a replacement was
-        // attempted at all, and what it would have been created with.
-        let _ = service
-            .create_container_once(&docker, &config, "pw", &ServiceResourceLimits::default())
-            .await;
+        // attempted at all, and what it would have been created with. An
+        // update of the running service: only a lifecycle intent replaces
+        // an existing container.
+        let _ = crate::with_service_was_stopped(
+            false,
+            service.create_container_once(
+                &docker,
+                &config,
+                "pw",
+                &ServiceResourceLimits::default(),
+            ),
+        )
+        .await;
 
         let creates = creates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let replacement = creates
@@ -3908,6 +3923,54 @@ mod tests {
                     && mount["Target"] == serde_json::json!("/data")
             }),
             "the replacement mounts the service's existing data volume: {replacement:#}"
+        );
+    }
+
+    /// Review of #2555: an initialization nobody asked to start or update
+    /// the service with (an environment-variable preview, a Reader's
+    /// connection lookup) replaced a stopped container whose saved port had
+    /// been edited, and started the replacement, before anything asked
+    /// whether the service was meant to run. Without a lifecycle intent the
+    /// existing container is left exactly as found: nothing is created,
+    /// removed or started.
+    #[tokio::test]
+    async fn an_edited_port_without_a_lifecycle_intent_replaces_nothing() {
+        let (docker, creates) = daemon_with_container(
+            "redis-cache",
+            "redis:7.4.10-alpine",
+            "6460",
+            "redis_data_cache",
+        )
+        .await;
+        let service = RedisService::new("cache".to_string(), Arc::new(docker.clone()));
+        for config in [
+            RedisConfig {
+                host: "localhost".to_string(),
+                port: "6390".to_string(),
+                password: "pw".to_string(),
+                docker_image: "redis:7.4.10-alpine".to_string(),
+                container_name: None,
+                env_overrides: BTreeMap::new(),
+            },
+            // An edited image is no different.
+            RedisConfig {
+                host: "localhost".to_string(),
+                port: "6460".to_string(),
+                password: "pw".to_string(),
+                docker_image: "redis:8.2-alpine".to_string(),
+                container_name: None,
+                env_overrides: BTreeMap::new(),
+            },
+        ] {
+            service
+                .create_container_once(&docker, &config, "pw", &ServiceResourceLimits::default())
+                .await
+                .expect("the existing container is left as found");
+        }
+
+        assert!(
+            creates.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "no replacement is created without a lifecycle intent"
         );
     }
 

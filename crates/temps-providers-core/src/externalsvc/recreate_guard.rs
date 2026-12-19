@@ -536,14 +536,16 @@ pub enum RecreateGuardError {
 
     #[error(
         "Recreating container '{container}' of {engine} service '{service}' ({operation}) failed: \
-         {reason}. {rollback}"
+         {cause} ({REPLACEMENT_OUTPUT_WITHHELD}). {rollback}"
     )]
     ReplacementFailed {
         engine: ManagedEngine,
         service: String,
         container: String,
         operation: String,
-        reason: String,
+        /// What can be said about the failure. The replacement's own error
+        /// is never kept, so no log, response or audit record can quote it.
+        cause: ReplacementCause,
         rollback: String,
         /// The rollback completed: the original is back under its name, as
         /// it was, with nothing else running on its volume (verified).
@@ -609,48 +611,76 @@ impl RecreateGuardError {
             } => *original_in_place,
         }
     }
+}
 
-    /// This outcome as a log line or a response may say it: everything but
-    /// the error the replacement failed with
-    /// ([`RecreateGuardError::ReplacementFailed`]'s `reason`). That error
-    /// comes from the engine creating and starting the replacement and can
-    /// quote the container's output, where an image may print a write-only
-    /// value it was given. Unkeyed, no redactor recognises such a value, so
-    /// it is never written anywhere: the summary names the outcome, the
-    /// service, the container, the operation and how the rollback ended.
-    /// Every other variant is built by the guard from the container's layout,
-    /// Docker API errors and the data fingerprint, and is said in full.
-    pub fn without_replacement_output(&self) -> WithoutReplacementOutput<'_> {
-        WithoutReplacementOutput(self)
+/// Said of a failed replacement in place of its own error
+/// ([`RecreateGuardError::ReplacementFailed`]).
+pub const REPLACEMENT_OUTPUT_WITHHELD: &str =
+    "its own error is not recorded because it can quote the replacement container's output";
+
+/// Why a replacement container failed, as far as that can be said without
+/// its own error. That error comes from the engine creating and starting the
+/// replacement and can quote the container's output, where an image may
+/// print a write-only value it was given; unkeyed, no redactor recognises
+/// it. The guard classifies the error when it catches it and keeps only
+/// this, so a failed replacement cannot be formatted with its output into a
+/// log line, a response or an audit record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplacementCause {
+    /// The host port the replacement publishes is already taken.
+    PortInUse,
+    /// Its image could not be pulled or was not found.
+    ImageUnavailable,
+    /// It was created but did not start, or did not become healthy.
+    DidNotStart,
+    /// Any other failure to create or start it.
+    Other,
+}
+
+impl ReplacementCause {
+    /// Classify a replacement's error. Reads `error` only; never keeps it.
+    pub fn classify(error: &str) -> Self {
+        if super::port_util::is_port_conflict_error(error) {
+            return Self::PortInUse;
+        }
+        let lower = error.to_lowercase();
+        if [
+            "no such image",
+            "manifest unknown",
+            "pull access denied",
+            "pulling image",
+            "pull image",
+            "image pull",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return Self::ImageUnavailable;
+        }
+        if [
+            "healthy",
+            "exited",
+            "did not start",
+            "failed to start",
+            "not running",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return Self::DidNotStart;
+        }
+        Self::Other
     }
 }
 
-/// Said in place of the replacement's own error
-/// ([`RecreateGuardError::without_replacement_output`]).
-pub const REPLACEMENT_OUTPUT_WITHHELD: &str =
-    "its error is not recorded because it can quote the replacement container's output";
-
-/// [`RecreateGuardError::without_replacement_output`].
-pub struct WithoutReplacementOutput<'a>(&'a RecreateGuardError);
-
-impl std::fmt::Display for WithoutReplacementOutput<'_> {
+impl std::fmt::Display for ReplacementCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            RecreateGuardError::ReplacementFailed {
-                engine,
-                service,
-                container,
-                operation,
-                rollback,
-                reason: _,
-                original_in_place: _,
-            } => write!(
-                f,
-                "Recreating container '{container}' of {engine} service '{service}' \
-                 ({operation}) failed; {REPLACEMENT_OUTPUT_WITHHELD}. {rollback}"
-            ),
-            other => write!(f, "{other}"),
-        }
+        f.write_str(match self {
+            Self::PortInUse => "its host port is already in use",
+            Self::ImageUnavailable => "its image could not be pulled",
+            Self::DidNotStart => "the replacement did not start or did not become healthy",
+            Self::Other => "the replacement could not be created",
+        })
     }
 }
 
@@ -1255,7 +1285,7 @@ where
                 service: service_name.to_string(),
                 container: container_name.to_string(),
                 operation: operation.to_string(),
-                reason: e.to_string(),
+                cause: ReplacementCause::classify(&e.to_string()),
                 rollback: "There was no previous container to restore".to_string(),
                 // Nothing to fall back to.
                 original_in_place: false,
@@ -1334,7 +1364,7 @@ where
             service: service_name.to_string(),
             container: container_name.to_string(),
             operation: operation.to_string(),
-            reason: e.to_string(),
+            cause: ReplacementCause::classify(&e.to_string()),
             rollback: rollback.message,
             original_in_place: rollback.restored,
         });
@@ -2148,6 +2178,51 @@ mod tests {
         )
     }
 
+    /// Review of #2555: the replacement's own error used to be kept on the
+    /// guard error and formatted into logs, responses and the shared-memory
+    /// result, wherever a caller forgot the safe formatter. It is now
+    /// classified when caught and never kept: no formatting of the error can
+    /// quote what the container printed.
+    #[test]
+    fn a_failed_replacement_keeps_only_its_classified_cause() {
+        let printed = "exporter credential 'synthetic-token-4832'";
+        let cases = [
+            (
+                format!("Bind for 0.0.0.0:6390 failed: port is already allocated {printed}"),
+                ReplacementCause::PortInUse,
+            ),
+            (
+                format!("No such image: redis:9-unknown ({printed})"),
+                ReplacementCause::ImageUnavailable,
+            ),
+            (
+                format!("container exited with code 1: {printed}"),
+                ReplacementCause::DidNotStart,
+            ),
+            (
+                format!("something else: {printed}"),
+                ReplacementCause::Other,
+            ),
+        ];
+        for (error, expected) in cases {
+            let cause = ReplacementCause::classify(&error);
+            assert_eq!(cause, expected, "{error}");
+            let failure = RecreateGuardError::ReplacementFailed {
+                engine: ManagedEngine::Redis,
+                service: "cache".to_string(),
+                container: "redis-cache".to_string(),
+                operation: "applying its edited host port".to_string(),
+                cause,
+                rollback: "The original container was restored".to_string(),
+                original_in_place: true,
+            };
+            for text in [failure.to_string(), format!("{failure:?}")] {
+                assert!(!text.contains("synthetic-token"), "{text}");
+                assert!(text.contains("redis-cache"), "{text}");
+            }
+            assert!(failure.to_string().contains(&cause.to_string()));
+        }
+    }
     #[test]
     fn current_layout_is_carried_over() {
         // Nov 2025 onward: volume at /var/lib/postgresql, PGDATA=<major>/docker.

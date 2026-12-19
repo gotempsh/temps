@@ -795,6 +795,10 @@ echo '[restore] complete'"#;
                     );
                     return Ok(());
                 };
+                if !super::may_replace_existing_container() {
+                    super::left_without_lifecycle_intent(&self.name, &container_name, &drift);
+                    return Ok(());
+                }
                 info!(
                     "Container {} has host port drift ({}), recreating it; its data volume is kept",
                     container_name, drift
@@ -815,6 +819,14 @@ echo '[restore] complete'"#;
                 .await;
             }
 
+            if !super::may_replace_existing_container() {
+                super::left_without_lifecycle_intent(
+                    &self.name,
+                    &container_name,
+                    &format!("its image is {existing_image}, not {}", config.docker_image),
+                );
+                return Ok(());
+            }
             info!(
                 "Container {} already exists with different image (current: {}, requested: {}), recreating it",
                 container_name, existing_image, config.docker_image

@@ -1444,7 +1444,7 @@ async fn update_and_audit(
                 service.id,
                 service.name.clone(),
                 service.service_type.to_string(),
-                &request.parameters,
+                &audited_update_parameters(&request),
                 None,
             );
 
@@ -1455,14 +1455,13 @@ async fn update_and_audit(
             Ok(service)
         }
         Err(failure) => {
-            // Logged here: a client that left never sees the answer.
-            warn!(service_id = id, committed = failure.committed, error = %failure, "Updating service {} failed", id);
+            log_update_failure(id, &failure);
             audit_saved_but_not_applied(
                 &app_state,
                 &auth,
                 &metadata,
                 id,
-                &request.parameters,
+                &audited_update_parameters(&request),
                 &failure,
             )
             .await;
@@ -1483,6 +1482,35 @@ async fn update_and_audit(
             }
         }
     }
+}
+
+/// The parameters an update request changes, as its audit entry names them:
+/// an image change (`docker_image`, outside `parameters` in the request) is
+/// one of them. Only names reach the audit log.
+fn audited_update_parameters(
+    request: &UpdateExternalServiceRequest,
+) -> std::collections::HashMap<String, serde_json::Value> {
+    let mut parameters = request.parameters.clone();
+    if let Some(image) = &request.docker_image {
+        parameters
+            .entry("docker_image".to_string())
+            .or_insert_with(|| serde_json::Value::String(image.clone()));
+    }
+    parameters
+}
+
+/// Log why the update of service `service_id` failed. Logged here: a client
+/// that left never sees the answer. The error's text is safe to log: a
+/// failed replacement container is described by its classified cause, never
+/// by what it printed ([`crate::externalsvc::recreate_guard::ReplacementCause`]).
+fn log_update_failure(service_id: i32, failure: &crate::services::ServiceUpdateFailure) {
+    warn!(
+        service_id,
+        committed = failure.committed,
+        error = %failure,
+        "Updating service {} failed",
+        service_id
+    );
 }
 
 /// Audit an update the manager saved and then could not apply
@@ -2853,10 +2881,19 @@ async fn start_service(
         .await
     {
         Ok(service_details) => {
+            // Waits for any other change of the service; the caller's
+            // access is checked again once it no longer waits.
             match app_state
                 .external_service_manager
-                .start_service(service_details.service.id)
-                .await
+                .start_service_if(service_details.service.id, || {
+                    caller_may_still_change(
+                        id,
+                        &auth,
+                        &app_state,
+                        temps_auth::Permission::ExternalServicesWrite,
+                    )
+                })
+                .await?
             {
                 Ok(service) => {
                     // Create audit log with metadata
@@ -3313,10 +3350,19 @@ async fn stop_service(
         .await
     {
         Ok(service_details) => {
+            // Waits for any other change of the service; the caller's
+            // access is checked again once it no longer waits.
             match app_state
                 .external_service_manager
-                .stop_service(service_details.service.id)
-                .await
+                .stop_service_if(service_details.service.id, || {
+                    caller_may_still_change(
+                        id,
+                        &auth,
+                        &app_state,
+                        temps_auth::Permission::ExternalServicesWrite,
+                    )
+                })
+                .await?
             {
                 Ok(service) => {
                     // Create audit log with metadata
@@ -3626,7 +3672,7 @@ async fn run_to_completion<T: Send + 'static>(
 /// runs only if that grant still holds `required`, in a project the service
 /// is linked to. The original context is checked too, after it: it may carry
 /// a narrower plugin grant the rebuilt one does not.
-async fn caller_may_still_change(
+pub(super) async fn caller_may_still_change(
     service_id: i32,
     auth: &temps_auth::AuthContext,
     app_state: &AppState,
@@ -4428,6 +4474,27 @@ async fn update_service_resources(
     )
     .await?;
 
+    // A shared-memory change replaces the container under the guard and
+    // records the new limits: a client that disconnects mid-replacement must
+    // not cut that short (the rollback would run while the saved limits
+    // stay), and the outcome must still be audited.
+    let response = run_to_completion(
+        "update resource limits",
+        id,
+        update_resources_and_audit(app_state, auth, metadata, id, request),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(response)))
+}
+
+/// [`update_service_resources`]'s work: apply the limits and audit them.
+async fn update_resources_and_audit(
+    app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    id: i32,
+    request: crate::externalsvc::ServiceResourceLimits,
+) -> Result<crate::services::ResourceLimitsUpdateResponse, Problem> {
     // The change waits for any update, upgrade or start of the service, and
     // may replace its container (a shared-memory change): the caller's
     // access is checked again once it no longer waits.
@@ -4472,7 +4539,7 @@ async fn update_service_resources(
                 }
             }
 
-            Ok((StatusCode::OK, Json(response)))
+            Ok(response)
         }
         Err(crate::services::ExternalServiceError::ServiceNotFound { .. }) => {
             Err(not_found().detail("Service not found").build())
@@ -5504,6 +5571,59 @@ mod tests {
         assert!(!outcome.contains("synthetic-token"), "{outcome}");
     }
 
+    /// Review of #2555: an update whose image change failed in its
+    /// replacement container logged the whole failure, and with it what the
+    /// container printed. The guard keeps only a classified cause, so the
+    /// log line names the service, the container and why, never the output.
+    #[test]
+    fn a_failed_image_change_never_logs_the_container_output() {
+        use crate::externalsvc::recreate_guard::{
+            ManagedEngine, RecreateGuardError, ReplacementCause,
+        };
+        #[derive(Clone, Default)]
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let printed = "exporter credential 'synthetic-token-4832'";
+        let failure = crate::services::ServiceUpdateFailure::after_commit(
+            crate::externalsvc::EngineError::from(RecreateGuardError::ReplacementFailed {
+                engine: ManagedEngine::Redis,
+                service: "cache".to_string(),
+                container: "redis-cache".to_string(),
+                operation: "changing its image".to_string(),
+                cause: ReplacementCause::classify(&format!(
+                    "Redis container failed to become healthy: {printed}"
+                )),
+                rollback: "The original container was restored".to_string(),
+                original_in_place: true,
+            })
+            .into(),
+        );
+
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_update_failure(17, &failure));
+        let logged = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+
+        assert!(logged.contains("redis-cache"), "{logged}");
+        assert!(
+            logged.contains(&ReplacementCause::DidNotStart.to_string()),
+            "{logged}"
+        );
+        assert!(!logged.contains("synthetic-token"), "{logged}");
+    }
+
     /// A service (17) linked only to project 99, where the caller's role
     /// grants `external_services:read` and nothing else, and the audit log
     /// that would record a write.
@@ -5738,6 +5858,71 @@ mod tests {
                 "a denied change writes nothing and audits nothing"
             );
         }
+    }
+
+    /// Review of #2555: an update that only changed the image was audited
+    /// with no parameter names at all.
+    #[test]
+    fn an_image_only_update_is_audited_as_an_image_change() {
+        let request = UpdateExternalServiceRequest {
+            parameters: std::collections::HashMap::new(),
+            docker_image: Some("postgres:18".to_string()),
+        };
+        let mut names: Vec<String> = audited_update_parameters(&request).into_keys().collect();
+        names.sort();
+        assert_eq!(names, vec!["docker_image".to_string()]);
+
+        let request = UpdateExternalServiceRequest {
+            parameters: std::collections::HashMap::from([(
+                "port".to_string(),
+                serde_json::json!("5599"),
+            )]),
+            docker_image: None,
+        };
+        let names: Vec<String> = audited_update_parameters(&request).into_keys().collect();
+        assert_eq!(names, vec!["port".to_string()]);
+    }
+
+    /// Review of #2555: PATCH /resources awaited its change in the request
+    /// future, so a client that hung up while it waited for the service's
+    /// lock, or during a shared-memory replacement, cut it short: the
+    /// replacement rolled back while the saved limits stayed, unaudited. The
+    /// change runs on a task of its own: still queued on the lock after its
+    /// request went away, it takes the lock next.
+    #[tokio::test]
+    async fn a_resource_change_outlives_its_request() {
+        let (state, _audit) = read_only_project_state();
+        let lock = state
+            .external_service_manager
+            .service_lock_for_test(17)
+            .await;
+        let held = lock.lock().await;
+        let request = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            update_service_resources(
+                RequireAuth(test_auth_context_with_role(temps_auth::Role::Admin)),
+                State(state.clone()),
+                Path(17),
+                Extension(test_request_metadata()),
+                Json(crate::externalsvc::ServiceResourceLimits {
+                    memory_mb: Some(256),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            request.is_err(),
+            "the request gives up while the change waits"
+        );
+
+        drop(held);
+        // The lock goes to the first waiter: the change the request left
+        // behind, not this check.
+        assert!(
+            lock.try_lock().is_err(),
+            "the change still waits for the lock after its request went away"
+        );
     }
 
     /// A change that waited behind the service lock rechecks the API key it

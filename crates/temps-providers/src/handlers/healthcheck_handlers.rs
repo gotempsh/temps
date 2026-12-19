@@ -372,9 +372,18 @@ pub async fn apply_service_healthcheck(
     )
     .await?;
     let manager = &state.app.external_service_manager;
+    // Checked again once the service's lock is held: a key disabled or a
+    // project unlinked while this waited must not still recreate it.
     let applied = manager
-        .apply_service_healthcheck(id)
-        .await
+        .apply_service_healthcheck_if(id, || {
+            super::handlers::caller_may_still_change(
+                id,
+                &auth,
+                &state.app,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?
         .map_err(|e| healthcheck_problem(e, "recreate the container"))?;
 
     let audit = ExternalServiceHealthcheckAppliedAudit {

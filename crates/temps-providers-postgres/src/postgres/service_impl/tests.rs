@@ -1466,7 +1466,7 @@ fn env_change_not_applied_is_reported_after_starting_the_original() {
         service: "orders".to_string(),
         container: "postgres-orders".to_string(),
         operation: "applying configuration drift on start".to_string(),
-        reason: "container exited".to_string(),
+        cause: crate::externalsvc::recreate_guard::ReplacementCause::classify("container exited"),
         rollback: "; the original was restored".to_string(),
         original_in_place: true,
     });

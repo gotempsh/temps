@@ -243,6 +243,14 @@ impl PostgresService {
                     );
                     return Ok(());
                 };
+                if !crate::externalsvc::may_replace_existing_container() {
+                    crate::externalsvc::left_without_lifecycle_intent(
+                        &self.name,
+                        &container_name,
+                        &drift,
+                    );
+                    return Ok(());
+                }
                 info!(
                     "Container {} has host port drift ({}), recreating it; its data volume is kept",
                     container_name, drift
@@ -268,6 +276,14 @@ impl PostgresService {
                     crate::externalsvc::original_after_unapplied_port(),
                 )
                 .await;
+            }
+            if !crate::externalsvc::may_replace_existing_container() {
+                crate::externalsvc::left_without_lifecycle_intent(
+                    &self.name,
+                    &container_name,
+                    &format!("its image is {existing_image}, not {}", config.docker_image),
+                );
+                return Ok(());
             }
             info!(
                 "Container {} exists with different image ({}), recreating it with {}",

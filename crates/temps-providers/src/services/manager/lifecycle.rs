@@ -434,8 +434,18 @@ impl ExternalServiceManager {
         service_instance: &dyn ExternalService,
     ) -> Result<(), ExternalServiceError> {
         let config = self.get_service_config(service_id).await?;
+        // Enabling or booting a plugin's own service is a lifecycle
+        // operation: its `init` may replace a drifted container
+        // ([`crate::externalsvc::may_replace_existing_container`]), and keeps
+        // a service that was stopped stopped.
+        let was_stopped = self.get_service(service_id).await?.status == "stopped";
 
-        let inferred_params = service_instance.init(config).await.map_err(|e| {
+        let inferred_params = crate::externalsvc::with_service_was_stopped(
+            was_stopped,
+            service_instance.init(config),
+        )
+        .await
+        .map_err(|e| {
             ExternalServiceError::from_engine(service_id, e, |reason| {
                 ExternalServiceError::InitializationFailed {
                     id: service_id,
@@ -472,11 +482,42 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self.start_service_if(service_id, always).await {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::start_service`] for a caller whose permission must still hold
+    /// once the service's lock is taken, as for [`Self::update_service_if`]:
+    /// the start waits for any update, upgrade, recreate or stop of the
+    /// service, and `still_allowed` runs after it got the lock and before
+    /// anything is read or started, so a caller whose access was revoked
+    /// while waiting starts nothing. Its error is returned as is, outside
+    /// the start's own result.
+    pub async fn start_service_if<E, Fut>(
+        &self,
+        service_id: i32,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<ExternalServiceInfo, ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
         // ADR 093: a standalone start reads the TLS mode and certificate it
         // starts the container with; a mode change waits for it, and it
         // waits for a mode change, so neither undoes the other.
         let lock = self.service_tls_locks.for_service(service_id).await;
         let held = lock.lock().await;
+        still_allowed().await?;
+        Ok(self.start_service_locked(service_id, held).await)
+    }
+
+    async fn start_service_locked(
+        &self,
+        service_id: i32,
+        held: TlsLockHeld<'_>,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         self.ensure_no_active_upgrade(service_id).await?;
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
@@ -964,20 +1005,66 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
-        let service = self.get_service(service_id).await?;
-        self.ensure_unambiguous_service_name(&service).await?;
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self.stop_service_if(service_id, always).await {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::stop_service`] for a caller whose permission must still hold
+    /// once nothing else is changing the service: a standalone stop waits
+    /// for any start, update or recreate of the service, and `still_allowed`
+    /// runs after it got the service's lock and before the container is
+    /// stopped, so a caller whose access was revoked while waiting stops
+    /// nothing. A cluster's stop does not wait for that lock (its members
+    /// take their own), so it is checked right before it runs. Its error is
+    /// returned as is, outside the stop's own result.
+    pub async fn stop_service_if<E, Fut>(
+        &self,
+        service_id: i32,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<ExternalServiceInfo, ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let service = match self.get_service(service_id).await {
+            Ok(service) => service,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(error) = self.ensure_unambiguous_service_name(&service).await {
+            return Ok(Err(error));
+        }
         // A cluster has no container under the service's own name: its
         // monitor and data nodes are separate, suffixed members.
         if service.topology == "cluster" {
-            self.run_cluster_lifecycle(service_id, ClusterLifecycleAction::Stop)
-                .await?;
-            return self.get_service_info(service_id).await;
+            still_allowed().await?;
+            return Ok(self.stop_cluster(service_id).await);
         }
         // Held until the row says stopped: a start or a recreate (Apply now,
         // a new shm size) holds the same lock, so one waits for the other and
         // a recreate that re-reads the status afterwards sees this stop.
         let lock = self.service_tls_locks.for_service(service_id).await;
-        let _held = lock.lock().await;
+        let held = lock.lock().await;
+        still_allowed().await?;
+        Ok(self.stop_standalone_locked(service, held).await)
+    }
+
+    async fn stop_cluster(
+        &self,
+        service_id: i32,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        self.run_cluster_lifecycle(service_id, ClusterLifecycleAction::Stop)
+            .await?;
+        self.get_service_info(service_id).await
+    }
+
+    async fn stop_standalone_locked(
+        &self,
+        service: external_services::Model,
+        _held: TlsLockHeld<'_>,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        let service_id = service.id;
         let service_type_enum = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
                 id: service_id,
@@ -1921,6 +2008,20 @@ mod tests {
                     .await
             }
         });
+        // So do a start and a stop: a key revoked while they wait starts
+        // or stops nothing.
+        let starting = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .start_service_if(7, || async move {
+                        checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Err::<(), _>("project 99 was unlinked")
+                    })
+                    .await
+            }
+        });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(
             checked.load(std::sync::atomic::Ordering::SeqCst),
@@ -1953,7 +2054,59 @@ mod tests {
             matches!(limited, Err("project 99 was unlinked")),
             "nothing is read, saved or applied for a caller who lost access: {limited:?}"
         );
-        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), starting)
+            .await
+            .expect("the start goes on once the lock is released")
+            .expect("the start task does not panic");
+        assert!(
+            matches!(started, Err("project 99 was unlinked")),
+            "nothing is read or started for a caller who lost access: {started:?}"
+        );
+        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    /// Review of #2555: a stop queued behind a start or recreate of the
+    /// service ran after its caller lost access (an API key disabled, a
+    /// project unlinked). It is checked once it holds the service's lock,
+    /// before the container is touched.
+    #[tokio::test]
+    async fn a_queued_stop_rechecks_access_once_the_lock_is_free() {
+        let service = encrypted_service_model(7, serde_json::json!({}));
+        // The service, and no other service with its name.
+        let manager = std::sync::Arc::new(mock_service_manager(vec![vec![service], Vec::new()]));
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopping = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .stop_service_if(7, || async move {
+                        checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Err::<(), _>("API key 3 was disabled")
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            checked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "access is checked only once the stop no longer waits"
+        );
+
+        drop(held);
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), stopping)
+            .await
+            .expect("the stop goes on once the lock is released")
+            .expect("the stop task does not panic");
+        assert!(
+            matches!(stopped, Err("API key 3 was disabled")),
+            "{stopped:?}"
+        );
+        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

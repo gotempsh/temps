@@ -643,16 +643,10 @@ impl ExternalService for PostgresService {
                                 &e,
                                 env_drift.is_some(),
                             );
-                            let logged = match &e {
-                                EngineError::RecreateGuard(guard) => {
-                                    guard.without_replacement_output().to_string()
-                                }
-                                other => other.to_string(),
-                            };
                             warn!(
                                 service = %self.name,
                                 container = %container_name,
-                                error = %logged,
+                                error = %e,
                                 "Not applying configuration drift; starting the existing container unchanged"
                             );
                         }

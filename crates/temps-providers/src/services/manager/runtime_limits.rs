@@ -617,21 +617,57 @@ impl ExternalServiceManager {
     /// `still_applies` is checked on the service as it is once the service's
     /// lock is held, so a start or stop that finished meanwhile is seen (both
     /// take the lock) and nothing changes it until the recreate is done.
+    #[cfg(test)]
     pub(super) async fn recreate_service_container_preserving_data(
         &self,
         service: &external_services::Model,
         purpose: ContainerRecreate,
         still_applies: impl FnOnce(&external_services::Model) -> Result<(), ExternalServiceError>,
     ) -> Result<(), ExternalServiceError> {
-        Self::recreate_supported_here(service, purpose)?;
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self
+            .recreate_service_container_preserving_data_if(service, purpose, always, still_applies)
+            .await
+        {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::recreate_service_container_preserving_data`] for a caller
+    /// whose permission must still hold once the service's lock is taken:
+    /// `still_allowed` runs first once the lock is held, before anything is
+    /// read or recreated. Its error is returned as is, outside the
+    /// recreate's own result.
+    pub(super) async fn recreate_service_container_preserving_data_if<E, Fut>(
+        &self,
+        service: &external_services::Model,
+        purpose: ContainerRecreate,
+        still_allowed: impl FnOnce() -> Fut,
+        still_applies: impl FnOnce(&external_services::Model) -> Result<(), ExternalServiceError>,
+    ) -> Result<Result<(), ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        if let Err(error) = Self::recreate_supported_here(service, purpose) {
+            return Ok(Err(error));
+        }
 
         // The TLS lock before the container's: a TLS mode change takes them
         // in that order, and the recreate reads the TLS mode (ADR 093).
         let tls_lock = self.service_tls_locks.for_service(service.id).await;
         let held = tls_lock.lock().await;
-        still_applies(&self.get_service(service.id).await?)?;
-        self.recreate_service_container_holding(service, purpose, &held)
-            .await
+        still_allowed().await?;
+        let current = match self.get_service(service.id).await {
+            Ok(current) => current,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Err(error) = still_applies(&current) {
+            return Ok(Err(error));
+        }
+        Ok(self
+            .recreate_service_container_holding(service, purpose, &held)
+            .await)
     }
 
     /// Refuse a recreate this control plane cannot do for `service`: on a
@@ -736,19 +772,7 @@ impl ExternalServiceManager {
             || self.initialize_service_holding(service.id, held),
         )
         .await
-        .map_err(|e| {
-            if e.is_refusal() {
-                ExternalServiceError::DataSafetyRefusal {
-                    service_id: service.id,
-                    name: service.name.clone(),
-                    reason: e.to_string(),
-                }
-            } else {
-                ExternalServiceError::InternalError {
-                    reason: e.to_string(),
-                }
-            }
-        })?;
+        .map_err(|e| recreate_failure(service, e))?;
         info!(
             service_id = service.id,
             container = %container_name,
@@ -1018,6 +1042,28 @@ impl ExternalServiceManager {
     }
 }
 
+/// The error of a guarded recreate of `service`'s container (a shared-memory
+/// change, a TLS change). Its text reaches the `shm_not_applied` of a
+/// resource update's response and the server log, so it is the guard's own
+/// account, which never quotes a failed replacement's output
+/// ([`crate::externalsvc::recreate_guard::ReplacementCause`]).
+fn recreate_failure(
+    service: &external_services::Model,
+    error: crate::externalsvc::recreate_guard::RecreateGuardError,
+) -> ExternalServiceError {
+    if error.is_refusal() {
+        ExternalServiceError::DataSafetyRefusal {
+            service_id: service.id,
+            name: service.name.clone(),
+            reason: error.to_string(),
+        }
+    } else {
+        ExternalServiceError::InternalError {
+            reason: error.to_string(),
+        }
+    }
+}
+
 /// Map our `ServiceResourceLimits` onto a bollard `ContainerUpdateBody`.
 ///
 /// CRITICAL: Docker uses `0` (not `null`) as the special value for
@@ -1182,6 +1228,46 @@ mod tests {
     use crate::services::test_support::*;
     use std::sync::Arc;
     use temps_entities::external_services;
+
+    /// Review of #2555: a shared-memory change whose replacement container
+    /// failed returned the replacement's error, and with it what the
+    /// container printed, as `shm_not_applied` in the response body (and in
+    /// the server log). The guard keeps only a classified cause, so neither
+    /// can quote it.
+    #[test]
+    fn a_failed_shm_replacement_never_returns_the_container_output() {
+        use crate::externalsvc::recreate_guard::{
+            ManagedEngine, RecreateGuardError, ReplacementCause,
+        };
+        let printed = "exporter credential 'synthetic-token-4832'";
+        let service = encrypted_service_model(17, serde_json::json!({}));
+        let failure = RecreateGuardError::ReplacementFailed {
+            engine: ManagedEngine::Postgres,
+            service: service.name.clone(),
+            container: "postgres-orders".to_string(),
+            operation: "applying its shared memory size".to_string(),
+            cause: ReplacementCause::classify(&format!(
+                "Initialization failed: container exited with code 1: {printed}"
+            )),
+            rollback: "The original container was restored".to_string(),
+            original_in_place: true,
+        };
+        // What `update_service_resource_limits` puts in `shm_not_applied`
+        // and logs.
+        let shm_not_applied = recreate_failure(&service, failure).to_string();
+        assert!(
+            shm_not_applied.contains("postgres-orders"),
+            "{shm_not_applied}"
+        );
+        assert!(
+            shm_not_applied.contains(&ReplacementCause::DidNotStart.to_string()),
+            "{shm_not_applied}"
+        );
+        assert!(
+            !shm_not_applied.contains("synthetic-token"),
+            "{shm_not_applied}"
+        );
+    }
 
     #[tokio::test]
     async fn set_log_ingestion_rejects_out_of_range_before_touching_the_db() {

@@ -365,9 +365,18 @@ async fn enable_pg_stat_statements(
 
     let pg_stat_service = PgStatStatementsService::new(state.external_service_manager.clone());
 
+    // The recreate waits for any other change of the service; the caller's
+    // access is checked again once it no longer waits.
     pg_stat_service
-        .enable_pg_stat_statements(service_id)
-        .await
+        .enable_pg_stat_statements_if(service_id, || {
+            super::handlers::caller_may_still_change(
+                service_id,
+                &auth,
+                &state,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?
         .map_err(Problem::from)?;
 
     // Fetch service name for audit log — best-effort, don't fail the response.

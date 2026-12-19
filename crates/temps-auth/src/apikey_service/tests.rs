@@ -2541,3 +2541,55 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     assert!(set.contains("is_active"), "{update}");
     assert!(!set.contains("expires_at"), "{update}");
 }
+
+/// Review of #2555: a database that cannot answer while a queued change
+/// rechecks its caller is an error, never "the credential is gone" (a 401
+/// that would tell the caller to sign in again) and never the stale grant.
+#[tokio::test]
+async fn a_database_error_while_rechecking_a_caller_is_an_error() {
+    let owner = users::Model {
+        id: 1,
+        name: "recheck".into(),
+        email: "recheck@example.com".into(),
+        password_hash: None,
+        email_verified: true,
+        email_verification_token: None,
+        email_verification_expires: None,
+        password_reset_token: None,
+        password_reset_expires: None,
+        must_change_password: false,
+        deleted_at: None,
+        mfa_secret: None,
+        mfa_enabled: false,
+        mfa_recovery_codes: None,
+        oidc_subject: None,
+        oidc_provider_id: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let callers = [
+        crate::context::AuthContext::new_api_key(
+            owner.clone(),
+            Some(Role::Admin),
+            None,
+            "deploy-bot".into(),
+            3,
+        ),
+        crate::context::AuthContext::new_session(owner.clone(), Role::Admin),
+        crate::context::AuthContext::new_persisted_session(owner, Role::Admin, 11),
+    ];
+    for caller in callers {
+        let service = ApiKeyService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        ));
+        let result = service.current_grant(&caller).await;
+        assert!(
+            result.is_err(),
+            "a failed lookup for {:?} must not answer {:?}",
+            caller.source,
+            result.map(|grant| grant.is_some())
+        );
+    }
+}

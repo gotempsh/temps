@@ -262,6 +262,16 @@ impl ExternalServiceManager {
         }
     }
 
+    /// The lock every change of service `service_id` queues on, for handler
+    /// tests that hold it while a request waits.
+    #[cfg(test)]
+    pub(crate) async fn service_lock_for_test(
+        &self,
+        service_id: i32,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.service_tls_locks.for_service(service_id).await
+    }
+
     /// Construct with a pre-built [`DockerHandle`] and an explicit
     /// `local_workloads_enabled` policy flag. Used by the serve bootstrap
     /// when the profile is known at startup time.

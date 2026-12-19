@@ -629,17 +629,61 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<HealthcheckApplied, ExternalServiceError> {
-        let service = self.get_service(service_id).await?;
-        let engine = self.apply_now_engine(&service)?;
-        let container_name = self.healthcheck_target(&service)?.container_name;
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self.apply_service_healthcheck_if(service_id, always).await {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::apply_service_healthcheck`] for a caller whose permission must
+    /// still hold once the recreate no longer waits for the service's lock
+    /// (`still_allowed`, run once it holds it, before the container is
+    /// touched). Its error is returned as is, outside the apply's own result.
+    pub async fn apply_service_healthcheck_if<E, Fut>(
+        &self,
+        service_id: i32,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<HealthcheckApplied, ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let prepared = async {
+            let service = self.get_service(service_id).await?;
+            let engine = self.apply_now_engine(&service)?;
+            let container_name = self.healthcheck_target(&service)?.container_name;
+            Ok::<_, ExternalServiceError>((service, engine, container_name))
+        }
+        .await;
+        let (service, engine, container_name) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(Err(error)),
+        };
         // Checked again once the service's lock is held: a stop that
         // finished while this waited must not be undone by the recreate.
-        self.recreate_service_container_preserving_data(
-            &service,
-            ContainerRecreate::HEALTHCHECK,
-            |current| self.apply_now_engine(current).map(|_| ()),
-        )
-        .await?;
+        if let Err(error) = self
+            .recreate_service_container_preserving_data_if(
+                &service,
+                ContainerRecreate::HEALTHCHECK,
+                still_allowed,
+                |current| self.apply_now_engine(current).map(|_| ()),
+            )
+            .await?
+        {
+            return Ok(Err(error));
+        }
+        Ok(self
+            .finish_healthcheck_apply(service_id, service, engine, container_name)
+            .await)
+    }
+
+    async fn finish_healthcheck_apply(
+        &self,
+        service_id: i32,
+        service: external_services::Model,
+        engine: ManagedEngine,
+        container_name: Option<String>,
+    ) -> Result<HealthcheckApplied, ExternalServiceError> {
         let support = match self.docker.get() {
             Some(docker) => healthcheck::start_interval_support(docker).await,
             None => StartIntervalSupport::Supported,
@@ -1161,6 +1205,27 @@ mod tests {
             !matches!(error, ExternalServiceError::HealthcheckUnsupported { .. }),
             "{error:?}"
         );
+    }
+
+    /// Review of #2555: Apply now checked the caller only before waiting
+    /// for the service's lock. A caller who lost the write meanwhile (a key
+    /// disabled, a project unlinked) is refused once the lock is held, and
+    /// the service is not even read again.
+    #[tokio::test]
+    async fn apply_now_rechecks_the_caller_once_it_holds_the_lock() {
+        use crate::services::test_support::encrypted_service_model;
+        let seen = encrypted_service_model(7, serde_json::json!({}));
+        // Only the row the recheck runs after: a read past it would fail.
+        let manager = manager_over(vec![seen.clone()]);
+        let refused = manager
+            .recreate_service_container_preserving_data_if(
+                &seen,
+                ContainerRecreate::HEALTHCHECK,
+                || async { Err::<(), _>("API key 3 was disabled") },
+                |_| panic!("nothing is checked or read once the caller is refused"),
+            )
+            .await;
+        assert_eq!(refused.err(), Some("API key 3 was disabled"));
     }
 
     #[tokio::test]

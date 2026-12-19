@@ -32,6 +32,40 @@ impl ExternalServiceManager {
             })
     }
 
+    /// Make sure the image an update moves `service` to is on this host,
+    /// pulling it if needed, before the update is saved or the running
+    /// container stopped. An image that cannot be pulled (a tag that does
+    /// not exist, a registry refusing access) is refused here as a
+    /// validation error: once saved, the update would stop the container
+    /// and fail to create its replacement, leaving the service down while
+    /// its row still says running. A no-op for a remote or cluster service,
+    /// whose own paths pull, and when the parameters name no image.
+    pub(super) async fn ensure_new_image_available(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), ExternalServiceError> {
+        if service.node_id.is_some() || service.topology == "cluster" {
+            return Ok(());
+        }
+        let Some(image) = parameters
+            .get("docker_image")
+            .and_then(|image| image.as_str())
+            .filter(|image| !image.trim().is_empty())
+        else {
+            return Ok(());
+        };
+        let docker = self.require_docker()?;
+        crate::utils::pull_image_with_retry(docker.as_ref(), image, None)
+            .await
+            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
+                service_id: service.id,
+                reason: format!(
+                    "image '{image}' is not available on this host ({reason}); nothing was saved and the service was not stopped"
+                ),
+            })
+    }
+
     /// Refuse a change that recreates `service`'s local container with
     /// `parameters` when the new container would not see the data the
     /// current one uses. Read-only; a no-op when there is no container yet,
@@ -700,6 +734,79 @@ mod tests {
     use sea_orm::TransactionTrait;
     use std::sync::Arc;
     use temps_entities::external_services;
+
+    /// Review of #2555: an update to an image tag that is not on the host
+    /// and cannot be pulled was saved, the running container stopped, and
+    /// only then the pull failed: the service stayed down while its row
+    /// said running. The image is pulled first now, and a failed pull is
+    /// refused as invalid without stopping, removing or creating anything.
+    #[tokio::test]
+    async fn an_image_that_cannot_be_pulled_is_refused_before_anything_stops() {
+        let fake = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("start the fake Docker API");
+        fake.respond(
+            temps_docker_capture::Method::POST,
+            "/images/create",
+            404,
+            serde_json::json!({ "message": "manifest for temps-missing:9 not found: manifest unknown" }),
+        );
+        fake.respond(
+            temps_docker_capture::Method::GET,
+            "/images/",
+            404,
+            serde_json::json!({ "message": "No such image: temps-missing:9" }),
+        );
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let manager = ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "image-availability-test",
+            )),
+            Arc::new(fake.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        );
+        let service = encrypted_service_model(7, serde_json::json!({}));
+        let parameters = HashMap::from([(
+            "docker_image".to_string(),
+            serde_json::json!("temps-missing:9"),
+        )]);
+
+        let error = manager
+            .ensure_new_image_available(&service, &parameters)
+            .await
+            .expect_err("an unpullable image is refused");
+
+        match error {
+            ExternalServiceError::ParameterValidationFailed { service_id, reason } => {
+                assert_eq!(service_id, 7);
+                assert!(reason.contains("temps-missing:9"), "{reason}");
+                assert!(reason.contains("not stopped"), "{reason}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        let touched: Vec<String> = fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.path.contains("/containers"))
+            .map(|call| call.to_string())
+            .collect();
+        assert!(touched.is_empty(), "no container was touched: {touched:?}");
+
+        // A remote service pulls on its own node: nothing is asked here.
+        let remote = external_services::Model {
+            node_id: Some(3),
+            ..service
+        };
+        let calls_before = fake.calls().len();
+        manager
+            .ensure_new_image_available(&remote, &parameters)
+            .await
+            .expect("a remote service is not checked on this host");
+        assert_eq!(fake.calls().len(), calls_before);
+    }
 
     #[tokio::test]
     async fn test_slug_generation() {

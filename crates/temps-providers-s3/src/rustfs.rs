@@ -935,6 +935,20 @@ impl RustfsService {
                 );
             }
 
+            // Only a lifecycle operation replaces (and with that, starts) a
+            // container; an `init` that only loads the configuration leaves
+            // a stopped or drifted one exactly as it is.
+            if !super::may_replace_existing_container() {
+                super::left_without_lifecycle_intent(
+                    &self.instance_name(),
+                    &container_name,
+                    &format!(
+                        "running: {is_running}, image: {existing_image}, requested image: {}",
+                        config.docker_image
+                    ),
+                );
+                return Ok(());
+            }
             // A stopped or drifted container is replaced so it picks up the
             // current specification (credentials, ingest keys, init, env), as
             // before; now through the guard, so the replacement must mount the
@@ -2065,15 +2079,23 @@ impl RustfsReadinessTarget {
             }
         };
         let text: String = chunks.into_iter().map(|c| c.to_string()).collect();
-        let secrets = [
-            self.config.access_key.as_str(),
-            self.config.secret_key.as_str(),
-        ];
-        text.lines()
-            .map(|line| clean_log_line(line, &secrets))
-            .filter(|line| !line.is_empty())
-            .collect()
+        clean_log_lines(&text, &self.config)
     }
+}
+
+/// `text`, the container's output, as lines a readiness report may show:
+/// the service's credentials and every environment override value it was
+/// given masked (an override can carry a write-only value the console must
+/// not show), escape sequences stripped, long lines cut.
+fn clean_log_lines(text: &str, config: &RustfsConfig) -> Vec<String> {
+    let secrets: Vec<&str> = [config.access_key.as_str(), config.secret_key.as_str()]
+        .into_iter()
+        .chain(config.env_overrides.values().map(String::as_str))
+        .collect();
+    text.lines()
+        .map(|line| clean_log_line(line, &secrets))
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 #[async_trait]
@@ -3914,6 +3936,26 @@ mod tests {
         assert!(!*sink.ready.lock().unwrap());
     }
 
+    /// Review of #2555: a readiness excerpt masked only the credentials, so
+    /// a value given through an environment override (write-only in the
+    /// console) that RustFS printed reached the console.
+    #[test]
+    fn log_lines_mask_environment_override_values_too() {
+        let mut config = probe_config();
+        config.env_overrides = BTreeMap::from([(
+            "RUSTFS_EXPORTER_TOKEN".to_string(),
+            "synthetic-token-4832".to_string(),
+        )]);
+        let lines = clean_log_lines(
+            "FATAL exporter rejected token synthetic-token-4832 for probe-access\n",
+            &config,
+        );
+        assert_eq!(
+            lines,
+            vec!["FATAL exporter rejected token *** for ***".to_string()]
+        );
+    }
+
     #[test]
     fn log_lines_are_cleaned_of_colour_codes_and_credentials() {
         let line = "\u{1b}[31mERROR\u{1b}[0m auth failed for key probe-access with probe-secret  ";
@@ -4038,20 +4080,43 @@ mod tests {
             Arc::new(docker.clone()),
             Arc::new(EncryptionService::new("test_encryption_key_1234567890ab").unwrap()),
         );
-        let err = provider
-            .init(ServiceConfig {
-                name: service.clone(),
-                service_type: ServiceType::Rustfs,
-                version: None,
-                parameters: serde_json::json!({
-                    "port": edited.to_string(),
-                    "console_port": console.to_string(),
-                    "access_key": "port-test-access",
-                    "secret_key": "port-test-secret-key",
-                }),
-            })
+        let config = ServiceConfig {
+            name: service.clone(),
+            service_type: ServiceType::Rustfs,
+            version: None,
+            parameters: serde_json::json!({
+                "port": edited.to_string(),
+                "console_port": console.to_string(),
+                "access_key": "port-test-access",
+                "secret_key": "port-test-secret-key",
+            }),
+        };
+
+        // An `init` with no lifecycle intent (resolving or previewing a
+        // project's environment) only loads the configuration: the stopped
+        // container is neither replaced nor started.
+        provider
+            .init(config.clone())
             .await
-            .expect_err("a port change the guard refused is not applied");
+            .expect("loading the configuration succeeds");
+        let untouched = docker
+            .inspect_container(&container, None::<InspectContainerOptions>)
+            .await
+            .expect("the original is still there");
+        assert_eq!(untouched.id.as_deref(), Some(id.as_str()), "same container");
+        assert_ne!(
+            untouched.state.and_then(|state| state.running),
+            Some(true),
+            "a read never starts a stopped service"
+        );
+
+        // The update of a service that was running.
+        let err = temps_providers_core::externalsvc::with_service_was_stopped(
+            false,
+            provider.init(config),
+        )
+        .await
+        .expect_err("a port change the guard refused is not applied");
 
         let EngineError::HostPortNotApplied {
             service: reported,
