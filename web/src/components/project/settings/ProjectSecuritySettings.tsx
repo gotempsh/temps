@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { ProjectResponse } from '@/api/client'
+import type { ProjectResponse } from '@/api/client'
 import type { ShieldMode } from '@/api/client/types.gen'
 import {
   updateProjectDeploymentConfigMutation,
@@ -33,7 +33,14 @@ import {
   ShieldCheck,
   TrafficCone,
 } from 'lucide-react'
-import { useEffect, useRef } from 'react'
+import { FeatureSwitchControl } from './FeatureSwitchControl'
+import {
+  latestStored,
+  securityToForm,
+  securityToPayload,
+  type SecurityFormValues,
+} from '@/lib/security-features'
+import { useEffect, useRef, useState } from 'react'
 import { useForm, Controller, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import { useMutation } from '@tanstack/react-query'
@@ -45,33 +52,24 @@ interface ProjectSecuritySettingsProps {
   refetch: () => void
 }
 
-interface SecurityHeadersConfig {
-  preset?: string
-  contentSecurityPolicy?: string
-  xFrameOptions?: string
-  strictTransportSecurity?: string
-  referrerPolicy?: string
-}
-
-interface RateLimitConfig {
-  maxRequestsPerMinute?: number
-  maxRequestsPerHour?: number
-  whitelistIps?: string[]
-  blacklistIps?: string[]
-}
-
-interface SecurityConfig {
-  enabled?: boolean
-  headers?: SecurityHeadersConfig
-  rateLimiting?: RateLimitConfig
-}
-
 interface FormData {
-  security: SecurityConfig
+  security: SecurityFormValues
   shield_mode: ShieldMode
   ai_alert_summaries_enabled?: boolean
   ai_api_traffic_summary_enabled?: boolean
   vulnerability_scanning_enabled?: boolean
+}
+
+function projectToForm(project: ProjectResponse): FormData {
+  return {
+    shield_mode: project.shield_mode ?? 'log',
+    ai_alert_summaries_enabled: project.ai_alert_summaries_enabled ?? false,
+    ai_api_traffic_summary_enabled:
+      project.ai_api_traffic_summary_enabled ?? false,
+    vulnerability_scanning_enabled:
+      project.vulnerability_scanning_enabled ?? false,
+    security: securityToForm(project.deployment_config?.security),
+  }
 }
 
 export function ProjectSecuritySettings({
@@ -96,52 +94,24 @@ export function ProjectSecuritySettings({
     control,
     register,
     handleSubmit,
+    getValues,
     setValue,
     reset,
-    formState: { isDirty, isSubmitting },
+    formState: { isDirty, isSubmitting, defaultValues },
   } = useForm<FormData>({
-    defaultValues: {
-      shield_mode: project.shield_mode ?? 'log',
-      ai_alert_summaries_enabled: project.ai_alert_summaries_enabled ?? false,
-      ai_api_traffic_summary_enabled:
-        project.ai_api_traffic_summary_enabled ?? false,
-      vulnerability_scanning_enabled:
-        project.vulnerability_scanning_enabled ?? false,
-      security: {
-        enabled: project.deployment_config?.security?.enabled ?? undefined,
-        headers: {
-          preset:
-            project.deployment_config?.security?.headers?.preset ?? undefined,
-          contentSecurityPolicy:
-            project.deployment_config?.security?.headers
-              ?.contentSecurityPolicy ?? undefined,
-          xFrameOptions:
-            project.deployment_config?.security?.headers?.xFrameOptions ??
-            undefined,
-          strictTransportSecurity:
-            project.deployment_config?.security?.headers
-              ?.strictTransportSecurity ?? undefined,
-          referrerPolicy:
-            project.deployment_config?.security?.headers?.referrerPolicy ??
-            undefined,
-        },
-        rateLimiting: {
-          maxRequestsPerMinute:
-            project.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerMinute ?? undefined,
-          maxRequestsPerHour:
-            project.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerHour ?? undefined,
-          whitelistIps:
-            project.deployment_config?.security?.rateLimiting?.whitelistIps ??
-            [],
-          blacklistIps:
-            project.deployment_config?.security?.rateLimiting?.blacklistIps ??
-            [],
-        },
-      },
-    },
+    defaultValues: projectToForm(project),
   })
+
+  // What the server holds, which a save builds on: the last save's answer
+  // until a newer project arrives, so a second save made before that does not
+  // put back what the first one changed. A refetch that started before the
+  // save finished brings an older one.
+  const [saved, setSaved] = useState<{
+    over: ProjectResponse
+    updated: ProjectResponse
+  }>()
+  const storedSecurity = latestStored(project, saved).deployment_config
+    ?.security
 
   // `defaultValues` are only read on mount, but this component stays mounted
   // when the route switches between two projects' settings pages. Without
@@ -157,47 +127,7 @@ export function ProjectSecuritySettings({
       return
     }
     syncedProjectId.current = project.id
-    reset({
-      shield_mode: project.shield_mode ?? 'log',
-      ai_alert_summaries_enabled: project.ai_alert_summaries_enabled ?? false,
-      ai_api_traffic_summary_enabled:
-        project.ai_api_traffic_summary_enabled ?? false,
-      vulnerability_scanning_enabled:
-        project.vulnerability_scanning_enabled ?? false,
-      security: {
-        enabled: project.deployment_config?.security?.enabled ?? undefined,
-        headers: {
-          preset:
-            project.deployment_config?.security?.headers?.preset ?? undefined,
-          contentSecurityPolicy:
-            project.deployment_config?.security?.headers
-              ?.contentSecurityPolicy ?? undefined,
-          xFrameOptions:
-            project.deployment_config?.security?.headers?.xFrameOptions ??
-            undefined,
-          strictTransportSecurity:
-            project.deployment_config?.security?.headers
-              ?.strictTransportSecurity ?? undefined,
-          referrerPolicy:
-            project.deployment_config?.security?.headers?.referrerPolicy ??
-            undefined,
-        },
-        rateLimiting: {
-          maxRequestsPerMinute:
-            project.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerMinute ?? undefined,
-          maxRequestsPerHour:
-            project.deployment_config?.security?.rateLimiting
-              ?.maxRequestsPerHour ?? undefined,
-          whitelistIps:
-            project.deployment_config?.security?.rateLimiting?.whitelistIps ??
-            [],
-          blacklistIps:
-            project.deployment_config?.security?.rateLimiting?.blacklistIps ??
-            [],
-        },
-      },
-    })
+    reset(projectToForm(project))
   }, [project, reset])
 
   const securityConfig = useWatch({ control, name: 'security' })
@@ -250,50 +180,73 @@ export function ProjectSecuritySettings({
           data.vulnerability_scanning_enabled
       }
       if (Object.keys(projectSettings).length > 0) {
-        await toast.promise(
-          updateProjectSettings.mutateAsync({
-            path: { project_id: project.id },
-            body: projectSettings,
-          }),
-          {
-            loading: 'Updating service settings...',
-            success: 'Service settings updated successfully',
-          }
-        )
+        await toast
+          .promise(
+            updateProjectSettings.mutateAsync({
+              path: { project_id: project.id },
+              body: projectSettings,
+            }),
+            {
+              loading: 'Updating service settings...',
+              success: 'Service settings updated successfully',
+            }
+          )
+          .unwrap()
       }
 
-      // Update deployment config (security headers and rate limiting)
-      await toast.promise(
-        updateDeploymentConfig.mutateAsync({
-          path: { project_id: project.id },
-          body: {
-            security: data.security,
-          },
-        }),
-        {
-          loading: 'Updating security configuration...',
-          success: 'Security configuration updated successfully',
-        }
+      // Left out unless the form changed it: saving anything else must not
+      // touch either feature.
+      const security = securityToPayload(
+        storedSecurity,
+        (defaultValues as FormData).security,
+        data.security,
+        'service'
       )
+      let answer: ProjectResponse | undefined
+      if (security) {
+        answer = await toast
+          .promise(
+            updateDeploymentConfig.mutateAsync({
+              path: { project_id: project.id },
+              body: { security },
+            }),
+            {
+              loading: 'Updating security configuration...',
+              success: 'Security configuration updated successfully',
+            }
+          )
+          .unwrap()
+      }
 
       // What was just saved is the new baseline: Save goes back to disabled.
-      reset(data)
-      refetch()
+      // Not when the page has moved on to another project meanwhile.
+      if (syncedProjectId.current === project.id) {
+        if (answer) setSaved({ over: project, updated: answer })
+        const edited = getValues()
+        reset(data)
+        // Keep what was changed while the save was on its way.
+        if (JSON.stringify(edited) !== JSON.stringify(data)) {
+          reset(edited, { keepDefaultValues: true })
+        }
+      }
     } catch (error) {
-      // Error already handled by toast.promise
+      // The mutations' `meta.errorTitle` already told the user. The form keeps
+      // the change as unsaved, so it can be saved again.
       console.error('Failed to update settings:', error)
+    } finally {
+      refetch()
     }
   }
 
   const handleAddWhitelistIp = () => {
-    const current = securityConfig?.rateLimiting?.whitelistIps || []
+    const current = securityConfig.rateLimiting.whitelistIps
     setValue('security.rateLimiting.whitelistIps', [...current, ''], {
       shouldDirty: true,
     })
   }
 
   const handleRemoveWhitelistIp = (index: number) => {
-    const current = securityConfig?.rateLimiting?.whitelistIps || []
+    const current = securityConfig.rateLimiting.whitelistIps
     setValue(
       'security.rateLimiting.whitelistIps',
       current.filter((_, i) => i !== index),
@@ -302,7 +255,7 @@ export function ProjectSecuritySettings({
   }
 
   const handleUpdateWhitelistIp = (index: number, value: string) => {
-    const current = securityConfig?.rateLimiting?.whitelistIps || []
+    const current = securityConfig.rateLimiting.whitelistIps
     const updated = [...current]
     updated[index] = value
     setValue('security.rateLimiting.whitelistIps', updated, {
@@ -311,14 +264,14 @@ export function ProjectSecuritySettings({
   }
 
   const handleAddBlacklistIp = () => {
-    const current = securityConfig?.rateLimiting?.blacklistIps || []
+    const current = securityConfig.rateLimiting.blacklistIps
     setValue('security.rateLimiting.blacklistIps', [...current, ''], {
       shouldDirty: true,
     })
   }
 
   const handleRemoveBlacklistIp = (index: number) => {
-    const current = securityConfig?.rateLimiting?.blacklistIps || []
+    const current = securityConfig.rateLimiting.blacklistIps
     setValue(
       'security.rateLimiting.blacklistIps',
       current.filter((_, i) => i !== index),
@@ -327,7 +280,7 @@ export function ProjectSecuritySettings({
   }
 
   const handleUpdateBlacklistIp = (index: number, value: string) => {
-    const current = securityConfig?.rateLimiting?.blacklistIps || []
+    const current = securityConfig.rateLimiting.blacklistIps
     const updated = [...current]
     updated[index] = value
     setValue('security.rateLimiting.blacklistIps', updated, {
@@ -336,7 +289,10 @@ export function ProjectSecuritySettings({
   }
 
   return (
-    <form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
+    <form
+      onSubmit={(event) => void handleSubmit(onSubmit)(event)}
+      className="space-y-6"
+    >
       {/* Shield Card (ADR 066): replaces the Attack Mode card */}
       <SettingsSection
         id="shield"
@@ -486,23 +442,21 @@ export function ProjectSecuritySettings({
         icon={ShieldCheck}
       >
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="space-y-0.5">
-              <Label htmlFor="security-enabled">Enable security headers</Label>
-              <p className="text-sm text-muted-foreground">
-                Apply security headers to HTTP responses
-              </p>
-            </div>
-            <Switch
-              id="security-enabled"
-              checked={securityConfig?.enabled ?? false}
-              onCheckedChange={(checked) =>
-                setValue('security.enabled', checked, { shouldDirty: true })
-              }
-            />
-          </div>
+          <Controller
+            control={control}
+            name="security.headers.state"
+            render={({ field }) => (
+              <FeatureSwitchControl
+                label="Enable security headers"
+                description="Apply security headers to HTTP responses"
+                value={field.value}
+                onChange={field.onChange}
+                inheritLabel="Inherit from global"
+              />
+            )}
+          />
 
-          {securityConfig?.enabled && (
+          {securityConfig.headers.state === 'on' && (
             <>
               <Separator />
               <div className="space-y-2">
@@ -514,7 +468,7 @@ export function ProjectSecuritySettings({
                     <Select
                       value={field.value || 'inherit'}
                       onValueChange={(value) => {
-                        field.onChange(value === 'inherit' ? undefined : value)
+                        field.onChange(value === 'inherit' ? '' : value)
                       }}
                     >
                       <SelectTrigger id="security-preset">
@@ -545,7 +499,7 @@ export function ProjectSecuritySettings({
                 </p>
               </div>
 
-              {securityConfig?.headers?.preset === 'custom' && (
+              {securityConfig.headers.preset === 'custom' && (
                 <>
                   <div className="space-y-2">
                     <Label htmlFor="csp">Content security policy</Label>
@@ -601,25 +555,21 @@ export function ProjectSecuritySettings({
         icon={TrafficCone}
       >
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="space-y-0.5">
-              <Label htmlFor="rate-limiting-enabled">
-                Enable rate limiting
-              </Label>
-              <p className="text-sm text-muted-foreground">
-                Limit requests per IP address
-              </p>
-            </div>
-            <Switch
-              id="rate-limiting-enabled"
-              checked={securityConfig?.enabled ?? false}
-              onCheckedChange={(checked) =>
-                setValue('security.enabled', checked, { shouldDirty: true })
-              }
-            />
-          </div>
+          <Controller
+            control={control}
+            name="security.rateLimiting.state"
+            render={({ field }) => (
+              <FeatureSwitchControl
+                label="Enable rate limiting"
+                description="Limit requests per IP address"
+                value={field.value}
+                onChange={field.onChange}
+                inheritLabel="Inherit from global"
+              />
+            )}
+          />
 
-          {securityConfig?.enabled && (
+          {securityConfig.rateLimiting.state === 'on' && (
             <>
               <Separator />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -669,7 +619,7 @@ export function ProjectSecuritySettings({
                     Additional IPs that bypass rate limiting for this service
                   </p>
                   <div className="space-y-2">
-                    {(securityConfig?.rateLimiting?.whitelistIps || []).map(
+                    {securityConfig.rateLimiting.whitelistIps.map(
                       (ip, index) => (
                         <div key={index} className="flex gap-2">
                           <Input
@@ -708,7 +658,7 @@ export function ProjectSecuritySettings({
                     Additional IPs to block for this service
                   </p>
                   <div className="space-y-2">
-                    {(securityConfig?.rateLimiting?.blacklistIps || []).map(
+                    {securityConfig.rateLimiting.blacklistIps.map(
                       (ip, index) => (
                         <div key={index} className="flex gap-2">
                           <Input

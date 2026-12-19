@@ -34960,6 +34960,16 @@ export type RateLimitConfig = {
      */
     blacklistIps?: Array<string>;
     /**
+     * Whether these rate limits apply. `true` replaces the instance limits;
+     * a limit left unset comes from the project for an environment, and then
+     * from the instance. `false` lifts the instance limits too; the instance
+     * blacklist still applies while instance rate limiting is on. When absent,
+     * the older shared `security.enabled` decides if it is set: `true` applies
+     * these limits and `false` leaves only the instance's. Otherwise an
+     * environment inherits from its project and a project from the instance.
+     */
+    enabled?: boolean | null;
+    /**
      * Override rate limit per hour
      */
     maxRequestsPerHour?: number | null;
@@ -39058,8 +39068,14 @@ export type SecurityConfig = {
     attackMode?: string | null;
     challengeConfig?: ChallengeConfig | null;
     /**
-     * Enable/disable security features at this level
-     * If None, inherits from parent level
+     * Older switch shared by security headers and rate limiting, kept for
+     * configurations saved before each had its own. It is only read for a
+     * feature whose own `enabled` is not set. Its `false` then adds no
+     * security headers at all: not a preset's, not headers set here, and not
+     * the instance's that a missing `headers` would otherwise inherit. For
+     * rate limiting it withholds the limits stored here but not the
+     * instance's. Its `true` switches on a `rateLimiting` object stored here.
+     * Prefer `headers.enabled` and `rateLimiting.enabled`.
      */
     enabled?: boolean | null;
     geoRestrictions?: GeoRestrictionsConfig | null;
@@ -39073,23 +39089,44 @@ export type SecurityConfig = {
  */
 export type SecurityHeadersConfig = {
     /**
-     * Custom CSP (only used if preset is "custom")
+     * Content-Security-Policy. Setting it, or any other header here,
+     * replaces the preset's headers rather than overriding this one.
      */
     contentSecurityPolicy?: string | null;
     /**
-     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom"
+     * Whether a project's security headers are added. `true` with no preset
+     * and no header of its own uses the instance's headers; `false` adds
+     * none, even when the instance does, and so does the preset "disabled".
+     * When absent, the older shared `security.enabled: false` adds none, an
+     * empty `headers` object adds none whatever that switch says, a `headers`
+     * object with a preset or a header of its own adds those (none for a
+     * "custom" or unknown preset with no header set), and no `headers` at
+     * all inherits from the instance. An environment's headers
+     * are stored but not applied: the proxy uses the project's.
+     */
+    enabled?: boolean | null;
+    /**
+     * Use a preset: "strict", "moderate", "permissive", "disabled", "custom".
+     * Its headers are sent only while none of the four headers below is
+     * set: setting any of them replaces the whole preset, so only the
+     * headers set here are sent. "disabled" sends none, even then.
+     * "custom", or a name not listed here, has no headers of its own: with
+     * none of the four set it sends none, not the instance's.
      */
     preset?: string | null;
     /**
-     * Referrer-Policy override
+     * Referrer-Policy. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     referrerPolicy?: string | null;
     /**
-     * HSTS override
+     * Strict-Transport-Security (HSTS). Setting it, or any other header
+     * here, replaces the preset's headers rather than overriding this one.
      */
     strictTransportSecurity?: string | null;
     /**
-     * X-Frame-Options override
+     * X-Frame-Options. Setting it, or any other header here, replaces the
+     * preset's headers rather than overriding this one.
      */
     xFrameOptions?: string | null;
 };
