@@ -32,7 +32,11 @@ import {
 } from '@temps-sdk/ds'
 import { useParams } from 'react-router'
 import { useGoBack } from '@/hooks/useGoBack'
-import { executionAnswered, executionStatus } from './cronExecutionStatus'
+import {
+  executionAnswered,
+  executionStatus,
+  executionsPollInterval,
+} from './cronExecutionStatus'
 
 const executionColumns: DataTableColumn<CronExecutionInfo>[] = [
   {
@@ -105,6 +109,9 @@ export function CronJobDetail({ project }: CronJobDetailProps) {
         per_page: 10,
       },
     }),
+    // A run still going ends on the server; read the history again until
+    // none is. React Query stops the interval when the page unmounts.
+    refetchInterval: (query) => executionsPollInterval(query.state.data),
   })
 
   const cronJob = cronQuery.data

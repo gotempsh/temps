@@ -27,3 +27,17 @@ export function executionStatus(execution: CronExecutionInfo): {
 export function executionAnswered(execution: CronExecutionInfo): boolean {
   return execution.state !== 'running' && execution.state !== 'skipped'
 }
+
+/** How often the history is read again while a run in it is still going. */
+export const RUNNING_EXECUTIONS_POLL_MS = 5_000
+
+/** The history's refetch interval: poll while any listed run is still
+ * running, so a slow call's row reaches its final status and duration
+ * without a reload; stop once none is. */
+export function executionsPollInterval(
+  executions: CronExecutionInfo[] | undefined
+): number | false {
+  return executions?.some((execution) => execution.state === 'running')
+    ? RUNNING_EXECUTIONS_POLL_MS
+    : false
+}
