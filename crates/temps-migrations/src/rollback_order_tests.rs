@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A one-step rollback after upgrading from `main` reverts the newest
-//! migration this branch adds, and nothing `main` has.
+//! migration this branch adds, and nothing `main` has; and `main`'s whole
+//! migration order is a prefix of this branch's, so every rollback reverts
+//! this branch's migrations before any of `main`'s.
 //!
 //! Sea-ORM rolls back in `Migrator::migrations()` order, not in the order a
 //! database applied its migrations. A new migration whose stamp sorts before
@@ -62,6 +64,64 @@ fn migrations_on_main() -> Option<BTreeSet<String>> {
     // An empty listing means the path or the ref was not what we expected,
     // not that main has no migrations.
     (!names.is_empty()).then_some(names)
+}
+
+/// `main`'s migration order: its migration files with its own
+/// `order_exceptions.txt` applied, as its `build.rs` would generate it.
+fn order_on_main(on_main: BTreeSet<String>) -> Vec<String> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migration");
+    let exceptions = git(
+        &directory,
+        &[
+            "show",
+            &format!(
+                "origin/main:crates/temps-migrations/src/migration/{}",
+                crate::migration_order::EXCEPTIONS_FILE
+            ),
+        ],
+    )
+    .unwrap_or_default();
+    let placements = crate::migration_order::parse_exceptions(&exceptions)
+        .unwrap_or_else(|error| panic!("origin/main's order exceptions do not parse: {error}"));
+    crate::migration_order::order(on_main.into_iter().collect(), &placements)
+        .unwrap_or_else(|error| panic!("origin/main's migration order cannot be built: {error}"))
+}
+
+/// A migration this branch adds that runs between two of `main`'s is applied
+/// last on an installation upgrading from `main`, yet a rollback of two or
+/// more steps reverts the `main` one after it first. Checked on the whole
+/// order, not only the newest migration, with each side's exceptions.
+#[test]
+fn main_s_migration_order_is_a_prefix_of_this_one() {
+    let Some(on_main) = migrations_on_main() else {
+        eprintln!(
+            "Skipping the migration order prefix check: git cannot list origin/main's migrations"
+        );
+        return;
+    };
+    let main_order = order_on_main(on_main);
+    let order: Vec<String> = Migrator::migrations()
+        .iter()
+        .map(|migration| migration.name().to_string())
+        .collect();
+    if let Some(position) = main_order
+        .iter()
+        .zip(&order)
+        .position(|(on_main, here)| on_main != here)
+    {
+        panic!(
+            "migration {position} is {} here but {} on origin/main: every migration this \
+             branch adds must run after all of main's, so give it a stamp later than main's \
+             newest and no order exception",
+            order[position], main_order[position]
+        );
+    }
+    assert!(
+        order.len() >= main_order.len(),
+        "origin/main has {} migrations and this branch only {}",
+        main_order.len(),
+        order.len()
+    );
 }
 
 async fn applied(db: &impl ConnectionTrait) -> Vec<String> {
