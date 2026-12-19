@@ -24045,17 +24045,16 @@
             ]
           },
           "response_time_ms": {
+            "description": "How long the `http` call took. `0` while `state` is `running`.",
             "format": "int32",
             "type": "integer"
           },
           "state": {
-            "description": "`running | succeeded | failed | skipped` for a `job` or `workflow`\nrun; absent for an `http` call, whose outcome is `status_code`.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "$ref": "#/components/schemas/CronRunState",
+            "description": "Whether the run is still going, and how it ended: read this before\n`status_code`, which an `http` call only has once it is answered."
           },
           "status_code": {
+            "description": "The `http` call's answer status. `0` while `state` is `running` and\nfor a skipped occurrence; set by the gateway for `job` and `workflow`\nruns (200 succeeded, 500 failed).",
             "format": "int32",
             "type": "integer"
           },
@@ -24086,7 +24085,8 @@
           "url",
           "status_code",
           "headers",
-          "response_time_ms"
+          "response_time_ms",
+          "state"
         ],
         "type": "object"
       },
@@ -24431,6 +24431,16 @@
           "consecutive_successes"
         ],
         "type": "object"
+      },
+      "CronRunState": {
+        "description": "Where a cron run is: still going, or how it ended.",
+        "enum": [
+          "running",
+          "succeeded",
+          "failed",
+          "skipped"
+        ],
+        "type": "string"
       },
       "CrossProjectSiblingRef": {
         "description": "A sibling project that shares the same `trace_id`, returned by the\nPhase 1 cross-project banner endpoint.",
