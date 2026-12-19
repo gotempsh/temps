@@ -61,7 +61,16 @@ pub struct PageBackend {
     pub services: Vec<(String, usize)>,
     /// Slowest first.
     pub slowest: Vec<BackendRequest>,
+    /// Path attribute keys (`url.path`, `http.target`) that could not be
+    /// looked up because Temps Cloud serves the window and the key is outside
+    /// the project's Cloud attribute allowlist. Empty when every key was
+    /// looked up; one key means the result is partial, both mean no lookup
+    /// ran at all, so zero requests says nothing about the backend.
+    pub unavailable_path_keys: Vec<&'static str>,
 }
+
+/// The attribute keys a page's path is looked up by.
+pub const PAGE_PATH_KEYS: [&str; 2] = ["url.path", "http.target"];
 
 /// Whether `span` is a server request for `path` (query string ignored).
 pub fn serves_path(span: &SpanRecord, path: &str) -> bool {
@@ -125,6 +134,7 @@ pub fn summarize(vitals: PageVitals, spans: Vec<SpanRecord>) -> PageBackend {
         errors,
         services,
         slowest,
+        unavailable_path_keys: Vec::new(),
     }
 }
 
@@ -155,9 +165,10 @@ impl OperationTrendService {
         let vitals = self.page_vitals(project_id, path, start, end).await?;
         let mut matched: Vec<SpanRecord> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut unavailable_path_keys = Vec::new();
         // `url.path` holds the bare path; `http.target` (older semantic
         // conventions) carries the query string too, so it matches by prefix.
-        for key in ["url.path", "http.target"] {
+        for key in PAGE_PATH_KEYS {
             let (attributes, attribute_path) = if key == "url.path" {
                 (
                     Some(BTreeMap::from([(key.to_string(), path.to_string())])),
@@ -188,9 +199,10 @@ impl OperationTrendService {
                 Ok(spans) => spans,
                 // A window Temps Cloud serves, and a key outside the
                 // project's Cloud attribute allowlist: the path is not sent
-                // to Cloud, and Cloud holds no such attribute to match, so
-                // this key finds no requests. The page's vitals (local) and
-                // the other key still answer.
+                // to Cloud, so this key was not looked up. The page's vitals
+                // (local) and the other key still answer, and the key is
+                // reported so the result reads as partial (or unavailable),
+                // never as "no backend request".
                 Err(OtelError::TraceFilterUnavailableInCloud {
                     filter:
                         CloudUnsupportedTraceFilter::Attribute { .. }
@@ -203,6 +215,7 @@ impl OperationTrendService {
                         "Page backend: key not in the project's Cloud attribute allowlist; \
                          no Cloud requests matched by it"
                     );
+                    unavailable_path_keys.push(key);
                     Vec::new()
                 }
                 Err(error) => return Err(error),
@@ -213,7 +226,9 @@ impl OperationTrendService {
                 }
             }
         }
-        Ok(summarize(vitals, matched))
+        let mut result = summarize(vitals, matched);
+        result.unavailable_path_keys = unavailable_path_keys;
+        Ok(result)
     }
 
     async fn page_vitals(
@@ -390,6 +405,62 @@ mod tests {
             "the client span and other path are left out"
         );
         assert_eq!(result.slowest[0].duration_ms, 300.0);
+    }
+
+    fn vitals_db() -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(
+            sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![BTreeMap::from([
+                    ("page_loads", sea_orm::Value::from(12_i64)),
+                    ("ttfb", sea_orm::Value::from(Some(400.0_f64))),
+                    ("fcp", sea_orm::Value::from(None::<f64>)),
+                    ("lcp", sea_orm::Value::from(None::<f64>)),
+                    ("inp", sea_orm::Value::from(None::<f64>)),
+                ])]])
+                .into_connection(),
+        )
+    }
+
+    #[tokio::test]
+    async fn cloud_path_keys_outside_the_allowlist_are_reported_not_read_as_zero_requests() {
+        // Both path keys refused: no lookup ran, which is not "no backend
+        // request". The local vitals still answer.
+        let storage = Arc::new(MockOtelStorage::new());
+        *storage.refuse_span_filter_keys.lock().unwrap() =
+            vec!["url.path".to_string(), "http.target".to_string()];
+        let service = OperationTrendService::new(vitals_db(), storage);
+        let now = Utc::now();
+        let result = service
+            .page_backend(1, "/products/42", now - Duration::days(1), now)
+            .await
+            .expect("vitals still answer");
+        assert_eq!(result.vitals.page_loads, 12);
+        assert_eq!(result.requests, 0);
+        assert_eq!(
+            result.unavailable_path_keys,
+            vec!["url.path", "http.target"]
+        );
+
+        // One key refused: what the other key found is kept, and marked
+        // partial by the refused key.
+        let storage = Arc::new(MockOtelStorage::new());
+        storage
+            .store_spans(vec![span(
+                "a",
+                SpanKind::Server,
+                &[("url.path", "/products/42")],
+                120.0,
+            )])
+            .await
+            .expect("spans");
+        *storage.refuse_span_filter_keys.lock().unwrap() = vec!["http.target".to_string()];
+        let service = OperationTrendService::new(vitals_db(), storage);
+        let result = service
+            .page_backend(1, "/products/42", now - Duration::days(1), now)
+            .await
+            .expect("partial result");
+        assert_eq!(result.requests, 1);
+        assert_eq!(result.unavailable_path_keys, vec!["http.target"]);
     }
 
     #[tokio::test]
