@@ -185,16 +185,17 @@ previous binary, if restored, keeps the triggers but has no copy to resume.
 
 A deletion does not depend on the copy's timing either. A recovered
 revision is rebuilt from grants and sessions, which a sandbox deletion
-cascades away. So, while the copy has not reached a service or bundle, a
-`BEFORE DELETE` trigger on grants and on sessions first records the
-revisions the copy would recover from the rows as they stand, the deleted
-one included: a grant's service's older revisions, and the bundles of the
-sessions naming it (whose services it may complete); a session's bundle's.
-The trigger reads the copy's cursor `FOR SHARE`, which a batch holds
-`FOR UPDATE` until it commits, so a deletion waits for at most the batch in
-progress and the two never write the same revision. While the copy runs, a
-grant deletion also scans the sessions for the ones naming it; once the
-copy has finished, the trigger is one read of an empty table.
+cascades away. So, while the copy is unfinished, each statement that
+deletes grants or sessions copies the deleted rows (its transition table)
+into `access_foundation_deleted_grants` or `access_foundation_deleted_sessions`,
+and the copy rebuilds from the current rows and these together: what it
+recovers is what it would have recovered before the deletion. That is one
+insert per deleting statement and no lookups. The copy empties both tables
+when it finishes; from then on, a deletion costs one read of the empty
+cursor table. The trigger reads the cursor `FOR SHARE`, which the finishing
+batch holds `FOR UPDATE` while it empties them, so no row is left behind.
+`down` refuses while they hold rows, since an upgrade would rebuild
+without them.
 
 Accepted limit of copying after the upgrade:
 - A schema downgrade drops the triggers. A versioned service or bundle edit
@@ -203,8 +204,12 @@ Accepted limit of copying after the upgrade:
   all, and `down` cannot refuse what happens after it returns. So an
   operator who downgrades the schema makes no access service, bundle or
   vault edits until the upgrade is applied again and the copy has finished.
-  Rolling back the binary only, which keeps the schema, keeps the triggers
-  and loses nothing.
+  Rolling back the binary only keeps the schema and its triggers. The
+  previous binary does not run the copy, so an unfinished copy waits; in the
+  meantime the triggers record every versioned edit and keep every deleted
+  grant and session for it, and the copy resumes when a binary with it
+  starts again, with the result it would have had before the rollback. The
+  kept rows grow only with the deletions made in the meantime.
 
 A change that does not move the version number only happens through manual
 SQL and test fixtures: the service code bumps the version on every edit.
@@ -342,7 +347,8 @@ compares the two merges; only merging branches that are up to date with
     a write fails at once and the next run completes;
   - a row edited before the copy reaches it ends as if the copy ran first,
     and so does a sandbox deleted (with its grants and sessions) before the
-    copy starts or part way through the bundles;
+    copy starts or part way through the bundles; `down` refuses until the
+    copy has used the deleted rows, and they are gone once it finishes;
   - a recovered bundle revision comes from the earliest session with all
     its grants, or has unknown services when none has them;
   - `down` and `up` again give the same result while nothing has been
