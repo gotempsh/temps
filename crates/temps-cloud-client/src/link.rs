@@ -60,9 +60,9 @@ const STATE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 /// runs while the flush lock is held, so a stalled database must not hold
 /// back outbox and scoped shipments behind it.
 #[cfg(not(test))]
-const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
-const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a flush attempt did. Returned so a caller can log or schedule backoff.
 #[derive(Debug, Clone, PartialEq)]
@@ -816,6 +816,45 @@ impl CloudLink {
         self.save_state(&next)?;
         *guard = Some(next);
         Ok(())
+    }
+
+    /// Replace the pending batch `previous` with `spans` under a fresh
+    /// submission id, persisted before it is offered. `Ok(None)` when the link
+    /// changed origin or the batch was cleared meanwhile, so nothing may be
+    /// sent.
+    fn rebind_pending(
+        &self,
+        previous: &PendingSubmission,
+        spans: &[SpanRecord],
+        generation: u64,
+    ) -> Result<Option<Uuid>, crate::state::StateError> {
+        // Lock order is state -> spool -> pending, as everywhere else.
+        let mut state_guard = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = state_guard.as_ref() else {
+            return Ok(None);
+        };
+        if !state.is_linked() || self.generation.load(Ordering::SeqCst) != generation {
+            return Ok(None);
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if pending
+            .as_ref()
+            .is_none_or(|current| current.submission_id != previous.submission_id)
+        {
+            return Ok(None);
+        }
+        let next = PendingSubmission {
+            submission_id: Uuid::new_v4(),
+            spans: spans.to_vec(),
+            project_ids: previous.project_ids.clone(),
+        };
+        let mut persisted = state.clone();
+        persisted.pending_submission = Some(next.clone());
+        self.save_state(&persisted)?;
+        *state_guard = Some(persisted);
+        let submission_id = next.submission_id;
+        *pending = Some(next);
+        Ok(Some(submission_id))
     }
 
     fn ensure_state_readable(&self) -> Result<(), crate::state::StateError> {
@@ -2144,13 +2183,37 @@ impl CloudLink {
                 ),
             );
         }
+        // A submission id names one payload: Cloud may already hold the
+        // earlier attempt's bytes under it, with only the acknowledgement
+        // lost. When the consent in force now changes those bytes, the batch
+        // leaves under a new id, persisted before the upload so a retry after
+        // a restart reuses it. Cloud's record of the old id, if any, is
+        // outside what this instance can change.
+        let submission_id = if spans == pending.spans {
+            pending.submission_id
+        } else {
+            match self.rebind_pending(&pending, &spans, generation) {
+                Ok(Some(submission_id)) => submission_id,
+                Ok(None) => return FlushOutcome::NotLinked,
+                Err(error) => {
+                    return self.retain_pending(
+                        count,
+                        format!(
+                            "persist telemetry batch {} under a new submission after Temps \
+                             Cloud telemetry consent changed it: {error}",
+                            pending.submission_id
+                        ),
+                    )
+                }
+            }
+        };
         let result = tokio::select! {
             biased;
             changed = telemetry_revocations.changed() => {
                 let _ = changed;
                 return FlushOutcome::NotLinked;
             }
-            result = client.ship(&token, pending.submission_id, spans) => result,
+            result = client.ship(&token, submission_id, spans) => result,
         };
         if !self.telemetry_enabled.load(Ordering::Acquire)
             || self.generation.load(Ordering::SeqCst) != generation
@@ -2176,7 +2239,7 @@ impl CloudLink {
                 let mut current = self.pending.lock().unwrap_or_else(|p| p.into_inner());
                 if current
                     .as_ref()
-                    .is_some_and(|value| value.submission_id == pending.submission_id)
+                    .is_some_and(|value| value.submission_id == submission_id)
                 {
                     current.take();
                 }
@@ -3398,6 +3461,9 @@ mod consent_reprojection_tests {
     #[derive(Clone, Default)]
     struct Stub {
         accepted: Arc<Mutex<Vec<TelemetryBatch>>>,
+        /// Batches still to be stored but answered with an acknowledgement
+        /// the client cannot accept, as when the real one is lost.
+        lose_acks: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Stub {
@@ -3424,12 +3490,18 @@ mod consent_reprojection_tests {
                 "/v1/telemetry",
                 post(
                     |State(stub): State<Stub>, Json(batch): Json<TelemetryBatch>| async move {
-                        let spans = batch.spans.len();
+                        let mut spans = batch.spans.len();
                         let submission_id = batch.submission_id;
                         stub.accepted
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push(batch);
+                        // Requests arrive one at a time (the flush lock), so a
+                        // plain read-then-decrement cannot race here.
+                        if stub.lose_acks.load(Ordering::SeqCst) > 0 {
+                            stub.lose_acks.fetch_sub(1, Ordering::SeqCst);
+                            spans = 0;
+                        }
                         Json(serde_json::json!({
                             "submission_id": submission_id,
                             "processed_spans": spans,
@@ -3877,5 +3949,72 @@ mod consent_reprojection_tests {
             "nothing was offered, so the caller may give the attempt back"
         );
         assert!(stub.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retry_whose_consent_narrowed_leaves_under_a_new_submission_id() {
+        // Cloud stored the first attempt but its acknowledgement was lost.
+        // The operator then removed `user.tier`. The retry must not carry
+        // different bytes under the id Cloud may already hold.
+        let stub = Stub::default();
+        stub.lose_acks.store(1, Ordering::SeqCst);
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route", "user.tier"]);
+        link.set_consent_source(consent.clone());
+        link.record_for_projects(vec![SpooledSpan {
+            project_id: Some(7),
+            span: span(
+                "checkout",
+                &[("http.route", "/checkout"), ("user.tier", "gold")],
+            ),
+        }]);
+
+        let first = link.flush().await;
+        assert!(matches!(first, FlushOutcome::Retained { .. }), "{first:?}");
+        consent.set(7, &["http.route"]);
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
+
+        let accepted = stub.accepted();
+        assert_eq!(accepted.len(), 2);
+        assert!(attributes_of(&accepted[0], "checkout").contains_key("user.tier"));
+        assert!(
+            !attributes_of(&accepted[1], "checkout").contains_key("user.tier"),
+            "the withdrawn key must not leave on the retry"
+        );
+        assert_ne!(
+            accepted[0].submission_id, accepted[1].submission_id,
+            "changed bytes must not reuse the submission id"
+        );
+        assert_eq!(link.spooled(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_retry_under_unchanged_consent_reuses_its_submission_id() {
+        let stub = Stub::default();
+        stub.lose_acks.store(1, Ordering::SeqCst);
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route"]);
+        link.set_consent_source(consent.clone());
+        link.record_for_projects(vec![SpooledSpan {
+            project_id: Some(7),
+            span: span("checkout", &[("http.route", "/checkout")]),
+        }]);
+
+        let first = link.flush().await;
+        assert!(matches!(first, FlushOutcome::Retained { .. }), "{first:?}");
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
+
+        let accepted = stub.accepted();
+        assert_eq!(accepted.len(), 2);
+        assert_eq!(
+            accepted[0].submission_id, accepted[1].submission_id,
+            "an unchanged retry is the same submission, so Cloud can deduplicate it"
+        );
     }
 }

@@ -41,7 +41,7 @@ use temps_cloud_protocol::Unavailable;
 use uuid::Uuid;
 
 use crate::consent::ConsentReprojector;
-use crate::link::{CloudLink, OutboxShipOutcome};
+use crate::link::{CloudLink, OutboxShipOutcome, CONSENT_READ_TIMEOUT};
 use crate::outbox::{SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
 use crate::spool::SpooledSpan;
 
@@ -190,9 +190,11 @@ impl<'a> UnofferedClaim<'a> {
         &self.offered
     }
 
-    /// The ship path returned; the caller settles the rows itself.
-    fn disarm(mut self) {
+    /// The ship path returned; the caller settles the rows itself. Says
+    /// whether the batch was offered to Cloud.
+    fn disarm(mut self) -> bool {
         self.armed = false;
+        self.offered.load(Ordering::Acquire)
     }
 }
 
@@ -240,11 +242,27 @@ pub async fn drain_until_idle(
             }
         };
         if !upcoming.is_empty() {
-            if let Err(error) = consent.current_consent(&upcoming).await {
+            // Bounded like the read under the lock: a stalled policy query
+            // must not hold the worker loop where it cannot see shutdown.
+            let failure = match tokio::time::timeout(
+                CONSENT_READ_TIMEOUT,
+                consent.current_consent(&upcoming),
+            )
+            .await
+            {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_) => Some(format!(
+                    "the current Temps Cloud telemetry consent of projects {upcoming:?} could \
+                     not be read within {} s, so no queued spans were claimed this cycle",
+                    CONSENT_READ_TIMEOUT.as_secs()
+                )),
+            };
+            if let Some(reason) = failure {
                 return DrainOutcome::Failed {
                     spans: shipped_spans,
                     batches: shipped_batches,
-                    reason: error.to_string(),
+                    reason,
                 };
             }
         }
@@ -295,7 +313,7 @@ pub async fn drain_until_idle(
         let shipped = link
             .ship_outbox_batch(Uuid::new_v4(), batch, consent, guard.offered())
             .await;
-        guard.disarm();
+        let offered = guard.disarm();
         match shipped {
             OutboxShipOutcome::Shipped { spans, warning } => {
                 if let Err(error) = outbox.mark_delivered(&ids).await {
@@ -354,6 +372,19 @@ pub async fn drain_until_idle(
                     batches: shipped_batches,
                     reason,
                 };
+            }
+            OutboxShipOutcome::NotLinked if offered => {
+                // Export was switched off, or the link changed, after the
+                // request started: Cloud may hold the batch. That attempt
+                // counts like any other one that got no acknowledgement.
+                let _ = outbox
+                    .record_attempt_failure(
+                        &ids,
+                        "Temps Cloud telemetry export stopped while the batch was in flight; \
+                         Cloud may have received it",
+                    )
+                    .await;
+                return DrainOutcome::NotLinked;
             }
             OutboxShipOutcome::NotLinked => {
                 // Roll the attempt back: an unlinked instance did not *fail* to
@@ -856,6 +887,192 @@ mod tests {
         assert!(
             log.contains("GREATEST(attempts - 1, 0)"),
             "a cancelled drain gives the claim's attempt back: {log}"
+        );
+    }
+
+    /// Never answers, like a policy query stuck on a lock.
+    struct StalledConsent;
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for StalledConsent {
+        async fn current_consent(
+            &self,
+            _project_ids: &[i32],
+        ) -> Result<crate::consent::AttributeConsent, crate::consent::ConsentLookupError> {
+            std::future::pending().await
+        }
+    }
+
+    /// Answers every project as queryable with `url.path` allowed.
+    struct QueryableConsent;
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for QueryableConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<crate::consent::AttributeConsent, crate::consent::ConsentLookupError> {
+            Ok(crate::consent::AttributeConsent::new(
+                project_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            crate::consent::ProjectConsent::Queryable {
+                                allowed_keys: ["url.path".to_string()].into(),
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_consent_read_before_the_claim_gives_up_without_claiming() {
+        // The worker loop awaits the drain outside its shutdown select, so a
+        // policy query that never returns must not hold it there.
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![peeked(7)]])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = linked_link(directory.path());
+
+        let outcome = tokio::time::timeout(
+            CONSENT_READ_TIMEOUT * 10,
+            drain_until_idle(&link, &outbox, &StalledConsent, 1),
+        )
+        .await
+        .expect("the pre-claim consent read must be bounded");
+        match outcome {
+            DrainOutcome::Failed { spans, reason, .. } => {
+                assert_eq!(spans, 0);
+                assert!(reason.contains("could not be read within"), "{reason}");
+            }
+            other => panic!("expected a failed drain, got {other:?}"),
+        }
+        drop(outbox);
+        let log = transaction_log(db);
+        assert!(
+            !log.contains("attempts = attempts + 1"),
+            "nothing may be claimed on a consent read that timed out: {log}"
+        );
+    }
+
+    /// A Cloud stub whose telemetry endpoint signals `uploading` and never
+    /// answers, so a test can act while a batch is in flight.
+    async fn link_with_stalled_upload(
+        directory: &std::path::Path,
+        uploading: Arc<tokio::sync::Notify>,
+    ) -> Option<CloudLink> {
+        use axum::routing::post;
+        let app = axum::Router::new()
+            .route(
+                "/v1/enroll",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "tenant_id": Uuid::new_v4(),
+                        "instance_token": "inst_outbox_worker_test"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/telemetry",
+                post(move || {
+                    let uploading = uploading.clone();
+                    async move {
+                        uploading.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }),
+            );
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping outbox worker network test: sandbox denied TCP bind");
+                return None;
+            }
+            Err(error) => panic!("test server must bind: {error}"),
+        };
+        let address = listener.local_addr().expect("test server has an address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let link =
+            CloudLink::load_for_loopback_development(directory.to_path_buf(), "outbox-worker-test");
+        link.configure(
+            crate::BackendUrl::loopback_development(&format!("http://{address}"))
+                .expect("stub backend URL must be accepted"),
+        )
+        .expect("test link must be configured");
+        link.enroll("outbox-code")
+            .await
+            .expect("test link must enroll");
+        link.set_feature_switches(crate::CloudFeatureSwitches {
+            telemetry: true,
+            ..Default::default()
+        })
+        .expect("enable telemetry export");
+        Some(link)
+    }
+
+    #[tokio::test]
+    async fn a_batch_interrupted_after_it_was_offered_keeps_its_attempt() {
+        // Switching export off while the request is in flight returns
+        // NotLinked, but Cloud may already hold the batch: the attempt is
+        // recorded, not given back.
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![peeked(7)], vec![claimed_row(7)]])
+                .append_exec_results([
+                    MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 1,
+                    },
+                    MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: 0,
+                    },
+                ])
+                .into_connection(),
+        );
+        let outbox = Arc::new(SpanOutbox::new(db.clone(), 1_000_000));
+        let directory = tempfile::tempdir().expect("temp dir");
+        let uploading = Arc::new(tokio::sync::Notify::new());
+        let Some(link) = link_with_stalled_upload(directory.path(), uploading.clone()).await else {
+            return;
+        };
+        let link = Arc::new(link);
+
+        let drain = tokio::spawn({
+            let (link, outbox) = (link.clone(), outbox.clone());
+            async move { drain_until_idle(&link, &outbox, &QueryableConsent, 1).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), uploading.notified())
+            .await
+            .expect("the batch must reach Cloud");
+        link.set_feature_switches(crate::CloudFeatureSwitches::default())
+            .expect("disable telemetry export");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(30), drain)
+            .await
+            .expect("revocation must interrupt the upload")
+            .expect("the drain must not panic");
+        assert_eq!(outcome, DrainOutcome::NotLinked);
+        drop(outbox);
+        let log = transaction_log(db);
+        assert!(
+            !log.contains("GREATEST(attempts - 1, 0)"),
+            "an offered batch keeps its attempt: {log}"
+        );
+        assert!(
+            log.contains("may have received it"),
+            "the interrupted attempt is recorded: {log}"
         );
     }
 
