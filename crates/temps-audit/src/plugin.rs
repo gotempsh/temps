@@ -42,8 +42,16 @@ impl TempsPlugin for AuditPlugin {
             let db = context.require_service::<sea_orm::DatabaseConnection>();
             let ip_address_service = context.require_service::<temps_geo::IpAddressService>();
 
+            // Stored rows are offered to whichever plugin installs a sink
+            // on this tap (security notifications). Registered before the
+            // service so a plugin registering later can find it.
+            let event_tap = Arc::new(temps_core::AuditEventTap::new());
+            context.register_service(event_tap.clone());
+
             // Create AuditService
-            let audit_service = Arc::new(AuditService::new(db.clone(), ip_address_service.clone()));
+            let audit_service = Arc::new(
+                AuditService::new(db.clone(), ip_address_service.clone()).with_event_tap(event_tap),
+            );
             context.register_service(audit_service.clone());
 
             // At the recorder's hard ceiling of 17 rows/minute, at most 1,020

@@ -167,6 +167,88 @@ impl AuditLogger for AuditLoggerSlot {
     }
 }
 
+/// The network an audited request came from, as the audit writer resolved it
+/// for the row's geolocation reference.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditedNetwork {
+    pub country: Option<String>,
+    /// ISO 3166-1 alpha-2 country code.
+    pub country_code: Option<String>,
+    pub city: Option<String>,
+    /// Autonomous system the address is announced from.
+    pub asn_number: Option<i32>,
+    pub asn_organization: Option<String>,
+}
+
+/// One stored audit row, as an [`AuditEventSink`] is told about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditedEvent {
+    /// Primary key of the stored `audit_logs` row.
+    pub audit_log_id: i32,
+    pub operation_type: String,
+    /// The actor the row was stored under: `None` for an actor that is not a
+    /// user account.
+    pub actor_user_id: Option<i32>,
+    pub ip_address: Option<String>,
+    pub user_agent: String,
+    /// The serialized audit payload, exactly as stored.
+    pub data: String,
+    /// `None` when the row has no IP address or it could not be resolved.
+    pub network: Option<AuditedNetwork>,
+    pub recorded_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A consumer of stored audit rows, called on the audit write path.
+///
+/// Both methods run inline in whatever request is being audited, so neither
+/// may block, wait or fail: an implementation hands the event to a bounded
+/// queue and returns, dropping it when the queue is full.
+pub trait AuditEventSink: Send + Sync {
+    /// Whether the sink wants rows of `operation_type`. Asked before the row
+    /// is copied, so the common answer ("no") costs no allocation.
+    fn accepts(&self, operation_type: &str) -> bool;
+
+    /// Take one stored row.
+    fn offer(&self, event: AuditedEvent);
+}
+
+/// Where the audit writer finds the sink for stored rows.
+///
+/// The audit writer is constructed before the services that consume its rows,
+/// so the sink is installed afterwards, once, at startup. Reading it is
+/// lock-free.
+#[derive(Default)]
+pub struct AuditEventTap {
+    sink: std::sync::OnceLock<Arc<dyn AuditEventSink>>,
+}
+
+/// A second sink was installed on an [`AuditEventTap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("an audit event sink is already installed; the audit event tap takes exactly one")]
+pub struct AuditEventTapAlreadyInstalled;
+
+impl AuditEventTap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install the sink. Fails when one is already installed, leaving the
+    /// first in place.
+    pub fn install(
+        &self,
+        sink: Arc<dyn AuditEventSink>,
+    ) -> std::result::Result<(), AuditEventTapAlreadyInstalled> {
+        self.sink
+            .set(sink)
+            .map_err(|_| AuditEventTapAlreadyInstalled)
+    }
+
+    /// The installed sink when it accepts `operation_type`.
+    pub fn sink_for(&self, operation_type: &str) -> Option<&Arc<dyn AuditEventSink>> {
+        self.sink.get().filter(|sink| sink.accepts(operation_type))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +402,39 @@ mod tests {
             write_slot.replace(replacement),
             Err(AuditLoggerSlotError::WriteLockPoisoned)
         ));
+    }
+    struct RecordingSink {
+        accepted: &'static str,
+        offered: std::sync::Mutex<Vec<AuditedEvent>>,
+    }
+
+    impl AuditEventSink for RecordingSink {
+        fn accepts(&self, operation_type: &str) -> bool {
+            operation_type == self.accepted
+        }
+        fn offer(&self, event: AuditedEvent) {
+            self.offered.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn an_empty_tap_has_no_sink_and_a_second_install_is_refused() {
+        let tap = AuditEventTap::new();
+        assert!(tap.sink_for("USER_CREATED").is_none());
+
+        let first = Arc::new(RecordingSink {
+            accepted: "USER_CREATED",
+            offered: std::sync::Mutex::new(Vec::new()),
+        });
+        tap.install(first.clone()).unwrap();
+        let second = Arc::new(RecordingSink {
+            accepted: "PROJECT_CREATED",
+            offered: std::sync::Mutex::new(Vec::new()),
+        });
+        assert_eq!(tap.install(second), Err(AuditEventTapAlreadyInstalled));
+
+        // The first sink stays, and only the operations it accepts reach it.
+        assert!(tap.sink_for("USER_CREATED").is_some());
+        assert!(tap.sink_for("PROJECT_CREATED").is_none());
     }
 }

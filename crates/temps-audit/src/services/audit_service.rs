@@ -9,7 +9,10 @@ use sea_orm::{
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use temps_core::{AuditError, AuditLogger, AuditOperation, AuditResult, UtcDateTime};
+use temps_core::{
+    AuditError, AuditEventTap, AuditLogger, AuditOperation, AuditResult, AuditedEvent,
+    AuditedNetwork, UtcDateTime,
+};
 use temps_database::DbConnection;
 use temps_entities::{audit_logs, ip_geolocations, users};
 use temps_geo::IpAddressService;
@@ -204,6 +207,9 @@ pub struct AuditService {
     /// Set once the vault audit backfill is seen complete; it never reverts,
     /// so later reads skip the check.
     attribution_ready: AtomicBool,
+    /// Where stored rows are offered to a consumer (security notifications).
+    /// Empty until one installs itself, and in tools that have none.
+    event_tap: Arc<AuditEventTap>,
 }
 
 impl AuditService {
@@ -212,7 +218,14 @@ impl AuditService {
             db,
             ip_service,
             attribution_ready: AtomicBool::new(false),
+            event_tap: Arc::new(AuditEventTap::new()),
         }
+    }
+
+    /// Offer every stored row to the sink installed on `event_tap`.
+    pub fn with_event_tap(mut self, event_tap: Arc<AuditEventTap>) -> Self {
+        self.event_tap = event_tap;
+        self
     }
 
     /// Which query serves a resource page: the attributed one once every
@@ -247,10 +260,10 @@ impl AuditService {
         // safe origin string inside the bounded audit JSON. Creating a durable
         // geolocation row for each rotating denial IP would outlive the 90-day
         // audit row and turn the security signal into an unbounded side table.
-        let ip_address_id_val = match (operation_type.as_str(), ip_address) {
+        let resolved_ip = match (operation_type.as_str(), ip_address.as_deref()) {
             (PERMISSION_DENIED_OPERATION | VISITOR_ENRICHED_OPERATION, _) => None,
-            (_, Some(ip_address)) => match self.ip_service.get_or_create_ip(&ip_address).await {
-                Ok(ip_address) => Some(ip_address.id),
+            (_, Some(ip_address)) => match self.ip_service.get_or_create_ip(ip_address).await {
+                Ok(resolved) => Some(resolved),
                 Err(err) => {
                     warn!("Error getting ip address {:?}: {}", ip_address, err);
                     None
@@ -263,10 +276,10 @@ impl AuditService {
         let data_json = operation.serialize()?;
 
         let new_audit_log = audit_logs::ActiveModel {
-            user_id: Set(operation.user_id()),
+            user_id: Set(stored_actor(operation.user_id())),
             operation_type: Set(operation_type.clone()),
             user_agent: Set(operation.user_agent().to_string()),
-            ip_address_id: Set(ip_address_id_val),
+            ip_address_id: Set(resolved_ip.as_ref().map(|resolved| resolved.id)),
             audit_date: Set(now),
             created_at: Set(now),
             data: Set(data_json),
@@ -277,6 +290,27 @@ impl AuditService {
             .insert(self.db.as_ref())
             .await
             .map_err(|source| AuditError::write(&operation_type, source))?;
+
+        // Offered only once the row is stored, and never awaited: the sink
+        // queues or drops, so it can neither delay nor fail the audited write.
+        if let Some(sink) = self.event_tap.sink_for(&operation_type) {
+            sink.offer(AuditedEvent {
+                audit_log_id: result.id,
+                operation_type,
+                actor_user_id: result.user_id,
+                ip_address,
+                user_agent: result.user_agent.clone(),
+                data: result.data.clone(),
+                network: resolved_ip.map(|resolved| AuditedNetwork {
+                    country: resolved.country,
+                    country_code: resolved.country_code,
+                    city: resolved.city,
+                    asn_number: resolved.asn_number,
+                    asn_organization: resolved.asn_org,
+                }),
+                recorded_at: now,
+            });
+        }
 
         Ok(result)
     }
@@ -494,6 +528,14 @@ impl AuditLogger for AuditService {
         self.create_audit_log_typed(operation).await?;
         Ok(())
     }
+}
+
+/// The actor a row is stored under. Events no user caused (a worker node
+/// registering, a background job) carry `0` by convention; `audit_logs.user_id`
+/// references `users`, where no such row exists, so `0` is stored as "no user"
+/// instead of failing the insert and losing the event.
+fn stored_actor(user_id: Option<i32>) -> Option<i32> {
+    user_id.filter(|id| *id != 0)
 }
 
 /// Page size for an audit log read. A negative `limit` cast to `u64` becomes a
@@ -1483,6 +1525,202 @@ INSERT INTO audit_logs(user_agent,operation_type,data,audit_date,created_at) VAL
             persisted_actor_value(&operation, operation.user_id()).await,
             Value::Int(Some(42))
         );
+    }
+
+    /// By convention an event no user caused carries actor `0`. No such user
+    /// exists, so it is bound as "no user".
+    #[tokio::test]
+    async fn an_actor_that_is_not_a_user_is_bound_as_no_user() {
+        let operation = TestAuditOperation {
+            user_id: Some(0),
+            operation_type: "TEST_OPERATION",
+            ip_address: None,
+        };
+        assert_eq!(
+            persisted_actor_value(&operation, None).await,
+            Value::Int(None)
+        );
+    }
+
+    /// The same event against the real schema: `audit_logs.user_id` references
+    /// `users`, so an actor of `0` fails the insert unless it is stored as
+    /// "no user", and the event would be lost.
+    #[tokio::test]
+    async fn an_event_no_user_caused_is_stored_under_the_real_schema() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping system-actor audit write: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
+        let ip_service = Arc::new(IpAddressService::new(db.clone(), geoip));
+        let service = AuditService::new(db, ip_service);
+        let operation = TestAuditOperation {
+            user_id: Some(0),
+            operation_type: "TEST_SYSTEM_OPERATION",
+            ip_address: None,
+        };
+
+        let stored = service
+            .create_audit_log_typed(&operation)
+            .await
+            .expect("an event no user caused should be stored");
+
+        assert_eq!(stored.user_id, None);
+        assert_eq!(stored.operation_type, "TEST_SYSTEM_OPERATION");
+        drop(service);
+        test.cleanup().await;
+    }
+
+    /// Records what the audit writer offers, accepting one operation type.
+    struct RecordingSink {
+        accepted: &'static str,
+        offered: std::sync::Mutex<Vec<temps_core::AuditedEvent>>,
+    }
+
+    impl RecordingSink {
+        fn accepting(accepted: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                accepted,
+                offered: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn offered(&self) -> Vec<temps_core::AuditedEvent> {
+            self.offered.lock().unwrap().clone()
+        }
+    }
+
+    impl temps_core::AuditEventSink for RecordingSink {
+        fn accepts(&self, operation_type: &str) -> bool {
+            operation_type == self.accepted
+        }
+
+        fn offer(&self, event: temps_core::AuditedEvent) {
+            self.offered.lock().unwrap().push(event);
+        }
+    }
+
+    fn service_with_sink(
+        db: sea_orm::DatabaseConnection,
+        sink: Arc<RecordingSink>,
+    ) -> AuditService {
+        let tap = Arc::new(AuditEventTap::new());
+        tap.install(sink).unwrap();
+        service_with(db).with_event_tap(tap)
+    }
+
+    #[tokio::test]
+    async fn a_stored_row_is_offered_to_the_sink_with_its_resolved_network() {
+        let now = Utc::now();
+        let ip = temps_entities::ip_geolocations::Model {
+            id: 77,
+            ip_address: "203.0.113.92".to_string(),
+            latitude: None,
+            longitude: None,
+            region: None,
+            city: Some("Lisbon".to_string()),
+            country: "Portugal".to_string(),
+            country_code: Some("PT".to_string()),
+            timezone: None,
+            is_eu: true,
+            asn_org: Some("Example Networks".to_string()),
+            is_hosting_provider: Some(false),
+            asn_number: Some(64500),
+            hosting_classifier_version: None,
+            created_at: now,
+            updated_at: now,
+            last_used_at: Some(now),
+        };
+        let stored = audit_logs::Model {
+            id: 31,
+            user_id: Some(42),
+            user_agent: "test-agent".to_string(),
+            operation_type: "WATCHED_OPERATION".to_string(),
+            ip_address_id: Some(77),
+            audit_date: now,
+            created_at: now,
+            data: r#"{"stored":"payload"}"#.to_string(),
+        };
+        let sink = RecordingSink::accepting("WATCHED_OPERATION");
+        let service = service_with_sink(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![ip]])
+                .append_query_results([vec![stored]])
+                .into_connection(),
+            sink.clone(),
+        );
+        let operation = TestAuditOperation {
+            user_id: Some(42),
+            operation_type: "WATCHED_OPERATION",
+            ip_address: Some("203.0.113.92".to_string()),
+        };
+
+        service.create_audit_log(&operation).await.unwrap();
+
+        let offered = sink.offered();
+        assert_eq!(offered.len(), 1);
+        let event = &offered[0];
+        assert_eq!(event.audit_log_id, 31);
+        assert_eq!(event.operation_type, "WATCHED_OPERATION");
+        assert_eq!(event.actor_user_id, Some(42));
+        assert_eq!(event.ip_address.as_deref(), Some("203.0.113.92"));
+        assert_eq!(event.user_agent, "test-agent");
+        assert_eq!(event.data, r#"{"stored":"payload"}"#);
+        assert_eq!(
+            event.network,
+            Some(AuditedNetwork {
+                country: Some("Portugal".to_string()),
+                country_code: Some("PT".to_string()),
+                city: Some("Lisbon".to_string()),
+                asn_number: Some(64500),
+                asn_organization: Some("Example Networks".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_the_sink_does_not_accept_is_stored_and_not_offered() {
+        let sink = RecordingSink::accepting("WATCHED_OPERATION");
+        let service = service_with_sink(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![log_row(Some(42))]])
+                .into_connection(),
+            sink.clone(),
+        );
+        let operation = TestAuditOperation {
+            user_id: Some(42),
+            operation_type: "OTHER_OPERATION",
+            ip_address: None,
+        };
+
+        service.create_audit_log(&operation).await.unwrap();
+
+        assert!(sink.offered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_row_that_could_not_be_stored_is_not_offered() {
+        let sink = RecordingSink::accepting("WATCHED_OPERATION");
+        let service = service_with_sink(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("store unavailable".to_string())])
+                .into_connection(),
+            sink.clone(),
+        );
+        let operation = TestAuditOperation {
+            user_id: Some(42),
+            operation_type: "WATCHED_OPERATION",
+            ip_address: None,
+        };
+
+        assert!(service.create_audit_log(&operation).await.is_err());
+        assert!(sink.offered().is_empty());
     }
 
     #[tokio::test]
