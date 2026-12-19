@@ -949,6 +949,28 @@ impl ApiKeyService {
                 api_key_model.id
             )));
         }
+        let validated = self.grant_for_key(api_key_model.clone()).await?;
+        self.record_last_used(&api_key_model).await;
+        Ok(validated)
+    }
+
+    /// What `api_key_model`, an active key, grants now: its scope still
+    /// valid, not expired, owned by a user who was not deleted, and its
+    /// stored role or permissions capped by what that owner holds now
+    /// ([`cap_api_key_grant`]). Shared by every check of a key, so a key is
+    /// judged the same way when a request arrives and when work it queued
+    /// runs later ([`Self::current_grant`]).
+    async fn grant_for_key(
+        &self,
+        api_key_model: temps_entities::api_keys::Model,
+    ) -> Result<ValidatedApiKey, ApiKeyServiceError> {
+        let scope = temps_authz::ApiKeyScope::from_ids(
+            api_key_model.project_id,
+            api_key_model.environment_id,
+        )
+        .map_err(|error| {
+            ApiKeyServiceError::Unauthorized(format!("API key {}: {error}", api_key_model.id))
+        })?;
         Self::validate_scope(
             self.db.as_ref(),
             &api_key_model.name,
@@ -1009,8 +1031,6 @@ impl ApiKeyService {
         // held when the key was minted.
         let owner_role = current_owner_role(self.db.as_ref(), user.id).await?;
         let (role, permissions) = cap_api_key_grant(role, permissions, &owner_role);
-
-        self.record_last_used(&api_key_model).await;
 
         Ok(ValidatedApiKey {
             user,
@@ -1128,31 +1148,89 @@ impl ApiKeyService {
         ))
     }
 
-    /// Whether key `api_key_id`, which authenticated a request earlier, would
-    /// still be accepted now: enabled, not expired and owned by a user who
-    /// was not deleted. For work that waits (behind a lock, say) after the
-    /// request was authenticated, so a key revoked in the meantime does not
-    /// carry it out. A rotated key keeps its id, so this does not tell its
-    /// old secret from the new one.
-    pub async fn api_key_is_usable(&self, api_key_id: i32) -> Result<bool, ApiKeyServiceError> {
-        let Some(key) = ApiKeyEntity::find_by_id(api_key_id)
-            .filter(temps_entities::api_keys::Column::IsActive.eq(true))
-            .one(self.db.as_ref())
-            .await?
-        else {
-            return Ok(false);
-        };
-        if key
-            .expires_at
-            .is_some_and(|expires_at| expires_at <= Utc::now())
-        {
-            return Ok(false);
+    /// The grant the caller of a request that was authenticated earlier
+    /// holds now, for work that waited (behind a service lock, say) before it
+    /// runs: `None` when the caller would no longer be authenticated at all.
+    /// A request is authorized on what its caller held when it arrived;
+    /// meanwhile an API key can be disabled, expire or lose its owner, the
+    /// owner can be demoted (the key is capped by what they hold now, as on
+    /// every request, [`cap_api_key_grant`]), and a signed-in user can be
+    /// deleted, signed out or demoted. Check the work against what this
+    /// returns as well as against `auth` itself: `auth` may also carry a
+    /// narrower plugin grant that this rebuilt context does not.
+    ///
+    /// A deployment token has no user and is returned as it is. A rotated
+    /// key keeps its id, so this does not tell its old secret from the new
+    /// one.
+    pub async fn current_grant(
+        &self,
+        auth: &crate::context::AuthContext,
+    ) -> Result<Option<crate::context::AuthContext>, ApiKeyServiceError> {
+        use crate::context::{AuthContext, AuthSource};
+        match &auth.source {
+            AuthSource::ApiKey { key_id, .. } => {
+                let Some(key) = ApiKeyEntity::find_by_id(*key_id)
+                    .filter(temps_entities::api_keys::Column::IsActive.eq(true))
+                    .one(self.db.as_ref())
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                match self.grant_for_key(key).await {
+                    Ok(validated) => Ok(Some(validated.into_auth_context())),
+                    Err(ApiKeyServiceError::Unauthorized(_) | ApiKeyServiceError::NotFound(_)) => {
+                        Ok(None)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            AuthSource::Session { user, session_id } => {
+                let user = match session_id {
+                    Some(session_id) => {
+                        match crate::auth_service::verified_session_where(
+                            self.db.as_ref(),
+                            temps_entities::sessions::Column::Id.eq(*session_id),
+                        )
+                        .await
+                        {
+                            Ok(verified) => verified.user,
+                            Err(crate::auth_service::AuthError::NotFound(_)) => return Ok(None),
+                            Err(other) => {
+                                return Err(ApiKeyServiceError::InternalServerError(format!(
+                                    "Could not verify session {session_id} of user {} again: {other}",
+                                    user.id
+                                )))
+                            }
+                        }
+                    }
+                    None => match self.live_user(user.id).await? {
+                        Some(user) => user,
+                        None => return Ok(None),
+                    },
+                };
+                let role = current_owner_role(self.db.as_ref(), user.id).await?;
+                Ok(Some(match session_id {
+                    Some(session_id) => AuthContext::new_persisted_session(user, role, *session_id),
+                    None => AuthContext::new_session(user, role),
+                }))
+            }
+            AuthSource::CliToken { user } => {
+                let Some(user) = self.live_user(user.id).await? else {
+                    return Ok(None);
+                };
+                let role = current_owner_role(self.db.as_ref(), user.id).await?;
+                Ok(Some(AuthContext::new_cli_token(user, role)))
+            }
+            AuthSource::DeploymentToken { .. } => Ok(Some(auth.clone())),
         }
-        let owner = users::Entity::find_by_id(key.user_id)
+    }
+
+    /// User `user_id`, unless it was deleted.
+    async fn live_user(&self, user_id: i32) -> Result<Option<users::Model>, ApiKeyServiceError> {
+        Ok(users::Entity::find_by_id(user_id)
             .filter(users::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
-            .await?;
-        Ok(owner.is_some())
+            .await?)
     }
 
     pub async fn deactivate_api_key(

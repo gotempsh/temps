@@ -2900,7 +2900,7 @@ impl ExternalService for MongodbService {
                         warn!(
                             service = %self.name,
                             container = %container_name,
-                            error = %e,
+                            error = %e.without_replacement_output(),
                             "Not enabling the replica set; starting the existing standalone container unchanged"
                         );
                         config.replica_set = None;
@@ -2916,7 +2916,8 @@ impl ExternalService for MongodbService {
                             format!(
                                 "The replica set of MongoDB service '{}' was not enabled; the \
                              standalone server was restored and is running: {}",
-                                self.name, e
+                                self.name,
+                                e.without_replacement_output()
                             ),
                         ));
                     }
@@ -2962,7 +2963,12 @@ impl ExternalService for MongodbService {
                             port_drift.as_deref(),
                             &e,
                         );
-                        if !leaves_original_stopped(&mut error, super::service_was_stopped()) {
+                        // This is `start()`: unless the manager says the
+                        // edit was to a stopped service, the caller asked
+                        // for it to run.
+                        let was_stopped = super::original_after_unapplied_port()
+                            == super::OriginalAfterUnappliedPort::KeepStopped;
+                        if !leaves_original_stopped(&mut error, was_stopped) {
                             self.start_existing_container(&container_name).await?;
                         }
                         return Err(error);

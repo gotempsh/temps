@@ -1899,6 +1899,28 @@ mod tests {
                     .await
             }
         });
+        // A resource-limit change waits on the same lock and can replace the
+        // container (a shared-memory change): it is rechecked the same way.
+        let limiting = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .update_service_resource_limits_if(
+                        7,
+                        crate::externalsvc::ServiceResourceLimits {
+                            memory_mb: Some(512),
+                            shm_size_mb: Some(256),
+                            ..Default::default()
+                        },
+                        || async move {
+                            checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Err::<(), _>("project 99 was unlinked")
+                        },
+                    )
+                    .await
+            }
+        });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(
             checked.load(std::sync::atomic::Ordering::SeqCst),
@@ -1923,7 +1945,15 @@ mod tests {
             matches!(upgraded, Err("project 99 was unlinked")),
             "{upgraded:?}"
         );
-        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let limited = tokio::time::timeout(std::time::Duration::from_secs(10), limiting)
+            .await
+            .expect("the resource change goes on once the lock is released")
+            .expect("the resource change task does not panic");
+        assert!(
+            matches!(limited, Err("project 99 was unlinked")),
+            "nothing is read, saved or applied for a caller who lost access: {limited:?}"
+        );
+        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

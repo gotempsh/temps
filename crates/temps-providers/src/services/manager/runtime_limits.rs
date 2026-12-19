@@ -848,11 +848,38 @@ impl ExternalServiceManager {
         service_id: i32,
         new_limits: crate::externalsvc::ServiceResourceLimits,
     ) -> Result<ResourceLimitsUpdateResponse, ExternalServiceError> {
+        let always = || async { Ok::<(), std::convert::Infallible>(()) };
+        match self
+            .update_service_resource_limits_if(service_id, new_limits, always)
+            .await
+        {
+            Ok(result) => result,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`Self::update_service_resource_limits`] for a caller whose permission
+    /// must still hold once the service's lock is taken, as for
+    /// [`Self::update_service_if`]: the change waits for any update, upgrade
+    /// or start of the service, and `still_allowed` runs after it got the
+    /// lock and before anything is read, saved or applied, so a caller whose
+    /// access was revoked while waiting (an unlinked project, a revoked key)
+    /// changes nothing and no container is replaced. Its error is returned
+    /// as is, outside the update's own result.
+    pub async fn update_service_resource_limits_if<E, Fut>(
+        &self,
+        service_id: i32,
+        new_limits: crate::externalsvc::ServiceResourceLimits,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<ResourceLimitsUpdateResponse, ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
         if let Err(e) = new_limits.validate() {
-            return Err(ExternalServiceError::ParameterValidationFailed {
+            return Ok(Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: e,
-            });
+            }));
         }
 
         // Held from the first read to the live apply: an update, upgrade or
@@ -861,6 +888,18 @@ impl ExternalServiceManager {
         // saved here, or apply them to a container it then replaces.
         let lock = self.service_tls_locks.for_service(service_id).await;
         let held = lock.lock().await;
+        still_allowed().await?;
+        Ok(self
+            .update_service_resource_limits_holding(service_id, new_limits, &held)
+            .await)
+    }
+
+    async fn update_service_resource_limits_holding(
+        &self,
+        service_id: i32,
+        new_limits: crate::externalsvc::ServiceResourceLimits,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<ResourceLimitsUpdateResponse, ExternalServiceError> {
         // Refused before anything is saved, as for an update.
         self.ensure_no_active_upgrade(service_id).await?;
 
@@ -948,7 +987,7 @@ impl ExternalServiceManager {
         let mut shm_not_applied = None;
         if shm_changed {
             if let Err(e) = self
-                .recreate_service_container_for_shm(&service, &held)
+                .recreate_service_container_for_shm(&service, held)
                 .await
             {
                 shm_not_applied = Some(e.to_string());

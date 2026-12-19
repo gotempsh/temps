@@ -380,26 +380,7 @@ impl AuthService {
         &self,
         which: sea_orm::sea_query::SimpleExpr,
     ) -> Result<VerifiedSession, AuthError> {
-        let session = temps_entities::sessions::Entity::find()
-            .filter(which)
-            .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
-            // A first-factor-only MFA challenge row must never authenticate a
-            // real request. Only `verify_mfa_challenge` may consume those.
-            .filter(temps_entities::sessions::Column::MfaPending.eq(false))
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| AuthError::NotFound("Session not found or expired".to_string()))?;
-
-        let user = temps_entities::users::Entity::find_by_id(session.user_id)
-            .filter(temps_entities::users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-            .ok_or_else(|| AuthError::NotFound("User not found or deleted".to_string()))?;
-
-        Ok(VerifiedSession {
-            user,
-            session_id: session.id,
-        })
+        verified_session_where(self.db.as_ref(), which).await
     }
 
     fn generate_session_token(&self) -> String {
@@ -1674,6 +1655,37 @@ fn dummy_password_hash() -> &'static str {
                 error!("Failed to compute the login timing-equalization hash: {error}");
                 String::new()
             })
+    })
+}
+
+/// The session `which` selects, verified as a session token is: it has not
+/// expired or been signed out, it is past any second factor, and its user
+/// still exists. Shared by [`AuthService`] and the recheck of a request's
+/// caller before work it queued runs
+/// ([`crate::apikey_service::ApiKeyService::current_grant`]).
+pub(crate) async fn verified_session_where<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    which: sea_orm::sea_query::SimpleExpr,
+) -> Result<VerifiedSession, AuthError> {
+    let session = temps_entities::sessions::Entity::find()
+        .filter(which)
+        .filter(temps_entities::sessions::Column::ExpiresAt.gt(Utc::now()))
+        // A first-factor-only MFA challenge row must never authenticate a
+        // real request. Only `verify_mfa_challenge` may consume those.
+        .filter(temps_entities::sessions::Column::MfaPending.eq(false))
+        .one(db)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Session not found or expired".to_string()))?;
+
+    let user = temps_entities::users::Entity::find_by_id(session.user_id)
+        .filter(temps_entities::users::Column::DeletedAt.is_null())
+        .one(db)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("User not found or deleted".to_string()))?;
+
+    Ok(VerifiedSession {
+        user,
+        session_id: session.id,
     })
 }
 

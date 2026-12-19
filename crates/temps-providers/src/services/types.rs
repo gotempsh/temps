@@ -2100,3 +2100,62 @@ mod tests {
         assert!(!detail.contains("failover is in progress"), "{detail}");
     }
 }
+
+/// Why an update of a service failed, and whether its new configuration was
+/// stored first. The update saves the configuration before it applies it to
+/// the container, so a failure after the save (the container could not be
+/// recreated, an image could not be pulled) still changed what is stored:
+/// that write is audited, even though the request fails.
+#[derive(Debug)]
+pub struct ServiceUpdateFailure {
+    pub error: ExternalServiceError,
+    /// The new configuration was saved before `error`.
+    pub committed: bool,
+}
+
+impl ServiceUpdateFailure {
+    /// A failure after the new configuration was saved.
+    pub fn after_commit(error: ExternalServiceError) -> Self {
+        Self {
+            error,
+            committed: true,
+        }
+    }
+
+    /// What the audit record of a committed update that failed may say:
+    /// which change did not apply and how, for an edited port or environment
+    /// overrides ([`ExternalServiceError::saved_but_not_applied_summary`]),
+    /// and otherwise only that applying it failed. Never the error's text,
+    /// which can quote a container's output. `None` when nothing was saved.
+    pub fn committed_outcome(&self) -> Option<String> {
+        if !self.committed {
+            return None;
+        }
+        Some(
+            self.error
+                .saved_but_not_applied_summary()
+                .unwrap_or_else(|| COMMITTED_BUT_NOT_APPLIED.to_string()),
+        )
+    }
+}
+
+/// The audit outcome of an update that was saved and then failed for a
+/// reason other than an unapplied port or override change.
+pub const COMMITTED_BUT_NOT_APPLIED: &str =
+    "saved, but applying it to the service failed (the server log has the error)";
+
+/// Any error before the configuration is saved changed nothing.
+impl From<ExternalServiceError> for ServiceUpdateFailure {
+    fn from(error: ExternalServiceError) -> Self {
+        Self {
+            error,
+            committed: false,
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceUpdateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}

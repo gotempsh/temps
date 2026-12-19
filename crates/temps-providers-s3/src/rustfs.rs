@@ -972,7 +972,7 @@ impl RustfsService {
                     &self.instance_name(),
                     &container_name,
                     Some(&ports),
-                    super::service_was_stopped(),
+                    super::original_after_unapplied_port(),
                 )
                 .await;
             }

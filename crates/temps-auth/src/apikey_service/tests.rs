@@ -1568,16 +1568,35 @@ async fn test_deactivate_api_key() {
     assert!(!response.is_active);
 }
 
-/// A key that authenticated a request stops counting once it is disabled,
-/// expires or loses its owner; a neighbouring key is unaffected.
+/// The context a request authenticated with `key` was authorized on: the
+/// key's grant as stored, before anything changed.
+fn request_context(owner: &users::Model, key: &api_keys::Model) -> crate::context::AuthContext {
+    crate::context::AuthContext::new_api_key(
+        owner.clone(),
+        Some(Role::Admin),
+        None,
+        key.name.clone(),
+        key.id,
+    )
+}
+
+/// A change queued behind a service lock runs after its request was
+/// authenticated. A key disabled, expired, deleted or left without an owner
+/// meanwhile grants it nothing; a key nobody touched keeps its grant.
 #[tokio::test]
-async fn a_key_revoked_after_a_request_is_no_longer_usable() {
+async fn a_key_revoked_after_a_request_grants_nothing_any_more() {
     let (db, api_key_service, user) = setup_test_env().await;
     let disabled = create_test_api_key(&db.db, user.id, "Disabled Key", "admin").await;
     let expired = create_test_api_key(&db.db, user.id, "Expired Key", "admin").await;
     let neighbour = create_test_api_key(&db.db, user.id, "Neighbour Key", "admin").await;
     for key in [&disabled, &expired, &neighbour] {
-        assert!(api_key_service.api_key_is_usable(key.id).await.unwrap());
+        let now = api_key_service
+            .current_grant(&request_context(&user, key))
+            .await
+            .unwrap()
+            .expect("an untouched key keeps its grant");
+        assert!(now.is_admin());
+        assert_eq!(now.api_key_info().map(|(_, id)| id), Some(key.id));
     }
 
     api_key_service
@@ -1588,30 +1607,167 @@ async fn a_key_revoked_after_a_request_is_no_longer_usable() {
     expiring.expires_at = Set(Some(Utc::now() - Duration::seconds(1)));
     expiring.update(db.db.as_ref()).await.unwrap();
 
-    assert!(!api_key_service
-        .api_key_is_usable(disabled.id)
-        .await
-        .unwrap());
-    assert!(!api_key_service.api_key_is_usable(expired.id).await.unwrap());
+    for key in [&disabled, &expired] {
+        assert!(api_key_service
+            .current_grant(&request_context(&user, key))
+            .await
+            .unwrap()
+            .is_none());
+    }
     assert!(api_key_service
-        .api_key_is_usable(neighbour.id)
+        .current_grant(&request_context(&user, &neighbour))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some_and(|now| now.is_admin()));
+    let mut deleted_key = neighbour.clone();
+    deleted_key.id = i32::MAX;
     assert!(
-        !api_key_service.api_key_is_usable(i32::MAX).await.unwrap(),
-        "a deleted key is not usable"
+        api_key_service
+            .current_grant(&request_context(&user, &deleted_key))
+            .await
+            .unwrap()
+            .is_none(),
+        "a deleted key grants nothing"
     );
 
     let mut deleting: users::ActiveModel = user.clone().into();
     deleting.deleted_at = Set(Some(Utc::now()));
     deleting.update(db.db.as_ref()).await.unwrap();
     assert!(
-        !api_key_service
-            .api_key_is_usable(neighbour.id)
+        api_key_service
+            .current_grant(&request_context(&user, &neighbour))
             .await
-            .unwrap(),
-        "a key whose owner was deleted is not usable"
+            .unwrap()
+            .is_none(),
+        "a key whose owner was deleted grants nothing"
     );
+}
+
+/// Review of #2555: an admin key's request queued behind a service lock used
+/// to run on the admin role it was authenticated with, after its owner was
+/// demoted. What it grants now is capped by what the owner holds now, as a
+/// fresh request with the same key would be. Another admin's key is not
+/// touched by the demotion.
+#[tokio::test]
+async fn a_queued_request_of_a_demoted_owners_admin_key_is_capped() {
+    let (db, api_key_service, user) = setup_test_env().await;
+    let key = create_test_api_key(&db.db, user.id, "Admin Key", "admin").await;
+    let other_admin = users::ActiveModel {
+        email: Set(format!("other_{}@example.com", uuid::Uuid::new_v4())),
+        name: Set("Other Admin".to_string()),
+        email_verified: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    let user_service = crate::user_service::UserService::new(
+        db.db.clone(),
+        crate::mfa_guard::test_support::encryption(),
+    );
+    user_service
+        .assign_role_by_type(other_admin.id, temps_entities::types::RoleType::Admin)
+        .await
+        .unwrap();
+    let other_key = create_test_api_key(&db.db, other_admin.id, "Other Admin Key", "admin").await;
+
+    let queued = request_context(&user, &key);
+    assert!(queued.is_admin(), "authorized as an admin when it arrived");
+    user_service
+        .remove_role_from_user(user.id, temps_entities::types::RoleType::Admin)
+        .await
+        .unwrap();
+
+    let now = api_key_service
+        .current_grant(&queued)
+        .await
+        .unwrap()
+        .expect("the key itself is still valid");
+    assert!(!now.is_admin(), "the stale admin role is gone");
+    assert!(!now.has_permission(&Permission::UsersManage));
+    assert!(Role::User
+        .permissions()
+        .iter()
+        .any(|permission| now.has_permission(permission)));
+    assert!(api_key_service
+        .current_grant(&request_context(&other_admin, &other_key))
+        .await
+        .unwrap()
+        .is_some_and(|now| now.is_admin()));
+}
+
+/// A signed-in user's change queued behind a service lock: the user deleted,
+/// or the session signed out meanwhile, grants nothing; a demoted user runs
+/// on the role they hold now.
+#[tokio::test]
+async fn a_signed_in_caller_deleted_signed_out_or_demoted_meanwhile_is_rechecked() {
+    use temps_entities::sessions;
+    let (db, api_key_service, user) = setup_test_env().await;
+    let session = |token: &str| sessions::ActiveModel {
+        user_id: Set(user.id),
+        session_token: Set(token.to_string()),
+        expires_at: Set(Utc::now() + Duration::hours(1)),
+        mfa_pending: Set(false),
+        ..Default::default()
+    };
+    let kept = session(&format!("kept-{}", uuid::Uuid::new_v4()))
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+    let signed_out = session(&format!("gone-{}", uuid::Uuid::new_v4()))
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+    let in_session =
+        |id| crate::context::AuthContext::new_persisted_session(user.clone(), Role::Admin, id);
+
+    sessions::Entity::delete_by_id(signed_out.id)
+        .exec(db.db.as_ref())
+        .await
+        .unwrap();
+    assert!(api_key_service
+        .current_grant(&in_session(signed_out.id))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(api_key_service
+        .current_grant(&in_session(kept.id))
+        .await
+        .unwrap()
+        .is_some_and(|now| now.is_admin() && now.session_id() == Some(kept.id)));
+
+    crate::user_service::UserService::new(
+        db.db.clone(),
+        crate::mfa_guard::test_support::encryption(),
+    )
+    .remove_role_from_user(user.id, temps_entities::types::RoleType::Admin)
+    .await
+    .unwrap();
+    assert!(api_key_service
+        .current_grant(&in_session(kept.id))
+        .await
+        .unwrap()
+        .is_some_and(|now| !now.is_admin()));
+
+    let mut deleting: users::ActiveModel = user.clone().into();
+    deleting.deleted_at = Set(Some(Utc::now()));
+    deleting.update(db.db.as_ref()).await.unwrap();
+    assert!(api_key_service
+        .current_grant(&in_session(kept.id))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(api_key_service
+        .current_grant(&crate::context::AuthContext::new_session(
+            user.clone(),
+            Role::Admin
+        ))
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

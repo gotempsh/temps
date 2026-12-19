@@ -382,9 +382,16 @@ impl From<&EngineError> for Problem {
                 "Credential Operation Failed",
             ),
         };
+        // A failed replacement's own error can quote the container's output
+        // (a value printed there is unkeyed, so `redact_secrets` cannot see
+        // it): the response says everything else.
+        let detail = match error {
+            EngineError::RecreateGuard(guard) => guard.without_replacement_output().to_string(),
+            other => other.to_string(),
+        };
         problemdetails::new(status)
             .with_title(title)
-            .with_detail(redact_secrets(&error.to_string()))
+            .with_detail(redact_secrets(&detail))
     }
 }
 

@@ -810,7 +810,7 @@ echo '[restore] complete'"#;
                     &self.name,
                     &container_name,
                     Some(&drift),
-                    super::service_was_stopped(),
+                    super::original_after_unapplied_port(),
                 )
                 .await;
             }

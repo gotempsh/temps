@@ -1454,11 +1454,19 @@ async fn update_and_audit(
 
             Ok(service)
         }
-        Err(e) => {
+        Err(failure) => {
             // Logged here: a client that left never sees the answer.
-            warn!(service_id = id, error = %e, "Updating service {} failed", id);
-            audit_saved_but_not_applied(&app_state, &auth, &metadata, id, &request.parameters, &e)
-                .await;
+            warn!(service_id = id, committed = failure.committed, error = %failure, "Updating service {} failed", id);
+            audit_saved_but_not_applied(
+                &app_state,
+                &auth,
+                &metadata,
+                id,
+                &request.parameters,
+                &failure,
+            )
+            .await;
+            let e = failure.error;
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
@@ -1477,22 +1485,25 @@ async fn update_and_audit(
     }
 }
 
-/// Audit an update the manager saved but could not apply to the running
-/// container ([`ExternalServiceError::is_saved_but_not_applied`]): the stored
-/// configuration changed, so the write is recorded, with why it did not
-/// apply, even though the request fails. Any other failure changed nothing
-/// and is not audited. Best effort, like every audit write.
+/// Audit an update the manager saved and then could not apply
+/// ([`crate::services::ServiceUpdateFailure::committed`]): an edited port or
+/// environment overrides the container did not take, or any failure after the
+/// save (an image that could not be pulled, a container that did not start).
+/// The stored configuration changed, so the write is recorded, with a safe
+/// summary of why it did not apply, even though the request fails. A failure
+/// before the save changed nothing and is not audited. Best effort, like
+/// every audit write.
 async fn audit_saved_but_not_applied(
     app_state: &AppState,
     auth: &temps_auth::AuthContext,
     metadata: &RequestMetadata,
     service_id: i32,
     parameters: &std::collections::HashMap<String, serde_json::Value>,
-    error: &crate::services::ExternalServiceError,
+    failure: &crate::services::ServiceUpdateFailure,
 ) {
-    // The summary, never `error.to_string()`: the full message can quote
-    // the replacement's output, and audit readers need not hold SecretsRead.
-    let Some(not_applied) = error.saved_but_not_applied_summary() else {
+    // The summary, never the error's text: the full message can quote the
+    // replacement's output, and audit readers need not hold SecretsRead.
+    let Some(not_applied) = failure.committed_outcome() else {
         return;
     };
     let service = match app_state
@@ -3607,36 +3618,50 @@ async fn run_to_completion<T: Send + 'static>(
 
 /// Check, once a queued change of service `service_id` no longer waits for
 /// the service lock, that the caller may still make it. The request was
-/// authenticated before it waited: an API key disabled, expired or left
-/// without an owner meanwhile no longer counts, and the caller must still
-/// hold `required` in a project the service is linked to.
+/// authorized on what its caller held when it arrived; meanwhile an API key
+/// can be disabled, expire or lose its owner, its owner can be demoted, and a
+/// signed-in user can be deleted, signed out or demoted. The caller's grant is
+/// rebuilt from what holds now (`ApiKeyService::current_grant`, which caps a
+/// key by its owner's current role, as every request is), and the change
+/// runs only if that grant still holds `required`, in a project the service
+/// is linked to. The original context is checked too, after it: it may carry
+/// a narrower plugin grant the rebuilt one does not.
 async fn caller_may_still_change(
     service_id: i32,
     auth: &temps_auth::AuthContext,
     app_state: &AppState,
     required: temps_auth::Permission,
 ) -> Result<(), Problem> {
-    if let Some((_, key_id)) = auth.api_key_info() {
-        let usable = app_state
-            .api_key_service
-            .api_key_is_usable(key_id)
-            .await
-            .map_err(|error| {
-                error!(service_id, api_key_id = key_id, error = %error, "Could not recheck API key {key_id} before changing service {service_id}");
-                internal_server_error()
-                    .detail(format!(
-                        "Could not confirm API key {key_id} is still valid to change service {service_id}; nothing was changed"
-                    ))
-                    .build()
-            })?;
-        if !usable {
-            return Err(unauthorized()
+    let now = app_state
+        .api_key_service
+        .current_grant(auth)
+        .await
+        .map_err(|error| {
+            error!(service_id, user_id = ?auth.user_id_opt(), error = %error, "Could not recheck the caller before changing service {service_id}");
+            internal_server_error()
                 .detail(format!(
-                    "API key {key_id} was disabled, expired or lost its owner before the change of service {service_id} could run; nothing was changed"
+                    "Could not confirm the caller may still change service {service_id}; nothing was changed"
                 ))
-                .build());
-        }
+                .build()
+        })?;
+    let Some(now) = now else {
+        return Err(unauthorized()
+            .detail(format!(
+                "The credential of this request was revoked, expired or lost its user before the change of service {service_id} could run; nothing was changed"
+            ))
+            .build());
+    };
+    if !now.has_permission(&required) {
+        return Err(forbidden()
+            .detail(format!(
+                "The caller no longer holds {required} after its role changed, so the change of service {service_id} did not run; nothing was changed"
+            ))
+            .build());
     }
+    super::metrics_handlers::assert_service_permission_for_caller(
+        service_id, &now, app_state, required,
+    )
+    .await?;
     super::metrics_handlers::assert_service_permission_for_caller(
         service_id, auth, app_state, required,
     )
@@ -4403,10 +4428,20 @@ async fn update_service_resources(
     )
     .await?;
 
+    // The change waits for any update, upgrade or start of the service, and
+    // may replace its container (a shared-memory change): the caller's
+    // access is checked again once it no longer waits.
     match app_state
         .external_service_manager
-        .update_service_resource_limits(id, request)
-        .await
+        .update_service_resource_limits_if(id, request, || {
+            caller_may_still_change(
+                id,
+                &auth,
+                &app_state,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?
     {
         Ok(response) => {
             // Look up the service for context fields the audit log needs.
@@ -5347,7 +5382,8 @@ mod tests {
             service_id: 17,
             reason: "port out of range".to_string(),
         };
-        audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &refused).await;
+        audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &refused.into())
+            .await;
         assert!(recorded().is_empty(), "{:?}", recorded());
 
         let unapplied = crate::services::ExternalServiceError::Engine {
@@ -5359,8 +5395,113 @@ mod tests {
                 reason: "the replacement failed and the original was restored".to_string(),
             }),
         };
+        let unapplied = crate::services::ServiceUpdateFailure::after_commit(unapplied);
         audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &unapplied).await;
         assert_eq!(recorded(), vec!["EXTERNAL_SERVICE_UPDATED".to_string()]);
+    }
+
+    /// Review of #2555: a port edit that was saved and then failed with an
+    /// error that is not an unapplied port (an image that could not be
+    /// pulled before the container was replaced) used to go unaudited, as
+    /// the audit inferred "saved" from two error kinds. The manager now says
+    /// whether the configuration was saved, and every saved update that
+    /// failed is audited.
+    #[tokio::test]
+    async fn a_saved_update_that_failed_for_any_reason_is_audited() {
+        let now = chrono::Utc::now();
+        let service = external_services::Model {
+            id: 17,
+            name: "orders".to_string(),
+            service_type: "s3".to_string(),
+            version: None,
+            status: "running".to_string(),
+            created_at: now,
+            updated_at: now,
+            slug: Some("orders".to_string()),
+            config: None,
+            node_id: None,
+            topology: "standalone".to_string(),
+            error_message: None,
+            health_status: None,
+            last_health_check_at: None,
+            last_health_error: None,
+            consecutive_health_failures: 0,
+            health_metadata: None,
+            metrics_enabled: false,
+            default_backup_provisioned: false,
+            container_name: None,
+            created_by_user_id: Some(1),
+            continuous_archive_s3_source_id: None,
+            continuous_archive_pinned_at: None,
+            log_ingest_lines_per_sec: None,
+            log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
+            workload_mode: Default::default(),
+        };
+        let (state, audit) = read_only_project_state();
+        let Ok(state) = Arc::try_unwrap(state) else {
+            panic!("the fresh test state has one owner");
+        };
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .into_connection(),
+        );
+        let manager = Arc::new(crate::services::ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "saved-update-audit-test",
+            )),
+            Arc::new(
+                bollard::Docker::connect_with_local_defaults()
+                    .expect("Docker client configuration should be available"),
+            ),
+            Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+        ));
+        let state = AppState {
+            external_service_manager: manager,
+            db,
+            ..state
+        };
+        let auth = test_auth_context_with_role(temps_auth::Role::Admin);
+        let parameters =
+            std::collections::HashMap::from([("port".to_string(), serde_json::json!("9100"))]);
+        let pull_failed = crate::services::ServiceUpdateFailure::after_commit(
+            crate::services::ExternalServiceError::InitializationFailed {
+                id: 17,
+                reason: "pulling image failed: registry answered 'synthetic-token-4832'"
+                    .to_string(),
+            },
+        );
+
+        audit_saved_but_not_applied(
+            &state,
+            &auth,
+            &test_request_metadata(),
+            17,
+            &parameters,
+            &pull_failed,
+        )
+        .await;
+        assert_eq!(
+            audit
+                .operations
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .clone(),
+            vec!["EXTERNAL_SERVICE_UPDATED".to_string()]
+        );
+        let outcome = pull_failed
+            .committed_outcome()
+            .expect("a saved update has an outcome");
+        assert_eq!(outcome, crate::services::COMMITTED_BUT_NOT_APPLIED);
+        assert!(!outcome.contains("synthetic-token"), "{outcome}");
     }
 
     /// A service (17) linked only to project 99, where the caller's role
@@ -5642,9 +5783,122 @@ mod tests {
         assert_eq!(problem.status_code, StatusCode::UNAUTHORIZED);
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(
-            detail.contains("API key 7") && detail.contains("service 17"),
+            detail.contains("revoked") && detail.contains("service 17"),
             "{detail}"
         );
+    }
+
+    /// Review of #2555: an admin key's change queued behind the service lock
+    /// used to be checked again on the admin role it arrived with, so it
+    /// skipped project membership after its owner was demoted. The recheck
+    /// runs on the key's grant capped by the owner's role now: the demoted
+    /// owner holds only read in project 99, the one project the service is
+    /// linked to, and the change is refused.
+    #[tokio::test]
+    async fn a_queued_change_of_a_demoted_owners_admin_key_is_held_to_the_project() {
+        let (state, audit) = read_only_project_state();
+        let Ok(state) = Arc::try_unwrap(state) else {
+            panic!("the fresh test state has one owner");
+        };
+        let session = test_auth_context_with_role(temps_auth::Role::Admin);
+        let Some(owner) = session.user.clone() else {
+            panic!("a session context carries its user");
+        };
+        let now = chrono::Utc::now();
+        let key = temps_entities::api_keys::Model {
+            id: 7,
+            name: "deploy-bot".to_string(),
+            key_hash: "hash".to_string(),
+            key_prefix: "tk_00000".to_string(),
+            user_id: owner.id,
+            created_by_user_id: Some(owner.id),
+            role_type: "admin".to_string(),
+            permissions: None,
+            is_active: true,
+            expires_at: Some(now + chrono::Duration::days(1)),
+            last_used_at: None,
+            created_at: now,
+            updated_at: now,
+            service_id: None,
+            project_id: None,
+            environment_id: None,
+        };
+        // The key, its owner, and the owner's admin grants: none any more.
+        let keys = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![key]])
+                .append_query_results([vec![owner.clone()]])
+                .append_query_results([vec![std::collections::BTreeMap::from([(
+                    "num_items".to_string(),
+                    sea_orm::Value::BigInt(Some(0)),
+                )])]])
+                .into_connection(),
+        );
+        let state = AppState {
+            api_key_service: Arc::new(temps_auth::ApiKeyService::new(keys)),
+            ..state
+        };
+        let queued = temps_auth::AuthContext::new_api_key(
+            owner,
+            Some(temps_auth::Role::Admin),
+            None,
+            "deploy-bot".to_string(),
+            7,
+        );
+        assert!(queued.is_admin(), "authorized as an admin when it arrived");
+
+        let Err(problem) = caller_may_still_change(
+            17,
+            &queued,
+            &state,
+            temps_auth::Permission::ExternalServicesWrite,
+        )
+        .await
+        else {
+            panic!("a demoted owner's key must not skip project membership");
+        };
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        assert!(
+            audit
+                .operations
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .is_empty(),
+            "a refused change audits nothing"
+        );
+    }
+
+    /// A signed-in user deleted while their change waited behind the
+    /// service lock no longer carries it.
+    #[tokio::test]
+    async fn a_queued_change_stops_when_its_signed_in_user_was_deleted_meanwhile() {
+        let (state, _audit) = read_only_project_state();
+        let Ok(state) = Arc::try_unwrap(state) else {
+            panic!("the fresh test state has one owner");
+        };
+        // The user lookup finds no user that was not deleted.
+        let users = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<temps_entities::users::Model>::new()])
+                .into_connection(),
+        );
+        let state = AppState {
+            api_key_service: Arc::new(temps_auth::ApiKeyService::new(users)),
+            ..state
+        };
+        let session = test_auth_context_with_role(temps_auth::Role::Admin);
+
+        let Err(problem) = caller_may_still_change(
+            17,
+            &session,
+            &state,
+            temps_auth::Permission::ExternalServicesWrite,
+        )
+        .await
+        else {
+            panic!("a deleted user must not carry a queued change");
+        };
+        assert_eq!(problem.status_code, StatusCode::UNAUTHORIZED);
     }
 
     struct ListProjectAccessChecker {

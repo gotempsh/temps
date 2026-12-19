@@ -609,6 +609,49 @@ impl RecreateGuardError {
             } => *original_in_place,
         }
     }
+
+    /// This outcome as a log line or a response may say it: everything but
+    /// the error the replacement failed with
+    /// ([`RecreateGuardError::ReplacementFailed`]'s `reason`). That error
+    /// comes from the engine creating and starting the replacement and can
+    /// quote the container's output, where an image may print a write-only
+    /// value it was given. Unkeyed, no redactor recognises such a value, so
+    /// it is never written anywhere: the summary names the outcome, the
+    /// service, the container, the operation and how the rollback ended.
+    /// Every other variant is built by the guard from the container's layout,
+    /// Docker API errors and the data fingerprint, and is said in full.
+    pub fn without_replacement_output(&self) -> WithoutReplacementOutput<'_> {
+        WithoutReplacementOutput(self)
+    }
+}
+
+/// Said in place of the replacement's own error
+/// ([`RecreateGuardError::without_replacement_output`]).
+pub const REPLACEMENT_OUTPUT_WITHHELD: &str =
+    "its error is not recorded because it can quote the replacement container's output";
+
+/// [`RecreateGuardError::without_replacement_output`].
+pub struct WithoutReplacementOutput<'a>(&'a RecreateGuardError);
+
+impl std::fmt::Display for WithoutReplacementOutput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            RecreateGuardError::ReplacementFailed {
+                engine,
+                service,
+                container,
+                operation,
+                rollback,
+                reason: _,
+                original_in_place: _,
+            } => write!(
+                f,
+                "Recreating container '{container}' of {engine} service '{service}' \
+                 ({operation}) failed; {REPLACEMENT_OUTPUT_WITHHELD}. {rollback}"
+            ),
+            other => write!(f, "{other}"),
+        }
+    }
 }
 
 /// Decide whether a replacement with `replacement` storage would see the

@@ -1050,6 +1050,7 @@ impl ExternalServiceManager {
         let held = lock.lock().await;
         self.update_service_holding(service_id, request, &held)
             .await
+            .map_err(|failure| failure.error)
     }
 
     /// [`Self::update_service`] for a caller whose permission must still
@@ -1057,13 +1058,16 @@ impl ExternalServiceManager {
     /// start, recreate or other change of the service has finished and
     /// before anything is read, so a caller whose access was revoked while
     /// waiting (an unlinked project) changes nothing. Its error is returned
-    /// as is, outside the update's own result.
+    /// as is, outside the update's own result. A failed update says whether
+    /// its configuration was saved before it failed
+    /// ([`ServiceUpdateFailure::committed`]), so the caller audits every
+    /// update that changed what is stored.
     pub async fn update_service_if<E, Fut>(
         &self,
         service_id: i32,
         request: UpdateExternalServiceRequest,
         still_allowed: impl FnOnce() -> Fut,
-    ) -> Result<Result<ExternalServiceInfo, ExternalServiceError>, E>
+    ) -> Result<Result<ExternalServiceInfo, ServiceUpdateFailure>, E>
     where
         Fut: std::future::Future<Output = Result<(), E>>,
     {
@@ -1080,7 +1084,7 @@ impl ExternalServiceManager {
         service_id: i32,
         request: UpdateExternalServiceRequest,
         held: &TlsLockHeld<'_>,
-    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+    ) -> Result<ExternalServiceInfo, ServiceUpdateFailure> {
         // Refused before anything is saved: applying the change waits for no
         // upgrade, so checking only then would store a port or image the
         // running upgrade then overwrites, and report the edit as not applied.
@@ -1283,6 +1287,21 @@ impl ExternalServiceManager {
         // before the original container is stopped.
         self.persist_service_config(service_id, service_update)
             .await?;
+        // Saved: from here a failure leaves the new configuration stored.
+        self.apply_saved_update(service_id, pre_rename_instance, held)
+            .await
+            .map_err(ServiceUpdateFailure::after_commit)
+    }
+
+    /// Apply an update [`Self::update_service_holding`] has saved: stop the
+    /// container under its pre-rename name (`pre_rename_instance`, for a
+    /// rename) and recreate the service from what is now stored.
+    async fn apply_saved_update(
+        &self,
+        service_id: i32,
+        pre_rename_instance: Option<Box<dyn ExternalService>>,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         let renamed = pre_rename_instance.is_some();
 
         if let Some(old_instance) = pre_rename_instance {

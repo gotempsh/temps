@@ -675,7 +675,7 @@ impl RedisService {
                     &self.instance_name(),
                     &container_name,
                     port_drift.as_deref(),
-                    super::service_was_stopped(),
+                    super::original_after_unapplied_port(),
                 )
                 .await;
             }
