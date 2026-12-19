@@ -375,6 +375,7 @@ pub mod ingress_login_grants;
 pub mod ingress_mode;
 pub mod network_policy_profiles;
 pub mod network_policy_rules;
+pub mod network_policy_settings;
 pub mod network_policy_state;
 pub mod node_network_policy_modes;
 // ADR-055 Phase 5: deployment workload mode and node resource settings

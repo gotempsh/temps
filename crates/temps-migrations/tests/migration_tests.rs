@@ -14997,3 +14997,171 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .expect("a count")
         .try_get::<i64>("", "n")?)
 }
+
+/// `m20261221_000002_network_policy_settings`: an upgrade leaves every
+/// environment as open as it was, the default applies only to environments
+/// created after it is changed, and rolling back never widens a profile.
+#[tokio::test]
+async fn test_network_policy_settings_migration_keeps_existing_environments_open(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping network policy settings migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping network policy settings migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261221_000002_network_policy_settings";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let id_of = |sql: String| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    sql,
+                ))
+                .await?
+                .expect("a returned id");
+            anyhow::Ok(row.try_get::<i32>("", "id")?)
+        }
+    };
+    let project = id_of(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug, is_deleted, is_public_repo, attack_mode, \
+             enable_preview_environments, source_type) \
+         VALUES ('shop', 'r', 'o', '.', 'main', 'nextjs', NOW(), NOW(), 'shop', FALSE, TRUE, \
+             FALSE, FALSE, 'git') RETURNING id"
+            .to_string(),
+    )
+    .await?;
+    let environment = |slug: &str| {
+        format!(
+            "INSERT INTO environments (name, slug, subdomain, host, upstreams, project_id, \
+                 is_preview, created_at, updated_at) \
+             VALUES ('{slug}', '{slug}', 'shop-{slug}', 'shop-{slug}', '[]'::json, {project}, \
+                 FALSE, NOW(), NOW()) RETURNING id"
+        )
+    };
+    let egress_of = |environment: i32| {
+        let db = &db;
+        async move {
+            let row = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT egress FROM network_policy_profiles \
+                         WHERE subject_kind = 'deployment' AND subject_id = {environment}"
+                    ),
+                ))
+                .await?;
+            anyhow::Ok(match row {
+                Some(row) => Some(row.try_get::<Option<String>>("", "egress")?),
+                None => None,
+            })
+        }
+    };
+
+    // An environment that predates the setting.
+    let before = id_of(environment("before")).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 0);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
+    let stored = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT default_environment_egress FROM network_policy_settings WHERE id = 0"
+                .to_string(),
+        ))
+        .await?
+        .expect("the settings row is created by the migration");
+    assert_eq!(
+        stored.try_get::<String>("", "default_environment_egress")?,
+        "open",
+        "an upgraded instance keeps today's default"
+    );
+    assert_eq!(
+        egress_of(before).await?,
+        None,
+        "the migration writes no profile for an existing environment"
+    );
+
+    // Under the default nothing is written for a new environment either.
+    let open = id_of(environment("open")).await?;
+    assert_eq!(egress_of(open).await?, None);
+
+    // Only `open` and `restricted` are instance defaults.
+    assert!(db
+        .execute_unprepared(
+            "UPDATE network_policy_settings SET default_environment_egress = 'none' WHERE id = 0"
+        )
+        .await
+        .is_err());
+    // A second row cannot exist.
+    assert!(db
+        .execute_unprepared("INSERT INTO network_policy_settings (id) VALUES (1)")
+        .await
+        .is_err());
+
+    db.execute_unprepared(
+        "UPDATE network_policy_settings SET default_environment_egress = 'restricted' WHERE id = 0",
+    )
+    .await?;
+    let restricted = id_of(environment("restricted")).await?;
+    assert_eq!(
+        egress_of(restricted).await?,
+        Some(Some("restricted".to_string())),
+        "a new environment starts with the instance default"
+    );
+    assert_eq!(
+        egress_of(before).await?,
+        None,
+        "changing the default never changes an existing environment"
+    );
+    assert_eq!(egress_of(open).await?, None);
+
+    Migrator::down(&db, Some(1)).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 0);
+    assert_eq!(
+        egress_of(restricted).await?,
+        Some(Some("restricted".to_string())),
+        "rolling back keeps the profile: it never widens what an environment reaches"
+    );
+    // Environments can still be created once the trigger is gone.
+    let after_down = id_of(environment("after-down")).await?;
+    assert_eq!(egress_of(after_down).await?, None);
+
+    Migrator::up(&db, None).await?;
+    assert_eq!(tables_named(&db, "network_policy_settings").await?, 1);
+    Ok(())
+}

@@ -73,6 +73,9 @@ pub struct EffectivePolicy {
     pub inbound_links: Vec<network_policy_rules::Model>,
     /// Nodes in `enforce`; empty means nothing is enforced anywhere.
     pub enforcing_nodes: Vec<i32>,
+    /// Whether the nodes this subject runs on enforce
+    /// ([`crate::enforcement`]).
+    pub enforcement: crate::enforcement::Enforcement,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,10 +828,11 @@ impl NetworkPolicyService {
             .map_err(NetworkPolicyError::db(
                 "read the links that point at a subject",
             ))?;
+        let nodes = self.node_modes().await?;
+        let enforcement =
+            crate::enforcement::assess(subject, &self.placement(subject).await?, &nodes);
         // A stored `enforce` on a node without a live enforcer is not real.
-        let enforcing_nodes = self
-            .node_modes()
-            .await?
+        let enforcing_nodes = nodes
             .into_iter()
             .filter(|n| n.mode == NodeMode::Enforce && n.supports_enforcement)
             .map(|n| n.node_id)
@@ -839,6 +843,7 @@ impl NetworkPolicyService {
             rules,
             inbound_links,
             enforcing_nodes,
+            enforcement,
         })
     }
 

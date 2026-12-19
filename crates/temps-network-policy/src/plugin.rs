@@ -105,6 +105,9 @@ impl TempsPlugin for NetworkPolicyPlugin {
         let state = Arc::new(NetworkPolicyAppState {
             service: context.require_service::<NetworkPolicyService>(),
             audit: audit.clone(),
+            // Optional by design: without a team plugin every authorised
+            // user may access every project.
+            project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });
         let internal_access = Arc::new(InternalAccessAppState {
             service: context.require_service::<InternalAccessService>(),

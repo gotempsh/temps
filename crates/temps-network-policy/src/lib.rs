@@ -17,6 +17,7 @@
 //!
 //! [`NodeEnforcer`]: temps_workload_netpol::NodeEnforcer
 
+pub mod enforcement;
 pub mod error;
 pub mod handlers;
 pub mod idle;
@@ -26,8 +27,10 @@ pub mod node_api;
 pub mod plugin;
 pub mod recording;
 pub mod service;
+pub mod settings;
 pub mod source;
 
+pub use enforcement::{Enforcement, EnforcementNode};
 pub use error::NetworkPolicyError;
 pub use handlers::NetworkPolicyApiDoc;
 pub use internal_access::{InternalAccessApiDoc, InternalAccessService};
@@ -35,4 +38,5 @@ pub use node_api::{node_routes, NetworkPolicyNodeState};
 pub use plugin::NetworkPolicyPlugin;
 pub use recording::NodeRecordingStatus;
 pub use service::NetworkPolicyService;
+pub use settings::InstanceSettings;
 pub use source::DbPolicySource;

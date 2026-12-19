@@ -1,0 +1,440 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What is actually enforced for a workload.
+//!
+//! A profile and its rules are data: they filter traffic only on a node
+//! whose mode is `enforce` and whose enforcer is running. A node in `off` or
+//! `shadow` filters nothing, so a restricted environment placed on one is as
+//! open as before. This module answers, for one workload, "do the nodes it
+//! runs on enforce?", so the place where a profile is set can say so instead
+//! of implying protection that is not there.
+//!
+//! The answer is about the nodes, not about the profile: it reads the same
+//! for an open workload, so an operator sees it *before* restricting one.
+
+use sea_orm::{ConnectionTrait, DatabaseBackend, FromQueryResult, Statement};
+use temps_workload::{WorkloadKind, WorkloadRef};
+use temps_workload_netpol::NodeMode;
+
+use crate::error::NetworkPolicyError;
+use crate::service::{NetworkPolicyService, NodeModeEntry};
+
+/// Where an operator sets a node's mode.
+pub const NODE_MODE_SETUP_PATH: &str = "/settings/network-policy";
+
+/// One node a workload runs on (or, when it runs nowhere, could run on).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcementNode {
+    /// 0 is the control plane.
+    pub node_id: i32,
+    pub name: String,
+    /// The stored mode.
+    pub mode: NodeMode,
+    /// The mode is `enforce` and the node's enforcer is running.
+    pub enforcing: bool,
+}
+
+/// Whether a workload's network policy is in force where it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enforcement {
+    /// Every node in `nodes` enforces.
+    pub configured: bool,
+    /// Why not, worded for an operator; `None` when `configured`.
+    pub reason: Option<String>,
+    /// Where to fix it; `None` when `configured`.
+    pub setup_path: Option<String>,
+    /// Whether `nodes` is where the workload runs (`true`) or, because it
+    /// runs nowhere yet, every node it could be placed on (`false`).
+    pub placed: bool,
+    pub nodes: Vec<EnforcementNode>,
+}
+
+impl EnforcementNode {
+    fn from_entry(entry: &NodeModeEntry) -> Self {
+        Self {
+            node_id: entry.node_id,
+            name: entry.name.clone(),
+            mode: entry.mode,
+            enforcing: entry.mode == NodeMode::Enforce && entry.supports_enforcement,
+        }
+    }
+
+    /// `worker-2 (off)`, or `worker-2 (enforce, no enforcer running)` for a
+    /// stored `enforce` on a node whose agent reports none.
+    fn describe(&self) -> String {
+        if self.mode == NodeMode::Enforce && !self.enforcing {
+            format!("{} (enforce, no enforcer running)", self.name)
+        } else {
+            format!("{} ({})", self.name, self.mode.as_str())
+        }
+    }
+}
+
+/// The noun an operator knows the workload by.
+fn subject_noun(kind: WorkloadKind) -> &'static str {
+    match kind {
+        WorkloadKind::Deployment => "environment",
+        WorkloadKind::Sandbox => "sandbox",
+        WorkloadKind::Service => "service",
+        WorkloadKind::Function => "function",
+        WorkloadKind::Job => "job",
+    }
+}
+
+/// Nodes a workload can no longer be placed on.
+fn retired(entry: &NodeModeEntry) -> bool {
+    entry.status == "removed"
+}
+
+/// Assesses `subject` from the nodes it runs on (`placed_on`, node ids; 0 is
+/// the control plane) and every node's mode. Pure, so every wording is
+/// tested without a database.
+pub fn assess(subject: WorkloadRef, placed_on: &[i32], nodes: &[NodeModeEntry]) -> Enforcement {
+    let noun = subject_noun(subject.kind);
+    let placed = !placed_on.is_empty();
+    let mut listed: Vec<EnforcementNode> = if placed {
+        let mut ids: Vec<i32> = placed_on.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| {
+                nodes
+                    .iter()
+                    .find(|n| n.node_id == id)
+                    .map(EnforcementNode::from_entry)
+                    // A row that is gone cannot be enforcing: reported, not
+                    // skipped, so a stale placement never reads as protected.
+                    .unwrap_or_else(|| EnforcementNode {
+                        node_id: id,
+                        name: format!("node {id}"),
+                        mode: NodeMode::Off,
+                        enforcing: false,
+                    })
+            })
+            .collect()
+    } else {
+        nodes
+            .iter()
+            .filter(|n| !retired(n))
+            .map(EnforcementNode::from_entry)
+            .collect()
+    };
+    listed.sort_by_key(|n| n.node_id);
+
+    let open: Vec<String> = listed
+        .iter()
+        .filter(|n| !n.enforcing)
+        .map(EnforcementNode::describe)
+        .collect();
+    if open.is_empty() && !listed.is_empty() {
+        return Enforcement {
+            configured: true,
+            reason: None,
+            setup_path: None,
+            placed,
+            nodes: listed,
+        };
+    }
+    let reason = if listed.is_empty() {
+        format!("No node is available to enforce this {noun}'s network policy.")
+    } else if placed {
+        format!(
+            "This {noun} runs on {}, where network policy is not enforced: its profile and \
+             rules are stored but filter nothing there. Set the node's mode to Enforce.",
+            open.join(", ")
+        )
+    } else {
+        format!(
+            "This {noun} is not running yet, and {} of {} nodes do not enforce network policy \
+             ({}). Placed on one of them, its profile and rules filter nothing. Set every node's \
+             mode to Enforce.",
+            open.len(),
+            listed.len(),
+            open.join(", ")
+        )
+    };
+    Enforcement {
+        configured: false,
+        reason: Some(reason),
+        setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
+        placed,
+        nodes: listed,
+    }
+}
+
+/// Assesses the whole instance: what a workload created now would get,
+/// wherever it is placed. Used where an instance-wide default is set.
+pub fn assess_instance(nodes: &[NodeModeEntry]) -> Enforcement {
+    let listed: Vec<EnforcementNode> = nodes
+        .iter()
+        .filter(|n| !retired(n))
+        .map(EnforcementNode::from_entry)
+        .collect();
+    let open: Vec<String> = listed
+        .iter()
+        .filter(|n| !n.enforcing)
+        .map(EnforcementNode::describe)
+        .collect();
+    if open.is_empty() && !listed.is_empty() {
+        return Enforcement {
+            configured: true,
+            reason: None,
+            setup_path: None,
+            placed: false,
+            nodes: listed,
+        };
+    }
+    Enforcement {
+        configured: false,
+        reason: Some(format!(
+            "{} of {} nodes do not enforce network policy ({}). A restricted environment \
+             placed on one of them reaches everything an open one does. Set every node's mode \
+             to Enforce.",
+            open.len(),
+            listed.len(),
+            open.join(", ")
+        )),
+        setup_path: Some(NODE_MODE_SETUP_PATH.to_string()),
+        placed: false,
+        nodes: listed,
+    }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct PlacementRow {
+    node_id: i32,
+}
+
+/// The nodes a deployment's live containers are on; a `NULL` node is the
+/// control plane.
+const ENVIRONMENT_PLACEMENT_SQL: &str = "\
+    SELECT DISTINCT COALESCE(dc.node_id, 0) AS node_id \
+    FROM deployment_containers dc \
+    JOIN deployments d ON d.id = dc.deployment_id \
+    WHERE d.environment_id = $1 AND dc.deleted_at IS NULL";
+
+const SANDBOX_PLACEMENT_SQL: &str = "\
+    SELECT COALESCE(node_id, 0) AS node_id \
+    FROM sandboxes WHERE id = $1 AND status <> 'destroyed'";
+
+/// A clustered service runs where its members are; a standalone one where
+/// its own row says.
+const SERVICE_PLACEMENT_SQL: &str = "\
+    SELECT DISTINCT COALESCE(sm.node_id, 0) AS node_id \
+    FROM service_members sm \
+    WHERE sm.service_id = $1 AND sm.status NOT IN ('stopped', 'failed') \
+    UNION \
+    SELECT COALESCE(es.node_id, 0) AS node_id \
+    FROM external_services es \
+    WHERE es.id = $1 \
+      AND NOT EXISTS (SELECT 1 FROM service_members sm WHERE sm.service_id = es.id)";
+
+impl NetworkPolicyService {
+    /// The nodes `subject` runs on. Empty when it runs nowhere, and for a
+    /// kind whose placement the database does not record (a function, a
+    /// job): both are then assessed against every node.
+    pub(crate) async fn placement(
+        &self,
+        subject: WorkloadRef,
+    ) -> Result<Vec<i32>, NetworkPolicyError> {
+        let sql = match subject.kind {
+            WorkloadKind::Deployment => ENVIRONMENT_PLACEMENT_SQL,
+            WorkloadKind::Sandbox => SANDBOX_PLACEMENT_SQL,
+            WorkloadKind::Service => SERVICE_PLACEMENT_SQL,
+            WorkloadKind::Function | WorkloadKind::Job => return Ok(Vec::new()),
+        };
+        // These tables key on INTEGER.
+        let Ok(id) = i32::try_from(subject.id) else {
+            return Ok(Vec::new());
+        };
+        let rows = PlacementRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            [id.into()],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(NetworkPolicyError::db("list the nodes a workload runs on"))?;
+        Ok(rows.into_iter().map(|row| row.node_id).collect())
+    }
+
+    /// Whether `subject`'s network policy is in force where it runs.
+    pub async fn enforcement(
+        &self,
+        subject: WorkloadRef,
+    ) -> Result<Enforcement, NetworkPolicyError> {
+        let placed_on = self.placement(subject).await?;
+        let nodes = self.node_modes().await?;
+        Ok(assess(subject, &placed_on, &nodes))
+    }
+
+    /// An environment's effective policy, for a caller authorized on
+    /// `project_id` only: the environment must belong to that project, so a
+    /// caller cannot read another project's environment by passing its id.
+    pub async fn environment_policy(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<crate::service::EffectivePolicy, NetworkPolicyError> {
+        let owned = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 FROM environments \
+                 WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
+                [environment_id.into(), project_id.into()],
+            ))
+            .await
+            .map_err(NetworkPolicyError::db(
+                "check that an environment belongs to a project",
+            ))?
+            .is_some();
+        if !owned {
+            return Err(NetworkPolicyError::EnvironmentNotFound {
+                project_id,
+                environment_id,
+            });
+        }
+        self.effective(WorkloadRef::new(
+            WorkloadKind::Deployment,
+            i64::from(environment_id),
+        ))
+        .await
+    }
+
+    /// Whether every node enforces: what a new workload gets wherever it is
+    /// placed.
+    pub async fn instance_enforcement(&self) -> Result<Enforcement, NetworkPolicyError> {
+        Ok(assess_instance(&self.node_modes().await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(node_id: i32, name: &str, mode: NodeMode, supports: bool) -> NodeModeEntry {
+        NodeModeEntry {
+            node_id,
+            name: name.to_string(),
+            role: if node_id == 0 { "control" } else { "worker" }.to_string(),
+            status: "active".to_string(),
+            mode,
+            supports_enforcement: supports,
+            enforcement_unavailable_reason: None,
+            backend: None,
+        }
+    }
+
+    fn environment(id: i64) -> WorkloadRef {
+        WorkloadRef::new(WorkloadKind::Deployment, id)
+    }
+
+    #[test]
+    fn a_workload_on_enforcing_nodes_is_configured() {
+        let nodes = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(4, "worker-1", NodeMode::Off, true),
+        ];
+        let result = assess(environment(1), &[0], &nodes);
+        assert!(result.configured);
+        assert!(result.placed);
+        assert_eq!(result.reason, None);
+        assert_eq!(result.setup_path, None);
+        assert_eq!(result.nodes.len(), 1, "only the node it runs on is listed");
+        assert!(result.nodes[0].enforcing);
+    }
+
+    #[test]
+    fn a_workload_on_an_off_node_says_which_node_and_where_to_fix_it() {
+        let nodes = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(4, "worker-1", NodeMode::Off, true),
+        ];
+        let result = assess(environment(1), &[4, 0, 4], &nodes);
+        assert!(!result.configured);
+        assert_eq!(result.nodes.len(), 2, "a node is listed once");
+        let reason = result.reason.expect("a reason");
+        assert!(
+            reason.contains("This environment runs on worker-1 (off)"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("control-plane"),
+            "an enforcing node is not blamed: {reason}"
+        );
+        assert_eq!(result.setup_path.as_deref(), Some(NODE_MODE_SETUP_PATH));
+    }
+
+    #[test]
+    fn shadow_is_not_enforcing() {
+        let nodes = [node(0, "control-plane", NodeMode::Shadow, true)];
+        let result = assess(environment(1), &[0], &nodes);
+        assert!(!result.configured);
+        assert!(result
+            .reason
+            .is_some_and(|r| r.contains("control-plane (shadow)")));
+    }
+
+    #[test]
+    fn a_stored_enforce_without_an_enforcer_is_not_enforcing() {
+        let nodes = [node(4, "worker-1", NodeMode::Enforce, false)];
+        let result = assess(WorkloadRef::new(WorkloadKind::Sandbox, 2), &[4], &nodes);
+        assert!(!result.configured);
+        let reason = result.reason.expect("a reason");
+        assert!(
+            reason.contains("This sandbox runs on worker-1 (enforce, no enforcer running)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_node_that_is_gone_never_reads_as_protected() {
+        let nodes = [node(0, "control-plane", NodeMode::Enforce, true)];
+        let result = assess(environment(1), &[9], &nodes);
+        assert!(!result.configured);
+        assert_eq!(result.nodes[0].name, "node 9");
+        assert!(!result.nodes[0].enforcing);
+    }
+
+    #[test]
+    fn a_workload_that_runs_nowhere_is_assessed_against_every_node() {
+        let mut removed = node(7, "old", NodeMode::Off, false);
+        removed.status = "removed".to_string();
+        let nodes = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(4, "worker-1", NodeMode::Off, true),
+            removed,
+        ];
+        let result = assess(environment(1), &[], &nodes);
+        assert!(!result.configured);
+        assert!(!result.placed);
+        assert_eq!(result.nodes.len(), 2, "a removed node is not a placement");
+        let reason = result.reason.expect("a reason");
+        assert!(reason.contains("is not running yet"), "{reason}");
+        assert!(reason.contains("1 of 2 nodes"), "{reason}");
+
+        let all = [node(0, "control-plane", NodeMode::Enforce, true)];
+        assert!(assess(environment(1), &[], &all).configured);
+    }
+
+    #[test]
+    fn the_instance_is_configured_only_when_every_node_enforces() {
+        let nodes = [
+            node(0, "control-plane", NodeMode::Enforce, true),
+            node(4, "worker-1", NodeMode::Shadow, true),
+        ];
+        let result = assess_instance(&nodes);
+        assert!(!result.configured);
+        assert!(result
+            .reason
+            .is_some_and(|r| r.contains("1 of 2 nodes") && r.contains("worker-1 (shadow)")));
+        assert_eq!(result.setup_path.as_deref(), Some(NODE_MODE_SETUP_PATH));
+
+        let enforcing = [node(0, "control-plane", NodeMode::Enforce, true)];
+        let result = assess_instance(&enforcing);
+        assert!(result.configured);
+        assert_eq!((result.reason, result.setup_path), (None, None));
+    }
+}
