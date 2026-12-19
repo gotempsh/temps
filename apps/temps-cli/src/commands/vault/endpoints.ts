@@ -34,6 +34,7 @@ import {
   listAccessSessionsGeneral,
   listAccessVaults,
   listAccessVaultsGeneral,
+  listVaultAccessEvents,
   listVaultLinks,
   projectAccessVaults,
   revokeAccessSession,
@@ -115,6 +116,21 @@ export function registerVaultEndpoints(program: Command): void {
       page_size: 'int',
       vault_id: 'string',
       sandbox_id: { kind: 'string', help: "Filter by the sandbox's public ID; ownership still applies" },
+    },
+  })
+
+  endpoint(group, listVaultAccessEvents, {
+    name: "access-log",
+    description: "List requests sandboxes made with vault credentials, newest first (instance admins; sandboxes on worker nodes are not logged yet)",
+    query: {
+      vault_id: { kind: 'string', help: "Only this vault's requests" },
+      sandbox_id: { kind: 'string', help: "Only this sandbox's requests, by its public ID" },
+      consumer_id: { kind: 'string', help: "Only this consumer's requests, e.g. consumer_sandbox_42" },
+      outcome: { kind: 'string', help: "success, denied or failure" },
+      since: { kind: 'string', help: "From this time, ISO 8601 (e.g. 2026-12-17T00:00:00Z)" },
+      until: { kind: 'string', help: "Before this time, ISO 8601" },
+      page: 'int',
+      page_size: 'int',
     },
   })
 

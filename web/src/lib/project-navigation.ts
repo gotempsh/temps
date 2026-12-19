@@ -230,8 +230,14 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
         aliases: ['logs'],
       },
       // Logs received over OTLP. Named for the protocol: "Telemetry"
-      // also named the ingest settings.
-      { title: 'OpenTelemetry', icon: Radio, url: 'telemetry-logs' },
+      // also named the ingest settings. A list that can show "All
+      // environments", which is where a log with no environment label is.
+      {
+        title: 'OpenTelemetry',
+        icon: Radio,
+        url: 'telemetry-logs',
+        environmentScope: 'all',
+      },
     ],
   },
   {

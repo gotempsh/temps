@@ -1522,7 +1522,7 @@ async fn build_summary_responses(
         (status = 401, description = "Unauthorized"),
         (status = 422, description = "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows"),
         (status = 500, description = "Internal server error"),
-        (status = 502, description = "The project stores no clone URL and its git connection could not look up the project's repository", body = temps_core::problemdetails::ProblemDetails)
+        (status = 502, description = "The project's git connection could not look up the project's repository", body = temps_core::problemdetails::ProblemDetails)
     ),
     security(("bearer_auth" = []))
 )]
