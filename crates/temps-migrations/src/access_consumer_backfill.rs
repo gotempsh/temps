@@ -151,7 +151,7 @@ pub(crate) async fn backfill_in_batches(
 }
 
 /// Older schemas (and a downgraded one) have no reference column.
-async fn references_present(db: &DatabaseConnection) -> Result<bool, DbErr> {
+pub(crate) async fn references_present(db: &DatabaseConnection) -> Result<bool, DbErr> {
     let row = db
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,

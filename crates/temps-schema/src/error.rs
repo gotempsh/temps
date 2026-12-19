@@ -44,6 +44,14 @@ pub enum SchemaError {
         #[source]
         source: sea_orm::DbErr,
     },
+    #[error(
+        "Failed to add the consumer and revision foreign keys of access sessions and grants \
+         (access_grants, access_sessions): {source}"
+    )]
+    AccessReferenceForeignKeys {
+        #[source]
+        source: sea_orm::DbErr,
+    },
     #[error(transparent)]
     LockSlotsExhausted(Box<LockSlotsExhausted>),
 
@@ -67,7 +75,8 @@ impl From<SchemaError> for ServiceError {
             | SchemaError::VaultConstraint { .. }
             | SchemaError::VaultAuditBackfill { .. }
             | SchemaError::AccessFoundationBackfill { .. }
-            | SchemaError::AccessConsumerBackfill { .. }) => {
+            | SchemaError::AccessConsumerBackfill { .. }
+            | SchemaError::AccessReferenceForeignKeys { .. }) => {
                 ServiceError::Database(error.to_string())
             }
             // A server setting the operator has to change.

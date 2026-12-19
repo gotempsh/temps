@@ -11,20 +11,24 @@
 //!   (ADR-103 did the same for runtime records). Triggers, indexes and foreign
 //!   keys follow the renamed tables; the trigger functions that named the old
 //!   tables are rewritten to the new names.
-//! - `access_grants` and `access_sessions` get `access_consumer_id`, a foreign
-//!   key to `access_consumers`. Sessions already have a `consumer_id` column
-//!   (the sandbox's public ID, still read by the previous binary), hence the
-//!   longer name. A trigger fills it for rows the previous binary inserts;
-//!   existing rows are filled afterwards in committed batches
+//! - `access_grants` and `access_sessions` get `access_consumer_id`, which
+//!   references `access_consumers`. Sessions already have a `consumer_id`
+//!   column (the sandbox's public ID, still read by the previous binary),
+//!   hence the longer name. A trigger fills it for rows the previous binary
+//!   inserts; existing rows are filled afterwards in committed batches
 //!   (`backfill_access_consumer_references`), never under this migration's
 //!   locks.
 //! - A grant's `(service_id, service_version)` references the service
 //!   revision it enforces and a session's `(bundle_id, bundle_version)` the
-//!   bundle revision it was approved for. Phase 1 recorded a revision for every
-//!   version an existing grant or session uses, and the foreign keys protect
-//!   every existing row from deletion, so both hold for all history. They are
-//!   added `NOT VALID` (enforced for every new write at once) and validated by
-//!   the post-migration maintenance, under write-compatible locks.
+//!   bundle revision it was approved for.
+//! - None of these three references is a foreign key yet when this migration
+//!   commits. The consumers and revisions they point at are written by the
+//!   foundation copy, which runs after the upgrade commits, so a foreign key
+//!   added here would refuse a new grant or session for a sandbox, service
+//!   or bundle the copy has not reached. The step that follows the copy adds
+//!   them `NOT VALID` and validates them ([`add_post_copy_foreign_keys`]);
+//!   until then the readers fall back to the deterministic consumer ID and
+//!   the live service or bundle.
 //! - Revisions become strict: a content change without a new version is
 //!   refused instead of amending the recorded revision.
 //! - `access_consumers` gains the `api_key` kind (ADR-132). Nothing issues
@@ -41,9 +45,11 @@ use sea_orm_migration::prelude::*;
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
-/// Constraints added `NOT VALID` here and validated after the migration
-/// commits, as (constraint, table).
+/// Constraints added `NOT VALID`, here or by [`add_post_copy_foreign_keys`],
+/// and validated after the foundation copy completes, as (constraint, table).
 pub const ACCESS_REFERENCE_CONSTRAINTS: &[(&str, &str)] = &[
+    ("access_grants_access_consumer_id_fkey", "access_grants"),
+    ("access_sessions_access_consumer_id_fkey", "access_sessions"),
     ("access_grants_service_revision", "access_grants"),
     ("access_grants_consumer_matches", "access_grants"),
     ("access_sessions_bundle_revision", "access_sessions"),
@@ -52,6 +58,71 @@ pub const ACCESS_REFERENCE_CONSTRAINTS: &[(&str, &str)] = &[
     ("access_consumer_target", "access_consumers"),
     ("access_consumer_id", "access_consumers"),
 ];
+
+/// The foreign keys added once the foundation copy is complete, as
+/// (constraint, table, definition). `down` drops each with its column or by
+/// name, so it is correct whether or not they were added yet.
+pub const POST_COPY_FOREIGN_KEYS: &[(&str, &str, &str)] = &[
+    (
+        "access_grants_access_consumer_id_fkey",
+        "access_grants",
+        "FOREIGN KEY (access_consumer_id) REFERENCES access_consumers(id) ON DELETE CASCADE",
+    ),
+    (
+        "access_sessions_access_consumer_id_fkey",
+        "access_sessions",
+        "FOREIGN KEY (access_consumer_id) REFERENCES access_consumers(id) ON DELETE CASCADE",
+    ),
+    (
+        "access_grants_service_revision",
+        "access_grants",
+        "FOREIGN KEY (service_id, service_version) \
+         REFERENCES access_service_revisions(service_id, revision)",
+    ),
+    (
+        "access_sessions_bundle_revision",
+        "access_sessions",
+        "FOREIGN KEY (bundle_id, bundle_version) \
+         REFERENCES access_bundle_revisions(bundle_id, revision)",
+    ),
+];
+
+/// Add the [`POST_COPY_FOREIGN_KEYS`] missing from the schema, `NOT VALID`:
+/// enforced for every write from then on, and validated separately against
+/// existing rows. Call only once the foundation copy is complete. Each is one
+/// short transaction (`SHARE ROW EXCLUSIVE` on both tables, which lets reads
+/// through) bounded by a lock timeout; a rerun skips what is there. Returns
+/// false, adding nothing, on a schema without this migration's columns.
+pub async fn add_post_copy_foreign_keys(db: &sea_orm::DatabaseConnection) -> Result<bool, DbErr> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    if !crate::access_consumer_backfill::references_present(db).await? {
+        return Ok(false);
+    }
+    for &(constraint, table, definition) in POST_COPY_FOREIGN_KEYS {
+        let tx = db.begin().await?;
+        tx.execute_unprepared("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='60s'")
+            .await?;
+        let present = tx
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM pg_constraint \
+                  WHERE conrelid = to_regclass($1) AND conname = $2) AS present",
+                [table.into(), constraint.into()],
+            ))
+            .await?
+            .map(|row| row.try_get::<bool>("", "present"))
+            .transpose()?
+            .unwrap_or(false);
+        if !present {
+            tx.execute_unprepared(&format!(
+                "ALTER TABLE {table} ADD CONSTRAINT {constraint} {definition} NOT VALID"
+            ))
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(true)
+}
 
 /// The columns of the old tables, exactly as the previous binary knows them.
 const GRANT_COLUMNS: &str = "id, project_id, service_id, sandbox_id, service_version, \
@@ -150,10 +221,11 @@ DO $$ DECLARE definition text; BEGIN
  END LOOP;
 END $$;
 
-ALTER TABLE access_grants ADD COLUMN IF NOT EXISTS access_consumer_id text
- REFERENCES access_consumers(id) ON DELETE CASCADE;
-ALTER TABLE access_sessions ADD COLUMN IF NOT EXISTS access_consumer_id text
- REFERENCES access_consumers(id) ON DELETE CASCADE;
+-- The foreign keys of this column and of the revision references point at
+-- rows the foundation copy writes after the upgrade commits, so they are
+-- added by the step that follows that copy (`POST_COPY_FOREIGN_KEYS`).
+ALTER TABLE access_grants ADD COLUMN IF NOT EXISTS access_consumer_id text;
+ALTER TABLE access_sessions ADD COLUMN IF NOT EXISTS access_consumer_id text;
 ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_consumer_matches;
 ALTER TABLE access_grants ADD CONSTRAINT access_grants_consumer_matches CHECK (
  access_consumer_id IS NULL OR sandbox_id IS NULL
@@ -162,14 +234,6 @@ ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_consumer_m
 ALTER TABLE access_sessions ADD CONSTRAINT access_sessions_consumer_matches CHECK (
  access_consumer_id IS NULL OR sandbox_id IS NULL
  OR access_consumer_id = 'consumer_sandbox_' || sandbox_id) NOT VALID;
-ALTER TABLE access_grants DROP CONSTRAINT IF EXISTS access_grants_service_revision;
-ALTER TABLE access_grants ADD CONSTRAINT access_grants_service_revision
- FOREIGN KEY (service_id, service_version)
- REFERENCES access_service_revisions(service_id, revision) NOT VALID;
-ALTER TABLE access_sessions DROP CONSTRAINT IF EXISTS access_sessions_bundle_revision;
-ALTER TABLE access_sessions ADD CONSTRAINT access_sessions_bundle_revision
- FOREIGN KEY (bundle_id, bundle_version)
- REFERENCES access_bundle_revisions(bundle_id, revision) NOT VALID;
 
 -- Rows the previous binary inserts name only their sandbox.
 CREATE OR REPLACE FUNCTION access_fill_consumer() RETURNS trigger
@@ -511,7 +575,10 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
             strings(&db, "SELECT conname::text FROM pg_constraint WHERE conrelid='access_consumers'::regclass AND NOT convalidated ORDER BY 1").await,
             ["access_consumer_id", "access_consumer_target", "access_consumers_api_key_id_fkey"]
         );
-        // The references hold for all history, so maintenance can validate them.
+        // The references hold for all history, so once the foreign keys are
+        // added the maintenance can validate them.
+        assert!(add_post_copy_foreign_keys(&db).await.unwrap());
+        assert!(add_post_copy_foreign_keys(&db).await.unwrap(), "a rerun skips them");
         for (constraint, table) in ACCESS_REFERENCE_CONSTRAINTS {
             db.execute_unprepared(&format!("ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"))
                 .await
@@ -678,6 +745,94 @@ INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,con
     /// Both the strict revision triggers and the amending ones the downgrade
     /// restores date a revision by its row's save, the date the foundation's
     /// backfill gives it, so a rollback through the foundation keeps it.
+    /// Records from before the foundation upgrade have no consumer or revision
+    /// row until the copy reaches them. A grant or session written for one
+    /// meanwhile, by either binary, is not refused; the foreign keys come once
+    /// the copy is complete, and both downgrades work before and after.
+    #[tokio::test]
+    async fn writes_before_the_foundation_copy_completes_are_not_refused() {
+        use super::super::m20261221_000001_access_data_model_foundation::Migration as Foundation;
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model writes before the copy: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        Foundation.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        let foreign_keys = format!(
+            "SELECT conname::text FROM pg_constraint WHERE contype = 'f' AND conname IN ({}) ORDER BY 1",
+            POST_COPY_FOREIGN_KEYS
+                .iter()
+                .map(|(name, _, _)| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+
+        for round in ["before the copy", "after the copy"] {
+            Foundation.up(&manager).await.unwrap();
+            Migration.up(&manager).await.unwrap();
+            assert!(crate::access_foundation_copy_pending(&db).await.unwrap());
+            assert!(
+                strings(&db, "SELECT id FROM access_consumers WHERE sandbox_id = 9951").await.is_empty(),
+                "the copy has not reached the sandbox"
+            );
+            assert!(strings(&db, &foreign_keys).await.is_empty(), "{round}");
+
+            // The previous binary approves through the old names, at the
+            // service's current version, for a sandbox and a bundle the copy
+            // has not reached; the new binary writes the consumer reference.
+            db.execute_unprepared(&format!(
+                r#"INSERT INTO sandbox_service_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at)
+                   VALUES('grant_early_{0}',9951,'svc_refs',9951,2,'{{"v":2}}',9951,now()+interval '1 hour');
+                   INSERT INTO access_sessions(id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at)
+                   VALUES('session_early_{0}','vault_refs','bundle_refs','Refs',1,'sandbox','sbx_refs_one',9951,9951,'{{}}',ARRAY['grant_early_{0}'],now(),now()+interval '1 hour');
+                   INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,expires_at,access_consumer_id)
+                   VALUES('grant_new_{0}',9951,'svc_refs',9952,2,'{{"v":2}}',now()+interval '1 hour','consumer_sandbox_9952')"#,
+                round.len()
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("a write {round} was refused: {e}"));
+
+            if round == "after the copy" {
+                assert!(crate::backfill_access_foundation(&db).await.unwrap().complete);
+                crate::backfill_access_consumer_references(&db).await.unwrap();
+                assert!(add_post_copy_foreign_keys(&db).await.unwrap());
+                for (constraint, table) in ACCESS_REFERENCE_CONSTRAINTS {
+                    db.execute_unprepared(&format!(
+                        "ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
+                    ))
+                    .await
+                    .unwrap_or_else(|e| panic!("{constraint} does not hold: {e}"));
+                }
+                assert_eq!(
+                    strings(&db, &foreign_keys).await.len(),
+                    POST_COPY_FOREIGN_KEYS.len()
+                );
+                // Now enforced: a grant for a version never recorded is refused.
+                assert!(db
+                    .execute_unprepared(
+                        r#"INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,expires_at)
+                           VALUES('grant_unrecorded',9951,'svc_refs',9951,7,'{}',now()+interval '1 hour')"#,
+                    )
+                    .await
+                    .is_err());
+            }
+
+            // Both downgrades work with the foreign keys added or not.
+            Migration.down(&manager).await.unwrap();
+            Foundation.down(&manager).await.unwrap();
+            assert!(strings(&db, &foreign_keys).await.is_empty(), "{round}");
+        }
+        test.cleanup().await;
+    }
+
     #[tokio::test]
     async fn revisions_are_dated_by_their_row_save_before_and_after_the_downgrade() {
         if !temps_test_utils::external_database_configured()

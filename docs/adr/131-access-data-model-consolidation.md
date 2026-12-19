@@ -318,13 +318,24 @@ compares the two merges; only merging branches that are up to date with
     `access_service_revisions` and `(bundle_id, bundle_version)` to
     `access_bundle_revisions`. No new columns are needed, and the previous
     binary writes them unchanged. Phase 1's copy records a revision for
-    every version in use, so once it is complete they hold for all history;
-    they are added `NOT VALID` and validated after the migration, in one
-    step with the consumer fill: copy, then fill, then validate, each once
-    the one before is complete (`run_access_data_model_backfill_until`, run
-    by `temps migrate` and detached at startup). Validating them with the
-    other post-migration maintenance, as first written, could run before
-    the copy finished and fail on rows it had not reached.
+    every version in use, so once it is complete they hold for all history.
+  - None of the three is a foreign key when the migration commits. Phase 1's
+    copy runs after the upgrade commits, so until it reaches a sandbox,
+    service or bundle from before the upgrade, that record has no consumer
+    or revision row: a foreign key added by the migration (even `NOT
+    VALID`, which still checks every new row) would refuse every new grant
+    or session for it, from either binary. The foreign keys are added `NOT
+    VALID` and validated by the step that follows the copy instead: copy,
+    then fill, then add the foreign keys, then validate, each once the one
+    before is complete (`run_access_data_model_backfill_until`, run by
+    `temps migrate` and detached at startup). The migration's `down` drops
+    them by name or with their column, so it works before and after they
+    are added.
+  - Until the copy reaches a record, the new binary's readers use what the
+    copy will write: the deterministic consumer ID `consumer_sandbox_<id>`,
+    and the live service or bundle when it is still at the version asked
+    for. Any other missing consumer or revision once the copy is complete
+    is a broken invariant and an error.
   - `access_grants.session_id` is left to phase 3, with the arrays.
 - `sandbox_service_grants` is renamed to `access_grants` and
   `sandbox_access_services` to `access_services`. A writable view keeps the

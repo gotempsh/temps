@@ -52,8 +52,8 @@ pub struct AccessDataModelBackfillSummary {
 
 /// The access data model's work after the migrations commit, in order: copy
 /// what predates the foundation migration, then fill the consumer reference
-/// of older sessions and grants, then validate phase 2's references against
-/// existing rows. Each step relies on the one before (the references point
+/// of older sessions and grants, then add phase 2's foreign keys and
+/// validate its references against existing rows. Each step relies on the one before (the references point
 /// at the copied consumers and revisions), so a later step never starts
 /// before the earlier one is complete. Checks `stop` between batches and
 /// between steps; a batch already started always commits or rolls back
@@ -85,6 +85,12 @@ pub async fn run_access_data_model_backfill_until(
     }
     if stop() {
         summary.stopped = true;
+        return Ok(summary);
+    }
+    let present = temps_migrations::add_post_copy_foreign_keys(db)
+        .await
+        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?;
+    if !present {
         return Ok(summary);
     }
     validate_access_references(db).await?;

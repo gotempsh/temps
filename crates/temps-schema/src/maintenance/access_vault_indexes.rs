@@ -324,7 +324,9 @@ mod tests {
             .map(|c| c.0)
             .collect();
         let unvalidated: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND NOT c.convalidated").bind(&constraints).fetch_one(&mut *connection).await.unwrap();
-        assert_eq!(unvalidated, constraints.len() as i64);
+        // Phase 2's foreign keys are added only after the foundation copy.
+        let added_later = temps_migrations::POST_COPY_FOREIGN_KEYS.len();
+        assert_eq!(unvalidated, (constraints.len() - added_later) as i64);
         build(&mut connection, &|_| {}).await.unwrap();
         build(&mut connection, &|_| {}).await.unwrap();
         let validated_sql = "SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname=current_schema() AND c.conname=ANY($1) AND c.convalidated";
