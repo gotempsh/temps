@@ -12897,6 +12897,7 @@ Query log records with optional filters
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <n>` | Project ID [required] | - | No |
+| `--environment-id <n>` | Filter by environment ID | - | No |
 | `--severity <value>` | Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL) | - | No |
 | `--service-name <value>` | Filter by service name | - | No |
 | `--search <value>` | Full-text search in log body (ILIKE) | - | No |

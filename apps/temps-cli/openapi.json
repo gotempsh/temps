@@ -161463,6 +161463,16 @@
             }
           },
           {
+            "description": "Only this environment's logs: by the log's deployment, or for a log with no deployment (an External project) by its deployment.environment resource attribute matching the environment's name or slug, ignoring case; also the outbound connections the platform records for the environment",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
             "description": "Filter by severity (TRACE, DEBUG, INFO, WARN, ERROR, FATAL)",
             "in": "query",
             "name": "severity",
@@ -163838,6 +163848,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -163951,6 +163971,16 @@
             },
             "description": "Missing or invalid API key"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -164063,6 +164093,16 @@
               }
             },
             "description": "Missing or invalid API key"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The path's environment or deployment is outside the token's scope, or not where the path says"
           },
           "413": {
             "content": {

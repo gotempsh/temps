@@ -909,8 +909,8 @@ async fn global_trace_pages_sort_and_paginate_across_projects_without_fanout() {
 async fn cloud_global_summaries_apply_offset_after_aggregation() {
     use temps_otel::storage::global_traces::{self, GlobalTraceQuery, TraceReadScope};
     let Some(h) = harness().await else { return };
-    h.probe.query("CREATE TABLE IF NOT EXISTS telemetry_spans (project_ref String, trace_id String, span_id String, parent_span_id String, name String, service_name String, environment String, span_kind String, status_code String, ts DateTime64(3), duration_ms Float64) ENGINE=Memory").execute().await.unwrap();
-    h.probe.query("INSERT INTO telemetry_spans SELECT if(number%2=0,'scope-a','scope-b'), concat('cloud-',toString(number)), 'root', '', 'GET /items', 'api', 'production', 'SERVER', 'OK', fromUnixTimestamp64Milli(1700000000000-number*1000), toFloat64(number+1) FROM numbers(45)").execute().await.unwrap();
+    h.probe.query("CREATE TABLE IF NOT EXISTS telemetry_spans (project_ref String, trace_id String, span_id String, parent_span_id String, name String, service_name String, environment String, span_kind String, status_code String, ts DateTime64(3), duration_ms Float64, attributes Map(LowCardinality(String), String)) ENGINE=Memory").execute().await.unwrap();
+    h.probe.query("INSERT INTO telemetry_spans (project_ref, trace_id, span_id, parent_span_id, name, service_name, environment, span_kind, status_code, ts, duration_ms) SELECT if(number%2=0,'scope-a','scope-b'), concat('cloud-',toString(number)), 'root', '', 'GET /items', 'api', 'production', 'SERVER', 'OK', fromUnixTimestamp64Milli(1700000000000-number*1000), toFloat64(number+1) FROM numbers(45)").execute().await.unwrap();
     let from = chrono::DateTime::from_timestamp_millis(1699999900000).unwrap();
     let to = chrono::DateTime::from_timestamp_millis(1700000000001).unwrap();
     let q = GlobalTraceQuery {
@@ -968,7 +968,7 @@ async fn cloud_global_summaries_apply_offset_after_aggregation() {
     // Membership remains window-bounded, but a qualifying trace's values use
     // all of its Cloud-held spans so they match local lifetime summaries in a
     // mixed-source merge.
-    h.probe.query("INSERT INTO telemetry_spans VALUES ('scope-a', 'cloud-0', 'late-child', 'root', 'child outside window', 'worker', 'production', 'INTERNAL', 'ERROR', fromUnixTimestamp64Milli(1699999800000), 999.0)").execute().await.unwrap();
+    h.probe.query("INSERT INTO telemetry_spans (project_ref, trace_id, span_id, parent_span_id, name, service_name, environment, span_kind, status_code, ts, duration_ms) VALUES ('scope-a', 'cloud-0', 'late-child', 'root', 'child outside window', 'worker', 'production', 'INTERNAL', 'ERROR', fromUnixTimestamp64Milli(1699999800000), 999.0)").execute().await.unwrap();
     let mut lifetime = q;
     lifetime.filter.offset = Some(0);
     lifetime.filter.limit = Some(100);
@@ -1000,7 +1000,7 @@ async fn cloud_global_summaries_apply_offset_after_aggregation() {
     assert!(page.data.is_empty());
     assert_eq!(page.total, 45);
 
-    h.probe.query("INSERT INTO telemetry_spans SELECT 'scope-a', concat('over-budget-', toString(number)), 'root', '', 'GET /bulk', 'api', 'production', 'SERVER', 'OK', fromUnixTimestamp64Milli(1700000000000-number), 1.0 FROM numbers(5001)").execute().await.unwrap();
+    h.probe.query("INSERT INTO telemetry_spans (project_ref, trace_id, span_id, parent_span_id, name, service_name, environment, span_kind, status_code, ts, duration_ms) SELECT 'scope-a', concat('over-budget-', toString(number)), 'root', '', 'GET /bulk', 'api', 'production', 'SERVER', 'OK', fromUnixTimestamp64Milli(1700000000000-number), 1.0 FROM numbers(5001)").execute().await.unwrap();
     let stream = global_traces::clickhouse(&h.probe, &lifetime, Some(&refs))
         .await
         .unwrap();
