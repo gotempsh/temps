@@ -42,10 +42,10 @@ pub mod telemetry_write_mode;
 pub mod trace_reader;
 
 pub use cloud_backfill::{
-    backfill_cloud_telemetry_window, count_spans_window, estimate_backfill,
-    AppliedBackfillPolicies, AppliedBackfillPolicy, CloudBackfillCursor, CloudBackfillError,
-    CloudBackfillEstimate, CloudBackfillReport, CloudBackfillSource, CloudBackfillWindowFailure,
-    DEFAULT_BATCH_SIZE as CLOUD_BACKFILL_DEFAULT_BATCH_SIZE,
+    backfill_cloud_telemetry_window, count_spans_after, count_spans_window, estimate_backfill,
+    estimate_backfill_from, AppliedBackfillPolicies, AppliedBackfillPolicy, CloudBackfillCursor,
+    CloudBackfillError, CloudBackfillEstimate, CloudBackfillReport, CloudBackfillSource,
+    CloudBackfillWindowFailure, DEFAULT_BATCH_SIZE as CLOUD_BACKFILL_DEFAULT_BATCH_SIZE,
 };
 pub use cloud_backfill_audit::{
     record_backfill_audit, CloudTelemetryBackfillAudit, CloudTelemetryBackfillOutcome,

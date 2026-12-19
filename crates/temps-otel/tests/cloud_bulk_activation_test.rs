@@ -1001,12 +1001,44 @@ async fn a_new_job_after_a_cancelled_one_starts_where_it_stopped() {
     let shipped_before = harness.stub.total();
     assert!(shipped_before > 0 && (shipped_before as i64) < total);
 
+    // The quote for the resume is taken the way the Console's estimate takes
+    // it: from the resume point the new job will inherit, so it counts only
+    // what is left rather than the whole window again.
+    let resume_points = jobs
+        .resume_points(&[(project, day(0))])
+        .await
+        .expect("the resume points must be readable");
+    let resume_from = resume_points
+        .get(&project)
+        .cloned()
+        .expect("the cancelled run's cursor is the resume point");
+    let policy = CloudPolicyCache::new(harness.db.clone())
+        .resolve_project(project)
+        .await
+        .expect("the project's policy must resolve");
+    let quote = temps_otel::services::estimate_backfill_from(
+        &CloudBackfillSource::Timescale(harness.db.clone()),
+        harness.link.as_ref(),
+        &policy,
+        project,
+        day(0),
+        day(PROJECT_ONE_DAYS),
+        &resume_from,
+    )
+    .await
+    .expect("the resume estimate must succeed");
+    assert_eq!(
+        quote.spans as i64,
+        total - shipped_before as i64,
+        "the resume quote must count only the spans the cancelled job did not deliver"
+    );
+
     let second = jobs
         .enqueue_job(EnqueueBulkJobRequest {
             trigger: BulkJobTrigger::Operator,
             requested_by_user_id: None,
             plan_hash: None,
-            projects: vec![plan_of()],
+            projects: vec![plan(project, day(0), day(PROJECT_ONE_DAYS), quote.spans)],
         })
         .await
         .expect("the resume job must be queued");
@@ -1031,6 +1063,21 @@ async fn a_new_job_after_a_cancelled_one_starts_where_it_stopped() {
         harness.stub.total() as i64,
         total,
         "everything arrives, exactly once"
+    );
+
+    // The finished job's own totals agree with its quote: it shipped exactly
+    // what it was estimated to, so its progress reads 100%, not the fraction
+    // the whole window's count would have left it at.
+    let finished = jobs
+        .job_detail(second.job.id)
+        .await
+        .expect("the resume job must be readable");
+    assert_eq!(finished.job.status, BulkJobStatus::Completed);
+    assert_eq!(finished.job.estimated_spans, quote.spans as i64);
+    assert_eq!(finished.job.spans_shipped, finished.job.estimated_spans);
+    assert_eq!(
+        finished.projects[0].spans_shipped,
+        finished.projects[0].estimated_spans
     );
 }
 

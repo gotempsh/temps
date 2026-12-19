@@ -455,17 +455,37 @@ impl CloudBulkActivationService {
 
     /// The resume cursor each planned project inherits from its most recent
     /// earlier run, read in one query.
+    async fn carried_cursors(
+        &self,
+        plans: &[BulkJobProjectPlan],
+    ) -> Result<std::collections::HashMap<i32, CloudBackfillCursor>, CloudBulkActivationError> {
+        let wanted: Vec<(i32, DBDateTime)> = plans
+            .iter()
+            .map(|plan| (plan.project_id, plan.window_from))
+            .collect();
+        self.resume_points(&wanted).await
+    }
+
+    /// Where a new job's run for each `(project_id, window_from)` would start:
+    /// the cursor of the project's most recent earlier run, read in one query.
+    /// A project absent from the answer starts at its window's beginning.
     ///
     /// Inherited only when that run did not finish (a `done` row means the
     /// history was delivered, and a new job for the project is a deliberate
     /// re-send), it got far enough to record a cursor, and its window started
     /// no later than the new one: otherwise the cursor would skip history the
     /// earlier run never covered.
-    async fn carried_cursors(
+    ///
+    /// The estimate behind a plan token reads the same answer, so the quote an
+    /// operator confirms counts only what the job will actually send.
+    pub async fn resume_points(
         &self,
-        plans: &[BulkJobProjectPlan],
+        wanted: &[(i32, DBDateTime)],
     ) -> Result<std::collections::HashMap<i32, CloudBackfillCursor>, CloudBulkActivationError> {
-        let project_ids: Vec<i32> = plans.iter().map(|plan| plan.project_id).collect();
+        if wanted.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let project_ids: Vec<i32> = wanted.iter().map(|(project_id, _)| *project_id).collect();
         let earlier = job_projects::Entity::find()
             .filter(job_projects::Column::ProjectId.is_in(project_ids))
             .filter(
@@ -486,13 +506,13 @@ impl CloudBulkActivationService {
         for row in &earlier {
             latest.entry(row.project_id).or_insert(row);
         }
-        Ok(plans
+        Ok(wanted
             .iter()
-            .filter_map(|plan| {
-                let row = latest.get(&plan.project_id)?;
+            .filter_map(|(project_id, window_from)| {
+                let row = latest.get(project_id)?;
                 let unfinished = row.status != BulkJobProjectStatus::Done;
-                (unfinished && row.window_from <= plan.window_from)
-                    .then(|| (plan.project_id, cursor_of(row)))
+                (unfinished && row.window_from <= *window_from)
+                    .then(|| (*project_id, cursor_of(row)))
             })
             .collect())
     }

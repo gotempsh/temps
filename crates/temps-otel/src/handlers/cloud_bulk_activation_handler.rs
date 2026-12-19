@@ -54,7 +54,7 @@ use uuid::Uuid;
 use crate::handlers::cloud_telemetry_handler::{
     instance_capability, link_snapshot, local_retention_days,
 };
-use crate::services::cloud_backfill::{estimate_backfill, CloudBackfillError};
+use crate::services::cloud_backfill::{estimate_backfill_from, CloudBackfillError};
 use crate::services::cloud_bulk_activation::{
     BulkJobDetail, BulkJobProjectPlan, BulkSkipReason, CloudBulkActivationError,
     EnqueueBulkJobRequest,
@@ -194,6 +194,12 @@ impl From<CloudBackfillError> for Problem {
             CloudBackfillError::SubmissionScopeBusy { .. } => {
                 ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
                     .title("Another Temps Cloud Submission Is In Flight")
+                    .detail(error.to_string())
+                    .build()
+            }
+            CloudBackfillError::LinkChanged { .. } => {
+                ErrorBuilder::new(axum::http::StatusCode::CONFLICT)
+                    .title("The Temps Cloud Link Changed")
                     .detail(error.to_string())
                     .build()
             }
@@ -538,6 +544,15 @@ pub async fn estimate_bulk_activation(
 
     let candidates = resolve_candidates(&state, scope).await?;
 
+    // A project whose earlier run stopped partway resumes at that run's
+    // cursor (ADR-042 §7), so the quote starts there too: the signed plan, the
+    // job's estimate and its percentage then count only what is left to send.
+    let wanted: Vec<(i32, DBDateTime)> = candidates
+        .iter()
+        .map(|project_id| (*project_id, window_from))
+        .collect();
+    let resume_points = state.bulk_activation.resume_points(&wanted).await?;
+
     let mut rows: Vec<BulkActivationProjectEstimateResponse> = Vec::with_capacity(candidates.len());
     let mut plan: Vec<BulkJobProjectPlan> = Vec::with_capacity(candidates.len());
 
@@ -577,13 +592,15 @@ pub async fn estimate_bulk_activation(
             continue;
         }
 
-        let estimate = estimate_backfill(
+        let resume_from = resume_points.get(&project_id).cloned().unwrap_or_default();
+        let estimate = estimate_backfill_from(
             source.as_ref(),
             cloud_link.as_ref(),
             &policy,
             project_id,
             window_from,
             window_to,
+            &resume_from,
         )
         .await?;
 
@@ -1132,6 +1149,22 @@ fn percent(shipped: i64, total: i64) -> Option<f64> {
     crate::services::cloud_backfill_progress::percent_complete(shipped, total)
 }
 
+/// [`percent`], pinned to 100% once the work it measures has finished.
+///
+/// The estimate is a count taken before the run; the run sends what local
+/// storage holds when it gets there. Retention dropping old spans in between,
+/// or a count that raced late ingest, leaves `shipped` short of or past the
+/// estimate on a run that did deliver everything, and a finished job reading
+/// 97% (or a resumed one reading the fraction its predecessor left) would say
+/// work remains when none does. A total of zero still reads as "nothing to
+/// send" rather than 100%.
+fn finished_percent(shipped: i64, total: i64, finished: bool) -> Option<f64> {
+    match percent(shipped, total) {
+        Some(_) if finished => Some(100.0),
+        other => other,
+    }
+}
+
 fn build_job_response(detail: &BulkJobDetail, now: DBDateTime) -> BulkActivationJobResponse {
     let job = &detail.job;
     let (eta_seconds, eta_state) = estimate_eta(job, now);
@@ -1153,7 +1186,11 @@ fn build_job_response(detail: &BulkJobDetail, now: DBDateTime) -> BulkActivation
         estimated_bytes: job.estimated_bytes,
         spans_shipped: job.spans_shipped,
         bytes_shipped: job.bytes_shipped,
-        percent_complete: percent(job.spans_shipped, job.estimated_spans),
+        percent_complete: finished_percent(
+            job.spans_shipped,
+            job.estimated_spans,
+            job.status == BulkJobStatus::Completed,
+        ),
         eta_seconds,
         eta_state,
         observed_spans_per_sec: observed_spans_per_sec(job, now),
@@ -1210,7 +1247,11 @@ fn build_job_project_response(project: &BulkJobProject) -> BulkActivationJobProj
         estimated_bytes: project.estimated_bytes,
         spans_shipped: project.spans_shipped,
         bytes_shipped: project.bytes_shipped,
-        percent_complete: percent(project.spans_shipped, project.estimated_spans),
+        percent_complete: finished_percent(
+            project.spans_shipped,
+            project.estimated_spans,
+            project.status == BulkJobProjectStatus::Done,
+        ),
         // Only while the row is actually failed. A `done` row keeps whatever
         // the previous attempt wrote, and showing it would make a healthy
         // project read as broken.
@@ -1489,6 +1530,69 @@ mod tests {
             None,
             "0% would read as stuck; the job simply has nothing to send"
         );
+    }
+
+    #[test]
+    fn a_finished_job_and_its_done_projects_read_100_percent_even_off_the_estimate() {
+        // The estimate is a count taken before the run. Retention dropping
+        // spans before the run reaches them (or late ingest the count raced)
+        // leaves a run that delivered everything short of, or past, it. A
+        // completed job must not read as if work remained.
+        let mut completed = job(BulkJobStatus::Completed);
+        completed.spans_shipped = 9_700;
+        let mut short = project(4, BulkJobProjectStatus::Done);
+        short.spans_shipped = 4_700;
+        let mut over = project(5, BulkJobProjectStatus::Done);
+        over.spans_shipped = 5_200;
+        let mut empty = project(6, BulkJobProjectStatus::Done);
+        empty.estimated_spans = 0;
+
+        let response = build_job_response(
+            &BulkJobDetail {
+                job: completed,
+                projects: vec![short, over, empty],
+            },
+            at("2026-09-01T12:01:40Z"),
+        );
+
+        assert_eq!(response.percent_complete, Some(100.0));
+        assert_eq!(response.projects[0].percent_complete, Some(100.0));
+        assert_eq!(response.projects[1].percent_complete, Some(100.0));
+        assert_eq!(
+            response.projects[2].percent_complete, None,
+            "a project with nothing to send still reads as nothing to send"
+        );
+    }
+
+    #[test]
+    fn an_unfinished_job_or_project_still_reports_its_real_fraction() {
+        // Pinning applies to finished work only: a job that stopped partway
+        // (or a project still running) must keep showing what is left.
+        for status in [
+            BulkJobStatus::Running,
+            BulkJobStatus::Cancelled,
+            BulkJobStatus::Aborted,
+            BulkJobStatus::CompletedWithFailures,
+        ] {
+            let mut stopped = job(status);
+            stopped.spans_shipped = 2_000;
+            let mut backfilling = project(4, BulkJobProjectStatus::Backfilling);
+            backfilling.spans_shipped = 1_000;
+            let mut failed = project(5, BulkJobProjectStatus::Failed);
+            failed.spans_shipped = 2_500;
+
+            let response = build_job_response(
+                &BulkJobDetail {
+                    job: stopped,
+                    projects: vec![backfilling, failed],
+                },
+                at("2026-09-01T12:01:40Z"),
+            );
+
+            assert_eq!(response.percent_complete, Some(20.0), "{status}");
+            assert_eq!(response.projects[0].percent_complete, Some(20.0));
+            assert_eq!(response.projects[1].percent_complete, Some(50.0));
+        }
     }
 
     #[test]

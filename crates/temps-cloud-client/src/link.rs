@@ -84,6 +84,14 @@ pub enum FlushOutcome {
         spans: usize,
         reason: String,
     },
+    /// A submission scope only: the link was re-enrolled, reconfigured or had
+    /// telemetry export switched off since the scope was opened. Its spans were
+    /// projected for the previous link (their pseudonyms are keyed by its
+    /// credential), so they were discarded unsent, and the scope sends nothing
+    /// more. Its caller opens a new scope to continue.
+    LinkChanged {
+        spans: usize,
+    },
 }
 
 /// Why Cloud-primary projects are being handed back to local span storage.
@@ -317,13 +325,18 @@ struct ScopedSubmission {
     /// Kept across retries so a resubmission reuses its `submission_id` and
     /// Cloud's idempotency still covers it.
     pending: Option<PendingSubmission>,
+    /// The link generation the scope was opened under. Its caller projects
+    /// spans for that link, so a flush under any other generation sends none
+    /// of them.
+    opened_for: u64,
 }
 
 impl ScopedSubmission {
-    fn new() -> Self {
+    fn new(opened_for: u64) -> Self {
         Self {
             spool: Spool::with_limits(SCOPE_SPOOL_CAPACITY, crate::spool::DEFAULT_CAPACITY_BYTES),
             pending: None,
+            opened_for,
         }
     }
 
@@ -1447,6 +1460,10 @@ impl CloudLink {
         next.token = Some(res.instance_token);
         next.tenant_id = Some(res.tenant_id);
         next.account_email = res.account_email;
+        // Buffered telemetry was projected for the previous credential: its
+        // pseudonyms are keyed by that token, and the tenant may have changed.
+        // It must not leave under the new one.
+        next.pending_submission = None;
         // Clone → save → swap: a failed disk write cannot leave a credential
         // alive only in memory.
         self.save_state(&next)
@@ -1454,6 +1471,16 @@ impl CloudLink {
                 detail: format!("enrolled, but the credential could not be saved: {e}"),
             })?;
         *guard = Some(next);
+        // Lock order is state -> spool -> pending; the state lock is held.
+        self.spool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take(usize::MAX);
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.clear_scoped_submission();
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.linked.store(true, Ordering::Release);
         self.credential_rejected.store(false, Ordering::SeqCst);
@@ -1815,7 +1842,9 @@ impl CloudLink {
         if guard.is_some() {
             return Err(SubmissionScopeBusy);
         }
-        *guard = Some(ScopedSubmission::new());
+        *guard = Some(ScopedSubmission::new(
+            self.generation.load(Ordering::SeqCst),
+        ));
         Ok(SubmissionScope { link: self })
     }
 
@@ -2022,15 +2051,24 @@ impl CloudLink {
         }
         let pseudonymize =
             |domain: &'static str, value: &str| self.pseudonymize_telemetry_id(domain, value).ok();
-        let spans: Vec<SpanRecord> = claimed
-            .into_iter()
-            .filter_map(|row| current.apply(row.project_id, row.span, &pseudonymize))
-            .collect();
-        if spans.len() != count {
-            // A span that may now leave only in the metered shape needs its ids
-            // pseudonymised, which fails only when telemetry export is off or
-            // the link is gone. Send nothing rather than part of the batch.
-            return OutboxShipOutcome::NotLinked;
+        let mut spans: Vec<SpanRecord> = Vec::with_capacity(count);
+        for row in claimed {
+            let Some(project_id) = row.project_id else {
+                return OutboxShipOutcome::NotLinked;
+            };
+            let Some(mut span) = current.apply(Some(project_id), row.span, &pseudonymize) else {
+                // Pseudonymising fails only when telemetry export is off or
+                // the link is gone. Send nothing rather than part of the batch.
+                return OutboxShipOutcome::NotLinked;
+            };
+            // The row was projected when it was enqueued, possibly under an
+            // earlier credential; the project pseudonym is keyed by the one
+            // this request is sent with.
+            let Some(project_ref) = pseudonymize("project", &project_id.to_string()) else {
+                return OutboxShipOutcome::NotLinked;
+            };
+            span.project_ref = project_ref;
+            spans.push(span);
         }
 
         if !self.still_offering(generation) {
@@ -2480,6 +2518,14 @@ impl SubmissionScope<'_> {
                 // batch shipped.
                 return Ok(FlushOutcome::NotLinked);
             };
+            if scope.opened_for != generation {
+                // Re-enrolled (possibly for another tenant), reconfigured, or
+                // export cycled while this batch waited for the lock: what
+                // the caller projected belongs to the previous link.
+                let spans = scope.queued();
+                scope.clear();
+                return Ok(FlushOutcome::LinkChanged { spans });
+            }
             match scope.pending.clone() {
                 Some(pending) => pending,
                 None => {
@@ -4273,5 +4319,113 @@ mod consent_reprojection_tests {
         assert_eq!(scope.flush_checked(&Refuses).await, Err("policy changed"));
         assert_eq!(scope.spooled(), 0);
         assert!(stub.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_scoped_batch_waiting_while_the_link_is_re_enrolled_for_another_tenant_is_not_sent() {
+        // A backfill batch was projected for tenant A, then waited for the
+        // flush lock while the operator re-enrolled this instance for tenant B
+        // on the same backend. It must not leave under B's credential.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let tenant_before = link.tenant_id();
+        let held = link.flush_lock.lock().await;
+        let flushing = tokio::spawn({
+            let link = link.clone();
+            async move {
+                let scope = link.submission_scope().expect("open a scope");
+                scope.record(vec![span("historical", &[("http.route", "/old")])]);
+                let outcome = scope.flush().await;
+                (outcome, scope.spooled())
+            }
+        });
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        link.enroll("another-tenant-code")
+            .await
+            .expect("re-enroll for another tenant");
+        assert_ne!(
+            link.tenant_id(),
+            tenant_before,
+            "the stub issues a new tenant"
+        );
+        drop(held);
+
+        let (outcome, spooled) = flushing.await.expect("the flush task completes");
+        assert_eq!(outcome, FlushOutcome::LinkChanged { spans: 0 });
+        assert_eq!(spooled, 0);
+        assert!(
+            stub.accepted().is_empty(),
+            "a batch projected for the previous link must not be sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scope_opened_before_a_re_enrollment_refuses_what_it_was_given() {
+        // The batch reached the scope's pending slot before the re-enrollment,
+        // so clearing the queues alone would not catch it.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let scope = link.submission_scope().expect("open a scope");
+        link.enroll("another-tenant-code")
+            .await
+            .expect("re-enroll for another tenant");
+        scope.record(vec![span("historical", &[("http.route", "/old")])]);
+
+        assert_eq!(scope.flush().await, FlushOutcome::LinkChanged { spans: 1 });
+        assert!(stub.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mirror_spans_buffered_before_a_re_enrollment_do_not_leave_under_the_new_credential() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        link.record_for_projects(checkout_span());
+        assert_eq!(link.spooled(), 1);
+
+        link.enroll("another-tenant-code")
+            .await
+            .expect("re-enroll for another tenant");
+
+        assert_eq!(link.spooled(), 0);
+        assert_eq!(link.flush().await, FlushOutcome::Idle);
+        assert!(stub.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outbox_batch_carries_the_project_pseudonym_of_the_credential_it_is_sent_with() {
+        // The row was projected when it was enqueued, possibly under an
+        // earlier credential. Its project pseudonym is recomputed for the
+        // credential the request uses.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Allowlists::default();
+        consent.set(7, &["http.route"]);
+        let offered = AtomicBool::new(false);
+
+        let outcome = link
+            .ship_outbox_batch(Uuid::new_v4(), checkout_span(), &consent, &offered)
+            .await;
+
+        assert!(
+            matches!(outcome, OutboxShipOutcome::Shipped { spans: 1, .. }),
+            "{outcome:?}"
+        );
+        let accepted = stub.accepted();
+        assert_eq!(
+            accepted[0].spans[0].project_ref,
+            link.pseudonymize_telemetry_id("project", "7")
+                .expect("pseudonymise under the current credential")
+        );
+        assert_ne!(accepted[0].spans[0].project_ref, "project-pseudonym");
     }
 }

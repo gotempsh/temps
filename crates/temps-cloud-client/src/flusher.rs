@@ -42,6 +42,9 @@ pub fn next_interval(current: Duration, outcome: &FlushOutcome) -> Duration {
         // keep ticking so linking later is noticed without a restart.
         FlushOutcome::NotLinked => MAX_INTERVAL,
 
+        // Only a submission scope reports this; the mirror never does.
+        FlushOutcome::LinkChanged { .. } => BASE_INTERVAL,
+
         // Transient failure: back off, capped.
         FlushOutcome::Retained { .. } => (current * 2).min(MAX_INTERVAL),
 
@@ -83,7 +86,11 @@ async fn run_with_shutdown_timeout(
                                 "shutdown flush could not mirror telemetry; source remains in local storage"
                             );
                         }
-                        Ok(FlushOutcome::Idle | FlushOutcome::NotLinked) => {}
+                        Ok(
+                            FlushOutcome::Idle
+                            | FlushOutcome::NotLinked
+                            | FlushOutcome::LinkChanged { .. },
+                        ) => {}
                         Err(_) => {
                             tracing::warn!(
                                 timeout_ms = shutdown_flush_timeout.as_millis(),
@@ -116,7 +123,7 @@ async fn run_with_shutdown_timeout(
             FlushOutcome::Blocked { spans, reason } => {
                 tracing::error!(spans, reason, "telemetry shipment needs operator action");
             }
-            FlushOutcome::Idle | FlushOutcome::NotLinked => {}
+            FlushOutcome::Idle | FlushOutcome::NotLinked | FlushOutcome::LinkChanged { .. } => {}
         }
     }
 }

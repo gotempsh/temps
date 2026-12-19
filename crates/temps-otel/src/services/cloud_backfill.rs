@@ -157,6 +157,18 @@ pub enum CloudBackfillError {
         resume_from: String,
         reason: String,
     },
+
+    #[error(
+        "The Temps Cloud link of this instance changed (it was re-enrolled, reconfigured, or \
+         telemetry export was switched off and on) while project {project_id} was being \
+         backfilled. {spans} span(s) prepared for the previous link were discarded unsent; \
+         start the backfill again to resume from start_time {resume_from}"
+    )]
+    LinkChanged {
+        project_id: i32,
+        spans: usize,
+        resume_from: String,
+    },
 }
 
 /// Where a backfill reads a project's Cloud telemetry policy from.
@@ -367,6 +379,30 @@ pub async fn count_spans_window(
     from: DBDateTime,
     to: DBDateTime,
 ) -> Result<u64, CloudBackfillError> {
+    count_spans_after(
+        source,
+        project_id,
+        from,
+        to,
+        &CloudBackfillCursor::default(),
+    )
+    .await
+}
+
+/// Count local spans in `[from, to]` for one project that a run starting at
+/// `cursor` would still read.
+///
+/// The predicate is the page queries' own keyset comparison with the same
+/// "no cursor yet" sentinel, so a count taken here and the pages a run walks
+/// from the same cursor agree span for span: a resumed run's quote counts
+/// what it will send, not what an earlier run already delivered.
+pub async fn count_spans_after(
+    source: &CloudBackfillSource,
+    project_id: i32,
+    from: DBDateTime,
+    to: DBDateTime,
+    cursor: &CloudBackfillCursor,
+) -> Result<u64, CloudBackfillError> {
     match source {
         CloudBackfillSource::Timescale(db) => {
             #[derive(FromQueryResult)]
@@ -377,8 +413,15 @@ pub async fn count_spans_window(
             let row = CountRow::find_by_statement(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "SELECT COUNT(*)::bigint AS total FROM otel_spans \
-                 WHERE project_id = $1 AND start_time >= $2 AND start_time <= $3",
-                vec![project_id.into(), from.into(), to.into()],
+                 WHERE project_id = $1 AND start_time >= $2 AND start_time <= $3 \
+                   AND (start_time, id) > ($4, $5)",
+                vec![
+                    project_id.into(),
+                    from.into(),
+                    to.into(),
+                    timescale_cursor_time(cursor, from).into(),
+                    cursor.last_row_id.unwrap_or(i64::MIN).into(),
+                ],
             ))
             .one(db.as_ref())
             .await
@@ -395,11 +438,14 @@ pub async fn count_spans_window(
                 .query(
                     "SELECT count() FROM spans \
                      WHERE project_id = ? AND start_time >= fromUnixTimestamp64Milli(?) \
-                       AND start_time <= fromUnixTimestamp64Milli(?)",
+                       AND start_time <= fromUnixTimestamp64Milli(?) \
+                       AND (toUnixTimestamp64Milli(start_time), span_id) > (?, ?)",
                 )
                 .bind(project_id)
                 .bind(from.timestamp_millis())
                 .bind(to.timestamp_millis())
+                .bind(clickhouse_cursor_ms(cursor, from))
+                .bind(cursor.last_span_id.clone().unwrap_or_default())
                 .fetch_one::<u64>()
                 .await
                 .map_err(|error| CloudBackfillError::ClickHouse {
@@ -427,9 +473,38 @@ pub async fn estimate_backfill(
     from: DBDateTime,
     to: DBDateTime,
 ) -> Result<CloudBackfillEstimate, CloudBackfillError> {
+    estimate_backfill_from(
+        source,
+        link,
+        policy,
+        project_id,
+        from,
+        to,
+        &CloudBackfillCursor::default(),
+    )
+    .await
+}
+
+/// [`estimate_backfill`] for a run that will start at `cursor` rather than at
+/// the window's start.
+///
+/// A bulk activation that resumes an earlier, partly delivered run walks the
+/// window from that run's cursor; quoting the whole window would bill the
+/// operator's confirm for spans Cloud already has and leave the finished job
+/// reporting a fraction of its estimate. Both the count and the size sample
+/// start where the run will.
+pub async fn estimate_backfill_from(
+    source: &CloudBackfillSource,
+    link: &CloudLink,
+    policy: &CloudTelemetryPolicy,
+    project_id: i32,
+    from: DBDateTime,
+    to: DBDateTime,
+    cursor: &CloudBackfillCursor,
+) -> Result<CloudBackfillEstimate, CloudBackfillError> {
     guard_ready(link, policy, project_id)?;
 
-    let spans = count_spans_window(source, project_id, from, to).await?;
+    let spans = count_spans_after(source, project_id, from, to, cursor).await?;
     let sample = if spans == 0 {
         Vec::new()
     } else {
@@ -438,7 +513,7 @@ pub async fn estimate_backfill(
             project_id,
             from,
             to,
-            &CloudBackfillCursor::default(),
+            cursor,
             ESTIMATE_SAMPLE_SIZE.min(spans),
         )
         .await?
@@ -833,6 +908,13 @@ async fn ship_batch(
                 }
             }
             FlushOutcome::Idle => break,
+            FlushOutcome::LinkChanged { .. } => {
+                return Err(CloudBackfillError::LinkChanged {
+                    project_id,
+                    spans: offered,
+                    resume_from,
+                })
+            }
             FlushOutcome::NotLinked => {
                 return Err(CloudBackfillError::ShipmentRefused {
                     project_id,
@@ -987,6 +1069,25 @@ const TIMESCALE_PAGE: &str = "SELECT \
      ORDER BY start_time ASC, id ASC \
      LIMIT $6";
 
+/// The Timescale keyset's start time: `(start_time, id) > (…)` with a sentinel
+/// one millisecond before the window start is how a fresh run expresses "no
+/// cursor yet" without a second query shape. Shared by the page query and the
+/// count so both agree on where a run starts.
+fn timescale_cursor_time(cursor: &CloudBackfillCursor, from: DBDateTime) -> DBDateTime {
+    cursor
+        .last_start_time
+        .unwrap_or_else(|| from - chrono::Duration::milliseconds(1))
+}
+
+/// The ClickHouse keyset's start time in milliseconds, with the same "no
+/// cursor yet" sentinel as [`timescale_cursor_time`].
+fn clickhouse_cursor_ms(cursor: &CloudBackfillCursor, from: DBDateTime) -> i64 {
+    cursor
+        .last_start_time
+        .map(|ts| ts.timestamp_millis())
+        .unwrap_or_else(|| from.timestamp_millis() - 1)
+}
+
 async fn fetch_timescale_batch(
     db: &DatabaseConnection,
     project_id: i32,
@@ -995,12 +1096,7 @@ async fn fetch_timescale_batch(
     cursor: &CloudBackfillCursor,
     batch_size: u64,
 ) -> Result<Vec<SourcedSpan>, CloudBackfillError> {
-    // `(start_time, id) > (…)` with a sentinel one millisecond before the
-    // window start is how a fresh run expresses "no cursor yet" without a
-    // second query shape.
-    let cursor_time = cursor
-        .last_start_time
-        .unwrap_or_else(|| from - chrono::Duration::milliseconds(1));
+    let cursor_time = timescale_cursor_time(cursor, from);
     let cursor_id = cursor.last_row_id.unwrap_or(i64::MIN);
 
     let rows = db
@@ -1110,10 +1206,7 @@ async fn fetch_clickhouse_batch(
     cursor: &CloudBackfillCursor,
     batch_size: u64,
 ) -> Result<Vec<SourcedSpan>, CloudBackfillError> {
-    let cursor_ms = cursor
-        .last_start_time
-        .map(|ts| ts.timestamp_millis())
-        .unwrap_or_else(|| from.timestamp_millis() - 1);
+    let cursor_ms = clickhouse_cursor_ms(cursor, from);
     let cursor_span_id = cursor.last_span_id.clone().unwrap_or_default();
 
     let rows = ch
@@ -1810,6 +1903,54 @@ mod tests {
             error,
             CloudBackfillError::ShipmentRefused { project_id: 7, .. }
         ));
+        assert_eq!(
+            stub.backfill_spans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_for_a_link_that_was_re_enrolled_stops_with_a_typed_error_and_sends_nothing() {
+        // The scope was opened for the previous credential, so what the run
+        // projected for it may not leave under the new one.
+        let stub = TelemetryStub::default();
+        let Some((_directory, link)) = linked_to_stub(stub.clone()).await else {
+            return;
+        };
+        let scope = link
+            .submission_scope()
+            .expect("no other submission scope is open");
+        link.enroll("another-tenant-code")
+            .await
+            .expect("re-enroll this instance");
+
+        let policy = CloudTelemetryPolicy::queryable(std::iter::empty());
+        let error = ship_batch(
+            &scope,
+            7,
+            wire_spans("backfill", 10),
+            &CloudBackfillCursor::default(),
+            &BatchPolicyCheck {
+                policies: &policy,
+                project_id: 7,
+                projected_under: &policy,
+            },
+        )
+        .await
+        .expect_err("a batch for the previous link must not ship");
+
+        assert!(
+            matches!(
+                error,
+                CloudBackfillError::LinkChanged {
+                    project_id: 7,
+                    spans: 10,
+                    ..
+                }
+            ),
+            "{error}"
+        );
         assert_eq!(
             stub.backfill_spans
                 .load(std::sync::atomic::Ordering::SeqCst),

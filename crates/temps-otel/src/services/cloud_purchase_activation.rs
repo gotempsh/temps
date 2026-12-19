@@ -55,7 +55,9 @@ use temps_core::{
 };
 use temps_entities::cloud_telemetry_bulk_jobs::BulkJobTrigger;
 
-use crate::services::cloud_backfill::{estimate_backfill, CloudBackfillSource};
+use crate::services::cloud_backfill::{
+    estimate_backfill_from, CloudBackfillCursor, CloudBackfillSource,
+};
 use crate::services::cloud_bulk_activation::{
     BulkJobProjectPlan, CloudBulkActivationError, CloudBulkActivationService, EnqueueBulkJobRequest,
 };
@@ -168,6 +170,7 @@ impl PurchaseActivationTrigger {
         policy: &CloudTelemetryPolicy,
         window_from: DBDateTime,
         window_to: DBDateTime,
+        resume_from: &CloudBackfillCursor,
     ) -> BulkJobProjectPlan {
         let mut plan = BulkJobProjectPlan {
             project_id,
@@ -184,13 +187,14 @@ impl PurchaseActivationTrigger {
             return plan;
         }
 
-        match estimate_backfill(
+        match estimate_backfill_from(
             self.source.as_ref(),
             self.link.as_ref(),
             policy,
             project_id,
             window_from,
             window_to,
+            resume_from,
         )
         .await
         {
@@ -262,6 +266,15 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
         let window_to = chrono::Utc::now();
         let window_from = window_to - chrono::Duration::days(self.retention_days as i64);
 
+        // A project an earlier job stopped partway through resumes at that
+        // job's cursor, so its estimate starts there too and the job's
+        // percentage counts only what is left to send.
+        let wanted: Vec<(i32, DBDateTime)> = project_ids
+            .iter()
+            .map(|project_id| (*project_id, window_from))
+            .collect();
+        let resume_points = self.jobs.resume_points(&wanted).await?;
+
         let mut projects = Vec::with_capacity(project_ids.len());
         for project_id in &project_ids {
             let policy = match self.policies.resolve_project(*project_id).await {
@@ -285,8 +298,14 @@ impl CloudTelemetryActivationTrigger for PurchaseActivationTrigger {
                 }
             };
             projects.push(
-                self.plan_for(*project_id, &policy, window_from, window_to)
-                    .await,
+                self.plan_for(
+                    *project_id,
+                    &policy,
+                    window_from,
+                    window_to,
+                    &resume_points.get(project_id).cloned().unwrap_or_default(),
+                )
+                .await,
             );
         }
 
@@ -446,6 +465,7 @@ mod tests {
                 &CloudTelemetryPolicy::metered(),
                 at("2026-08-01T00:00:00Z"),
                 at("2026-09-01T00:00:00Z"),
+                &CloudBackfillCursor::default(),
             )
             .await;
 
@@ -472,6 +492,7 @@ mod tests {
                 &CloudTelemetryPolicy::queryable(["http.route".to_string()]),
                 at("2026-08-01T00:00:00Z"),
                 at("2026-09-01T00:00:00Z"),
+                &CloudBackfillCursor::default(),
             )
             .await;
 
