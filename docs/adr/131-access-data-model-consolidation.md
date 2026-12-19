@@ -183,13 +183,20 @@ the copy before relying on it: the copy is complete exactly when
 not say so. It reports a failed copy and leaves it to `temps serve`, and the
 previous binary, if restored, keeps the triggers but has no copy to resume.
 
-Accepted limits of copying after the upgrade:
-- A recovered revision is rebuilt from the grants and sessions that exist
-  when the copy reaches its service or bundle. One whose only source is
-  deleted between the upgrade and then (a sandbox deletion cascades its
-  grants away) is not recovered, as an upgrade run at that moment would not
-  recover it. The window is the copy's run after startup, and recovered
-  revisions are best effort.
+A deletion does not depend on the copy's timing either. A recovered
+revision is rebuilt from grants and sessions, which a sandbox deletion
+cascades away. So, while the copy has not reached a service or bundle, a
+`BEFORE DELETE` trigger on grants and on sessions first records the
+revisions the copy would recover from the rows as they stand, the deleted
+one included: a grant's service's older revisions, and the bundles of the
+sessions naming it (whose services it may complete); a session's bundle's.
+The trigger reads the copy's cursor `FOR SHARE`, which a batch holds
+`FOR UPDATE` until it commits, so a deletion waits for at most the batch in
+progress and the two never write the same revision. While the copy runs, a
+grant deletion also scans the sessions for the ones naming it; once the
+copy has finished, the trigger is one read of an empty table.
+
+Accepted limit of copying after the upgrade:
 - A schema downgrade drops the triggers. A versioned service or bundle edit
   made before upgrading again leaves the version it replaced recoverable
   only from a surviving grant or session, without its lifetime, or not at
@@ -333,7 +340,9 @@ compares the two merges; only merging branches that are up to date with
   - batches of any size, and a copy stopped part way and resumed, give the
     same rows as one batch per table on a larger fixture; a batch that meets
     a write fails at once and the next run completes;
-  - a row edited before the copy reaches it ends as if the copy ran first;
+  - a row edited before the copy reaches it ends as if the copy ran first,
+    and so does a sandbox deleted (with its grants and sessions) before the
+    copy starts or part way through the bundles;
   - a recovered bundle revision comes from the earliest session with all
     its grants, or has unknown services when none has them;
   - `down` and `up` again give the same result while nothing has been

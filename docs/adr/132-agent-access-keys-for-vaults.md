@@ -200,13 +200,20 @@ starts or renews, not per request.
 ### 4. Access log: keep the events the data plane already emits
 
 `HostAudit` is replaced by a shipper that writes each `AuditEvent` to a new
-hypertable, `vault_access_events`, for sandboxes and agents alike:
+hypertable, `vault_access_events`, for sandboxes and agents alike. The
+shipper runs in the control plane's data plane, which serves every agent
+session (its proxy listener is on the control plane node, §3) and the
+sandboxes the control plane hosts. A sandbox on a worker node keeps
+`HostAudit` in phase 1, which logs a count and stores nothing, so its
+requests are neither in the log nor in the alarm counts; its log view says
+so instead of showing an empty list. Shipping the worker's events to the
+control plane is a later phase ([Implementation phases](#implementation-phases)).
 
 | Column | From |
 |---|---|
 | `at`, `event_id`, `action`, `outcome` | The event as emitted |
 | `grant_id` | The event's `rule:<id>` target, which names the grant |
-| `session_id`, `consumer_id`, `sandbox_id`, `service_id`, `vault_id`, `project_id` | The grant, looked up by the shipper: the data plane does not set the vault, and its target is the rule, not the upstream host |
+| `session_id`, `consumer_id`, `sandbox_id`, `service_id`, `vault_id`, `project_id` | The grant, looked up by the shipper: the data plane does not set the vault, and its target is the rule, not the upstream host. A refusal no rule matched has no grant; it takes these from the binding's trusted labels (§5) |
 | `method`, `host`, `path`, `status`, `duration_ms` | The event's details; the host is the upstream it reached, and the path is redacted (below) |
 | `detail` | An allowlist of the other details (the reason, request and credential IDs, rate-limit figures) |
 
@@ -258,12 +265,16 @@ The shipper keeps per-consumer and per-service counters in memory over a
 Both resolve after a window below the threshold. Key expiry needs no alarm:
 the API keys page already shows expiry.
 
-A refused request that no rule matched has no grant to look its consumer up
-by. Like a sandbox's binding, an agent session's proxy binding carries
-trusted consumer and session labels, set by Temps when it creates the
-binding and never taken from the request, so the shipper attributes such a
-refusal to its consumer and it counts toward `VaultAccessDenied` like any
-other.
+A refused request that no rule matched has no grant to look its consumer,
+session or vault up by. Like a sandbox's binding, an agent session's proxy
+binding carries trusted consumer, session, vault and project labels, set by
+Temps from the session when it creates the binding and never taken from the
+request. The shipper attributes such a refusal to its consumer and its
+session's vault, so it appears in the vault's log and counts toward
+`VaultAccessDenied` like any other. A sandbox's binding spans every session
+of the sandbox, which can be from several vaults, so it carries no vault
+label: such a refusal is stored with no `vault_id` and shows on the sandbox's
+log, not a vault's.
 
 ### 6. Console
 
@@ -415,7 +426,8 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
   injection and sessions are reused.
 - The agent's machine needs only the Temps CLI, which `bunx` runs without an
   install, and Temps controls both ends of the protocol.
-- Brokered requests are logged, for sandboxes too. Logging is best effort:
+- Brokered requests are logged, for the sandboxes the control plane hosts
+  too; a worker's sandboxes follow with worker delivery (phase 3). Logging is best effort:
   when the shipper's channel is full it drops the batch (counted in a metric
   and logged) rather than slow the proxy, so the log can miss requests under
   saturation.
@@ -442,6 +454,10 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
    - the session endpoints and the proxy listener;
    - `temps vault run` in the CLI;
    - the console flow.
+3. **Worker delivery:** a worker node's data plane ships its events to the
+   control plane's log (through the node agent's existing authenticated
+   channel, bounded and dropping under saturation like the shipper), so the
+   log and the alarms cover sandboxes on workers too.
 
 ## Open questions
 
