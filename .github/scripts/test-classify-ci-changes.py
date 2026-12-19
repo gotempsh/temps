@@ -478,6 +478,9 @@ class WorkflowWiringTests(unittest.TestCase):
         "check",
         "clippy",
         "build-test-binaries",
+        # Measurement only (draft kache evaluation): one extra runner on
+        # every Rust pull request while it exists; nothing waits for it.
+        "build-test-binaries-kache",
         *UNIT_GROUPS,
         "integration-tests",
         "mariadb-pitr-e2e",
@@ -524,6 +527,7 @@ class WorkflowWiringTests(unittest.TestCase):
         "workflows-sdk",
         "clippy",
         "build-test-binaries",
+        "build-test-binaries-kache",
         *UNIT_GROUPS,
     }
     LABEL_SETS = ((), ("ci-full",), ("ci-integration",), ("ci-e2e",), ("ci-scenarios",), ("bug",))
