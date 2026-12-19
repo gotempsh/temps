@@ -14763,7 +14763,9 @@ async fn test_vault_access_events_migration_is_a_bounded_reversible_hypertable(
 
 /// `log_chunks.merged_from` is added as a nullable column: a chunk stored
 /// before it reads as no unfinished merge, a merged chunk can record its
-/// sources, and `down` drops the column and keeps every chunk. Its partial
+/// sources, and `down` drops the column and keeps every chunk. `down` is
+/// refused while a live merged chunk still records its sources, since the
+/// column is the only record that they hold the same lines. Its partial
 /// index is left to the post-migration build, which reads the whole table
 /// concurrently; `down` drops it once built.
 #[tokio::test]
@@ -14854,6 +14856,23 @@ async fn test_log_chunks_merged_from_is_added_and_reverses() -> anyhow::Result<(
     .await?;
     assert_eq!(unfinished_merges_index_count(&db).await?, 1);
 
+    let refused = roll_back_through(&db, MIGRATION).await;
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("unretired sources")),
+        "a live unfinished swap refuses the rollback: {refused:?}"
+    );
+    assert_eq!(
+        unfinished_merges_index_count(&db).await?,
+        1,
+        "a refused rollback drops nothing"
+    );
+
+    // The swap is settled: the merged chunk is withdrawn, which keeps its
+    // recorded sources on a row that is no longer live.
+    db.execute_unprepared(&format!(
+        "UPDATE log_chunks SET deleted_at = now() WHERE id = '{merged}'"
+    ))
+    .await?;
     roll_back_through(&db, MIGRATION).await?;
     assert_eq!(
         unfinished_merges_index_count(&db).await?,

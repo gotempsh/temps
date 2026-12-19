@@ -19,6 +19,14 @@
 //! transaction. `temps_schema::run_post_migration_indexes` builds it
 //! `CONCURRENTLY` once the server is up; until then the lookup scans
 //! `log_chunks` and finds the same rows. `down` drops it if it was built.
+//!
+//! `down` refuses while a live merged chunk still has its sources recorded.
+//! The column is the only record that the merged chunk and those sources
+//! hold the same lines; without it both stay live as unrelated chunks, and
+//! the next compaction merges them together and stores every line twice.
+//! The check and the drop run under one `ACCESS EXCLUSIVE` lock, so no merge
+//! can record new sources in between. Run a compaction pass with this
+//! release to finish or withdraw those merges, then roll back.
 
 use sea_orm_migration::prelude::*;
 
@@ -36,13 +44,30 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // The refusal and the drop are one statement, so they stay atomic
+        // even when called outside a migration transaction.
         manager
             .get_connection()
-            .execute_unprepared("DROP INDEX IF EXISTS idx_log_chunks_unfinished_merges")
-            .await?;
-        manager
-            .get_connection()
-            .execute_unprepared("ALTER TABLE log_chunks DROP COLUMN IF EXISTS merged_from")
+            .execute_unprepared(
+                r#"
+                DO $$ BEGIN
+                    LOCK TABLE log_chunks IN ACCESS EXCLUSIVE MODE;
+                    -- Nested, not AND: the inner query names the column,
+                    -- so it may only be planned once the column is known.
+                    IF EXISTS (SELECT 1 FROM information_schema.columns
+                               WHERE table_schema = current_schema()
+                                 AND table_name = 'log_chunks'
+                                 AND column_name = 'merged_from') THEN
+                        IF EXISTS (SELECT 1 FROM log_chunks
+                                   WHERE deleted_at IS NULL AND merged_from IS NOT NULL) THEN
+                            RAISE EXCEPTION 'Cannot drop log_chunks.merged_from while a live merged log chunk has unretired sources: it is the only record that they hold the same lines, and compaction would merge them together. Run a log compaction pass on this release to finish or withdraw those merges, then roll back';
+                        END IF;
+                    END IF;
+                    DROP INDEX IF EXISTS idx_log_chunks_unfinished_merges;
+                    ALTER TABLE log_chunks DROP COLUMN IF EXISTS merged_from;
+                END $$;
+                "#,
+            )
             .await?;
         Ok(())
     }
