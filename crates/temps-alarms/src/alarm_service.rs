@@ -2043,14 +2043,25 @@ impl AlarmService {
         // Node alarms have no project or deployment scope either. Each node gets
         // its own bucket, or a second node going down inside the cooldown would
         // raise nothing.
+        // An alarm about an environment a node's failure left short carries
+        // that node as `failed_node_id` instead (so the node's recovery does
+        // not close it), and gets that node's bucket: a second node failing
+        // within the cooldown still reports the replicas it took.
         if request.alarm_type.is_node_scoped() {
-            let node_id = request
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("node_id"))
-                .and_then(|id| id.as_i64());
-            if let Some(node_id) = node_id {
+            let metadata_id = |key: &str| {
+                request
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get(key))
+                    .and_then(|id| id.as_i64())
+            };
+            if let Some(node_id) = metadata_id("node_id") {
                 query = query.filter(alarm_for_node(node_id));
+            } else if let Some(failed_node_id) = metadata_id("failed_node_id") {
+                query = query.filter(sea_orm::sea_query::Expr::cust_with_values(
+                    "metadata->>'failed_node_id' = $1",
+                    [failed_node_id.to_string()],
+                ));
             }
         }
 
@@ -4769,6 +4780,39 @@ mod tests {
         let sql = format!("{log:?}");
         assert!(sql.contains("metadata->>'node_id'"), "{sql}");
         assert!(sql.contains("\"7\""), "bound to this node: {sql}");
+    }
+
+    /// The alarm that an environment was left below its replica count names
+    /// the failed node as `failed_node_id`; its cooldown is that node's, so
+    /// a second node failing within it still raises its own.
+    #[tokio::test]
+    async fn a_failed_node_capacity_alarm_cooldown_is_scoped_to_that_node() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[maplit::btreemap! {
+                "num_items" => sea_orm::Value::BigInt(Some(0)),
+            }]])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = AlarmService::new(
+            db.clone(),
+            Arc::new(TrackingNotificationService::new()),
+            Arc::new(TrackingJobQueue::new()),
+        );
+        let mut request = node_offline_request(0);
+        request.alarm_type = AlarmType::NodeFailover;
+        request.project_id = Some(3);
+        request.environment_id = Some(9);
+        request.deployment_id = Some(61);
+        request.metadata = Some(serde_json::json!({"failed_node_id": 8}));
+        assert!(!service.is_in_cooldown(&request).await.unwrap());
+        drop(service);
+
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(sql.contains("metadata->>'failed_node_id'"), "{sql}");
+        assert!(sql.contains("\"8\""), "bound to this node: {sql}");
     }
 
     #[test]
