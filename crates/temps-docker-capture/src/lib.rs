@@ -54,12 +54,16 @@ pub struct CapturedCreate {
     pub body: Value,
 }
 
-/// One recorded request: method, path without the `/v1.xx` prefix, query.
+/// One recorded request: method, path without the `/v1.xx` prefix, query,
+/// and the registry credentials it carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Call {
     pub method: String,
     pub path: String,
     pub query: String,
+    /// The `X-Registry-Config` header (a build's registry credentials, by
+    /// registry), decoded; `None` when the request had none.
+    pub registry_config: Option<Value>,
 }
 
 impl std::fmt::Display for Call {
@@ -263,6 +267,17 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A registry header as Docker reads it: base64-encoded JSON. Kept as a string
+/// when it is not, so a test sees what was sent.
+fn decode_registry_header(value: &[u8]) -> Value {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .unwrap_or_else(|| Value::String(String::from_utf8_lossy(value).into_owned()))
+}
+
 fn not_found(path: &str) -> (StatusCode, Value) {
     (
         StatusCode::NOT_FOUND,
@@ -318,6 +333,10 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
     let method = request.method().clone();
     let path = unversioned(request.uri().path()).to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
+    let registry_config = request
+        .headers()
+        .get("X-Registry-Config")
+        .map(|value| decode_registry_header(value.as_bytes()));
     let body = to_bytes(request.into_body(), 16 * 1024 * 1024)
         .await
         .unwrap_or_default();
@@ -328,6 +347,7 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
             method: method.to_string(),
             path: path.clone(),
             query: query.clone(),
+            registry_config,
         });
         if method == Method::POST && path == "/containers/create" {
             let parsed = serde_json::from_slice(&body)

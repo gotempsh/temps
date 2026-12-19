@@ -2016,6 +2016,7 @@ mod tests {
         let build_target = target.clone();
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             context_path: context.path().into(),
             dockerfile_path: None,

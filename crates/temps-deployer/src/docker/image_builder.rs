@@ -663,9 +663,12 @@ impl ImageBuilder for DockerRuntime {
             .map_err(BuilderError::IoError)?;
 
         let build_start = self.sample_build_start();
+        // The configured registry's credentials, so a `FROM` image in a
+        // private registry can be pulled: the daemon does not read the host's
+        // `docker login` for an API build.
         let mut build_stream = docker.build_image(
             build_options,
-            None,
+            request.registry_credentials.docker_credentials(),
             Some(bollard::body_try_stream(tar_body)),
         );
 
@@ -912,9 +915,12 @@ impl ImageBuilder for DockerRuntime {
         let history_cleanup = self
             .use_buildkit
             .then(|| SecretHistoryCleanup::new(&request, &output_secrets));
+        // The configured registry's credentials, so a `FROM` image in a
+        // private registry can be pulled: the daemon does not read the host's
+        // `docker login` for an API build.
         let mut build_stream = docker.build_image(
             build_options,
-            None,
+            request.registry_credentials.docker_credentials(),
             Some(bollard::body_try_stream(tar_body)),
         );
 

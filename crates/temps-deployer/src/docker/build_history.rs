@@ -384,6 +384,7 @@ mod tests {
             log_path: "/tmp/build.log".into(),
             labels: HashMap::new(),
             build_secrets: Default::default(),
+            registry_credentials: Default::default(),
         };
         let secrets = BuildOutputSecrets {
             history_secret_args: vec![

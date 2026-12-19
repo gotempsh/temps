@@ -196,6 +196,24 @@ fn platform_build_args(
     args
 }
 
+/// The warning a platform built on worker `worker` gets when registry
+/// credentials are configured. Credentials, like build secrets, never leave
+/// the control plane, so the worker pulls `FROM` images anonymously; `None`
+/// when there are none to miss.
+fn worker_registry_credentials_warning(
+    credentials: &temps_deployer::BuildRegistryCredentials,
+    platform: &str,
+    worker: &str,
+) -> Option<String> {
+    (!credentials.is_empty()).then(|| {
+        format!(
+            "[{platform}] Building on worker '{worker}': registry credentials stay on the \
+             control plane, so the worker pulls FROM images anonymously; a private base image \
+             will fail to pull there."
+        )
+    })
+}
+
 /// The variables among `names` that a framework inlines at build time,
 /// sorted and de-duplicated. Names only: values never leave the planner.
 pub(crate) fn build_inlined_variables<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -917,6 +935,9 @@ pub struct BuildConfig {
     /// project and deployment built it (`sh.temps.image.*`), so housekeeping
     /// recognises the image after the project's rows are gone.
     pub image_labels: HashMap<String, String>,
+    /// Credentials of the configured Docker registry, which the daemon uses to
+    /// pull a `FROM` image from it. `Debug` names the registries only.
+    pub registry_credentials: temps_deployer::BuildRegistryCredentials,
 }
 
 impl std::fmt::Debug for BuildConfig {
@@ -937,6 +958,7 @@ impl std::fmt::Debug for BuildConfig {
             .field("target_platforms", &self.target_platforms)
             .field("cache_from", &self.cache_from)
             .field("image_labels", &self.image_labels)
+            .field("registry_credentials", &self.registry_credentials)
             .finish()
     }
 }
@@ -951,6 +973,7 @@ impl Default for BuildConfig {
             target_platforms: Vec::new(),
             cache_from: Vec::new(),
             image_labels: HashMap::new(),
+            registry_credentials: Default::default(),
         }
     }
 }
@@ -1125,6 +1148,9 @@ pub struct BuildImageJob {
     external_build: bool,
     /// Node whose agent owns the produced image; None means the local daemon.
     remote_builder_node_id: Option<i32>,
+    /// That node's name, for build-log lines; `None` when it is unknown or
+    /// the build is local.
+    remote_builder_node_name: Option<String>,
     /// Why this build is not running where the deployment's build location
     /// asked for, written to the build log before the build starts so a
     /// fallback to the control plane is never silent.
@@ -1280,6 +1306,7 @@ impl BuildImageJob {
             local_workloads_enabled: true,
             external_build: false,
             remote_builder_node_id: None,
+            remote_builder_node_name: None,
             build_location_notice: None,
             control_plane_copy: None,
             worker_build_arg_keys: BTreeSet::new(),
@@ -1307,6 +1334,7 @@ impl BuildImageJob {
         let mut job = self.clone();
         job.image_builder = fallback.control_plane.clone();
         job.remote_builder_node_id = None;
+        job.remote_builder_node_name = None;
         job.control_plane_copy = None;
         job.offload_fallback = None;
         job.build_config.target_platforms = fallback.control_plane_target_platforms.clone();
@@ -1391,6 +1419,28 @@ impl BuildImageJob {
     pub fn with_remote_builder_node_id(mut self, node_id: i32) -> Self {
         self.remote_builder_node_id = Some(node_id);
         self
+    }
+
+    pub fn with_remote_builder_node_name(mut self, node_name: Option<String>) -> Self {
+        self.remote_builder_node_name = node_name;
+        self
+    }
+
+    /// The warning a build on a single worker writes before it starts when
+    /// registry credentials are configured (see
+    /// [`worker_registry_credentials_warning`]). `None` for a build on the
+    /// control plane, which sends the credentials with the build.
+    fn single_worker_registry_credentials_warning(&self, platform: Option<&str>) -> Option<String> {
+        let node_id = self.remote_builder_node_id?;
+        let worker = self
+            .remote_builder_node_name
+            .clone()
+            .unwrap_or_else(|| format!("node {node_id}"));
+        worker_registry_credentials_warning(
+            &self.build_config.registry_credentials,
+            platform.unwrap_or("default platform"),
+            &worker,
+        )
     }
 
     pub fn with_build_location_notice(mut self, notice: Option<String>) -> Self {
@@ -2738,12 +2788,22 @@ impl BuildImageJob {
                 )
                 .await?;
             }
+            // A build placed on one worker sends it no registry credentials
+            // either (`BuildRequest.registry_credentials` is `#[serde(skip)]`),
+            // so it is told the same as a per-architecture worker build.
+            if let Some(warning) =
+                self.single_worker_registry_credentials_warning(platform.as_deref())
+            {
+                self.log_with_level(context, LogLevel::Warning, warning)
+                    .await?;
+            }
 
             let build_request = BuildRequest {
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                registry_credentials: self.build_config.registry_credentials.clone(),
                 build_secrets: build_secrets.clone(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -3122,12 +3182,26 @@ impl BuildImageJob {
             ),
         )
         .await?;
+        if let Some(warning) = worker_registry_credentials_warning(
+            &self.build_config.registry_credentials,
+            platform,
+            &target.node_name,
+        ) {
+            self.log_with_level(context, LogLevel::Warning, warning)
+                .await?;
+        }
         let request = temps_deployer::BuildRequestWithCallback {
             request: BuildRequest {
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                // Intentionally none: registry credentials, like build
+                // secrets, never leave the control plane
+                // (`BuildRequest.registry_credentials` is `#[serde(skip)]`),
+                // so the worker pulls `FROM` images anonymously. The warning
+                // above tells the user so.
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -3679,6 +3753,7 @@ pub struct BuildImageJobBuilder {
     local_workloads_enabled: bool,
     external_build: bool,
     remote_builder_node_id: Option<i32>,
+    remote_builder_node_name: Option<String>,
     build_location_notice: Option<String>,
     control_plane_copy: Option<(Arc<dyn ImageBuilder>, String)>,
     worker_build_arg_keys: BTreeSet<String>,
@@ -3702,6 +3777,7 @@ impl BuildImageJobBuilder {
             local_workloads_enabled: true,
             external_build: false,
             remote_builder_node_id: None,
+            remote_builder_node_name: None,
             build_location_notice: None,
             control_plane_copy: None,
             worker_build_arg_keys: BTreeSet::new(),
@@ -3759,6 +3835,13 @@ impl BuildImageJobBuilder {
 
     pub fn remote_builder_node_id(mut self, node_id: i32) -> Self {
         self.remote_builder_node_id = Some(node_id);
+        self
+    }
+
+    /// The name of the node set with [`Self::remote_builder_node_id`], for
+    /// build-log lines.
+    pub fn remote_builder_node_name(mut self, node_name: impl Into<String>) -> Self {
+        self.remote_builder_node_name = Some(node_name.into());
         self
     }
 
@@ -3830,6 +3913,16 @@ impl BuildImageJobBuilder {
         self
     }
 
+    /// Credentials the daemon uses to pull the Dockerfile's `FROM` images
+    /// from the configured Docker registry.
+    pub fn registry_credentials(
+        mut self,
+        registry_credentials: temps_deployer::BuildRegistryCredentials,
+    ) -> Self {
+        self.build_config.registry_credentials = registry_credentials;
+        self
+    }
+
     pub fn log_id(mut self, log_id: String) -> Self {
         self.log_id = Some(log_id);
         self
@@ -3884,7 +3977,9 @@ impl BuildImageJobBuilder {
         job = job.with_local_workloads_enabled(self.local_workloads_enabled);
         job.external_build = self.external_build;
         if let Some(node_id) = self.remote_builder_node_id {
-            job = job.with_remote_builder_node_id(node_id);
+            job = job
+                .with_remote_builder_node_id(node_id)
+                .with_remote_builder_node_name(self.remote_builder_node_name);
         }
         job = job
             .with_build_location_notice(self.build_location_notice)
@@ -4080,6 +4175,38 @@ mod tests {
     use temps_deployer::{
         BuildRequest, BuildRequestWithCallback, BuildResult, BuilderError, ImageBuilder,
     };
+
+    /// A platform built on a worker warns that its `FROM` images are pulled
+    /// anonymously only when registry credentials are configured, names the
+    /// platform and the worker, and never shows the credentials.
+    #[test]
+    fn a_worker_build_warns_only_when_registry_credentials_stay_behind() {
+        assert_eq!(
+            worker_registry_credentials_warning(
+                &temps_deployer::BuildRegistryCredentials::default(),
+                "linux/arm64",
+                "arm-worker",
+            ),
+            None
+        );
+        let credentials = temps_deployer::BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            temps_deployer::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some("registry-pw".to_string()),
+                identity_token: None,
+                server_address: None,
+            },
+        )
+        .expect("names a registry");
+        let warning =
+            worker_registry_credentials_warning(&credentials, "linux/arm64", "arm-worker")
+                .expect("credentials are configured");
+        assert!(warning.starts_with("[linux/arm64] Building on worker 'arm-worker'"));
+        assert!(warning.contains("pulls FROM images anonymously"));
+        assert!(!warning.contains("registry-pw"));
+        assert!(!warning.contains("builder"));
+    }
 
     #[test]
     fn nextjs_workspace_context_is_limited_to_generated_workspace_builds() {
@@ -5784,6 +5911,90 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("builder-1"), "{lines}");
+    }
+
+    fn synthetic_registry_credentials() -> temps_deployer::BuildRegistryCredentials {
+        temps_deployer::BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            temps_deployer::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some("registry-pw".to_string()),
+                identity_token: None,
+                server_address: None,
+            },
+        )
+        .expect("names a registry")
+    }
+
+    /// A build placed on a single worker takes the ordinary build loop, not
+    /// the per-architecture one, and still pulls its `FROM` images
+    /// anonymously there: it warns the same way, naming the platform and the
+    /// worker.
+    #[tokio::test]
+    async fn a_single_worker_build_warns_that_registry_credentials_stay_behind() {
+        let worker = Arc::new(RecordingImageBuilder::default());
+        let (args, public) = planned_build_args(StoredPreset::Vite);
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("app:latest".into())
+            .preset(StoredPreset::Vite)
+            .build_args(args)
+            .worker_build_arg_keys(public)
+            .registry_credentials(synthetic_registry_credentials())
+            .remote_builder_node_id(7)
+            .remote_builder_node_name("builder-1")
+            .target_platforms(vec!["linux/arm64".to_string()])
+            .build(worker.clone())
+            .unwrap();
+        let (_dir, _repo, context, logs) = worker_checkout(VITE_APP);
+
+        let result = job.execute(context).await;
+
+        assert_eq!(worker.builds().len(), 1, "the worker builds the image");
+        let lines = logs.lines.lock().unwrap().join("\n");
+        assert!(
+            lines.contains(
+                "[linux/arm64] Building on worker 'builder-1': registry credentials stay on \
+                 the control plane"
+            ),
+            "{lines}"
+        );
+        assert!(!lines.contains("registry-pw"), "{lines}");
+        drop(result);
+    }
+
+    /// A control-plane build sends the credentials with the build, so it
+    /// says nothing about anonymous pulls.
+    #[tokio::test]
+    async fn a_control_plane_build_with_registry_credentials_does_not_warn() {
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("app:latest".into())
+            .preset(StoredPreset::Vite)
+            .registry_credentials(synthetic_registry_credentials())
+            .build(builder.clone())
+            .unwrap();
+        let (_dir, _repo, context, logs) = worker_checkout(VITE_APP);
+
+        let result = job.execute(context).await;
+
+        assert_eq!(
+            builder.builds().len(),
+            1,
+            "the control plane builds the image"
+        );
+        assert!(
+            !builder.requests.lock().unwrap()[0]
+                .registry_credentials
+                .is_empty(),
+            "a control-plane build receives the credentials"
+        );
+        let lines = logs.lines.lock().unwrap().join("\n");
+        assert!(!lines.contains("pulls FROM images anonymously"), "{lines}");
+        drop(result);
     }
 
     /// A node with a free slot keeps the build, on its own platform.

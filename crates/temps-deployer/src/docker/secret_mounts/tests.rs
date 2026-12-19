@@ -49,6 +49,7 @@ impl SecretBuildFixture {
     ) -> BuildRequest {
         BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: crate::BuildSecrets::new(
                 secrets
                     .iter()
@@ -517,6 +518,7 @@ fn oversized_build_secret_is_refused_by_name_without_its_value() {
 fn frontend_options_keep_the_dockerfile_path_arguments_and_platform() {
     let request = BuildRequest {
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: vec!["seed:latest".to_string()],
         image_name: "test".into(),
@@ -563,6 +565,7 @@ fn secret_mount_builds_carry_the_ownership_labels() {
             ("sh.temps.image.project_id".to_string(), "7".to_string()),
             ("built-by".to_string(), "someone-else".to_string()),
         ]),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "app:latest".into(),
@@ -591,6 +594,7 @@ fn secret_mount_builds_carry_the_ownership_labels() {
 fn secret_mount_builds_map_the_host_gateway() {
     let request = BuildRequest {
         labels: HashMap::new(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "app:latest".into(),
@@ -714,6 +718,7 @@ impl StalledSolve {
             "stalled:test".to_string(),
             options,
             bytes::Bytes::from_static(b"context"),
+            None,
             bollard::grpc::BuildRef::random(),
         );
         let upgrade = |listener: tokio::net::UnixListener, path: &'static [u8]| async move {

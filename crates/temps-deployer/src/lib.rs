@@ -437,6 +437,163 @@ pub struct BuildRequest {
     /// host networking.
     #[serde(skip)]
     pub build_secrets: BuildSecrets,
+    /// Credentials the daemon uses to pull the Dockerfile's `FROM` images from
+    /// a private registry. Never serialized, so they cannot travel over the
+    /// worker build protocol.
+    #[serde(skip)]
+    pub registry_credentials: BuildRegistryCredentials,
+}
+
+/// The key Docker stores Docker Hub's credentials under, and the one the
+/// daemon's legacy builder looks Docker Hub up by in `X-Registry-Config`.
+const DOCKER_HUB_AUTH_KEY: &str = "https://index.docker.io/v1/";
+
+/// The key bollard's BuildKit session looks Docker Hub's credentials up by:
+/// its auth provider maps [`DOCKER_HUB_AUTH_KEY`] to this host before the
+/// lookup, so credentials held only under [`DOCKER_HUB_AUTH_KEY`] are never
+/// found by a BuildKit build.
+const DOCKER_HUB_BUILDKIT_AUTH_KEY: &str = "registry-1.docker.io";
+
+/// Registry credentials for a build's base-image pulls, by registry host.
+///
+/// `Debug` prints registry hosts only, so a logged [`BuildRequest`] cannot
+/// expose a password or token.
+#[derive(Clone, Default)]
+pub struct BuildRegistryCredentials(
+    std::collections::BTreeMap<String, remote::RemotePullCredentials>,
+);
+
+impl BuildRegistryCredentials {
+    /// Credentials for the registry at `registry_url` (`registry.example.com`,
+    /// `https://registry.example.com:5000/v2`, `localhost:5000`). Returns
+    /// `None` when the URL names no host.
+    pub fn for_registry(
+        registry_url: &str,
+        credentials: remote::RemotePullCredentials,
+    ) -> Option<Self> {
+        let key = registry_auth_key(registry_url)?;
+        Some(Self(std::collections::BTreeMap::from([(key, credentials)])))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The registries credentials are held for, as Docker names them.
+    pub fn registries(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// The credentials in the shape bollard sends with a build: the
+    /// `X-Registry-Config` header for the legacy builder, the session's auth
+    /// provider for BuildKit. `None` when there are none.
+    pub fn docker_credentials(&self) -> Option<HashMap<String, bollard::auth::DockerCredentials>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut sent = HashMap::with_capacity(self.0.len() + 1);
+        for (registry, credentials) in &self.0 {
+            let docker_credentials = bollard::auth::DockerCredentials {
+                username: credentials.username.clone(),
+                password: credentials.password.clone(),
+                identitytoken: credentials.identity_token.clone(),
+                serveraddress: Some(registry.clone()),
+                ..Default::default()
+            };
+            // Docker Hub goes under both the legacy builder's key and the
+            // one BuildKit looks it up by.
+            if registry == DOCKER_HUB_AUTH_KEY {
+                sent.insert(
+                    DOCKER_HUB_BUILDKIT_AUTH_KEY.to_string(),
+                    docker_credentials.clone(),
+                );
+            }
+            sent.insert(registry.clone(), docker_credentials);
+        }
+        Some(sent)
+    }
+}
+
+impl std::fmt::Debug for BuildRegistryCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// `url` without a leading `scheme://`. Only a scheme at the very start is
+/// one: a `://` later on (inside a query, say) is left in place, so it is
+/// never mistaken for where the host begins.
+pub fn strip_url_scheme(url: &str) -> &str {
+    match url.split_once("://") {
+        Some((scheme, rest))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            rest
+        }
+        _ => url,
+    }
+}
+
+/// The host (with its port) a registry URL names, lowercased, as Docker keys
+/// registry credentials; Docker Hub under its own fixed key.
+fn registry_auth_key(registry_url: &str) -> Option<String> {
+    let without_scheme = strip_url_scheme(registry_url.trim());
+    // The authority ends at the path, the query or the fragment.
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // `user:password@` userinfo is refused, never used as the key.
+    if authority.contains('@') || !is_registry_host(authority) {
+        return None;
+    }
+    // A password may hold the `/`, `?` or `#` the authority is cut at
+    // (`user:pa/ss@host`), leaving `user:pa`, which `is_registry_host`
+    // refuses unless the password's start is all digits and reads as a
+    // port. An `@` after an authority with a port is therefore refused
+    // rather than guessed at; one after a bare host (`host?contact=a@b`) is
+    // a query or path, not userinfo.
+    if authority.contains(':') && without_scheme[authority.len()..].contains('@') {
+        return None;
+    }
+    let host = authority.to_ascii_lowercase();
+    match host.as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => {
+            Some(DOCKER_HUB_AUTH_KEY.to_string())
+        }
+        _ => Some(host),
+    }
+}
+
+/// Whether `authority` is a registry host with an optional numeric port: a
+/// DNS name or IPv4 address (`registry.example.com:5000`) or a bracketed
+/// IPv6 address (`[::1]:5000`).
+fn is_registry_host(authority: &str) -> bool {
+    fn is_port(port: &str) -> bool {
+        !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let address_ok = !address.is_empty()
+            && address
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'));
+        return address_ok && (after.is_empty() || after.strip_prefix(':').is_some_and(is_port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && port.is_none_or(is_port)
 }
 
 /// Values for BuildKit secret mounts, by secret id.
@@ -1620,6 +1777,165 @@ impl std::fmt::Display for RestartPolicy {
 mod tests {
     use super::*;
 
+    fn registry_login(password: &str) -> remote::RemotePullCredentials {
+        remote::RemotePullCredentials {
+            username: Some("builder".to_string()),
+            password: Some(password.to_string()),
+            identity_token: None,
+            server_address: None,
+        }
+    }
+
+    /// Docker looks a registry's credentials up by its host and port, and
+    /// Docker Hub's under its own key, whatever form the settings hold the
+    /// URL in.
+    #[test]
+    fn build_registry_credentials_are_keyed_as_docker_looks_them_up() {
+        for (url, key) in [
+            ("registry.example.com", "registry.example.com"),
+            ("https://Registry.Example.com/v2/", "registry.example.com"),
+            ("http://localhost:5000", "localhost:5000"),
+            ("localhost:5000/base", "localhost:5000"),
+            (
+                "https://registry.example.com:5000?x=1",
+                "registry.example.com:5000",
+            ),
+            (
+                "https://registry.example.com:5000#v2",
+                "registry.example.com:5000",
+            ),
+            ("registry.example.com?x=1#frag", "registry.example.com"),
+            // A `://` in the query is not the scheme.
+            (
+                "registry.example.com?redirect=https://other.example.com",
+                "registry.example.com",
+            ),
+            (
+                "https://registry.example.com/v2?next=https://other.example.com",
+                "registry.example.com",
+            ),
+            // An `@` in the query or path is not userinfo.
+            (
+                "registry.example.com?contact=ops@example.com",
+                "registry.example.com",
+            ),
+            (
+                "https://registry.example.com/v2?contact=ops@example.com",
+                "registry.example.com",
+            ),
+            ("https://[::1]:5000/v2", "[::1]:5000"),
+            ("docker.io", DOCKER_HUB_AUTH_KEY),
+            ("https://index.docker.io/v1/", DOCKER_HUB_AUTH_KEY),
+            ("registry-1.docker.io", DOCKER_HUB_AUTH_KEY),
+        ] {
+            let credentials = BuildRegistryCredentials::for_registry(url, registry_login("pw"))
+                .unwrap_or_else(|| panic!("{url} names a registry"));
+            assert_eq!(credentials.registries().collect::<Vec<_>>(), [key], "{url}");
+            let sent = credentials
+                .docker_credentials()
+                .expect("credentials are sent");
+            assert_eq!(sent[key].username.as_deref(), Some("builder"), "{url}");
+            assert_eq!(sent[key].password.as_deref(), Some("pw"), "{url}");
+            assert_eq!(sent[key].serveraddress.as_deref(), Some(key), "{url}");
+        }
+        for url in [
+            "",
+            "   ",
+            "https://",
+            "user@registry.example.com",
+            "https://user:secret@registry.example.com/v2",
+            // The password holds the `/`, `?` or `#` the host is otherwise
+            // cut at.
+            "user:pass/word@registry.example.com",
+            "https://user:pa?ss@registry.example.com",
+            "https://user:pa#ss@registry.example.com/v2",
+            // ... and its digits would read as a port.
+            "user:1234/word@registry.example.com",
+            "registry example.com",
+            "registry.example.com:port",
+        ] {
+            assert!(
+                BuildRegistryCredentials::for_registry(url, registry_login("pw")).is_none(),
+                "{url:?} names no registry"
+            );
+        }
+        assert!(BuildRegistryCredentials::default()
+            .docker_credentials()
+            .is_none());
+    }
+
+    /// A BuildKit build looks Docker Hub's credentials up under
+    /// `registry-1.docker.io` (bollard's auth provider rewrites the
+    /// `https://index.docker.io/v1/` key to it before the lookup), and the
+    /// legacy builder under `https://index.docker.io/v1/`: a private Docker Hub
+    /// `FROM` image is pulled with credentials by either builder.
+    #[test]
+    fn docker_hub_credentials_are_sent_under_the_keys_both_builders_look_up() {
+        for url in [
+            "docker.io",
+            "https://index.docker.io/v1/",
+            "registry-1.docker.io",
+        ] {
+            let sent = BuildRegistryCredentials::for_registry(url, registry_login("hub-pw"))
+                .and_then(|credentials| credentials.docker_credentials())
+                .unwrap_or_else(|| panic!("{url} sends credentials"));
+            let mut keys = sent.keys().map(String::as_str).collect::<Vec<_>>();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["https://index.docker.io/v1/", "registry-1.docker.io"],
+                "{url}"
+            );
+            for key in keys {
+                assert_eq!(
+                    sent[key].username.as_deref(),
+                    Some("builder"),
+                    "{url} {key}"
+                );
+                assert_eq!(sent[key].password.as_deref(), Some("hub-pw"), "{url} {key}");
+            }
+        }
+        // Another registry is sent under its own host only.
+        let sent =
+            BuildRegistryCredentials::for_registry("registry.example.com", registry_login("pw"))
+                .and_then(|credentials| credentials.docker_credentials())
+                .expect("credentials are sent");
+        assert_eq!(
+            sent.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["registry.example.com"]
+        );
+    }
+
+    /// A logged build request names the registry, never its password.
+    #[test]
+    fn a_logged_build_request_never_shows_registry_credentials() {
+        let password = "registry-password-7f3a";
+        let credentials = BuildRegistryCredentials::for_registry(
+            "registry.example.com",
+            registry_login(password),
+        )
+        .expect("a registry");
+        let request = BuildRequest {
+            cache_from: Vec::new(),
+            image_name: "app:latest".to_string(),
+            context_path: PathBuf::from("/context"),
+            dockerfile_path: None,
+            build_args: HashMap::new(),
+            build_args_buildkit: HashMap::new(),
+            platform: None,
+            log_path: PathBuf::from("/build.log"),
+            labels: HashMap::new(),
+            build_secrets: BuildSecrets::default(),
+            registry_credentials: credentials,
+        };
+        let logged = format!("{request:?}");
+        assert!(logged.contains("registry.example.com"), "{logged}");
+        assert!(!logged.contains(password), "{logged}");
+        let serialized = serde_json::to_string(&request).expect("serialize");
+        assert!(!serialized.contains(password), "{serialized}");
+        assert!(!serialized.contains("registry_credentials"), "{serialized}");
+    }
+
     #[test]
     fn image_config_keeps_sorted_unique_ports_and_skips_unparsable_ones() {
         let config = ImageConfig::from_raw(
@@ -1910,6 +2226,7 @@ mod tests {
 
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "test-image:latest".to_string(),
@@ -2148,6 +2465,7 @@ mod tests {
     fn test_serde_serialization() {
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "test:latest".to_string(),
@@ -2222,6 +2540,7 @@ CMD ["echo", "Hello from container"]
 
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: Default::default(),
             cache_from: Vec::new(),
             image_name: "test-app:v1.0".to_string(),
@@ -2495,6 +2814,7 @@ CMD ["echo", "Hello from container"]
     fn build_secrets_never_reach_debug_output_or_the_wire() {
         let request = BuildRequest {
             labels: Default::default(),
+            registry_credentials: Default::default(),
             build_secrets: BuildSecrets::new(
                 [("API_KEY".to_string(), "secret-value-1725".to_string())].into(),
             ),
