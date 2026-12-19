@@ -126,6 +126,22 @@ pub fn env_recreate_on_start(
     }
 }
 
+/// How a change that was saved but not applied ended, as the `reason` of
+/// [`EngineError::EnvOverridesNotApplied`] and
+/// [`EngineError::HostPortNotApplied`] begins: the guard refused the
+/// replacement, or the replacement failed and was rolled back. Fixed text, so
+/// a record that must not carry the guard's diagnostic (container output, a
+/// value) can still say which happened.
+pub const NOT_APPLIED_REFUSED: &str = "replacing the container was refused to keep its data";
+/// See [`NOT_APPLIED_REFUSED`].
+pub const NOT_APPLIED_ROLLED_BACK: &str = "the replacement failed and the original was restored";
+
+/// Added to the `reason` of [`EngineError::HostPortNotApplied`] when the
+/// service was stopped before the edit ([`service_was_stopped`]): its
+/// original container was not started again.
+pub const NOT_APPLIED_LEFT_STOPPED: &str =
+    "the service was stopped, so its container was left stopped";
+
 /// The error returned after starting a service's original container when
 /// its environment overrides could not be applied: the guard refused to
 /// replace it (`guard` says why, and how to keep the data), or the
@@ -135,16 +151,161 @@ pub fn env_overrides_not_applied(
     container_name: &str,
     guard: &recreate_guard::RecreateGuardError,
 ) -> EngineError {
-    let what = if guard.is_refusal() {
-        "replacing the container was refused to keep its data"
-    } else {
-        "the replacement failed and the original was restored"
-    };
     EngineError::EnvOverridesNotApplied {
         service: service_name.to_string(),
         container: container_name.to_string(),
-        reason: format!("{what}: {guard}"),
+        reason: not_applied_reason(service_name, container_name, guard),
     }
+}
+
+/// The `reason` of a change that was saved but not applied, which reaches
+/// the HTTP response of anyone who may edit the service. A refusal is said in
+/// full: the guard builds it from the container's mounts and paths before
+/// touching anything. A rolled-back replacement is not: its diagnostic quotes
+/// the replacement's output, which can print a write-only value the image was
+/// given and the caller may not read, so it goes to the server log only.
+fn not_applied_reason(
+    service_name: &str,
+    container_name: &str,
+    guard: &recreate_guard::RecreateGuardError,
+) -> String {
+    if guard.is_refusal() {
+        return format!("{NOT_APPLIED_REFUSED}: {guard}");
+    }
+    tracing::warn!(
+        service = %service_name,
+        container = %container_name,
+        error = %guard,
+        "The replacement container failed and the original was restored; its error is kept \
+         out of the response"
+    );
+    format!("{NOT_APPLIED_ROLLED_BACK} (the server log has the replacement's error)")
+}
+
+/// The error for a service whose edited host port could not be applied:
+/// `ports` is the port part of its drift ([`port_util::host_port_drift`],
+/// "host port for 5432/tcp is 5433, not 5599"), `guard` why the replacement
+/// did not happen.
+pub fn host_port_not_applied(
+    service_name: &str,
+    container_name: &str,
+    ports: &str,
+    guard: &recreate_guard::RecreateGuardError,
+) -> EngineError {
+    EngineError::HostPortNotApplied {
+        service: service_name.to_string(),
+        container: container_name.to_string(),
+        ports: ports.to_string(),
+        reason: not_applied_reason(service_name, container_name, guard),
+    }
+}
+
+tokio::task_local! {
+    /// Whether the `init`/`start` running in this task applies a
+    /// configuration edit to a service that was stopped before it
+    /// ([`with_service_was_stopped`]).
+    static SERVICE_WAS_STOPPED: bool;
+}
+
+/// Run `operation`, an engine's `init` or `start` applying a saved
+/// configuration edit, for a service whose status was `stopped` before the
+/// edit (`was_stopped`). An edited host port that cannot be applied then
+/// leaves the original container stopped instead of starting it again
+/// ([`finish_drift_recreate`]). The engine reads the flag where it decides,
+/// in this same task: work it spawns does not see it.
+pub async fn with_service_was_stopped<F: std::future::Future>(
+    was_stopped: bool,
+    operation: F,
+) -> F::Output {
+    SERVICE_WAS_STOPPED.scope(was_stopped, operation).await
+}
+
+/// Whether the current `init`/`start` applies an edit to a service that was
+/// stopped ([`with_service_was_stopped`]). False outside that scope (a start,
+/// a remote agent's `init`): a service that is meant to run gets its
+/// original container back.
+pub fn service_was_stopped() -> bool {
+    SERVICE_WAS_STOPPED
+        .try_with(|stopped| *stopped)
+        .unwrap_or(false)
+}
+
+/// What `init` returns after the recreate it ran to apply an existing
+/// container's drift. `port_drift` is the edited host port part of that drift
+/// ([`port_util::host_port_drift`]), if any.
+///
+/// Without one this is [`keep_original_when_untouched`]: an override `start()`
+/// reports as not applied. An edited port has no such second check, and the
+/// service is stored with the new port while the container still answers on
+/// the old one, so a recreate that left the original in place (refused, or
+/// rolled back) must not read as success (#2454).
+/// [`EngineError::HostPortNotApplied`] names the service and both ports. The
+/// original is started again when the service was running before the update
+/// (`service_was_stopped` false, [`service_was_stopped`]): the manager stops
+/// its container before `init`, so this is how a running service keeps
+/// answering where it did. A service that was stopped stays stopped: its
+/// container is never started here, so it cannot serve while it is reported
+/// stopped and the health monitor skips it.
+/// Anything else, a rollback that did not complete included, is returned as
+/// is: that state needs an operator, not a blind start.
+pub async fn finish_drift_recreate(
+    docker: &bollard::Docker,
+    result: Result<()>,
+    service_name: &str,
+    container_name: &str,
+    port_drift: Option<&str>,
+    service_was_stopped: bool,
+) -> Result<()> {
+    let Some(ports) = port_drift else {
+        return keep_original_when_untouched(result, service_name, container_name);
+    };
+    let guard = match result {
+        Err(EngineError::RecreateGuard(guard)) if guard.original_in_place() => guard,
+        other => return other,
+    };
+    tracing::warn!(
+        service = %service_name,
+        container = %container_name,
+        ports = %ports,
+        error = %guard,
+        "The edited host port was not applied; keeping the existing container on its previous port"
+    );
+    let mut error = host_port_not_applied(service_name, container_name, ports, &guard);
+    if service_was_stopped {
+        if let EngineError::HostPortNotApplied { reason, .. } = &mut error {
+            reason.push_str("; ");
+            reason.push_str(NOT_APPLIED_LEFT_STOPPED);
+        }
+        return Err(error);
+    }
+    match docker
+        .start_container(
+            container_name,
+            None::<bollard::query_parameters::StartContainerOptions>,
+        )
+        .await
+    {
+        // Already running: a refusal touches nothing, and a rollback can
+        // restore it running.
+        Ok(())
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 304, ..
+        }) => {}
+        Err(start_error) => {
+            tracing::error!(
+                service = %service_name,
+                container = %container_name,
+                error = %start_error,
+                "Could not start the existing container after its edited host port was not applied"
+            );
+            if let EngineError::HostPortNotApplied { reason, .. } = &mut error {
+                reason.push_str(&format!(
+                    "; starting the existing container again failed: {start_error}"
+                ));
+            }
+        }
+    }
+    Err(error)
 }
 
 pub mod cluster_role;
@@ -743,12 +904,201 @@ mod env_recreate_tests {
                 let message = error.to_string();
                 assert!(message.contains("redis-cache"), "{message}");
                 assert!(message.contains("not applied"), "{message}");
-                assert!(message.contains("exited with code 1"), "{message}");
+                assert!(message.contains(NOT_APPLIED_ROLLED_BACK), "{message}");
+                assert!(
+                    !message.contains("exited with code 1"),
+                    "the replacement's output stays in the server log: {message}"
+                );
             }
             other => panic!("expected start-then-fail, got {other:?}"),
         }
         assert!(matches!(
             env_recreate_on_start(Err(replacement_failed(false)), "cache", "redis-cache"),
+            Err(EngineError::RecreateGuard(_))
+        ));
+    }
+
+    /// A Docker client that answers nothing: the restart after a port that
+    /// was not applied fails, and the error says so as well.
+    fn unreachable_docker() -> bollard::Docker {
+        bollard::Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+            .expect("docker client value")
+    }
+
+    const PORT_DRIFT: &str = "host port for 6379/tcp is 6460, not 6390";
+
+    /// #2454: `init` used to turn a refused port change into success, so the
+    /// service was stored on the new port while its container still answered
+    /// on the old one. It must fail, naming the service and both ports.
+    #[tokio::test]
+    async fn a_refused_port_change_is_an_error_naming_both_ports() {
+        let error = finish_drift_recreate(
+            &unreachable_docker(),
+            Err(refused()),
+            "cache",
+            "redis-cache",
+            Some(PORT_DRIFT),
+            false,
+        )
+        .await
+        .expect_err("a port change that was refused is not applied");
+        let EngineError::HostPortNotApplied {
+            service,
+            container,
+            ports,
+            reason,
+        } = &error
+        else {
+            panic!("expected HostPortNotApplied, got {error:?}");
+        };
+        assert_eq!(service, "cache");
+        assert_eq!(container, "redis-cache");
+        assert_eq!(ports, PORT_DRIFT);
+        assert!(reason.contains("refused"), "{reason}");
+        assert!(
+            reason.contains("starting the existing container again failed"),
+            "a failed restart is reported too: {reason}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("'cache'") && message.contains("6460") && message.contains("6390"),
+            "{message}"
+        );
+        assert!(
+            error.is_client_error(),
+            "a 409 the console shows: {message}"
+        );
+        assert!(
+            message.contains("save the service's configuration again"),
+            "says how to retry; a start does not apply the port: {message}"
+        );
+    }
+
+    /// A rolled-back replacement leaves the original in place too: the port
+    /// was still not applied. The 409 says so and names both ports, but never
+    /// quotes the replacement's output: an image can print a write-only value
+    /// there (unkeyed, so no redactor recognises it), and anyone who may edit
+    /// the service reads this response, not only those who may read secrets.
+    #[tokio::test]
+    async fn a_rolled_back_port_change_never_returns_the_replacement_output() {
+        let printed = "invalid exporter credential 'synthetic-token-4832'";
+        let replacement = RecreateGuardError::ReplacementFailed {
+            engine: ManagedEngine::Postgres,
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            operation: "applying its configuration".to_string(),
+            reason: format!("container exited with code 1: {printed}"),
+            rollback: String::new(),
+            original_in_place: true,
+        };
+        let error = finish_drift_recreate(
+            &unreachable_docker(),
+            Err(replacement.into()),
+            "orders",
+            "postgres-orders",
+            Some(PORT_DRIFT),
+            false,
+        )
+        .await
+        .expect_err("a port change that was rolled back is not applied");
+        assert!(
+            matches!(&error, EngineError::HostPortNotApplied { reason, .. }
+                if reason.starts_with(NOT_APPLIED_ROLLED_BACK)),
+            "{error:?}"
+        );
+        let problem = temps_core::problemdetails::Problem::from(&error);
+        assert_eq!(problem.status_code.as_u16(), 409);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            detail.contains("6460") && detail.contains("6390"),
+            "{detail}"
+        );
+        assert!(detail.contains(NOT_APPLIED_ROLLED_BACK), "{detail}");
+        assert!(!detail.contains("synthetic-token"), "{detail}");
+        assert!(!detail.contains("exited with code 1"), "{detail}");
+    }
+
+    /// A service that was stopped before its port edit must not be started
+    /// by the edit that could not be applied: it would serve while reported
+    /// `stopped`, which the health monitor skips. The Docker client answers
+    /// nothing, so any start attempt would show up in the reason.
+    #[tokio::test]
+    async fn a_stopped_service_whose_port_was_not_applied_is_never_started() {
+        let error = finish_drift_recreate(
+            &unreachable_docker(),
+            Err(refused()),
+            "cache",
+            "redis-cache",
+            Some(PORT_DRIFT),
+            true,
+        )
+        .await
+        .expect_err("a port change that was refused is not applied");
+        let EngineError::HostPortNotApplied { reason, .. } = &error else {
+            panic!("expected HostPortNotApplied, got {error:?}");
+        };
+        assert!(
+            !reason.contains("starting the existing container again"),
+            "the original of a stopped service is not started: {reason}"
+        );
+        assert!(reason.contains(NOT_APPLIED_LEFT_STOPPED), "{reason}");
+    }
+
+    /// The flag reaches the engine through the scope the manager runs `init`
+    /// and `start` in, and nowhere else.
+    #[tokio::test]
+    async fn the_stopped_flag_holds_only_inside_its_scope() {
+        assert!(!service_was_stopped());
+        assert!(with_service_was_stopped(true, async { service_was_stopped() }).await);
+        assert!(!with_service_was_stopped(false, async { service_was_stopped() }).await);
+        assert!(!service_was_stopped());
+    }
+
+    /// Without an edited port nothing changes: a refused override recreate
+    /// keeps the original, and `start()` reports it.
+    #[tokio::test]
+    async fn without_a_port_drift_a_refusal_keeps_the_original() {
+        assert!(finish_drift_recreate(
+            &unreachable_docker(),
+            Err(refused()),
+            "cache",
+            "redis-cache",
+            None,
+            false,
+        )
+        .await
+        .is_ok());
+    }
+
+    /// An applied port is success, and a rollback that did not complete is
+    /// returned as is, never followed by a blind start.
+    #[tokio::test]
+    async fn an_applied_port_succeeds_and_an_incomplete_rollback_is_returned_as_is() {
+        assert!(finish_drift_recreate(
+            &unreachable_docker(),
+            Ok(()),
+            "cache",
+            "redis-cache",
+            Some(PORT_DRIFT),
+            false,
+        )
+        .await
+        .is_ok());
+        assert!(matches!(
+            finish_drift_recreate(
+                &unreachable_docker(),
+                Err(replacement_failed(false)),
+                "cache",
+                "redis-cache",
+                Some(PORT_DRIFT),
+                false,
+            )
+            .await,
             Err(EngineError::RecreateGuard(_))
         ));
     }

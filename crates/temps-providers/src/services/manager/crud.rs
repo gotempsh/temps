@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::lifecycle::TlsLockHeld;
 use super::remote::expected_remote_container_name;
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
@@ -877,10 +878,49 @@ impl ExternalServiceManager {
         })
     }
 
+    /// Change a service's Docker image. Holds the service's lock from reading
+    /// its parameters through writing them back, as [`Self::update_service`]
+    /// does: the upgrade stores its snapshot of every parameter, so a port
+    /// edit applied in between would otherwise be undone.
     pub async fn upgrade_service(
         &self,
         service_id: i32,
         new_docker_image: String,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        let lock = self.service_tls_locks.for_service(service_id).await;
+        let held = lock.lock().await;
+        self.upgrade_service_holding(service_id, new_docker_image, &held)
+            .await
+    }
+
+    /// [`Self::upgrade_service`] for a caller whose permission must still
+    /// hold once the service's lock is taken: `still_allowed` runs after any
+    /// start, recreate or other change of the service has finished and
+    /// before anything is read, so a caller whose access was revoked while
+    /// waiting (an unlinked project) changes nothing. Its error is returned
+    /// as is, outside the upgrade's own result.
+    pub async fn upgrade_service_if<E, Fut>(
+        &self,
+        service_id: i32,
+        new_docker_image: String,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<ExternalServiceInfo, ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let lock = self.service_tls_locks.for_service(service_id).await;
+        let held = lock.lock().await;
+        still_allowed().await?;
+        Ok(self
+            .upgrade_service_holding(service_id, new_docker_image, &held)
+            .await)
+    }
+
+    async fn upgrade_service_holding(
+        &self,
+        service_id: i32,
+        new_docker_image: String,
+        _held: &TlsLockHeld<'_>,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
         info!(
             "Upgrading service {} to Docker image {}",
@@ -993,11 +1033,58 @@ impl ExternalServiceManager {
         self.get_service_info(service_id).await
     }
 
+    /// Update a service's parameters, name or image and apply them.
+    ///
+    /// One update at a time per service, from reading its parameters
+    /// through applying them, and never while a start, recreate, upgrade or
+    /// TLS change holds the service. Otherwise a second update saved while
+    /// the first one's container is still being replaced is overwritten when
+    /// the first stores what its `init` inferred (its own port), and the
+    /// second then applies the first one's configuration and succeeds.
     pub async fn update_service(
         &self,
         service_id: i32,
         request: UpdateExternalServiceRequest,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        let lock = self.service_tls_locks.for_service(service_id).await;
+        let held = lock.lock().await;
+        self.update_service_holding(service_id, request, &held)
+            .await
+    }
+
+    /// [`Self::update_service`] for a caller whose permission must still
+    /// hold once the service's lock is taken: `still_allowed` runs after any
+    /// start, recreate or other change of the service has finished and
+    /// before anything is read, so a caller whose access was revoked while
+    /// waiting (an unlinked project) changes nothing. Its error is returned
+    /// as is, outside the update's own result.
+    pub async fn update_service_if<E, Fut>(
+        &self,
+        service_id: i32,
+        request: UpdateExternalServiceRequest,
+        still_allowed: impl FnOnce() -> Fut,
+    ) -> Result<Result<ExternalServiceInfo, ExternalServiceError>, E>
+    where
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        let lock = self.service_tls_locks.for_service(service_id).await;
+        let held = lock.lock().await;
+        still_allowed().await?;
+        Ok(self
+            .update_service_holding(service_id, request, &held)
+            .await)
+    }
+
+    async fn update_service_holding(
+        &self,
+        service_id: i32,
+        request: UpdateExternalServiceRequest,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        // Refused before anything is saved: applying the change waits for no
+        // upgrade, so checking only then would store a port or image the
+        // running upgrade then overwrites, and report the edit as not applied.
+        self.ensure_no_active_upgrade(service_id).await?;
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
 
@@ -1214,7 +1301,7 @@ impl ExternalServiceManager {
         }
 
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
-        self.initialize_service(service_id).await?;
+        self.initialize_service_holding(service_id, held).await?;
 
         self.get_service_info(service_id).await
     }

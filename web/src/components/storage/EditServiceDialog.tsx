@@ -16,6 +16,8 @@ interface EditServiceDialogProps {
   service: ExternalServiceInfo
   currentParameters?: Record<string, string> | null
   onSuccess: () => void
+  /** A save stored but not applied; the dialog stays open. */
+  onSavedNotApplied?: () => void
 }
 
 export function EditServiceDialog({
@@ -24,6 +26,7 @@ export function EditServiceDialog({
   service,
   currentParameters,
   onSuccess,
+  onSavedNotApplied,
 }: EditServiceDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -38,6 +41,7 @@ export function EditServiceDialog({
           service={service}
           currentParameters={currentParameters}
           onCancel={() => onOpenChange(false)}
+          onSavedNotApplied={onSavedNotApplied}
           onSuccess={() => {
             onOpenChange(false)
             onSuccess()

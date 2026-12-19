@@ -695,11 +695,15 @@ echo '[restore] complete'"#;
                     *config = attempt_config;
                     return Ok(());
                 }
-                // A failed guarded recreate has already put the original
-                // back under this name; never remove it as "the failed attempt".
+                // A failed guarded recreate (an edited port it did not apply
+                // included) has already put the original back under this
+                // name; never remove it as "the failed attempt".
                 Err(e)
                     if attempt < MAX_ATTEMPTS
-                        && !matches!(e, EngineError::RecreateGuard(_))
+                        && !matches!(
+                            e,
+                            EngineError::RecreateGuard(_) | EngineError::HostPortNotApplied { .. }
+                        )
                         && is_port_conflict_error(&e.to_string()) =>
                 {
                     warn!(
@@ -795,12 +799,20 @@ echo '[restore] complete'"#;
                     "Container {} has host port drift ({}), recreating it; its data volume is kept",
                     container_name, drift
                 );
-                return super::keep_original_when_untouched(
-                    self.recreate_container_guarded(docker, config, resource_limits, kind)
-                        .await,
+                // A refusal leaves the container on its old port while the
+                // service is stored with the new one: an error, not success.
+                let result = self
+                    .recreate_container_guarded(docker, config, resource_limits, kind)
+                    .await;
+                return super::finish_drift_recreate(
+                    docker,
+                    result,
                     &self.name,
                     &container_name,
-                );
+                    Some(&drift),
+                    super::service_was_stopped(),
+                )
+                .await;
             }
 
             info!(

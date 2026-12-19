@@ -46,6 +46,7 @@ import {
   envOverridesUnavailableReason,
   formatParameterValue,
   refreshParameterInputs,
+  isSavedButNotApplied,
 } from './edit-service-payload'
 
 const CUSTOM_IMAGE_VALUE = '__custom__'
@@ -55,6 +56,11 @@ interface EditServiceFormProps {
   currentParameters?: Record<string, unknown> | null
   onCancel: () => void
   onSuccess: () => void
+  /**
+   * A save the server stored but could not apply (409 "Host Port Not
+   * Applied"): the form stays open, and the caller refetches the service.
+   */
+  onSavedNotApplied?: () => void
 }
 
 export function EditServiceForm({
@@ -62,6 +68,7 @@ export function EditServiceForm({
   currentParameters,
   onCancel,
   onSuccess,
+  onSavedNotApplied,
 }: EditServiceFormProps) {
   // Fetch parameters for the service type
   const { data: parametersResponse, isLoading: isLoadingParameters } = useQuery(
@@ -252,6 +259,23 @@ export function EditServiceForm({
     return loaded
   }, [parameters, currentParameters])
 
+  // What a save the server stored but could not apply sent (a 409 "Host Port
+  // Not Applied"): until the service is refetched it is the stored value, so
+  // an edit back to the previous value is sent instead of an empty change.
+  // Kept with the loaded values it was saved against, and used only while
+  // they are current: a refetch brings the stored value itself.
+  const [savedNotApplied, setSavedNotApplied] = useState<{
+    against: Record<string, string>
+    values: Record<string, string>
+  } | null>(null)
+  const baselineParameters = useMemo(
+    () =>
+      savedNotApplied && savedNotApplied.against === loadedParameters
+        ? { ...loadedParameters, ...savedNotApplied.values }
+        : loadedParameters,
+    [loadedParameters, savedNotApplied]
+  )
+
   // Like the env editor: a refetch (the page polls a running cluster)
   // refreshes only the fields the user has not edited.
   useEffect(() => {
@@ -290,6 +314,29 @@ export function EditServiceForm({
     },
   })
 
+  // The edit was stored but not applied (a 409 "Host Port Not Applied"):
+  // what this save sent (`submitted`, never the live form, which the user may
+  // have edited since) becomes the baseline, for the parameters and the env
+  // overrides alike, and the page refetches. A field edited after the save
+  // stays an unsaved edit. The failure itself is announced by the default
+  // mutation error handler (`meta.errorTitle` and the server's detail).
+  const rebaselineOnSavedNotApplied = (submitted: FormValues) => {
+    setSavedNotApplied({
+      against: loadedParameters,
+      values: {
+        ...baselineParameters,
+        ...Object.fromEntries(
+          Object.entries(submitted.parameters ?? {}).map(([name, value]) => [
+            name,
+            value ?? '',
+          ])
+        ),
+      },
+    })
+    form.reset(submitted, { keepValues: true })
+    onSavedNotApplied?.()
+  }
+
   const onSubmit = async (values: FormValues) => {
     // Diff the env editor against the text it was loaded with (the field's
     // default), not the latest refetch: a save changes only what the user
@@ -298,7 +345,7 @@ export function EditServiceForm({
     const processedParameters = buildUpdateParameters({
       parameters: Array.isArray(parameters) ? parameters : [],
       values: values.parameters,
-      loaded: loadedParameters,
+      loaded: baselineParameters,
       env:
         envSchema && !envUnavailableReason
           ? {
@@ -308,12 +355,17 @@ export function EditServiceForm({
           : undefined,
     })
 
-    await updateServiceMut.mutateAsync({
-      path: { id: service.id },
-      body: {
-        parameters: processedParameters,
-      },
-    })
+    try {
+      await updateServiceMut.mutateAsync({
+        path: { id: service.id },
+        body: {
+          parameters: processedParameters,
+        },
+      })
+    } catch (error) {
+      // Already announced by the default mutation error handler.
+      if (isSavedButNotApplied(error)) rebaselineOnSavedNotApplied(values)
+    }
   }
 
   if (isLoadingParameters) {

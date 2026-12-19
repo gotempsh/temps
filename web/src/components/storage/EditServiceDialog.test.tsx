@@ -4,19 +4,25 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
 } from '@testing-library/react'
+import { Toaster, toast } from 'sonner'
 import type { ExternalServiceInfo } from '@/api/client/types.gen'
+import { createAppQueryClient } from '@/test/app-query-client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { EditServiceDialog } from './EditServiceDialog'
 
 installBrowserWindow()
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  toast.dismiss()
+})
 
 function service(id: number, name: string): ExternalServiceInfo {
   return {
@@ -66,4 +72,179 @@ test('an unsaved edit never carries over to another service', async () => {
       (screen.getByLabelText('max_connections') as HTMLInputElement).value
     ).toBe('300')
   )
+})
+
+// A port the server saved but could not bind (409 "Host Port Not Applied")
+// is the stored value: typing the previous port back must send it, or the
+// server would retry the port the user just reverted.
+test('a port saved but not applied can be set back from the open dialog', async () => {
+  const sent: Array<Record<string, unknown>> = []
+  let attempt = 0
+  mockApi({
+    'GET /external-services/types/redis/parameters': () =>
+      jsonResponse([{ name: 'port', type: 'string', required: false }]),
+    'PUT /external-services/7': async (request) => {
+      const body = (await request.json()) as {
+        parameters: Record<string, unknown>
+      }
+      sent.push(body.parameters)
+      attempt += 1
+      return attempt === 1
+        ? jsonResponse(
+            {
+              type: 'about:blank',
+              title: 'Host Port Not Applied',
+              status: 409,
+              detail: 'The edited host port of service cache was not applied',
+            },
+            409
+          )
+        : jsonResponse({ ...service(7, 'cache'), service_type: 'redis' })
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  let refetched = 0
+  render(
+    <QueryClientProvider client={client}>
+      <EditServiceDialog
+        open
+        onOpenChange={() => {}}
+        service={{ ...service(7, 'cache'), service_type: 'redis' }}
+        currentParameters={{ port: '6379' }}
+        onSuccess={() => {}}
+        onSavedNotApplied={() => {
+          refetched += 1
+        }}
+      />
+    </QueryClientProvider>
+  )
+
+  const port = (await screen.findByLabelText('port')) as HTMLInputElement
+  await waitFor(() => expect(port.value).toBe('6379'))
+  fireEvent.change(port, { target: { value: '6390' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({ port: '6390' })
+  await waitFor(() => expect(refetched).toBe(1))
+
+  fireEvent.change(port, { target: { value: '6379' } })
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ port: '6379' })
+})
+
+function redisDialog(
+  client: QueryClient,
+  port: string,
+  onSavedNotApplied: () => void = () => {}
+) {
+  return (
+    <QueryClientProvider client={client}>
+      <EditServiceDialog
+        open
+        onOpenChange={() => {}}
+        service={{ ...service(7, 'cache'), service_type: 'redis' }}
+        currentParameters={{ port }}
+        onSuccess={() => {}}
+        onSavedNotApplied={onSavedNotApplied}
+      />
+      <Toaster />
+    </QueryClientProvider>
+  )
+}
+
+const PORT_NOT_APPLIED = {
+  type: 'about:blank',
+  title: 'Host Port Not Applied',
+  status: 409,
+  detail:
+    'The edited host port of service cache was not applied (host port for 6379/tcp is 6379, not 6390)',
+}
+
+// Review of #2555: handling the 409 replaced the app's failure toast, so a
+// failed save left the dialog open with nothing said, including a port that
+// was saved while the container kept the old one.
+test('a failed save says why, whether or not it was stored', async () => {
+  for (const [status, body] of [
+    [409, PORT_NOT_APPLIED],
+    [500, { title: 'Internal Server Error', detail: 'docker is unreachable' }],
+  ] as const) {
+    mockApi({
+      'GET /external-services/types/redis/parameters': () =>
+        jsonResponse([{ name: 'port', type: 'string', required: false }]),
+      'PUT /external-services/7': () => jsonResponse(body, status),
+    })
+    render(redisDialog(createAppQueryClient(), '6379'))
+    const port = (await screen.findByLabelText('port')) as HTMLInputElement
+    await waitFor(() => expect(port.value).toBe('6379'))
+    fireEvent.change(port, { target: { value: '6390' } })
+    await act(async () => {
+      fireEvent.click(await screen.findByRole('button', { name: 'Save' }))
+    })
+    expect(await screen.findByText('Failed to update service')).toBeTruthy()
+    expect(await screen.findByText(body.detail)).toBeTruthy()
+    cleanup()
+    toast.dismiss()
+  }
+})
+
+// Review of #2555: the 409 marked the live form as saved, so a port typed
+// while the save was pending was taken for the stored one: the refetch
+// overwrote it, or the next save left it out as unchanged.
+test('an edit made while a save was pending is kept after a 409', async () => {
+  const sent: Array<Record<string, unknown>> = []
+  let answerFirst: (response: Response) => void = () => {}
+  mockApi({
+    'GET /external-services/types/redis/parameters': () =>
+      jsonResponse([{ name: 'port', type: 'string', required: false }]),
+    'PUT /external-services/7': async (request) => {
+      const body = (await request.json()) as {
+        parameters: Record<string, unknown>
+      }
+      sent.push(body.parameters)
+      if (sent.length === 1) {
+        return new Promise<Response>((resolve) => {
+          answerFirst = resolve
+        })
+      }
+      return jsonResponse({ ...service(7, 'cache'), service_type: 'redis' })
+    },
+  })
+  const client = createAppQueryClient()
+  const view = render(redisDialog(client, '6379'))
+  const port = (await screen.findByLabelText('port')) as HTMLInputElement
+  await waitFor(() => expect(port.value).toBe('6379'))
+  fireEvent.change(port, { target: { value: '6390' } })
+  fireEvent.click(await screen.findByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0]).toEqual({ port: '6390' })
+
+  // Typed while the server is still trying the replacement.
+  fireEvent.change(port, { target: { value: '6391' } })
+  await act(async () => {
+    answerFirst(jsonResponse(PORT_NOT_APPLIED, 409))
+  })
+  expect(await screen.findByText('Failed to update service')).toBeTruthy()
+
+  // The page refetches: the stored port is now the one first saved.
+  view.rerender(redisDialog(client, '6390'))
+  await waitFor(() => expect(port.value).toBe('6391'))
+
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ port: '6391' })
 })

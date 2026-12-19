@@ -547,11 +547,15 @@ impl RedisService {
                     *config = attempt_config;
                     return Ok(());
                 }
-                // A failed guarded recreate has already put the original
-                // back under this name; never remove it as "the failed attempt".
+                // A failed guarded recreate (an edited port it did not apply
+                // included) has already put the original back under this
+                // name; never remove it as "the failed attempt".
                 Err(e)
                     if attempt < MAX_ATTEMPTS
-                        && !matches!(e, EngineError::RecreateGuard(_))
+                        && !matches!(
+                            e,
+                            EngineError::RecreateGuard(_) | EngineError::HostPortNotApplied { .. }
+                        )
                         && is_port_conflict_error(&e.to_string()) =>
                 {
                     warn!(
@@ -626,9 +630,9 @@ impl RedisService {
                 // Same image: changed environment overrides and an edited
                 // host port call for a new container. Never for an imported,
                 // operator-owned one.
-                let drift = match config.container_name {
-                    Some(_) => None,
-                    None => super::drift_reasons([
+                let (env_drift, port_drift) = match config.container_name {
+                    Some(_) => (None, None),
+                    None => (
                         crate::env_overrides::container_drift(
                             docker,
                             &container_name,
@@ -641,9 +645,9 @@ impl RedisService {
                             &[(REDIS_CONTAINER_PORT, &config.port)],
                         )
                         .await,
-                    ]),
+                    ),
                 };
-                let Some(drift) = drift else {
+                let Some(drift) = super::drift_reasons([env_drift, port_drift.clone()]) else {
                     info!(
                         "Container {} already exists with same image",
                         container_name
@@ -654,18 +658,26 @@ impl RedisService {
                     "Container {} has configuration drift ({}), recreating it",
                     container_name, drift
                 );
-                return super::keep_original_when_untouched(
-                    self.recreate_container_guarded(
+                let result = self
+                    .recreate_container_guarded(
                         docker,
                         config,
                         password,
                         resource_limits,
                         RECONFIGURE_OPERATION,
                     )
-                    .await,
+                    .await;
+                // An edited port that was not applied is an error, never
+                // success (#2454); overrides alone are reported by start().
+                return super::finish_drift_recreate(
+                    docker,
+                    result,
                     &self.instance_name(),
                     &container_name,
-                );
+                    port_drift.as_deref(),
+                    super::service_was_stopped(),
+                )
+                .await;
             }
 
             info!(

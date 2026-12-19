@@ -489,11 +489,15 @@ impl MongodbService {
                     *config = attempt_config;
                     return Ok(());
                 }
-                // A failed guarded recreate has already put the original
-                // back under this name; never remove it as "the failed attempt".
+                // A failed guarded recreate (an edited port it did not apply
+                // included) has already put the original back under this
+                // name; never remove it as "the failed attempt".
                 Err(e)
                     if attempt < MAX_ATTEMPTS
-                        && !matches!(e, EngineError::RecreateGuard(_))
+                        && !matches!(
+                            e,
+                            EngineError::RecreateGuard(_) | EngineError::HostPortNotApplied { .. }
+                        )
                         && is_port_conflict_error(&e.to_string()) =>
                 {
                     warn!(
@@ -532,6 +536,34 @@ impl MongodbService {
                 target: "/data/db".to_string(),
             }],
         }
+    }
+
+    /// Why the managed container `container_name` no longer matches
+    /// `config`, or `None` when it does, and the edited host port part of it
+    /// on its own: changed environment overrides and an edited host port both
+    /// take a new container, so the service answers on the port it reports
+    /// (#2454).
+    async fn configuration_drift(
+        &self,
+        container_name: &str,
+        config: &MongodbRuntimeConfig,
+    ) -> (Option<String>, Option<String>) {
+        let port_drift = super::port_util::container_host_port_drift(
+            &self.docker,
+            container_name,
+            &[(MONGODB_CONTAINER_PORT, &config.port)],
+        )
+        .await;
+        let env_drift = crate::env_overrides::container_drift(
+            &self.docker,
+            container_name,
+            &config.env_overrides,
+        )
+        .await;
+        (
+            super::drift_reasons([env_drift, port_drift.clone()]),
+            port_drift,
+        )
     }
 
     /// Start an existing container; already running is fine.
@@ -2893,22 +2925,9 @@ impl ExternalService for MongodbService {
                     Err(e) => return Err(e.into()),
                 }
                 *self.config.write().await = Some(config);
-            } else if let Some(drift) = super::drift_reasons([
-                crate::env_overrides::container_drift(
-                    docker,
-                    &container_name,
-                    &config.env_overrides,
-                )
-                .await,
-                // An edited host port is applied the same way, so the service
-                // answers on the port it reports (#2454).
-                super::port_util::container_host_port_drift(
-                    docker,
-                    &container_name,
-                    &[(MONGODB_CONTAINER_PORT, &config.port)],
-                )
-                .await,
-            ]) {
+            } else if let (Some(drift), port_drift) =
+                self.configuration_drift(&container_name, &config).await
+            {
                 info!(
                     "MongoDB container {} has configuration drift ({}); recreating it (data volume preserved)",
                     container_name, drift
@@ -2932,12 +2951,21 @@ impl ExternalService for MongodbService {
                     // the overrides), or a verified rollback put it back.
                     // Run it, but report that the overrides did not apply.
                     Err(e) if e.original_in_place() => {
-                        self.start_existing_container(&container_name).await?;
-                        return Err(super::env_overrides_not_applied(
+                        // An edited port is named as such: the service is
+                        // stored with it while the original still answers on
+                        // the previous one (#2454). A service that was
+                        // stopped before the edit stays stopped: it must not
+                        // serve while it is reported stopped.
+                        let mut error = drift_not_applied(
                             &self.name,
                             &container_name,
+                            port_drift.as_deref(),
                             &e,
-                        ));
+                        );
+                        if !leaves_original_stopped(&mut error, super::service_was_stopped()) {
+                            self.start_existing_container(&container_name).await?;
+                        }
+                        return Err(error);
                     }
                     // The rollback did not complete: never start anything
                     // that may share the data with another server.
@@ -3943,6 +3971,109 @@ pub fn users_info_has_user(answer: &mongodb::bson::Document) -> bool {
         .get_array("users")
         .map(|users| !users.is_empty())
         .unwrap_or(false)
+}
+
+/// The error for a configuration drift whose recreate the guard left
+/// undone, refused or rolled back with the original in place. With an
+/// edited host port in the drift (`port_drift`), the port is what the
+/// operator must hear about: the service is stored with it while the
+/// original still answers on the previous one (#2454). Otherwise only
+/// environment overrides were not applied.
+fn drift_not_applied(
+    service_name: &str,
+    container_name: &str,
+    port_drift: Option<&str>,
+    guard: &super::recreate_guard::RecreateGuardError,
+) -> EngineError {
+    match port_drift {
+        Some(ports) => super::host_port_not_applied(service_name, container_name, ports, guard),
+        None => super::env_overrides_not_applied(service_name, container_name, guard),
+    }
+}
+
+/// Whether the original container of a service whose drift was not
+/// applied (`error`, from [`drift_not_applied`]) stays stopped: the edited
+/// host port was not applied to a service that was stopped before the edit
+/// (`service_was_stopped`). The reason then says so. Environment overrides
+/// alone are applied by a start, which is meant to run the service.
+fn leaves_original_stopped(error: &mut EngineError, service_was_stopped: bool) -> bool {
+    match error {
+        EngineError::HostPortNotApplied { reason, .. } if service_was_stopped => {
+            reason.push_str("; ");
+            reason.push_str(super::NOT_APPLIED_LEFT_STOPPED);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod drift_not_applied_tests {
+    use super::super::recreate_guard::{ManagedEngine, RecreateGuardError};
+    use super::*;
+
+    fn refused() -> RecreateGuardError {
+        RecreateGuardError::DataInContainerLayer {
+            engine: ManagedEngine::MongoDb,
+            service: "orders".to_string(),
+            container: "mongodb-orders".to_string(),
+            operation: "applying its current configuration".to_string(),
+            data_dir: "/data/db".to_string(),
+        }
+    }
+
+    /// #2454: a refused recreate whose drift includes an edited port names
+    /// the port, not the overrides.
+    #[test]
+    fn a_refused_port_change_is_reported_as_the_port() {
+        let ports = "host port for 27017/tcp is 27018, not 27100";
+        let error = drift_not_applied("orders", "mongodb-orders", Some(ports), &refused());
+        let EngineError::HostPortNotApplied {
+            service,
+            container,
+            ports: reported,
+            ..
+        } = &error
+        else {
+            panic!("expected HostPortNotApplied, got {error:?}");
+        };
+        assert_eq!(service, "orders");
+        assert_eq!(container, "mongodb-orders");
+        assert_eq!(reported, ports);
+    }
+
+    /// MongoDB applies drift on `start`, which the manager also calls while
+    /// updating a stopped service: an edited port that was not applied to it
+    /// leaves the original stopped and says so. A running service, or
+    /// overrides alone, get the original started again.
+    #[test]
+    fn a_stopped_service_whose_port_was_not_applied_is_left_stopped() {
+        let ports = "host port for 27017/tcp is 27018, not 27100";
+        let mut port = drift_not_applied("orders", "mongodb-orders", Some(ports), &refused());
+        assert!(leaves_original_stopped(&mut port, true));
+        let EngineError::HostPortNotApplied { reason, .. } = &port else {
+            panic!("expected HostPortNotApplied, got {port:?}");
+        };
+        assert!(
+            reason.contains(super::super::NOT_APPLIED_LEFT_STOPPED),
+            "{reason}"
+        );
+
+        let mut running = drift_not_applied("orders", "mongodb-orders", Some(ports), &refused());
+        assert!(!leaves_original_stopped(&mut running, false));
+        let mut overrides = drift_not_applied("orders", "mongodb-orders", None, &refused());
+        assert!(!leaves_original_stopped(&mut overrides, true));
+    }
+
+    /// Without an edited port, the overrides are what was not applied.
+    #[test]
+    fn a_refused_override_change_is_reported_as_the_overrides() {
+        let error = drift_not_applied("orders", "mongodb-orders", None, &refused());
+        assert!(
+            matches!(error, EngineError::EnvOverridesNotApplied { .. }),
+            "{error:?}"
+        );
+    }
 }
 
 #[cfg(test)]

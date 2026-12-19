@@ -28,9 +28,40 @@ pub struct ExternalServiceUpdatedAudit {
     /// The update cleared every environment override (`env: null`).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub env_overrides_cleared: bool,
+    /// Why a saved update could not be applied to the running container
+    /// (an edited host port or overrides the recreate guard kept off,
+    /// #2454). The configuration was stored all the same; absent when the
+    /// update applied.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub not_applied: Option<String>,
 }
 
 impl ExternalServiceUpdatedAudit {
+    /// The record of an update request that changed `parameters` of service
+    /// `service_id`, with `not_applied` when it was saved but not applied.
+    pub fn for_update(
+        context: AuditContext,
+        service_id: i32,
+        name: String,
+        service_type: String,
+        parameters: &std::collections::HashMap<String, serde_json::Value>,
+        not_applied: Option<String>,
+    ) -> Self {
+        let mut updated_parameter_names = parameters.keys().cloned().collect::<Vec<_>>();
+        updated_parameter_names.sort();
+        let (env_override_names, env_overrides_cleared) = Self::env_override_changes(parameters);
+        Self {
+            context,
+            service_id,
+            name,
+            service_type,
+            updated_parameter_names,
+            env_override_names,
+            env_overrides_cleared,
+            not_applied,
+        }
+    }
+
     /// The `env` part of an update request, as `(names, cleared)`.
     pub fn env_override_changes(
         parameters: &std::collections::HashMap<String, serde_json::Value>,
@@ -1005,8 +1036,49 @@ mod env_override_audit_tests {
             updated_parameter_names: parameters.keys().cloned().collect(),
             env_override_names,
             env_overrides_cleared,
+            not_applied: None,
         };
         serde_json::from_str(&AuditOperation::serialize(&audit).unwrap()).unwrap()
+    }
+
+    /// A saved update that could not be applied is still recorded, with why;
+    /// one that applied carries no such field.
+    #[test]
+    fn a_saved_but_unapplied_update_records_why() {
+        let parameters = HashMap::from([("port".to_string(), serde_json::json!("5599"))]);
+        let context = || AuditContext {
+            user_id: 1,
+            ip_address: None,
+            user_agent: "test".to_string(),
+        };
+        let reason = "The edited host port of service 'orders' was not applied".to_string();
+        let audit = ExternalServiceUpdatedAudit::for_update(
+            context(),
+            7,
+            "orders".to_string(),
+            "postgres".to_string(),
+            &parameters,
+            Some(reason.clone()),
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(&AuditOperation::serialize(&audit).unwrap()).unwrap();
+        assert_eq!(record["not_applied"], serde_json::json!(reason));
+        assert_eq!(
+            record["updated_parameter_names"],
+            serde_json::json!(["port"])
+        );
+
+        let applied = ExternalServiceUpdatedAudit::for_update(
+            context(),
+            7,
+            "orders".to_string(),
+            "postgres".to_string(),
+            &parameters,
+            None,
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(&AuditOperation::serialize(&applied).unwrap()).unwrap();
+        assert!(record.get("not_applied").is_none(), "{record}");
     }
 
     /// Overrides are audited by name; their values (possibly bearer tokens)

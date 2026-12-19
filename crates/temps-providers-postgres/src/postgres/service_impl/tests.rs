@@ -1483,7 +1483,14 @@ fn env_change_not_applied_is_reported_after_starting_the_original() {
     let message = failure.to_string();
     assert!(message.contains("postgres-orders"), "{message}");
     assert!(message.contains("not applied"), "{message}");
-    assert!(message.contains("container exited"), "{message}");
+    assert!(
+        message.contains(crate::externalsvc::NOT_APPLIED_ROLLED_BACK),
+        "{message}"
+    );
+    assert!(
+        !message.contains("container exited"),
+        "the replacement's output stays in the server log: {message}"
+    );
 
     let refusal = env_change_not_applied("orders", "postgres-orders", &refused, true)
         .expect("a refused environment change is reported");

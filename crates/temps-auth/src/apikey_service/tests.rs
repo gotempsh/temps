@@ -1568,6 +1568,52 @@ async fn test_deactivate_api_key() {
     assert!(!response.is_active);
 }
 
+/// A key that authenticated a request stops counting once it is disabled,
+/// expires or loses its owner; a neighbouring key is unaffected.
+#[tokio::test]
+async fn a_key_revoked_after_a_request_is_no_longer_usable() {
+    let (db, api_key_service, user) = setup_test_env().await;
+    let disabled = create_test_api_key(&db.db, user.id, "Disabled Key", "admin").await;
+    let expired = create_test_api_key(&db.db, user.id, "Expired Key", "admin").await;
+    let neighbour = create_test_api_key(&db.db, user.id, "Neighbour Key", "admin").await;
+    for key in [&disabled, &expired, &neighbour] {
+        assert!(api_key_service.api_key_is_usable(key.id).await.unwrap());
+    }
+
+    api_key_service
+        .deactivate_api_key(user.id, disabled.id)
+        .await
+        .unwrap();
+    let mut expiring: api_keys::ActiveModel = expired.clone().into();
+    expiring.expires_at = Set(Some(Utc::now() - Duration::seconds(1)));
+    expiring.update(db.db.as_ref()).await.unwrap();
+
+    assert!(!api_key_service
+        .api_key_is_usable(disabled.id)
+        .await
+        .unwrap());
+    assert!(!api_key_service.api_key_is_usable(expired.id).await.unwrap());
+    assert!(api_key_service
+        .api_key_is_usable(neighbour.id)
+        .await
+        .unwrap());
+    assert!(
+        !api_key_service.api_key_is_usable(i32::MAX).await.unwrap(),
+        "a deleted key is not usable"
+    );
+
+    let mut deleting: users::ActiveModel = user.clone().into();
+    deleting.deleted_at = Set(Some(Utc::now()));
+    deleting.update(db.db.as_ref()).await.unwrap();
+    assert!(
+        !api_key_service
+            .api_key_is_usable(neighbour.id)
+            .await
+            .unwrap(),
+        "a key whose owner was deleted is not usable"
+    );
+}
+
 #[tokio::test]
 async fn test_activate_api_key() {
     let (db, api_key_service, user) = setup_test_env().await;

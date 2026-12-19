@@ -141015,6 +141015,9 @@
           "404": {
             "description": "Service not found"
           },
+          "409": {
+            "description": "A major upgrade is in progress"
+          },
           "500": {
             "description": "Internal server error"
           }

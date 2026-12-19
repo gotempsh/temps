@@ -3,6 +3,7 @@
 
 //! Container runtime inspection, stats, resource limits and log ingestion.
 
+use super::lifecycle::TlsLockHeld;
 use crate::externalsvc::{ServiceConfig, ServiceType};
 use crate::remote_service_client::{AgentSupport, RemoteServiceClient, ServiceContainerRuntime};
 use crate::services::*;
@@ -601,13 +602,11 @@ impl ExternalServiceManager {
     async fn recreate_service_container_for_shm(
         &self,
         service: &external_services::Model,
+        held: &TlsLockHeld<'_>,
     ) -> Result<(), ExternalServiceError> {
-        self.recreate_service_container_preserving_data(
-            service,
-            ContainerRecreate::SHM_SIZE,
-            |_| Ok(()),
-        )
-        .await
+        Self::recreate_supported_here(service, ContainerRecreate::SHM_SIZE)?;
+        self.recreate_service_container_holding(service, ContainerRecreate::SHM_SIZE, held)
+            .await
     }
 
     /// Delete and recreate a standalone, control-plane service's container
@@ -623,6 +622,23 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         purpose: ContainerRecreate,
         still_applies: impl FnOnce(&external_services::Model) -> Result<(), ExternalServiceError>,
+    ) -> Result<(), ExternalServiceError> {
+        Self::recreate_supported_here(service, purpose)?;
+
+        // The TLS lock before the container's: a TLS mode change takes them
+        // in that order, and the recreate reads the TLS mode (ADR 093).
+        let tls_lock = self.service_tls_locks.for_service(service.id).await;
+        let held = tls_lock.lock().await;
+        still_applies(&self.get_service(service.id).await?)?;
+        self.recreate_service_container_holding(service, purpose, &held)
+            .await
+    }
+
+    /// Refuse a recreate this control plane cannot do for `service`: on a
+    /// remote node or of a cluster.
+    fn recreate_supported_here(
+        service: &external_services::Model,
+        purpose: ContainerRecreate,
     ) -> Result<(), ExternalServiceError> {
         // Remote-node containers live on a worker's Docker daemon, not on
         // `self.docker`. Removing here would target the wrong daemon. The
@@ -648,13 +664,17 @@ impl ExternalServiceManager {
                 ),
             });
         }
+        Ok(())
+    }
 
-        // The TLS lock before the container's: a TLS mode change takes them
-        // in that order, and the recreate reads the TLS mode (ADR 093).
-        let tls_lock = self.service_tls_locks.for_service(service.id).await;
-        let held = tls_lock.lock().await;
-        still_applies(&self.get_service(service.id).await?)?;
-
+    /// [`Self::recreate_service_container_preserving_data`] for a caller that
+    /// already holds the service's lock and checked the recreate applies.
+    async fn recreate_service_container_holding(
+        &self,
+        service: &external_services::Model,
+        purpose: ContainerRecreate,
+        held: &TlsLockHeld<'_>,
+    ) -> Result<(), ExternalServiceError> {
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
                 id: service.id,
@@ -713,7 +733,7 @@ impl ExternalServiceManager {
                 replacement,
                 operation: purpose.operation,
             },
-            || self.initialize_service_holding(service.id, &held),
+            || self.initialize_service_holding(service.id, held),
         )
         .await
         .map_err(|e| {
@@ -835,6 +855,15 @@ impl ExternalServiceManager {
             });
         }
 
+        // Held from the first read to the live apply: an update, upgrade or
+        // start of the service replaces its stored configuration and its
+        // container, so one running meanwhile would overwrite the limits
+        // saved here, or apply them to a container it then replaces.
+        let lock = self.service_tls_locks.for_service(service_id).await;
+        let held = lock.lock().await;
+        // Refused before anything is saved, as for an update.
+        self.ensure_no_active_upgrade(service_id).await?;
+
         // Load the service plus its current parameters JSON.
         let service = self.get_service(service_id).await?;
         let mut config_json: serde_json::Value = match service.config.as_deref() {
@@ -918,7 +947,10 @@ impl ExternalServiceManager {
         // per-member outcome — the operator can recreate manually.
         let mut shm_not_applied = None;
         if shm_changed {
-            if let Err(e) = self.recreate_service_container_for_shm(&service).await {
+            if let Err(e) = self
+                .recreate_service_container_for_shm(&service, &held)
+                .await
+            {
                 shm_not_applied = Some(e.to_string());
                 tracing::warn!(
                     service_id,

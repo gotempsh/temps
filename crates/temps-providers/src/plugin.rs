@@ -26,21 +26,6 @@ impl ProvidersPlugin {
     }
 }
 
-/// Mark the managed services a previous run left `pending`, from a creation
-/// it never finished (#2503), as failed with what the operator can do; never
-/// deleted. Before routes serve, so no creation of this process is among
-/// them. Database only, so it runs on every profile: a control plane creates
-/// services on workers too.
-async fn fail_interrupted_creations(external_service_manager: &ExternalServiceManager) {
-    if let Err(error) = external_service_manager.fail_interrupted_creations().await {
-        tracing::error!(
-            error = %error,
-            "Could not mark services whose creation was interrupted as failed; they \
-             stay pending until the next start"
-        );
-    }
-}
-
 /// Settle the data imports a previous run of this process left `running`,
 /// before routes serve so nothing this process starts is mistaken for one:
 /// stopped and marked interrupted in the background.
@@ -223,7 +208,16 @@ impl TempsPlugin for ProvidersPlugin {
             healthcheck_defaults.spawn_registry_sync();
             context.register_service(healthcheck_defaults);
 
-            fail_interrupted_creations(&external_service_manager).await;
+            // Managed services left `pending` by a creation that no longer
+            // runs (#2503) are marked failed with what the operator can do;
+            // never deleted. Now and then periodically, and only once old
+            // enough that no creation still running (here or in another
+            // process sharing the database) is among them. Database only,
+            // so it runs on every profile: a control plane creates services
+            // on workers too.
+            external_service_manager
+                .start_interrupted_creation_sweep()
+                .await;
 
             if !local_workloads.local_workloads_enabled() {
                 tracing::info!(

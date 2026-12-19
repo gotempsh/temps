@@ -20,7 +20,8 @@ use temps_auth::{
 };
 use temps_core::{
     error_builder::{
-        bad_request, conflict, forbidden, internal_server_error, not_found, ErrorBuilder,
+        bad_request, conflict, forbidden, internal_server_error, not_found, unauthorized,
+        ErrorBuilder,
     },
     problemdetails::Problem,
 };
@@ -1377,48 +1378,87 @@ async fn update_service(
     Json(request): Json<UpdateExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    // Membership of a linked project is not enough to change the service's
+    // port or image and restart it: the caller's role in that project must
+    // grant the write as well.
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
+    // The manager commits the new configuration, stops the container and
+    // replaces it, then the outcome is audited. A client that disconnects
+    // (or a proxy that times out) during an image pull or the replacement
+    // must not cut that short: the container would stay stopped while the
+    // row says running, and the write would go unaudited.
+    let service = run_to_completion(
+        "update a service",
+        id,
+        update_and_audit(app_state, auth, metadata, id, request),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(service)))
+}
+
+/// [`update_service`]'s work: update the service and audit the outcome, an
+/// update that was saved but not applied included.
+async fn update_and_audit(
+    app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    id: i32,
+    request: UpdateExternalServiceRequest,
+) -> Result<crate::services::ExternalServiceInfo, Problem> {
     let service_config = crate::services::UpdateExternalServiceRequest {
         parameters: request.parameters.clone(),
         name: None,
         docker_image: request.docker_image.clone(),
     };
 
-    match app_state
+    // The update waits for any start, recreate or other change of the
+    // service to finish. The caller's access is checked again once it no
+    // longer waits: a project unlinked or an API key revoked meanwhile no
+    // longer grants it.
+    let updated = app_state
         .external_service_manager
-        .update_service(id, service_config)
-        .await
-    {
+        .update_service_if(id, service_config, || {
+            caller_may_still_change(
+                id,
+                &auth,
+                &app_state,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?;
+    match updated {
         Ok(service) => {
-            let mut updated_parameter_names =
-                request.parameters.keys().cloned().collect::<Vec<_>>();
-            updated_parameter_names.sort();
-            let (env_override_names, env_overrides_cleared) =
-                ExternalServiceUpdatedAudit::env_override_changes(&request.parameters);
-
-            // Create audit log with metadata
-            let audit = ExternalServiceUpdatedAudit {
-                context: AuditContext {
+            let audit = ExternalServiceUpdatedAudit::for_update(
+                AuditContext {
                     user_id: auth.user_id(),
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
-                service_id: service.id,
-                name: service.name.clone(),
-                service_type: service.service_type.to_string(),
-                updated_parameter_names,
-                env_override_names,
-                env_overrides_cleared,
-            };
+                service.id,
+                service.name.clone(),
+                service.service_type.to_string(),
+                &request.parameters,
+                None,
+            );
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok((StatusCode::OK, Json(service)))
+            Ok(service)
         }
         Err(e) => {
+            // Logged here: a client that left never sees the answer.
+            warn!(service_id = id, error = %e, "Updating service {} failed", id);
+            audit_saved_but_not_applied(&app_state, &auth, &metadata, id, &request.parameters, &e)
+                .await;
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
@@ -1434,6 +1474,60 @@ async fn update_service(
                 ))
             }
         }
+    }
+}
+
+/// Audit an update the manager saved but could not apply to the running
+/// container ([`ExternalServiceError::is_saved_but_not_applied`]): the stored
+/// configuration changed, so the write is recorded, with why it did not
+/// apply, even though the request fails. Any other failure changed nothing
+/// and is not audited. Best effort, like every audit write.
+async fn audit_saved_but_not_applied(
+    app_state: &AppState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    service_id: i32,
+    parameters: &std::collections::HashMap<String, serde_json::Value>,
+    error: &crate::services::ExternalServiceError,
+) {
+    // The summary, never `error.to_string()`: the full message can quote
+    // the replacement's output, and audit readers need not hold SecretsRead.
+    let Some(not_applied) = error.saved_but_not_applied_summary() else {
+        return;
+    };
+    let service = match app_state
+        .external_service_manager
+        .get_service(service_id)
+        .await
+    {
+        Ok(service) => service,
+        Err(lookup) => {
+            error!(
+                service_id,
+                error = %lookup,
+                "Could not load service {} to audit its saved but unapplied update", service_id
+            );
+            return;
+        }
+    };
+    let audit = ExternalServiceUpdatedAudit::for_update(
+        AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        service.id,
+        service.name,
+        service.service_type,
+        parameters,
+        Some(not_applied),
+    );
+    if let Err(audit_error) = app_state.audit_service.create_audit_log(&audit).await {
+        error!(
+            service_id,
+            error = %audit_error,
+            "Failed to create audit log for a saved but unapplied update"
+        );
     }
 }
 
@@ -1463,7 +1557,13 @@ async fn reveal_service_parameter(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesRead);
     permission_guard!(auth, SecretsRead);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::SecretsRead,
+    )
+    .await?;
     require_service_parameter_project_access(&auth, &app_state, id).await?;
 
     let value = app_state
@@ -1693,15 +1793,50 @@ async fn upgrade_service(
     Json(request): Json<UpgradeExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    // As for an update: a new image replaces the project's database, which
+    // needs the write in a linked project, not only membership of one.
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
-    match app_state
+    // An upgrade stops the container, migrates the data and starts the new
+    // image. A client that disconnects during it must not cut that short, as
+    // for an update.
+    let service = run_to_completion(
+        "upgrade a service",
+        id,
+        upgrade_and_audit(app_state, auth, metadata, id, request),
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(service)))
+}
+
+/// [`upgrade_service`]'s work: upgrade the service and audit the outcome.
+async fn upgrade_and_audit(
+    app_state: Arc<AppState>,
+    auth: temps_auth::AuthContext,
+    metadata: RequestMetadata,
+    id: i32,
+    request: UpgradeExternalServiceRequest,
+) -> Result<crate::services::ExternalServiceInfo, Problem> {
+    // Checked again once the upgrade no longer waits for the service lock.
+    let upgraded = app_state
         .external_service_manager
-        .upgrade_service(id, request.docker_image.clone())
-        .await
-    {
+        .upgrade_service_if(id, request.docker_image.clone(), || {
+            caller_may_still_change(
+                id,
+                &auth,
+                &app_state,
+                temps_auth::Permission::ExternalServicesWrite,
+            )
+        })
+        .await?;
+    match upgraded {
         Ok(service) => {
-            // Create audit log
             let audit = ExternalServiceUpdatedAudit {
                 context: AuditContext {
                     user_id: auth.user_id(),
@@ -1714,17 +1849,20 @@ async fn upgrade_service(
                 updated_parameter_names: vec!["docker_image".to_string()],
                 env_override_names: Vec::new(),
                 env_overrides_cleared: false,
+                not_applied: None,
             };
 
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok((StatusCode::OK, Json(service)))
+            Ok(service)
         }
         // Shared typed mapping first (UpgradeRejected->400, ServiceNotFound->404,
         // UpgradeInProgress->409), then upgrade-specific fallthrough.
         Err(e) => {
+            // Logged here: a client that left never sees the answer.
+            warn!(service_id = id, error = %e, "Upgrading service {} failed", id);
             if let Some(problem) = upgrade_error_problem(&e) {
                 return Err(problem);
             }
@@ -1767,11 +1905,18 @@ async fn migrate_s3_service(
     Json(request): Json<MigrateS3ServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
-    super::metrics_handlers::assert_service_owned_by_caller(
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
         request.source_service_id,
         &auth,
         &app_state,
+        temps_auth::Permission::ExternalServicesRead,
     )
     .await?;
 
@@ -1887,7 +2032,13 @@ async fn delete_service(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesDelete);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesDelete,
+    )
+    .await?;
 
     // Unlinking a project as part of the delete is authorized exactly like
     // `DELETE /external-services/{id}/projects/{project_id}`, for every
@@ -2305,7 +2456,13 @@ async fn trigger_service_health_check(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     let Some(monitor) = app_state.health_monitor.as_ref() else {
         return Err(ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
@@ -2471,7 +2628,13 @@ async fn repoint_continuous_archive_source(
     Json(request): Json<RepointContinuousArchiveSourceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     // `assert_service_owned_by_caller` only proves the caller may manage
     // `id` -- it says nothing about whether they may use
@@ -2666,7 +2829,13 @@ async fn start_service(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
     match app_state
         .external_service_manager
         .get_service_details(id)
@@ -2747,7 +2916,13 @@ async fn retry_cluster(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     let members: Vec<crate::services::ClusterMemberRequest> = request
         .members
@@ -2825,7 +3000,13 @@ async fn add_cluster_member(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     match app_state
         .external_service_manager
@@ -2946,7 +3127,13 @@ async fn remove_cluster_member(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     match app_state
         .external_service_manager
@@ -3024,7 +3211,13 @@ async fn promote_cluster_member(
     // a project-scoped deployment token never needs them, even for a service
     // linked to its own project.
     deny_deployment_token!(auth);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     match app_state
         .external_service_manager
@@ -3096,7 +3289,13 @@ async fn stop_service(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
     match app_state
         .external_service_manager
         .get_service_details(id)
@@ -3404,6 +3603,44 @@ async fn run_to_completion<T: Send + 'static>(
             ))
             .build()
     })?
+}
+
+/// Check, once a queued change of service `service_id` no longer waits for
+/// the service lock, that the caller may still make it. The request was
+/// authenticated before it waited: an API key disabled, expired or left
+/// without an owner meanwhile no longer counts, and the caller must still
+/// hold `required` in a project the service is linked to.
+async fn caller_may_still_change(
+    service_id: i32,
+    auth: &temps_auth::AuthContext,
+    app_state: &AppState,
+    required: temps_auth::Permission,
+) -> Result<(), Problem> {
+    if let Some((_, key_id)) = auth.api_key_info() {
+        let usable = app_state
+            .api_key_service
+            .api_key_is_usable(key_id)
+            .await
+            .map_err(|error| {
+                error!(service_id, api_key_id = key_id, error = %error, "Could not recheck API key {key_id} before changing service {service_id}");
+                internal_server_error()
+                    .detail(format!(
+                        "Could not confirm API key {key_id} is still valid to change service {service_id}; nothing was changed"
+                    ))
+                    .build()
+            })?;
+        if !usable {
+            return Err(unauthorized()
+                .detail(format!(
+                    "API key {key_id} was disabled, expired or lost its owner before the change of service {service_id} could run; nothing was changed"
+                ))
+                .build());
+        }
+    }
+    super::metrics_handlers::assert_service_permission_for_caller(
+        service_id, auth, app_state, required,
+    )
+    .await
 }
 
 async fn reconcile_application_network(
@@ -3973,7 +4210,13 @@ async fn reveal_service_environment_variables(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesRead);
     permission_guard!(auth, SecretsRead);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::SecretsRead,
+    )
+    .await?;
     require_service_parameter_project_access(&auth, &app_state, id).await?;
 
     let options = EnvironmentVariableOptions {
@@ -4137,6 +4380,7 @@ async fn get_service_stats(
         (status = 200, description = "Updated resource limits", body = crate::services::ResourceLimitsUpdateResponse),
         (status = 400, description = "Invalid resource limits"),
         (status = 404, description = "Service not found"),
+        (status = 409, description = "A major upgrade is in progress"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -4151,7 +4395,13 @@ async fn update_service_resources(
     Json(request): Json<crate::externalsvc::ServiceResourceLimits>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesWrite);
-    super::metrics_handlers::assert_service_owned_by_caller(id, &auth, &app_state).await?;
+    super::metrics_handlers::assert_service_permission_for_caller(
+        id,
+        &auth,
+        &app_state,
+        temps_auth::Permission::ExternalServicesWrite,
+    )
+    .await?;
 
     match app_state
         .external_service_manager
@@ -4180,6 +4430,7 @@ async fn update_service_resources(
                     ],
                     env_override_names: Vec::new(),
                     env_overrides_cleared: false,
+                    not_applied: None,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log for resource update: {}", e);
@@ -4194,6 +4445,9 @@ async fn update_service_resources(
         Err(crate::services::ExternalServiceError::ParameterValidationFailed {
             reason, ..
         }) => Err(bad_request().detail(reason).build()),
+        Err(e @ crate::services::ExternalServiceError::UpgradeInProgress { .. }) => {
+            Err(conflict().detail(e.to_string()).build())
+        }
         Err(e) => Err(external_service_problem(
             &e,
             format!("Failed to update resource limits: {}", e),
@@ -4993,10 +5247,126 @@ mod tests {
     }
 
     /// The service's linked project grants this member only
-    /// `external_services:read`: the instance-level write permission must not
-    /// let them change the service's log ingestion budget.
+    /// #2454: an edited port the container could not take is saved before
+    /// `init` refuses it, so the 409 update is still audited as an update;
+    /// a failure that saved nothing is not.
     #[tokio::test]
-    async fn log_ingestion_update_requires_write_in_a_linked_project() {
+    async fn a_saved_but_unapplied_update_is_audited() {
+        let now = chrono::Utc::now();
+        let service = external_services::Model {
+            id: 17,
+            name: "orders".to_string(),
+            service_type: "postgres".to_string(),
+            version: Some("18".to_string()),
+            status: "running".to_string(),
+            created_at: now,
+            updated_at: now,
+            slug: Some("orders".to_string()),
+            config: None,
+            node_id: None,
+            topology: "standalone".to_string(),
+            error_message: None,
+            health_status: None,
+            last_health_check_at: None,
+            last_health_error: None,
+            consecutive_health_failures: 0,
+            health_metadata: None,
+            metrics_enabled: false,
+            default_backup_provisioned: false,
+            container_name: None,
+            created_by_user_id: Some(1),
+            continuous_archive_s3_source_id: None,
+            continuous_archive_pinned_at: None,
+            log_ingest_lines_per_sec: None,
+            log_ingest_kib_per_sec: None,
+            healthcheck_interval_secs: None,
+            healthcheck_start_interval_secs: None,
+            healthcheck_start_period_secs: None,
+            healthcheck_timeout_secs: None,
+            healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
+            workload_mode: Default::default(),
+        };
+        let db = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .into_connection(),
+        );
+        let docker = Arc::new(
+            bollard::Docker::connect_with_local_defaults()
+                .expect("Docker client configuration should be available"),
+        );
+        let manager = Arc::new(crate::services::ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "saved-but-unapplied-audit-test",
+            )),
+            docker,
+            Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+        ));
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = AppState {
+            external_service_manager: manager.clone(),
+            data_import_service: crate::handlers::types::test_support::data_import_service(
+                manager.clone(),
+                db.clone(),
+            ),
+            sensitive_action_authorizer:
+                crate::handlers::types::test_support::allow_sensitive_actions(),
+            audit_service: audit.clone(),
+            query_service: Arc::new(crate::QueryService::new(manager)),
+            health_monitor: None,
+            metrics_store: None,
+            worker_metrics_status: None,
+            db: db.clone(),
+            api_key_service: Arc::new(temps_auth::ApiKeyService::new(db)),
+            config_service: None,
+            telemetry: Arc::new(temps_core::NoopTelemetryReporter),
+            project_access_checker: None,
+            application_network_reconciler: None,
+            notification_service: Arc::new(crate::handlers::types::StaticNotificationService {
+                destinations: Some(0),
+            }),
+        };
+        let auth = test_auth_context_with_role(temps_auth::Role::Admin);
+        let metadata = test_request_metadata();
+        let parameters =
+            std::collections::HashMap::from([("port".to_string(), serde_json::json!("5599"))]);
+        let recorded = || {
+            audit
+                .operations
+                .lock()
+                .expect("recording audit mutex should not be poisoned")
+                .clone()
+        };
+
+        // Refused before anything was saved: nothing to audit, and the
+        // service is not even looked up (the mock has one row to give).
+        let refused = crate::services::ExternalServiceError::ParameterValidationFailed {
+            service_id: 17,
+            reason: "port out of range".to_string(),
+        };
+        audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &refused).await;
+        assert!(recorded().is_empty(), "{:?}", recorded());
+
+        let unapplied = crate::services::ExternalServiceError::Engine {
+            service_id: Some(17),
+            source: Box::new(crate::externalsvc::EngineError::HostPortNotApplied {
+                service: "orders".to_string(),
+                container: "postgres-orders".to_string(),
+                ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+                reason: "the replacement failed and the original was restored".to_string(),
+            }),
+        };
+        audit_saved_but_not_applied(&state, &auth, &metadata, 17, &parameters, &unapplied).await;
+        assert_eq!(recorded(), vec!["EXTERNAL_SERVICE_UPDATED".to_string()]);
+    }
+
+    /// A service (17) linked only to project 99, where the caller's role
+    /// grants `external_services:read` and nothing else, and the audit log
+    /// that would record a write.
+    fn read_only_project_state() -> (Arc<AppState>, Arc<RecordingAuditLogger>) {
         let now = chrono::Utc::now();
         let service = external_services::Model {
             id: 17,
@@ -5088,6 +5458,14 @@ mod tests {
             }),
         });
 
+        (state, audit)
+    }
+
+    /// `external_services:read`: the instance-level write permission must not
+    /// let them change the service's log ingestion budget.
+    #[tokio::test]
+    async fn log_ingestion_update_requires_write_in_a_linked_project() {
+        let (state, audit) = read_only_project_state();
         let result = update_service_log_ingestion(
             RequireAuth(test_auth_context_with_role(temps_auth::Role::User)),
             State(state),
@@ -5112,6 +5490,160 @@ mod tests {
                 .expect("recording audit mutex should not be poisoned")
                 .is_empty(),
             "a denied update writes nothing and audits nothing"
+        );
+    }
+
+    /// Review of #2555: membership of the service's project was enough to
+    /// change its port or image, and with it restart the project's
+    /// database. A role that only reads the project's services is refused,
+    /// for an update and an image upgrade alike, before anything is queued.
+    #[tokio::test]
+    async fn a_read_only_project_role_cannot_change_or_delete_a_service() {
+        let (state, audit) = read_only_project_state();
+        let updated = update_service(
+            RequireAuth(test_auth_context_with_role(temps_auth::Role::User)),
+            State(state),
+            Path(17),
+            Extension(test_request_metadata()),
+            Json(UpdateExternalServiceRequest {
+                parameters: std::collections::HashMap::from([(
+                    "port".to_string(),
+                    serde_json::json!("5599"),
+                )]),
+                docker_image: None,
+            }),
+        )
+        .await;
+        let error = match updated {
+            Ok(_) => panic!("a read-only project role must not change the port"),
+            Err(error) => error,
+        };
+        assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
+
+        let (state, upgrade_audit) = read_only_project_state();
+        let upgraded = upgrade_service(
+            RequireAuth(test_auth_context_with_role(temps_auth::Role::User)),
+            State(state),
+            Path(17),
+            Extension(test_request_metadata()),
+            Json(UpgradeExternalServiceRequest {
+                docker_image: "postgres:18".to_string(),
+            }),
+        )
+        .await;
+        let error = match upgraded {
+            Ok(_) => panic!("a read-only project role must not change the image"),
+            Err(error) => error,
+        };
+        assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
+
+        let mut audits = vec![audit, upgrade_audit];
+        for (operation, (state, audit)) in [
+            ("stop", read_only_project_state()),
+            ("start", read_only_project_state()),
+            ("delete", read_only_project_state()),
+            ("resources", read_only_project_state()),
+        ] {
+            let auth = RequireAuth(test_auth_context_with_role(temps_auth::Role::User));
+            let metadata = Extension(test_request_metadata());
+            let status = match operation {
+                "stop" => stop_service(State(state), Path(17), auth, metadata)
+                    .await
+                    .map(|_| ()),
+                "start" => start_service(State(state), Path(17), auth, metadata)
+                    .await
+                    .map(|_| ()),
+                "delete" => delete_service(
+                    State(state),
+                    Path(17),
+                    Query(DeleteServiceQuery::default()),
+                    auth,
+                    metadata,
+                )
+                .await
+                .map(|_| ()),
+                _ => update_service_resources(
+                    auth,
+                    State(state),
+                    Path(17),
+                    metadata,
+                    Json(crate::externalsvc::ServiceResourceLimits {
+                        memory_mb: Some(256),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map(|_| ()),
+            };
+            let error = match status {
+                Ok(()) => panic!("a read-only project role must not {operation} the service"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.into_response().status(),
+                StatusCode::FORBIDDEN,
+                "{operation} by a read-only project role"
+            );
+            audits.push(audit);
+        }
+
+        for audit in audits {
+            assert!(
+                audit
+                    .operations
+                    .lock()
+                    .expect("recording audit mutex should not be poisoned")
+                    .is_empty(),
+                "a denied change writes nothing and audits nothing"
+            );
+        }
+    }
+
+    /// A change that waited behind the service lock rechecks the API key it
+    /// was authenticated with: one disabled meanwhile no longer carries it.
+    #[tokio::test]
+    async fn a_queued_change_stops_when_its_api_key_was_revoked_meanwhile() {
+        let (state, _audit) = read_only_project_state();
+        let Ok(state) = Arc::try_unwrap(state) else {
+            panic!("the fresh test state has one owner");
+        };
+        // The key lookup finds no active key with that id.
+        let keys = Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<temps_entities::api_keys::Model>::new()])
+                .into_connection(),
+        );
+        let state = AppState {
+            api_key_service: Arc::new(temps_auth::ApiKeyService::new(keys)),
+            ..state
+        };
+        let session = test_auth_context_with_role(temps_auth::Role::Admin);
+        let Some(user) = session.user.clone() else {
+            panic!("a session context carries its user");
+        };
+        let api_key = temps_auth::AuthContext::new_api_key(
+            user,
+            Some(temps_auth::Role::Admin),
+            None,
+            "deploy-bot".to_string(),
+            7,
+        );
+
+        let Err(problem) = caller_may_still_change(
+            17,
+            &api_key,
+            &state,
+            temps_auth::Permission::ExternalServicesWrite,
+        )
+        .await
+        else {
+            panic!("a revoked API key must not carry a queued change");
+        };
+        assert_eq!(problem.status_code, StatusCode::UNAUTHORIZED);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("API key 7") && detail.contains("service 17"),
+            "{detail}"
         );
     }
 
@@ -6626,8 +7158,9 @@ mod tests {
                 "{handler_name} must reject deployment tokens"
             );
             assert!(
-                body.contains("assert_service_owned_by_caller(id, &auth, &app_state)"),
-                "{handler_name} must verify the caller can access service {{id}}"
+                body.contains("assert_service_permission_for_caller(")
+                    && body.contains("temps_auth::Permission::ExternalServicesWrite"),
+                "{handler_name} must verify the caller may change service {{id}} in its project"
             );
         }
     }

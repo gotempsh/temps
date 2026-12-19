@@ -9,7 +9,7 @@ use chrono::Utc;
 use sea_orm::{ActiveModelTrait, Set};
 use std::collections::HashMap;
 use temps_entities::external_services;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Secrets a local engine's `init` generates when the request has none, and
 /// a worker cannot: its agent creates the container from the request alone.
@@ -133,6 +133,12 @@ impl ExternalServiceManager {
             })?,
         };
 
+        // Read before the container is stopped below: an edited host port that
+        // is not applied starts the original again (so a running service
+        // keeps answering), which a stopped service must not end up as. The
+        // engine is told through the scope `init` and `start` run in.
+        let was_stopped = service.status == "stopped";
+
         // Stop existing container if running (important for upgrades)
         info!("Stopping existing container for service {}", service_id);
         if let Err(e) = service_instance.stop().await {
@@ -141,24 +147,56 @@ impl ExternalServiceManager {
         }
 
         // Initialize the service
-        let inferred_params = service_instance
-            .init(config)
-            .await
-            .map_err(|e| Self::initialization_failure(service_id, &service.name, e, ""))?;
+        let inferred_params = match crate::externalsvc::with_service_was_stopped(
+            was_stopped,
+            service_instance.init(config),
+        )
+        .await
+        {
+            Ok(inferred) => inferred,
+            Err(error) => {
+                let error = self
+                    .keep_stopped_after_unapplied_port(
+                        service_id,
+                        was_stopped,
+                        error,
+                        service_instance.as_ref(),
+                    )
+                    .await;
+                return Err(Self::initialization_failure(
+                    service_id,
+                    &service.name,
+                    error,
+                    "",
+                ));
+            }
+        };
 
         // Store inferred parameters
         self.store_inferred_parameters(service_id, service_instance.as_ref(), inferred_params)
             .await?;
 
-        // Start the service (create and start container)
-        service_instance.start().await.map_err(|error| {
-            Self::initialization_failure(
+        // Start the service (create and start container). An engine that
+        // applies drift on start (MongoDB) reports an unapplied port here.
+        if let Err(error) =
+            crate::externalsvc::with_service_was_stopped(was_stopped, service_instance.start())
+                .await
+        {
+            let error = self
+                .keep_stopped_after_unapplied_port(
+                    service_id,
+                    was_stopped,
+                    error,
+                    service_instance.as_ref(),
+                )
+                .await;
+            return Err(Self::initialization_failure(
                 service_id,
                 &service.name,
                 error,
                 "Failed to start service: ",
-            )
-        })?;
+            ));
+        }
 
         // `running`, or `starting` until the engine's readiness gate
         // confirms the service can serve a real request. Built from the
@@ -751,6 +789,96 @@ impl ExternalServiceManager {
         }
     }
 
+    /// Whether a service whose `init` failed with `error` must be made sure
+    /// to be stopped: it was stopped before the update (`was_stopped`), and
+    /// the edited host port was not applied. The engine starts the original
+    /// container again only for a running service; a stopped one would be
+    /// serving while it is reported stopped.
+    fn stays_stopped_after_failed_init(was_stopped: bool, error: &EngineError) -> bool {
+        was_stopped && matches!(error, EngineError::HostPortNotApplied { .. })
+    }
+
+    /// Make sure the original container of a service that was stopped before
+    /// the update is stopped, when its `init` or `start` failed with an
+    /// unapplied host port ([`Self::stays_stopped_after_failed_init`]). The
+    /// engine leaves it stopped
+    /// ([`crate::externalsvc::finish_drift_recreate`]); this stop is the
+    /// backstop for anything that started it all the same.
+    ///
+    /// Returns the error to report: `error` itself, or, when that stop
+    /// failed, `error` naming the failure. The service is then marked
+    /// `failed` rather than left `stopped`: its container may be serving, and
+    /// the health monitor skips a stopped service.
+    async fn keep_stopped_after_unapplied_port(
+        &self,
+        service_id: i32,
+        was_stopped: bool,
+        mut error: EngineError,
+        service_instance: &dyn ExternalService,
+    ) -> EngineError {
+        if !Self::stays_stopped_after_failed_init(was_stopped, &error) {
+            return error;
+        }
+        warn!(
+            service_id,
+            "The edited host port of stopped service {} was not applied; making sure its original container is stopped",
+            service_id
+        );
+        let Err(stop_error) = service_instance.stop().await else {
+            return error;
+        };
+        error!(
+            service_id,
+            error = %stop_error,
+            "Could not stop the original container of stopped service {} after its edited host port was not applied; marking it failed",
+            service_id
+        );
+        if let EngineError::HostPortNotApplied { reason, .. } = &mut error {
+            reason.push_str(&format!(
+                "; making sure its container is stopped failed, so it may be running: \
+                 {stop_error}. \
+                 The service is marked failed until it is stopped or started"
+            ));
+        }
+        self.mark_failed_after_unstoppable_container(service_id, &error)
+            .await;
+        error
+    }
+
+    /// Mark service `service_id` `failed` with `error` as its message, when
+    /// its original container could not be stopped after an edited host port
+    /// was not applied ([`Self::keep_stopped_after_unapplied_port`]). Only
+    /// while it is still `stopped`: a status written since by another action
+    /// is newer and stays. A failed write is logged; the error returned to
+    /// the caller already says the container may be running.
+    async fn mark_failed_after_unstoppable_container(&self, service_id: i32, error: &EngineError) {
+        let marked = external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::Status,
+                sea_orm::sea_query::Expr::value("failed"),
+            )
+            .col_expr(
+                external_services::Column::ErrorMessage,
+                sea_orm::sea_query::Expr::value(Some(error.to_string())),
+            )
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .filter(external_services::Column::Status.eq("stopped"))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(db_error) = marked {
+            error!(
+                service_id,
+                error = %db_error,
+                "Could not mark service {} failed after its original container could not be stopped",
+                service_id
+            );
+        }
+    }
+
     /// Whether `error` is the recreate guard's verdict on a replacement:
     /// re-initializing after it would stop whatever holds the container's
     /// name and recreate it again, over an original that may still be set
@@ -758,9 +886,10 @@ impl ExternalServiceManager {
     pub(super) fn is_recreate_guard_verdict(error: &ExternalServiceError) -> bool {
         match error {
             ExternalServiceError::DataSafetyRefusal { .. } => true,
-            ExternalServiceError::Engine { source, .. } => {
-                matches!(source.as_ref(), EngineError::RecreateGuard(_))
-            }
+            ExternalServiceError::Engine { source, .. } => matches!(
+                source.as_ref(),
+                EngineError::RecreateGuard(_) | EngineError::HostPortNotApplied { .. }
+            ),
             _ => false,
         }
     }
@@ -772,14 +901,31 @@ impl ExternalServiceManager {
     /// name and recreates it again, which is exactly what the guard just
     /// refused or failed to complete safely.
     ///
-    /// Environment overrides that could not be applied are final too: the
-    /// original container was started unchanged, and re-initialising would
-    /// only attempt the same replacement again and report success.
+    /// Environment overrides and an edited host port that could not be
+    /// applied are final too: the original container was started unchanged,
+    /// and re-initialising would only attempt the same replacement again.
     fn guard_failure_for_start(
         service_id: i32,
         name: &str,
         error: &EngineError,
     ) -> Option<ExternalServiceError> {
+        if let EngineError::HostPortNotApplied {
+            service,
+            container,
+            ports,
+            reason,
+        } = error
+        {
+            return Some(ExternalServiceError::Engine {
+                service_id: Some(service_id),
+                source: Box::new(EngineError::HostPortNotApplied {
+                    service: service.clone(),
+                    container: container.clone(),
+                    ports: ports.clone(),
+                    reason: reason.clone(),
+                }),
+            });
+        }
         if let EngineError::EnvOverridesNotApplied {
             service,
             container,
@@ -926,6 +1072,242 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edited host port that is not applied leaves a stopped service
+    /// stopped, while a running one keeps its restarted original; any other
+    /// failure changes nothing.
+    #[test]
+    fn only_a_stopped_service_is_stopped_again_after_its_port_was_not_applied() {
+        let not_applied = EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+            reason: crate::externalsvc::NOT_APPLIED_ROLLED_BACK.to_string(),
+        };
+        assert!(ExternalServiceManager::stays_stopped_after_failed_init(
+            true,
+            &not_applied
+        ));
+        assert!(!ExternalServiceManager::stays_stopped_after_failed_init(
+            false,
+            &not_applied
+        ));
+        assert!(!ExternalServiceManager::stays_stopped_after_failed_init(
+            true,
+            &EngineError::failed("orders", "image pull failed")
+        ));
+    }
+
+    /// A service whose engine applies drift on `start` (MongoDB) and only
+    /// counts how often it is stopped; with `stop_fails`, every stop fails.
+    struct CountsStops {
+        stops: std::sync::atomic::AtomicUsize,
+        stop_fails: bool,
+    }
+
+    impl CountsStops {
+        fn new(stop_fails: bool) -> Self {
+            Self {
+                stops: std::sync::atomic::AtomicUsize::new(0),
+                stop_fails,
+            }
+        }
+
+        fn stops(&self) -> usize {
+            self.stops.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExternalService for CountsStops {
+        async fn init(
+            &self,
+            _config: ServiceConfig,
+        ) -> crate::externalsvc::error::Result<HashMap<String, String>> {
+            Ok(HashMap::new())
+        }
+        async fn health_check(&self) -> crate::externalsvc::error::Result<bool> {
+            Ok(true)
+        }
+        fn get_type(&self) -> ServiceType {
+            ServiceType::Mongodb
+        }
+        fn get_name(&self) -> String {
+            "orders".to_string()
+        }
+        fn get_connection_info(&self) -> crate::externalsvc::error::Result<String> {
+            Ok(String::new())
+        }
+        async fn cleanup(&self) -> crate::externalsvc::error::Result<()> {
+            Ok(())
+        }
+        fn get_parameter_schema(&self) -> Option<serde_json::Value> {
+            None
+        }
+        async fn start(&self) -> crate::externalsvc::error::Result<()> {
+            Ok(())
+        }
+        async fn stop(&self) -> crate::externalsvc::error::Result<()> {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.stop_fails {
+                return Err(EngineError::failed(
+                    "orders",
+                    "Failed to stop MongoDB container mongodb-orders: daemon unavailable",
+                ));
+            }
+            Ok(())
+        }
+        async fn remove(&self) -> crate::externalsvc::error::Result<()> {
+            Ok(())
+        }
+        fn get_environment_variables(
+            &self,
+            _parameters: &HashMap<String, String>,
+        ) -> crate::externalsvc::error::Result<HashMap<String, String>> {
+            Ok(HashMap::new())
+        }
+        fn get_docker_environment_variables(
+            &self,
+            _parameters: &HashMap<String, String>,
+        ) -> crate::externalsvc::error::Result<HashMap<String, String>> {
+            Ok(HashMap::new())
+        }
+        fn get_local_address(
+            &self,
+            _service_config: ServiceConfig,
+        ) -> crate::externalsvc::error::Result<String> {
+            Ok(String::new())
+        }
+        fn get_effective_address(
+            &self,
+            _service_config: ServiceConfig,
+        ) -> crate::externalsvc::error::Result<(String, String)> {
+            Ok((String::new(), String::new()))
+        }
+        fn get_docker_container_name(&self) -> String {
+            "mongodb-orders".to_string()
+        }
+        fn get_docker_internal_port(&self) -> String {
+            "27017".to_string()
+        }
+    }
+
+    fn port_not_applied() -> EngineError {
+        EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "mongodb-orders".to_string(),
+            ports: "host port for 27017/tcp is 27018, not 27100".to_string(),
+            reason: crate::externalsvc::NOT_APPLIED_ROLLED_BACK.to_string(),
+        }
+    }
+
+    /// A manager on `db` whose Docker client value never connects: the
+    /// backstop only talks to the service instance and the database.
+    fn manager_on(db: Arc<sea_orm::DatabaseConnection>) -> ExternalServiceManager {
+        let docker = bollard::Docker::connect_with_http(
+            "http://127.0.0.1:1",
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("docker client value");
+        ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "unapplied-port-backstop-test",
+            )),
+            Arc::new(docker),
+            Arc::new(temps_dns::DnsRegistry::new(db)),
+        )
+    }
+
+    /// The same backstop runs whether `init` or `start` reported the
+    /// unapplied port: MongoDB applies drift on `start`. A stopped service
+    /// has its container stopped and keeps its status and error; a running
+    /// service, or any other failure, is left alone. Nothing is written.
+    #[tokio::test]
+    async fn a_stopped_service_is_stopped_again_whichever_step_reports_the_port() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let manager = manager_on(db.clone());
+        let service = CountsStops::new(false);
+
+        let error = manager
+            .keep_stopped_after_unapplied_port(7, true, port_not_applied(), &service)
+            .await;
+        assert_eq!(service.stops(), 1);
+        assert_eq!(error.to_string(), port_not_applied().to_string());
+
+        manager
+            .keep_stopped_after_unapplied_port(7, false, port_not_applied(), &service)
+            .await;
+        manager
+            .keep_stopped_after_unapplied_port(
+                7,
+                true,
+                EngineError::failed("orders", "image pull failed"),
+                &service,
+            )
+            .await;
+        assert_eq!(service.stops(), 1);
+        drop(manager);
+        let db = Arc::try_unwrap(db).expect("only the test holds the connection");
+        assert!(
+            db.into_transaction_log().is_empty(),
+            "a stopped container leaves the service as it was"
+        );
+    }
+
+    /// When the second stop fails too, the container of a service reported
+    /// `stopped` may be serving, and the health monitor skips a stopped
+    /// service. The error names the failed stop, and the service is marked
+    /// `failed`, only while it is still `stopped`.
+    #[tokio::test]
+    async fn a_failed_second_stop_is_reported_and_the_service_is_not_left_stopped() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let manager = manager_on(db.clone());
+        let service = CountsStops::new(true);
+
+        let error = manager
+            .keep_stopped_after_unapplied_port(7, true, port_not_applied(), &service)
+            .await;
+        assert_eq!(service.stops(), 1);
+        let message = error.to_string();
+        assert!(
+            message.contains("making sure its container is stopped failed")
+                && message.contains("daemon unavailable"),
+            "the failed stop is returned: {message}"
+        );
+        assert!(message.contains("marked failed"), "{message}");
+
+        drop(manager);
+        let db = Arc::try_unwrap(db).expect("only the test holds the connection");
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "one status write: {log:?}");
+        let write = format!("{:?}", log[0]);
+        assert!(
+            write.contains("UPDATE \\\"external_services\\\""),
+            "{write}"
+        );
+        assert!(write.contains("SET \\\"status\\\" = $1"), "{write}");
+        assert!(
+            write.contains("AND \\\"external_services\\\".\\\"status\\\" = $5"),
+            "{write}"
+        );
+        assert!(write.contains("String(Some(\"failed\"))"), "{write}");
+        assert!(
+            write.contains("String(Some(\"stopped\"))"),
+            "only while still stopped: {write}"
+        );
+    }
+
     #[cfg(feature = "docker-tests")]
     use crate::externalsvc::ServiceType;
     use crate::services::test_support::*;
@@ -1175,6 +1557,33 @@ mod tests {
         assert!(failure.to_string().contains("redis-cache"), "{failure}");
     }
 
+    /// An edited host port that was not applied leaves the original on its
+    /// previous port; the start reports it (409, naming both ports) instead
+    /// of re-initialising, which would try the same replacement again.
+    #[test]
+    fn an_unapplied_host_port_is_final_on_start() {
+        let error = EngineError::HostPortNotApplied {
+            service: "orders".to_string(),
+            container: "postgres-orders".to_string(),
+            ports: "host port for 5432/tcp is 5433, not 5599".to_string(),
+            reason: "replacing the container was refused to keep its data".to_string(),
+        };
+        let failure = ExternalServiceManager::guard_failure_for_start(7, "orders", &error)
+            .expect("an unapplied host port is final");
+        let problem =
+            crate::handlers::handlers::external_service_problem(&failure, "generic".to_string());
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        let message = failure.to_string();
+        assert!(
+            message.contains("orders") && message.contains("5433") && message.contains("5599"),
+            "{message}"
+        );
+        assert!(
+            ExternalServiceManager::is_recreate_guard_verdict(&failure),
+            "never re-initialised over"
+        );
+    }
+
     #[test]
     fn a_failed_start_without_a_guard_error_may_fall_back_to_reinitialising() {
         let other = EngineError::failed("app", "container is missing");
@@ -1274,6 +1683,247 @@ mod tests {
             .expect("the stop goes on once the lock is released")
             .expect("the stop task does not panic")
             .ok();
+    }
+
+    /// An update reads, merges and saves the parameters under the service's
+    /// lock, not only while it applies them: a second update saved while the
+    /// first one's container was still being replaced used to be overwritten
+    /// by the port the first one's `init` inferred. Here the update would be
+    /// refused at once (port out of range) if it read before taking the lock.
+    #[tokio::test]
+    async fn an_update_waits_for_the_service_lock_before_it_reads_anything() {
+        let row = encrypted_service_model(7, serde_json::json!({}));
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                // No upgrade is running.
+                .append_query_results(
+                    [Vec::<temps_entities::postgres_major_upgrades::Model>::new()],
+                )
+                .append_query_results([vec![row.clone()], vec![]])
+                .append_query_results(vec![vec![row]; 6])
+                .into_connection(),
+        );
+        let manager = std::sync::Arc::new(control_plane_manager_with_db(db));
+        // As another update (or a start) holds it while it replaces the
+        // container.
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let updating = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .update_service(
+                        7,
+                        crate::services::UpdateExternalServiceRequest {
+                            parameters: HashMap::from([(
+                                "port".to_string(),
+                                serde_json::json!("99999"),
+                            )]),
+                            name: None,
+                            docker_image: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        let mut updating = std::pin::pin!(updating);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut updating)
+                .await
+                .is_err(),
+            "the update read the service while its lock was held"
+        );
+
+        drop(held);
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(10), updating)
+            .await
+            .expect("the update goes on once the lock is released")
+            .expect("the update task does not panic");
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::ParameterValidationFailed { service_id: 7, .. })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// A port edit sent while a major upgrade runs is refused before it is
+    /// saved: it used to be stored, then refused when applied, and the
+    /// upgrade's own write put the old port back.
+    #[tokio::test]
+    async fn an_update_during_a_major_upgrade_saves_nothing() {
+        let now = chrono::Utc::now();
+        let running = temps_entities::postgres_major_upgrades::Model {
+            id: 3,
+            service_id: 7,
+            from_version: "17".to_string(),
+            to_version: "18".to_string(),
+            from_image: "postgres:17".to_string(),
+            to_image: "postgres:18".to_string(),
+            status: "running".to_string(),
+            phase: "dump".to_string(),
+            pre_upgrade_backup_id: None,
+            log_id: "upgrade-log".to_string(),
+            rollback_volume_name: None,
+            rollback_volume_expires_at: None,
+            error_message: None,
+            attempt: 1,
+            started_at: Some(now),
+            finished_at: None,
+            created_by: 1,
+            created_at: now,
+        };
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![running]])
+                .into_connection(),
+        );
+        let manager = control_plane_manager_with_db(db.clone());
+
+        let refused = manager
+            .update_service(
+                7,
+                crate::services::UpdateExternalServiceRequest {
+                    parameters: HashMap::from([("port".to_string(), serde_json::json!("5599"))]),
+                    name: None,
+                    docker_image: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::UpgradeInProgress {
+                    id: 7,
+                    upgrade_id: 3,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        drop(manager);
+        let Ok(db) = std::sync::Arc::try_unwrap(db) else {
+            panic!("the manager no longer holds the connection");
+        };
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "only the upgrade lookup ran: {log:?}");
+    }
+
+    /// An image upgrade stores its snapshot of every parameter, so it reads
+    /// them under the service's lock too: a port edit applied while the
+    /// upgrade pulled its image used to be written back to the old port. With
+    /// no rows to read, an upgrade that read before taking the lock would
+    /// fail at once.
+    #[tokio::test]
+    async fn an_upgrade_waits_for_the_service_lock_before_it_reads_anything() {
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let manager = std::sync::Arc::new(control_plane_manager_with_db(db));
+        // As an update (or a start) holds it while it replaces the container.
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let upgrading = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .upgrade_service(7, "redis:8-alpine".to_string())
+                    .await
+            }
+        });
+        let mut upgrading = std::pin::pin!(upgrading);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut upgrading)
+                .await
+                .is_err(),
+            "the upgrade read the service while its lock was held"
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), upgrading)
+            .await
+            .expect("the upgrade goes on once the lock is released")
+            .expect("the upgrade task does not panic")
+            .ok();
+    }
+
+    /// Review of #2555: an edit authorized through a project, then queued
+    /// behind a start, used to go ahead after that project was unlinked. The
+    /// caller's access is checked once the lock is held, and a caller who
+    /// lost it changes nothing: nothing is read (the database has no rows
+    /// to give) and the check's own error is returned.
+    #[tokio::test]
+    async fn a_queued_change_rechecks_access_once_the_lock_is_free() {
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let manager = std::sync::Arc::new(control_plane_manager_with_db(db));
+        let lock = manager.service_tls_locks.for_service(7).await;
+        let held = lock.lock().await;
+
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let updating = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .update_service_if(
+                        7,
+                        crate::services::UpdateExternalServiceRequest {
+                            parameters: HashMap::from([(
+                                "port".to_string(),
+                                serde_json::json!("6390"),
+                            )]),
+                            name: None,
+                            docker_image: None,
+                        },
+                        || async move {
+                            checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Err::<(), _>("project 99 was unlinked")
+                        },
+                    )
+                    .await
+            }
+        });
+        let upgrading = tokio::spawn({
+            let manager = manager.clone();
+            let checked = checked.clone();
+            async move {
+                manager
+                    .upgrade_service_if(7, "redis:8-alpine".to_string(), || async move {
+                        checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Err::<(), _>("project 99 was unlinked")
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            checked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "access is checked only once the change no longer waits"
+        );
+
+        drop(held);
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(10), updating)
+            .await
+            .expect("the update goes on once the lock is released")
+            .expect("the update task does not panic");
+        assert!(
+            matches!(updated, Err("project 99 was unlinked")),
+            "{updated:?}"
+        );
+        let upgraded = tokio::time::timeout(std::time::Duration::from_secs(10), upgrading)
+            .await
+            .expect("the upgrade goes on once the lock is released")
+            .expect("the upgrade task does not panic");
+        assert!(
+            matches!(upgraded, Err("project 99 was unlinked")),
+            "{upgraded:?}"
+        );
+        assert_eq!(checked.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
