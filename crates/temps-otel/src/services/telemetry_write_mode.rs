@@ -327,6 +327,60 @@ pub struct TelemetryWriteModeService {
     suspension_detail: Mutex<Option<String>>,
 }
 
+/// One settings request for [`TelemetryWriteModeService::update_settings`];
+/// `None` leaves that setting as it is.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectTelemetrySettingsUpdate {
+    pub fidelity: Option<CloudTelemetryFidelity>,
+    pub attribute_allowlist: Option<Vec<String>>,
+    pub write_mode: Option<CloudTelemetryWriteMode>,
+    pub analytics_write_mode: Option<CloudAnalyticsWriteMode>,
+}
+
+/// The §1 gate a Cloud-primary write mode (spans or analytics) must pass at
+/// `fidelity`. Nothing to check when `cloud_primary` is false: an operator
+/// can always bring a project back to local storage.
+fn cloud_primary_gate(
+    project_id: i32,
+    project_slug: &str,
+    fidelity: CloudTelemetryFidelity,
+    cloud_primary: bool,
+    link: CloudLinkSnapshot,
+) -> Result<(), TelemetryWriteModeError> {
+    if !cloud_primary {
+        return Ok(());
+    }
+    // Order matters only for which message the operator sees first, and
+    // fidelity is the one they can fix without touching the instance's Cloud
+    // link at all.
+    if !fidelity.is_queryable() {
+        return Err(TelemetryWriteModeError::FidelityTooLow {
+            project_id,
+            project_slug: project_slug.to_string(),
+            fidelity,
+        });
+    }
+    if !link.linked {
+        return Err(TelemetryWriteModeError::NotLinked {
+            project_id,
+            setup_path: CLOUD_SETUP_PATH,
+        });
+    }
+    if link.credential_rejected {
+        return Err(TelemetryWriteModeError::CredentialRejected {
+            project_id,
+            setup_path: CLOUD_SETUP_PATH,
+        });
+    }
+    if !link.telemetry_enabled {
+        return Err(TelemetryWriteModeError::TelemetryExportDisabled {
+            project_id,
+            setup_path: CLOUD_SETUP_PATH,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, FromQueryResult)]
 struct ProjectModeRow {
     id: i32,
@@ -636,6 +690,57 @@ impl TelemetryWriteModeService {
         })
     }
 
+    /// Apply one settings request (fidelity, allowlist, span and analytics
+    /// write modes) so that a refusal leaves nothing written.
+    ///
+    /// Every gate a later step would apply is checked first, against the
+    /// fidelity the request leaves the project at. Before, the fidelity and
+    /// allowlist were committed and only then could the write-mode gate
+    /// refuse, so a `409` still changed what may leave the instance.
+    pub async fn update_settings(
+        &self,
+        project_id: i32,
+        update: ProjectTelemetrySettingsUpdate,
+        link: CloudLinkSnapshot,
+    ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
+        let row = self.project_row(project_id).await?;
+        let fidelity_after = update.fidelity.unwrap_or(row.cloud_telemetry_fidelity);
+        if let Some(write_mode) = update.write_mode {
+            cloud_primary_gate(
+                project_id,
+                &row.slug,
+                fidelity_after,
+                write_mode.is_cloud_primary(),
+                link,
+            )?;
+        }
+        if let Some(analytics_write_mode) = update.analytics_write_mode {
+            cloud_primary_gate(
+                project_id,
+                &row.slug,
+                fidelity_after,
+                analytics_write_mode.is_cloud_primary(),
+                link,
+            )?;
+        }
+
+        // Fidelity first. Raising it is what makes a Cloud-primary write mode
+        // reachable in the same request; lowering it while the mode is already
+        // `cloud` is refused by `set_fidelity` before it writes.
+        if update.fidelity.is_some() || update.attribute_allowlist.is_some() {
+            self.set_fidelity(project_id, fidelity_after, update.attribute_allowlist)
+                .await?;
+        }
+        if let Some(write_mode) = update.write_mode {
+            self.set_write_mode(project_id, write_mode, link).await?;
+        }
+        if let Some(analytics_write_mode) = update.analytics_write_mode {
+            self.set_analytics_write_mode(project_id, analytics_write_mode, link)
+                .await?;
+        }
+        self.settings(project_id).await
+    }
+
     /// Set a project's write mode, enforcing the §1 gate.
     ///
     /// Setting `local` is always allowed — an operator must always be able to
@@ -650,36 +755,13 @@ impl TelemetryWriteModeService {
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
         let row = self.project_row(project_id).await?;
 
-        if requested.is_cloud_primary() {
-            // Order matters only for which message the operator sees first, and
-            // fidelity is the one they can fix without touching the instance's
-            // Cloud link at all.
-            if !row.cloud_telemetry_fidelity.is_queryable() {
-                return Err(TelemetryWriteModeError::FidelityTooLow {
-                    project_id,
-                    project_slug: row.slug,
-                    fidelity: row.cloud_telemetry_fidelity,
-                });
-            }
-            if !link.linked {
-                return Err(TelemetryWriteModeError::NotLinked {
-                    project_id,
-                    setup_path: CLOUD_SETUP_PATH,
-                });
-            }
-            if link.credential_rejected {
-                return Err(TelemetryWriteModeError::CredentialRejected {
-                    project_id,
-                    setup_path: CLOUD_SETUP_PATH,
-                });
-            }
-            if !link.telemetry_enabled {
-                return Err(TelemetryWriteModeError::TelemetryExportDisabled {
-                    project_id,
-                    setup_path: CLOUD_SETUP_PATH,
-                });
-            }
-        }
+        cloud_primary_gate(
+            project_id,
+            &row.slug,
+            row.cloud_telemetry_fidelity,
+            requested.is_cloud_primary(),
+            link,
+        )?;
 
         if row.cloud_telemetry_write_mode != requested {
             self.persist_mode_and_interval(
@@ -724,33 +806,13 @@ impl TelemetryWriteModeService {
     ) -> Result<CloudAnalyticsWriteMode, TelemetryWriteModeError> {
         let row = self.project_row(project_id).await?;
 
-        if requested.is_cloud_primary() {
-            if !row.cloud_telemetry_fidelity.is_queryable() {
-                return Err(TelemetryWriteModeError::FidelityTooLow {
-                    project_id,
-                    project_slug: row.slug,
-                    fidelity: row.cloud_telemetry_fidelity,
-                });
-            }
-            if !link.linked {
-                return Err(TelemetryWriteModeError::NotLinked {
-                    project_id,
-                    setup_path: CLOUD_SETUP_PATH,
-                });
-            }
-            if link.credential_rejected {
-                return Err(TelemetryWriteModeError::CredentialRejected {
-                    project_id,
-                    setup_path: CLOUD_SETUP_PATH,
-                });
-            }
-            if !link.telemetry_enabled {
-                return Err(TelemetryWriteModeError::TelemetryExportDisabled {
-                    project_id,
-                    setup_path: CLOUD_SETUP_PATH,
-                });
-            }
-        }
+        cloud_primary_gate(
+            project_id,
+            &row.slug,
+            row.cloud_telemetry_fidelity,
+            requested.is_cloud_primary(),
+            link,
+        )?;
 
         if row.cloud_analytics_write_mode != requested {
             self.persist_analytics_mode_and_interval(
@@ -1666,6 +1728,71 @@ mod tests {
             drop(service);
             assert_eq!(Arc::try_unwrap(db).unwrap().into_transaction_log().len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_mode_leaves_the_allowlist_and_fidelity_unwritten() {
+        // One PATCH removes an allowlist key and asks for Cloud-primary while
+        // the instance's telemetry export is off. The write-mode gate refuses,
+        // and the refusal must leave the allowlist as it was: before, the
+        // allowlist and fidelity were committed first.
+        use sea_orm::MockDatabase;
+        let row = std::collections::BTreeMap::<String, sea_orm::Value>::from([
+            ("id".into(), 7.into()),
+            ("slug".into(), "project".into()),
+            (
+                "cloud_telemetry_fidelity".into(),
+                CloudTelemetryFidelity::Queryable.to_string().into(),
+            ),
+            (
+                "cloud_telemetry_write_mode".into(),
+                CloudTelemetryWriteMode::Local.to_string().into(),
+            ),
+            (
+                "cloud_analytics_write_mode".into(),
+                CloudAnalyticsWriteMode::Local.to_string().into(),
+            ),
+            (
+                "cloud_telemetry_attribute_allowlist".into(),
+                vec!["url.path".to_string()].into(),
+            ),
+        ]);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row]])
+                .into_connection(),
+        );
+        let service = TelemetryWriteModeService::new(db.clone());
+        let error = service
+            .update_settings(
+                7,
+                ProjectTelemetrySettingsUpdate {
+                    attribute_allowlist: Some(Vec::new()),
+                    write_mode: Some(CloudTelemetryWriteMode::Cloud),
+                    ..Default::default()
+                },
+                CloudLinkSnapshot {
+                    linked: true,
+                    telemetry_enabled: false,
+                    credential_rejected: false,
+                },
+            )
+            .await
+            .expect_err("telemetry export is off");
+        assert!(
+            matches!(
+                error,
+                TelemetryWriteModeError::TelemetryExportDisabled { project_id: 7, .. }
+            ),
+            "{error}"
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("sole test database owner")
+            .into_transaction_log();
+        let sql = format!("{log:?}");
+        assert_eq!(log.len(), 1, "only the project read ran: {sql}");
+        assert!(!sql.contains("UPDATE"), "nothing was written: {sql}");
     }
 
     fn allowlist_row(

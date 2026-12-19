@@ -29,8 +29,8 @@ use tracing::error;
 use utoipa::ToSchema;
 
 use crate::services::telemetry_write_mode::{
-    project_telemetry_settings_path, CloudLinkSnapshot, ProjectTelemetryWriteSettings,
-    TelemetryWriteModeError, CLOUD_SETUP_PATH,
+    project_telemetry_settings_path, CloudLinkSnapshot, ProjectTelemetrySettingsUpdate,
+    ProjectTelemetryWriteSettings, TelemetryWriteModeError, CLOUD_SETUP_PATH,
 };
 use crate::OtelAppState;
 use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
@@ -456,36 +456,21 @@ pub async fn update_project_cloud_telemetry(
 
     let before = state.telemetry_write_modes.settings(project_id).await?;
 
-    // Fidelity first. Raising it is what makes a Cloud-primary write mode
-    // reachable in the same request; lowering it while the mode is already
-    // `cloud` is refused by the service, which is exactly the ordering that
-    // keeps the forbidden pair unreachable.
-    if request.fidelity.is_some() || request.attribute_allowlist.is_some() {
-        state
-            .telemetry_write_modes
-            .set_fidelity(
-                project_id,
-                request.fidelity.unwrap_or(before.fidelity),
-                request.attribute_allowlist.clone(),
-            )
-            .await?;
-    }
-
-    if let Some(write_mode) = request.write_mode {
-        state
-            .telemetry_write_modes
-            .set_write_mode(project_id, write_mode, link_snapshot(&state))
-            .await?;
-    }
-
-    if let Some(analytics_write_mode) = request.analytics_write_mode {
-        state
-            .telemetry_write_modes
-            .set_analytics_write_mode(project_id, analytics_write_mode, link_snapshot(&state))
-            .await?;
-    }
-
-    let after = state.telemetry_write_modes.settings(project_id).await?;
+    // Every gate is checked before anything is written, so a refusal leaves
+    // the project as it was and is not audited.
+    let after = state
+        .telemetry_write_modes
+        .update_settings(
+            project_id,
+            ProjectTelemetrySettingsUpdate {
+                fidelity: request.fidelity,
+                attribute_allowlist: request.attribute_allowlist.clone(),
+                write_mode: request.write_mode,
+                analytics_write_mode: request.analytics_write_mode,
+            },
+            link_snapshot(&state),
+        )
+        .await?;
 
     let audit = crate::handlers::audit::CloudTelemetryWriteModeChangedAudit {
         context: AuditContext {
