@@ -35,6 +35,7 @@
 //! Only a disconnect changes the declared intent, and only because the gate
 //! would refuse `cloud` anyway once the link is gone.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -325,6 +326,12 @@ pub struct TelemetryWriteModeService {
     /// worker when Cloud refuses for a reason only the operator can fix.
     suspension: AtomicU8,
     suspension_detail: Mutex<Option<String>>,
+    /// One lock per project, held across a settings change's gates and its
+    /// writes, so two overlapping requests for the same project cannot
+    /// interleave: one passing its gates against a fidelity the other then
+    /// lowers before the first one's writes. Settings writes are rare operator
+    /// actions; the map holds one small entry per project ever changed.
+    settings_locks: Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// One settings request for [`TelemetryWriteModeService::update_settings`];
@@ -554,7 +561,21 @@ impl TelemetryWriteModeService {
             spiller: None,
             suspension: AtomicU8::new(CloudWriteSuspension::None as u8),
             suspension_detail: Mutex::new(None),
+            settings_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Wait for, and hold, the right to change `project_id`'s telemetry
+    /// settings.
+    async fn lock_settings(&self, project_id: i32) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .settings_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(project_id)
+            .or_default()
+            .clone();
+        lock.lock_owned().await
     }
 
     pub fn with_policy_cache(mut self, cache: Arc<CloudPolicyCache>) -> Self {
@@ -703,6 +724,9 @@ impl TelemetryWriteModeService {
         update: ProjectTelemetrySettingsUpdate,
         link: CloudLinkSnapshot,
     ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
+        // Held from the gates to the last write: another request for this
+        // project cannot change what the gates checked in between.
+        let _settings = self.lock_settings(project_id).await;
         let row = self.project_row(project_id).await?;
         let fidelity_after = update.fidelity.unwrap_or(row.cloud_telemetry_fidelity);
         if let Some(write_mode) = update.write_mode {
@@ -728,14 +752,15 @@ impl TelemetryWriteModeService {
         // reachable in the same request; lowering it while the mode is already
         // `cloud` is refused by `set_fidelity` before it writes.
         if update.fidelity.is_some() || update.attribute_allowlist.is_some() {
-            self.set_fidelity(project_id, fidelity_after, update.attribute_allowlist)
+            self.set_fidelity_locked(project_id, fidelity_after, update.attribute_allowlist)
                 .await?;
         }
         if let Some(write_mode) = update.write_mode {
-            self.set_write_mode(project_id, write_mode, link).await?;
+            self.set_write_mode_locked(project_id, write_mode, link)
+                .await?;
         }
         if let Some(analytics_write_mode) = update.analytics_write_mode {
-            self.set_analytics_write_mode(project_id, analytics_write_mode, link)
+            self.set_analytics_write_mode_locked(project_id, analytics_write_mode, link)
                 .await?;
         }
         self.settings(project_id).await
@@ -748,6 +773,19 @@ impl TelemetryWriteModeService {
     /// Cloud is in — and it drains that project's durable outbox back to the
     /// local span store on the way (see [`Self::spill_project`]).
     pub async fn set_write_mode(
+        &self,
+        project_id: i32,
+        requested: CloudTelemetryWriteMode,
+        link: CloudLinkSnapshot,
+    ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
+        let _settings = self.lock_settings(project_id).await;
+        self.set_write_mode_locked(project_id, requested, link)
+            .await
+    }
+
+    /// [`Self::set_write_mode`] for a caller already holding the project's settings
+    /// lock.
+    async fn set_write_mode_locked(
         &self,
         project_id: i32,
         requested: CloudTelemetryWriteMode,
@@ -799,6 +837,19 @@ impl TelemetryWriteModeService {
     /// Setting `local` is always allowed — an operator must always be able to
     /// bring a project's analytics back to storage they control.
     pub async fn set_analytics_write_mode(
+        &self,
+        project_id: i32,
+        requested: CloudAnalyticsWriteMode,
+        link: CloudLinkSnapshot,
+    ) -> Result<CloudAnalyticsWriteMode, TelemetryWriteModeError> {
+        let _settings = self.lock_settings(project_id).await;
+        self.set_analytics_write_mode_locked(project_id, requested, link)
+            .await
+    }
+
+    /// [`Self::set_analytics_write_mode`] for a caller already holding the project's settings
+    /// lock.
+    async fn set_analytics_write_mode_locked(
         &self,
         project_id: i32,
         requested: CloudAnalyticsWriteMode,
@@ -895,6 +946,19 @@ impl TelemetryWriteModeService {
     /// being in flight, which is a delay rather than a loss, and the message
     /// names the queue depth and where to watch it drain.
     pub async fn set_fidelity(
+        &self,
+        project_id: i32,
+        requested: CloudTelemetryFidelity,
+        attribute_allowlist: Option<Vec<String>>,
+    ) -> Result<ProjectTelemetryWriteSettings, TelemetryWriteModeError> {
+        let _settings = self.lock_settings(project_id).await;
+        self.set_fidelity_locked(project_id, requested, attribute_allowlist)
+            .await
+    }
+
+    /// [`Self::set_fidelity`] for a caller already holding the project's settings
+    /// lock.
+    async fn set_fidelity_locked(
         &self,
         project_id: i32,
         requested: CloudTelemetryFidelity,
@@ -1793,6 +1857,57 @@ mod tests {
         let sql = format!("{log:?}");
         assert_eq!(log.len(), 1, "only the project read ran: {sql}");
         assert!(!sql.contains("UPDATE"), "nothing was written: {sql}");
+    }
+
+    #[tokio::test]
+    async fn a_settings_request_waits_for_another_on_the_same_project() {
+        // Two overlapping requests: B lowering fidelity between A's gates and
+        // A's writes is what let a refused A keep its allowlist change. A
+        // request for the same project now waits until the other has finished
+        // every write; one for another project does not.
+        use sea_orm::MockDatabase;
+        let service = Arc::new(TelemetryWriteModeService::new(Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+        )));
+        let in_flight = service.lock_settings(7).await;
+
+        let same_project = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .update_settings(
+                        7,
+                        ProjectTelemetrySettingsUpdate {
+                            fidelity: Some(CloudTelemetryFidelity::Metered),
+                            ..Default::default()
+                        },
+                        CloudLinkSnapshot {
+                            linked: true,
+                            telemetry_enabled: true,
+                            credential_rejected: false,
+                        },
+                    )
+                    .await
+            }
+        });
+        let other_project =
+            tokio::time::timeout(std::time::Duration::from_secs(5), service.lock_settings(8)).await;
+        assert!(other_project.is_ok(), "another project is not held up");
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !same_project.is_finished(),
+            "the second request must not read or write while the first holds the project"
+        );
+
+        drop(in_flight);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), same_project)
+            .await
+            .expect("the request proceeds once the first one is done")
+            .expect("the request task completes");
+        // The mock has no rows, so it ends at the project read; what matters
+        // is that it only got there after the first request let go.
+        assert!(finished.is_err());
     }
 
     fn allowlist_row(
