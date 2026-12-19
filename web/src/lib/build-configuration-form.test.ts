@@ -7,6 +7,7 @@ import {
   applyFrameworkSelection,
   dockerfileWithinDirectory,
   buildConfigurationPatch,
+  buildConfigurationSchema,
   buildConfigurationValues,
   withoutLegacySandboxGrants,
 } from './build-configuration-form'
@@ -92,9 +93,35 @@ describe('buildConfigurationPatch', () => {
         preset: 'dockerfile',
         dockerfilePath: 'Dockerfile.prod',
         buildContext: './apps',
+        staticOutputDir: null,
         command: ['worker'],
       },
     })
+  })
+
+  test('serving the image as a static site saves its directory', () => {
+    const saved = project()
+    const patch = buildConfigurationPatch(saved, {
+      ...buildConfigurationValues(saved),
+      staticOutputDir: ' /site ',
+    })
+    expect(patch.preset_config).toHaveProperty('staticOutputDir', '/site')
+    expect(patch.preset_config).toHaveProperty('command', ['worker'])
+  })
+
+  test('clearing the static site directory runs the image again', () => {
+    const saved = project({
+      preset_config: {
+        staticOutputDir: '/site',
+      } as unknown as ProjectResponse['preset_config'],
+    })
+    expect(buildConfigurationValues(saved).staticOutputDir).toBe('/site')
+    const patch = buildConfigurationPatch(saved, {
+      ...buildConfigurationValues(saved),
+      staticOutputDir: '  ',
+    })
+    // The server keeps a key the patch omits, so it must be sent as null.
+    expect(patch.preset_config).toHaveProperty('staticOutputDir', null)
   })
 
   test('clearing the build context removes the override', () => {
@@ -401,5 +428,25 @@ describe('withoutLegacySandboxGrants', () => {
     expect(withoutLegacySandboxGrants('dockerfile', stored)).toBe(stored)
     const empty = { unsandboxedServices: [] }
     expect(withoutLegacySandboxGrants('dockerfile', empty)).toBe(empty)
+  })
+})
+
+describe('static site directory', () => {
+  const values = (staticOutputDir: string) => ({
+    ...buildConfigurationValues(project()),
+    staticOutputDir,
+  })
+
+  test('accepts blank or an absolute directory inside the image', () => {
+    for (const dir of ['', '  ', '/site', '/srv/www/public']) {
+      expect(buildConfigurationSchema.safeParse(values(dir)).success).toBe(true)
+    }
+  })
+
+  test('refuses a relative path or the image root', () => {
+    for (const dir of ['site', './out', '/', '/./']) {
+      const result = buildConfigurationSchema.safeParse(values(dir))
+      expect(result.success).toBe(false)
+    }
   })
 })

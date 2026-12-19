@@ -56,7 +56,7 @@ pub use build_system::MonorepoTool;
 pub use compiled_workspace::{
     compiled_workspace_app, CompiledLanguage, CompiledWorkspaceApp, CompiledWorkspaceError,
 };
-use docker::DockerfilePreset;
+use docker::{DockerfilePreset, DockerfileStaticPreset};
 use docker_custom::DockerCustomPreset;
 use docusaurus::Docusaurus;
 pub use framework_detector::{
@@ -599,8 +599,74 @@ pub fn validate_preset_config(
         if let Some(runtime) = config.image_runtime.as_ref() {
             validate_image_runtime_config(runtime)?;
         }
+        if let Some(output_dir) = config.static_output_dir.as_deref() {
+            validate_dockerfile_static_output_dir(config, output_dir)?;
+        }
     }
 
+    Ok(())
+}
+
+/// Longest accepted `static_output_dir`, in bytes.
+const MAX_STATIC_OUTPUT_DIR_BYTES: usize = 1_024;
+
+/// Validate the directory a Dockerfile project serves as a static site.
+///
+/// The path is read from inside the built image, so it must be absolute and
+/// name a real directory below `/`: extracting the image root would publish
+/// the whole filesystem. Only the plain user-Dockerfile flow builds an image
+/// of the user's own, so the setting is refused for the catalog variants and
+/// for prebuilt-image templates.
+fn validate_dockerfile_static_output_dir(
+    config: &temps_entities::preset::DockerfileConfig,
+    output_dir: &str,
+) -> Result<(), PresetResolutionError> {
+    let invalid = |reason: String| PresetResolutionError::InvalidConfig {
+        slug: PresetType::Dockerfile.as_str().to_string(),
+        reason,
+    };
+
+    if config.variant != DockerfileVariant::File {
+        return Err(invalid(format!(
+            "static output directory '{output_dir}' is only supported for a project's own Dockerfile, not the {:?} variant",
+            config.variant
+        )));
+    }
+    if config.image_runtime.is_some() {
+        return Err(invalid(format!(
+            "static output directory '{output_dir}' cannot be combined with a prebuilt image template"
+        )));
+    }
+    if output_dir.len() > MAX_STATIC_OUTPUT_DIR_BYTES
+        || output_dir.chars().any(|c| c.is_control() || c == '\\')
+    {
+        return Err(invalid(format!(
+            "static output directory must be at most {MAX_STATIC_OUTPUT_DIR_BYTES} bytes with no control characters or backslashes"
+        )));
+    }
+    let path = Path::new(output_dir);
+    if !path.is_absolute() {
+        return Err(invalid(format!(
+            "static output directory '{output_dir}' must be an absolute path inside the image, such as /site"
+        )));
+    }
+    let mut named_components = 0usize;
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => named_components += 1,
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(invalid(format!(
+                    "static output directory '{output_dir}' cannot contain '..'"
+                )));
+            }
+        }
+    }
+    if named_components == 0 {
+        return Err(invalid(format!(
+            "static output directory '{output_dir}' must name a directory below '/', not the image root"
+        )));
+    }
     Ok(())
 }
 
@@ -689,8 +755,14 @@ pub fn get_preset_for_storage(
             Some(StoredPresetConfig::Dockerfile(config))
                 if config.variant == DockerfileVariant::Custom
         );
+        let static_output_dir = match config {
+            Some(StoredPresetConfig::Dockerfile(config)) => config.static_output_dir.clone(),
+            _ => None,
+        };
         let runtime_preset: Box<dyn Preset> = if is_custom {
             Box::new(DockerCustomPreset)
+        } else if let Some(output_dir) = static_output_dir {
+            Box::new(DockerfileStaticPreset::new(output_dir))
         } else {
             Box::new(DockerfilePreset)
         };

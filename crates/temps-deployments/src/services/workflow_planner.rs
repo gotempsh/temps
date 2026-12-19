@@ -3595,6 +3595,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dockerfile_with_static_output_dir_plans_a_static_deployment(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_entities::preset::{DockerfileConfig, PresetConfig};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping Dockerfile static planning test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let logs = tempfile::tempdir()?;
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(logs.path().to_path_buf())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+        );
+        let (project, _, deployment) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        let mut update: projects::ActiveModel = project.into();
+        update.preset_config = Set(Some(PresetConfig::Dockerfile(DockerfileConfig {
+            dockerfile_path: Some("site/Dockerfile".into()),
+            build_context: Some("site".into()),
+            static_output_dir: Some("/site".into()),
+            ..Default::default()
+        })));
+        update.update(db.as_ref()).await?;
+
+        let jobs = planner
+            .create_deployment_jobs(
+                deployment.id,
+                temps_core::docker_socket_grant::DeployCaller::Platform,
+            )
+            .await?;
+
+        assert!(
+            jobs.iter().all(|job| job.job_type != "DeployImageJob"),
+            "a Dockerfile project with a static output directory must not run a container: {:?}",
+            jobs.iter().map(|job| &job.job_type).collect::<Vec<_>>()
+        );
+        let build = jobs
+            .iter()
+            .find(|job| job.job_id == "build_image")
+            .expect("the image is still built to produce the static files");
+        let build_config = build.job_config.as_ref().expect("build_image config");
+        assert_eq!(build_config["dockerfile_path"], "site/Dockerfile");
+        assert_eq!(build_config["build_context"], "site");
+        let deploy = jobs
+            .iter()
+            .find(|job| job.job_id == "deploy_static")
+            .expect("static files are extracted from the built image");
+        assert_eq!(deploy.job_type, "DeployStaticJob");
+        assert_eq!(
+            deploy.job_config.as_ref().expect("deploy_static config")["static_output_dir"],
+            "/site"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dockerfile_planning_persists_startup_settings_across_replanning(
     ) -> Result<(), Box<dyn std::error::Error>> {
         use temps_entities::preset::{ContainerRuntimeOverrides, DockerfileConfig, PresetConfig};

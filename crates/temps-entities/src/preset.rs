@@ -654,6 +654,14 @@ pub struct DockerfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
 
+    /// Absolute directory inside the built image that holds a static site
+    /// (for example `/site`). When set, the image is only a build step: Temps
+    /// extracts this directory and serves it as static files, and no
+    /// container runs. The image needs no shell or command, so a final
+    /// `FROM scratch` stage that copies the build output is enough.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_output_dir: Option<String>,
+
     /// Container startup overrides, persisted with this project's settings.
     #[serde(flatten)]
     pub runtime: ContainerRuntimeOverrides,

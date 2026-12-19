@@ -161,6 +161,8 @@ impl LoadBalancer {
                         self.ensure_static_visitor_session(session, ctx, contract.content_type)
                             .await;
                         self.set_tracking_cookies(session, &mut resp, ctx).await?;
+                        self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                            .await?;
                         session.write_response_header(Box::new(resp), false).await?;
                         if contract.send_body {
                             session

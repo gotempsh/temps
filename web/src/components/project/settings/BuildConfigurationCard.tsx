@@ -305,6 +305,34 @@ function BuildConfigurationForm({
                     </FormItem>
                   )}
                 />
+                <FormField
+                  control={form.control}
+                  name="staticOutputDir"
+                  render={({ field }) => (
+                    <FormItem
+                      id="setting-static-output-dir"
+                      className="scroll-mt-4"
+                    >
+                      <FormLabel>Serve as a static site</FormLabel>
+                      <FormControl>
+                        <Input
+                          {...field}
+                          readOnly={busy}
+                          placeholder="/site"
+                          className="font-mono text-sm"
+                        />
+                      </FormControl>
+                      <FormDescription>
+                        For an image that only builds a website: the directory
+                        inside it that holds the files, for example /site after{' '}
+                        <code>COPY --from=build /app/out /site</code>. Temps
+                        serves those files directly and runs no container. Leave
+                        it blank to run the image.
+                      </FormDescription>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
               </>
             )}
 

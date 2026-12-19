@@ -23,6 +23,10 @@ export const buildConfigurationSchema = z.object({
   pullOnlyRootDirectory: z.boolean(),
   dockerfilePath: z.string(),
   buildContext: z.string(),
+  staticOutputDir: z.string().refine((value) => {
+    const dir = value.trim()
+    return !dir || (dir.startsWith('/') && dir.replace(/[/.]/g, '') !== '')
+  }, 'Use an absolute directory inside the image, such as /site.'),
   composePath: z.string(),
 })
 
@@ -63,6 +67,7 @@ export function buildConfigurationValues(
     pullOnlyRootDirectory: !!project.pull_only_root_directory,
     dockerfilePath: textOr(config.dockerfilePath, DEFAULT_DOCKERFILE_PATH),
     buildContext: textOr(config.buildContext, ''),
+    staticOutputDir: textOr(config.staticOutputDir, ''),
     composePath: textOr(config.composePath, DEFAULT_COMPOSE_PATH),
   }
 }
@@ -82,6 +87,7 @@ export function normalizeBuildConfiguration(
       values.pullOnlyRootDirectory && !isRepositoryRootDirectory(directory),
     dockerfilePath: values.dockerfilePath.trim() || DEFAULT_DOCKERFILE_PATH,
     buildContext: values.buildContext.trim(),
+    staticOutputDir: values.staticOutputDir.trim(),
     composePath: values.composePath.trim() || DEFAULT_COMPOSE_PATH,
   }
 }
@@ -113,7 +119,8 @@ export function buildConfigurationPatch(
   if (
     isDockerfilePreset(next.preset) &&
     (next.dockerfilePath !== saved.dockerfilePath ||
-      next.buildContext !== saved.buildContext)
+      next.buildContext !== saved.buildContext ||
+      next.staticOutputDir !== saved.staticOutputDir)
   ) {
     patch.preset_config = {
       ...config,
@@ -122,6 +129,8 @@ export function buildConfigurationPatch(
       // Explicit null: the server keeps any key a patch omits, so leaving it
       // out would never clear the override.
       buildContext: next.buildContext || null,
+      // Blank runs the image as a container again.
+      staticOutputDir: next.staticOutputDir || null,
     }
   }
 

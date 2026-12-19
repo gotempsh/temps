@@ -37,6 +37,13 @@ pub struct DockerfilePresetConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_context: Option<String>,
 
+    /// Absolute directory inside the built image that holds a static site.
+    /// When set, Temps extracts it and serves the files statically instead
+    /// of running the image as a container.
+    #[cfg_attr(feature = "openapi", schema(example = "/site"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_output_dir: Option<String>,
+
     #[serde(flatten)]
     pub runtime: temps_entities::preset::ContainerRuntimeOverrides,
 
@@ -159,6 +166,7 @@ mod tests {
             variant: None,
             dockerfile_path: Some("docker/Dockerfile".to_string()),
             build_context: Some("./api".to_string()),
+            static_output_dir: None,
             image_runtime: None,
             runtime: Default::default(),
         };
@@ -220,6 +228,7 @@ mod tests {
             variant: None,
             dockerfile_path: Some("Dockerfile.prod".to_string()),
             build_context: None,
+            static_output_dir: Some("/site".to_string()),
             image_runtime: None,
             runtime: Default::default(),
         });

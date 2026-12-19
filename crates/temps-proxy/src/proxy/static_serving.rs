@@ -308,6 +308,8 @@ impl LoadBalancer {
                 self.set_tracking_cookies(session, &mut resp, ctx).await?;
 
                 self.protect_probe_response(session, &mut resp)?;
+                self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                    .await?;
                 session.write_response_header(Box::new(resp), false).await?;
                 session.write_response_body(None, true).await?;
                 return Ok(StaticFileServeOutcome::Served);
@@ -331,11 +333,15 @@ impl LoadBalancer {
         self.protect_probe_response(session, &mut resp)?;
         if ctx.method == "HEAD" {
             compression.describe_head(&mut resp)?;
+            self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                .await?;
             session.write_response_header(Box::new(resp), false).await?;
             session.write_response_body(None, true).await?;
             return Ok(outcome);
         }
         let encoder = compression.start(&mut resp)?;
+        self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+            .await?;
         session.write_response_header(Box::new(resp), false).await?;
         stream_static_body(
             session,
@@ -444,6 +450,8 @@ impl LoadBalancer {
             .await;
         self.set_tracking_cookies(session, &mut resp, ctx).await?;
         self.protect_probe_response(session, &mut resp)?;
+        self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+            .await?;
         session.write_response_header(Box::new(resp), true).await?;
         Ok(Self::static_served_outcome(matched))
     }
@@ -574,6 +582,8 @@ impl LoadBalancer {
                 compression.describe(&mut resp)?;
                 self.set_tracking_cookies(session, &mut resp, ctx).await?;
                 self.protect_probe_response(session, &mut resp)?;
+                self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                    .await?;
                 session.write_response_header(Box::new(resp), false).await?;
                 session.write_response_body(None, true).await?;
                 return Ok(StaticFileServeOutcome::Served);
@@ -593,11 +603,15 @@ impl LoadBalancer {
         self.protect_probe_response(session, &mut resp)?;
         if ctx.method == "HEAD" {
             compression.describe_head(&mut resp)?;
+            self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                .await?;
             session.write_response_header(Box::new(resp), false).await?;
             session.write_response_body(None, true).await?;
             return Ok(outcome);
         }
         let encoder = compression.start(&mut resp)?;
+        self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+            .await?;
         session.write_response_header(Box::new(resp), false).await?;
         stream_static_body(
             session,
@@ -731,6 +745,8 @@ impl LoadBalancer {
                 self.mark_response_source(session, &mut resp, ResponseSource::Application)?;
                 self.set_tracking_cookies(session, &mut resp, ctx).await?;
                 self.protect_probe_response(session, &mut resp)?;
+                self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                    .await?;
                 session.write_response_header(Box::new(resp), false).await?;
                 session.write_response_body(None, true).await?;
                 return Ok(true);
@@ -750,11 +766,15 @@ impl LoadBalancer {
         // HEAD uses opened-file metadata but performs no body read.
         if ctx.method == "HEAD" {
             compression.describe_head(&mut resp)?;
+            self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+                .await?;
             session.write_response_header(Box::new(resp), false).await?;
             session.write_response_body(None, true).await?;
             return Ok(true);
         }
         let encoder = compression.start(&mut resp)?;
+        self.apply_static_response_headers(&mut resp, ctx.project.as_deref())
+            .await?;
         session.write_response_header(Box::new(resp), false).await?;
         stream_static_body(
             session,
@@ -1048,6 +1068,16 @@ pub(super) mod static_path_route_redirect_tests {
         path_and_query: &str,
         validator: Option<&str>,
     ) -> Result<(StaticFileServeOutcome, String, String)> {
+        serve_request(lb, path_route, path_and_query, validator, None).await
+    }
+
+    async fn serve_request(
+        lb: &LoadBalancer,
+        path_route: Option<PathRoute>,
+        path_and_query: &str,
+        validator: Option<&str>,
+        project: Option<temps_entities::projects::Model>,
+    ) -> Result<(StaticFileServeOutcome, String, String)> {
         let (mut client, server) = tokio::io::duplex(64 * 1024);
         client
             .write_all(
@@ -1073,6 +1103,7 @@ pub(super) mod static_path_route_redirect_tests {
         ctx.path = path.to_string();
         ctx.query_string = query;
         ctx.path_route = path_route;
+        ctx.project = project.map(Arc::new);
 
         let outcome = lb
             .serve_static_target(&mut session, &mut ctx, STORED_DIR)
@@ -1244,6 +1275,92 @@ pub(super) mod static_path_route_redirect_tests {
             serve(&lb, Some(route("/docs", false)), "/docs/other/").await?;
         assert_eq!(outcome, StaticFileServeOutcome::Redirected, "{head}");
         assert_eq!(location, "/docs/other");
+        Ok(())
+    }
+
+    fn header_line(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    #[tokio::test]
+    async fn static_responses_carry_the_project_security_headers_and_nosniff() -> Result<()> {
+        use temps_entities::deployment_config::{SecurityConfig, SecurityHeadersConfig};
+
+        let data_dir = TempDir::new()?;
+        write_deployment(data_dir.path())?;
+        let lb = load_balancer(data_dir.path())?;
+        let project = super::super::security_headers::security_headers_tests::project_with_security(
+            SecurityConfig {
+                headers: Some(SecurityHeadersConfig {
+                    preset: None,
+                    content_security_policy: None,
+                    x_frame_options: Some("DENY".to_string()),
+                    strict_transport_security: None,
+                    referrer_policy: Some("strict-origin-when-cross-origin".to_string()),
+                }),
+                ..SecurityConfig::default()
+            },
+        );
+
+        // A page, a canonical redirect, and a revalidated page (304) are all
+        // written by the proxy itself, never by an upstream.
+        let (outcome, page, _) =
+            serve_request(&lb, None, "/guide", None, Some(project.clone())).await?;
+        assert_eq!(outcome, StaticFileServeOutcome::Served, "{page}");
+        let etag = header_line(&page, "etag").expect("a served page has a validator");
+        let (outcome, redirect, _) =
+            serve_request(&lb, None, "/guide/", None, Some(project.clone())).await?;
+        assert_eq!(outcome, StaticFileServeOutcome::Redirected, "{redirect}");
+        let (_, not_modified, _) =
+            serve_request(&lb, None, "/guide", Some(&etag), Some(project)).await?;
+        assert!(not_modified.starts_with("HTTP/1.1 304"), "{not_modified}");
+
+        for head in [&page, &redirect, &not_modified] {
+            assert_eq!(
+                header_line(head, "x-frame-options").as_deref(),
+                Some("DENY"),
+                "{head}"
+            );
+            assert_eq!(
+                header_line(head, "referrer-policy").as_deref(),
+                Some("strict-origin-when-cross-origin"),
+                "{head}"
+            );
+            assert_eq!(
+                header_line(head, "x-content-type-options").as_deref(),
+                Some("nosniff"),
+                "{head}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn static_responses_send_nosniff_even_with_security_headers_disabled() -> Result<()> {
+        use temps_entities::deployment_config::SecurityConfig;
+
+        let data_dir = TempDir::new()?;
+        write_deployment(data_dir.path())?;
+        let lb = load_balancer(data_dir.path())?;
+        let project = super::super::security_headers::security_headers_tests::project_with_security(
+            SecurityConfig {
+                enabled: Some(false),
+                ..SecurityConfig::default()
+            },
+        );
+
+        let (_, head, _) = serve_request(&lb, None, "/guide", None, Some(project)).await?;
+        assert_eq!(
+            header_line(&head, "x-content-type-options").as_deref(),
+            Some("nosniff"),
+            "{head}"
+        );
+        assert_eq!(header_line(&head, "x-frame-options"), None, "{head}");
         Ok(())
     }
 }

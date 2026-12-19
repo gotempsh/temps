@@ -28,6 +28,23 @@ pub(super) fn strip_proxy_owned_response_headers(response: &mut ResponseHeader) 
 }
 
 impl LoadBalancer {
+    /// Headers on every response the proxy answers from a static deployment.
+    ///
+    /// Static responses are written by the proxy itself, so they never pass
+    /// through `finalize_response`, where upstream responses get the project's
+    /// security headers. Without this, a static site could not be given
+    /// `X-Frame-Options`, a CSP or HSTS at all. `nosniff` is always sent: the
+    /// proxy chose the `Content-Type` from the file's extension, so a browser
+    /// must not second-guess it (an uploaded `.txt` rendered as HTML).
+    pub(super) async fn apply_static_response_headers(
+        &self,
+        response: &mut ResponseHeader,
+        project: Option<&projects::Model>,
+    ) -> Result<()> {
+        response.insert_header("X-Content-Type-Options", "nosniff")?;
+        self.apply_security_headers(response, project).await
+    }
+
     /// Apply security headers from project settings or global config
     ///
     /// Attempts to use project-level security settings first (via temps-routes),
@@ -272,7 +289,7 @@ impl LoadBalancer {
 }
 
 #[cfg(test)]
-mod security_headers_tests {
+pub(super) mod security_headers_tests {
     use super::super::static_serving::static_path_route_redirect_tests::load_balancer;
     use super::strip_proxy_owned_response_headers;
     use pingora_http::ResponseHeader;
@@ -282,7 +299,7 @@ mod security_headers_tests {
     };
     use temps_entities::projects;
 
-    fn project_with_security(security: SecurityConfig) -> projects::Model {
+    pub(in crate::proxy) fn project_with_security(security: SecurityConfig) -> projects::Model {
         let mut project: projects::Model = serde_json::from_value(serde_json::json!({
             "id": 1, "name": "app", "slug": "app", "repo_name": "app",
             "repo_owner": "example", "directory": ".", "main_branch": "main",

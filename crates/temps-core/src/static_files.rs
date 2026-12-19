@@ -256,6 +256,9 @@ pub fn static_content_type(path: &str) -> &'static str {
         "wasm" => "application/wasm",
         "md" | "markdown" => "text/markdown; charset=utf-8",
         "txt" | "log" => "text/plain; charset=utf-8",
+        // A shell installer is fetched with `curl | sh`, and also opened in a
+        // browser to read before running it: show it as text, not a download.
+        "sh" => "text/plain; charset=utf-8",
         "csv" => "text/csv; charset=utf-8",
         "xml" => "application/xml; charset=utf-8",
         "png" => "image/png",
@@ -594,6 +597,7 @@ mod tests {
             ("docs/guide.markdown", "text/markdown; charset=utf-8"),
             ("robots.txt", "text/plain; charset=utf-8"),
             ("build.log", "text/plain; charset=utf-8"),
+            ("install.sh", "text/plain; charset=utf-8"),
             ("export.csv", "text/csv; charset=utf-8"),
             ("sitemap.xml", "application/xml; charset=utf-8"),
             ("logo.png", "image/png"),

@@ -119,6 +119,9 @@ pub(super) fn merge_preset_config(
             if omits("target") {
                 parsed_cfg.target = existing_cfg.target.clone();
             }
+            if omits("staticOutputDir") {
+                parsed_cfg.static_output_dir = existing_cfg.static_output_dir.clone();
+            }
             if omits("command") {
                 parsed_cfg.runtime.command = existing_cfg.runtime.command.clone();
             }
@@ -805,6 +808,26 @@ mod tests {
                 .expect("automatic Nixpacks is deployable"),
             ProjectType::Server
         );
+
+        let dockerfile = |static_output_dir: Option<&str>| temps_presets::StoredPreset {
+            preset: temps_entities::preset::Preset::Dockerfile,
+            config: Some(temps_entities::preset::PresetConfig::Dockerfile(
+                temps_entities::preset::DockerfileConfig {
+                    static_output_dir: static_output_dir.map(str::to_string),
+                    ..Default::default()
+                },
+            )),
+        };
+        assert_eq!(
+            project_type_for_resolved_preset(&dockerfile(Some("/site")))
+                .expect("a static Dockerfile is deployable"),
+            ProjectType::Static
+        );
+        assert_eq!(
+            project_type_for_resolved_preset(&dockerfile(None))
+                .expect("a container Dockerfile is deployable"),
+            ProjectType::Server
+        );
     }
 
     #[test]
@@ -1036,6 +1059,35 @@ mod tests {
                     None => original.runtime.entrypoint.clone(),
                 }
             );
+        }
+    }
+
+    #[test]
+    fn partial_dockerfile_patch_preserves_sets_and_clears_static_output_dir() {
+        use temps_entities::preset::{DockerfileConfig, PresetConfig};
+        let existing = PresetConfig::Dockerfile(DockerfileConfig {
+            dockerfile_path: Some("site/Dockerfile".into()),
+            static_output_dir: Some("/site".into()),
+            ..Default::default()
+        });
+        for (patch, expected) in [
+            // A patch for another field keeps the site static.
+            (serde_json::json!({"buildContext": "site"}), Some("/site")),
+            (
+                serde_json::json!({"staticOutputDir": "/srv/www"}),
+                Some("/srv/www"),
+            ),
+            // An explicit null turns the project back into a container.
+            (serde_json::json!({"staticOutputDir": null}), None),
+        ] {
+            let parsed = PresetConfig::parse_for_preset(&Preset::Dockerfile, &patch).unwrap();
+            let PresetConfig::Dockerfile(merged) =
+                merge_preset_config(Some(&existing), parsed, &patch, true)
+            else {
+                panic!("expected Dockerfile configuration");
+            };
+            assert_eq!(merged.static_output_dir.as_deref(), expected, "{patch}");
+            assert_eq!(merged.dockerfile_path.as_deref(), Some("site/Dockerfile"));
         }
     }
 
