@@ -23,6 +23,15 @@ impl PolicyPlanner {
             )
             .await
             .map_err(|e| database(boot_id, "begin authorization snapshot", e))?;
+        // The copy's progress is this transaction's first statement, so it
+        // is never newer than the snapshot the grants are read from: a
+        // cached "complete" was true before the snapshot was taken, and an
+        // uncached read takes the snapshot itself.
+        let copied = self
+            .foundation_copy
+            .complete(&tx)
+            .await
+            .map_err(|e| database(boot_id, "read access data model copy progress", e))?;
         let authority = authorities::Entity::find_by_id(boot_id)
             .one(&tx)
             .await
@@ -60,12 +69,7 @@ impl PolicyPlanner {
         // not copied yet is checked as before phase 2: against the live
         // service at its version, which is what the copy records. A missing
         // revision is never read as "not eligible" then, which would retire
-        // the runtime for good.
-        let copied = self
-            .foundation_copy
-            .complete(&tx)
-            .await
-            .map_err(|e| database(boot_id, "read access data model copy progress", e))?;
+        // the runtime for good (`copied`, read before the snapshot).
         let grants = Candidate::find_by_statement(Statement::from_sql_and_values(DatabaseBackend::Postgres,
             r#"SELECT r.id AS runtime_id,
                CASE WHEN direct.allowed THEN NULL ELSE a.project_id END AS project_id, a.approved_by,

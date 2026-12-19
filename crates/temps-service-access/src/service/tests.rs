@@ -497,7 +497,8 @@ async fn revoke_commits_when_the_service_revision_cannot_be_read() {
         connection.clone(),
         encryption(),
         Arc::new(UnavailableTokenlessBroker),
-    );
+    )
+    .assume_foundation_copied();
     let response = s
         .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
         .await

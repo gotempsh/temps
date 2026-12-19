@@ -53,6 +53,9 @@ impl ServiceAccessService {
         project_id: impl Into<Option<i32>>,
     ) -> Result<String, AccessError> {
         let project_id = project_id.into();
+        // Read before the row: a copy that completes after it would make a
+        // row this lookup missed look absent for good.
+        let copied = self.foundation_copied(db, project_id).await?;
         let row = consumers::Entity::find()
             .filter(consumers::Column::SandboxId.eq(sandbox_id))
             .one(db)
@@ -63,7 +66,7 @@ impl ServiceAccessService {
         }
         // Until the copy reaches the sandbox, its ID is the one the copy will
         // write; nothing enforces the reference before the copy completes.
-        if !self.foundation_copied(db, project_id).await? {
+        if !copied {
             return Ok(format!("consumer_sandbox_{sandbox_id}"));
         }
         Err(AccessError::ConsumerMissing { sandbox_id })
@@ -91,13 +94,15 @@ impl ServiceAccessService {
         revision: i32,
         project_id: Option<i32>,
     ) -> Result<BundleRevision, AccessError> {
+        // Read before the revision, as in `sandbox_consumer`.
+        let copied = self.foundation_copied(db, project_id).await?;
         let recorded = bundle_revisions::Entity::find_by_id((bundle_id.to_owned(), revision))
             .one(db)
             .await
             .map_err(|e| AccessError::database("read bundle revision", project_id, e))?;
         let Some(row) = recorded else {
             return self
-                .uncopied_bundle_revision(db, bundle_id, revision, project_id)
+                .uncopied_bundle_revision(db, bundle_id, revision, project_id, copied)
                 .await;
         };
         let services = temps_entities::access_bundle_revision_services::Entity::find()
@@ -121,13 +126,14 @@ impl ServiceAccessService {
         bundle_id: &str,
         revision: i32,
         project_id: Option<i32>,
+        copied: bool,
     ) -> Result<BundleRevision, AccessError> {
         let missing = || AccessError::RevisionMissing {
             kind: "bundle",
             id: bundle_id.into(),
             revision,
         };
-        if self.foundation_copied(db, project_id).await? {
+        if copied {
             return Err(missing());
         }
         let bundle = temps_entities::access_bundles::Entity::find_by_id(bundle_id.to_owned())
@@ -169,6 +175,8 @@ impl ServiceAccessService {
         if grants.is_empty() {
             return Ok(HashMap::new());
         }
+        // Read before the revisions, as in `sandbox_consumer`.
+        let copied = self.foundation_copied(db, project_id).await?;
         let (ids, revisions): (Vec<String>, Vec<i32>) = grants
             .iter()
             .map(|g| (g.service_id.clone(), g.service_version))
@@ -192,7 +200,7 @@ impl ServiceAccessService {
             .collect();
         let mut live = HashMap::new();
         if let Some(missing) = uncopied.first() {
-            if self.foundation_copied(db, project_id).await? {
+            if copied {
                 return Err(AccessError::RevisionMissing {
                     kind: "service",
                     id: missing.service_id.clone(),
@@ -298,6 +306,82 @@ INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
             revoked_at: None,
             assignment_id: None,
             access_consumer_id: None,
+        }
+    }
+
+    /// The copy's progress is read before the rows it qualifies. Read after,
+    /// a copy completing between the two would turn a row the lookup missed
+    /// only because it was not copied yet into a broken invariant.
+    #[tokio::test]
+    async fn the_copy_progress_is_read_before_the_rows_it_qualifies() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use std::collections::BTreeMap;
+        let complete = || {
+            vec![BTreeMap::from([(
+                "pending".to_string(),
+                sea_orm::Value::from(false),
+            )])]
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([complete()])
+                .append_query_results([Vec::<consumers::Model>::new()])
+                .into_connection(),
+        );
+        let service = ServiceAccessService::new(
+            db.clone(),
+            crate::service::tests::encryption(),
+            Arc::new(crate::broker::UnavailableTokenlessBroker),
+        );
+        assert!(matches!(
+            service.sandbox_consumer(db.as_ref(), 9961, 9961).await,
+            Err(AccessError::ConsumerMissing { sandbox_id: 9961 })
+        ));
+        // The cache now answers without a query; the order is fixed by the
+        // first, uncached read.
+        drop(service);
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        let progress = log
+            .find("access_foundation_backfill")
+            .expect("progress read");
+        let row = log.find("access_consumers").expect("consumer read");
+        assert!(progress < row, "{log}");
+
+        for lookup in ["bundle", "grants"] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([complete()])
+                    .append_query_results([Vec::<bundle_revisions::Model>::new()])
+                    .into_connection(),
+            );
+            let service = ServiceAccessService::new(
+                db.clone(),
+                crate::service::tests::encryption(),
+                Arc::new(crate::broker::UnavailableTokenlessBroker),
+            );
+            let outcome = if lookup == "bundle" {
+                service
+                    .bundle_revision(db.as_ref(), "bundle_revisions", 1, Some(9961))
+                    .await
+                    .map(|_| ())
+            } else {
+                let grant = grant(2);
+                service
+                    .grant_policies(db.as_ref(), &[&grant], 9961)
+                    .await
+                    .map(|_| ())
+            };
+            assert!(
+                matches!(outcome, Err(AccessError::RevisionMissing { .. })),
+                "{lookup}: {outcome:?}"
+            );
+            drop(service);
+            let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+            let progress = log
+                .find("access_foundation_backfill")
+                .expect("progress read");
+            let row = log.find("revisions").expect("revision read");
+            assert!(progress < row, "{lookup}: {log}");
         }
     }
 

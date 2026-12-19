@@ -835,7 +835,8 @@ async fn assert_batched_session_query_budget(
             Arc::new(mock),
             super::super::tests::encryption(),
             Arc::new(UnavailableTokenlessBroker),
-        );
+        )
+        .assume_foundation_copied();
         service
             .authorize_session(
                 session.project_id,

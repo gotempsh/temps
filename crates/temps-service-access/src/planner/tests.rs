@@ -380,6 +380,10 @@ async fn invalid_missing_and_failed_authority_reads_have_context() {
         .contains("non-nil"));
     let boot = Uuid::new_v4();
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "pending".to_string(),
+            sea_orm::Value::from(true),
+        )])]])
         .append_query_results([Vec::<temps_entities::sandbox_access_authorities::Model>::new()])
         .into_connection();
     let error = PolicyPlanner::new(
@@ -393,6 +397,10 @@ async fn invalid_missing_and_failed_authority_reads_have_context() {
     .unwrap_err();
     assert!(error.to_string().contains("missing or closed"));
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![std::collections::BTreeMap::from([(
+            "pending".to_string(),
+            sea_orm::Value::from(true),
+        )])]])
         .append_query_errors([sea_orm::DbErr::Custom("private database detail".into())])
         .into_connection();
     let error = PolicyPlanner::new(
@@ -407,6 +415,39 @@ async fn invalid_missing_and_failed_authority_reads_have_context() {
     assert!(error.to_string().contains(&boot.to_string()));
     assert!(error.to_string().contains("read authority"));
     assert!(!error.to_string().contains("private database detail"));
+}
+
+/// The copy's progress is the snapshot's first read. Read later, a cached
+/// "complete" set by another planning run could be newer than the snapshot
+/// the grants come from, which lacks the revisions copied meanwhile, and the
+/// grants would be retired as ineligible.
+#[tokio::test]
+async fn the_copy_progress_is_read_before_the_authorization_snapshot() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "pending".to_string(),
+                sea_orm::Value::from(true),
+            )])]])
+            .append_query_results([Vec::<temps_entities::sandbox_access_authorities::Model>::new()])
+            .into_connection(),
+    );
+    let planner = PolicyPlanner::new(
+        db.clone(),
+        encryption(),
+        None,
+        Arc::new(crate::github::NoGithub),
+    );
+    assert!(planner.prepare(Uuid::new_v4()).await.is_err());
+    drop(planner);
+    let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+    let progress = log
+        .find("access_foundation_backfill")
+        .expect("the copy's progress is read");
+    let authority = log
+        .find("sandbox_access_authorities")
+        .expect("the authority is read");
+    assert!(progress < authority, "{log}");
 }
 
 #[tokio::test]
