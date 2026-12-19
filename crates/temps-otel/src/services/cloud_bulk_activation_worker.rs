@@ -70,7 +70,7 @@ use crate::services::cloud_bulk_activation::{
     cursor_of, BulkAbortReason, BulkSkipReason, CloudBulkActivationError,
     CloudBulkActivationService,
 };
-use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError, CloudTelemetryPolicy};
+use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError};
 use crate::services::telemetry_write_mode::{
     CloudLinkSnapshot, TelemetryWriteModeError, TelemetryWriteModeService,
 };
@@ -671,8 +671,7 @@ impl CloudBulkActivationWorker {
             tracing::warn!(%job_id, project_id, %error, "Could not mark a project backfilling");
         }
 
-        self.backfill_project(job_id, project, &policy, shutdown)
-            .await
+        self.backfill_project(job_id, project, shutdown).await
     }
 
     /// Ship one project's window, chunk by chunk, persisting after each.
@@ -680,7 +679,6 @@ impl CloudBulkActivationWorker {
         &self,
         job_id: Uuid,
         project: &BulkJobProject,
-        policy: &CloudTelemetryPolicy,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> ProjectOutcome {
         let project_id = project.project_id;
@@ -752,7 +750,9 @@ impl CloudBulkActivationWorker {
             let report = match backfill_cloud_telemetry_window(
                 self.source.as_ref(),
                 self.link.as_ref(),
-                policy,
+                // Re-read before every batch: a consent change made while this
+                // job runs applies from the next batch.
+                self.policies.as_ref(),
                 project_id,
                 chunk_from,
                 chunk_to,
@@ -764,7 +764,38 @@ impl CloudBulkActivationWorker {
             .await
             {
                 Ok(report) => report,
-                Err(error) => {
+                Err(failure) => {
+                    let crate::services::CloudBackfillWindowFailure {
+                        progress: partial,
+                        error,
+                    } = *failure;
+                    // Batches Cloud acknowledged before the stop are gone and
+                    // billed: keep them in the totals and move the cursor past
+                    // them, so a resume does not ship them again.
+                    if partial.batches > 0 {
+                        cursor = partial.final_cursor.clone();
+                        spans_shipped = spans_shipped.saturating_add(partial.spans_shipped);
+                        bytes_shipped =
+                            bytes_shipped.saturating_add(partial.estimated_metered_bytes);
+                        if let Err(persist_error) = self
+                            .jobs
+                            .record_project_progress(
+                                job_id,
+                                project_id,
+                                &cursor,
+                                spans_shipped,
+                                bytes_shipped,
+                            )
+                            .await
+                        {
+                            tracing::error!(
+                                %job_id, project_id, error = %persist_error,
+                                shipped_before_stop = partial.spans_shipped,
+                                "Could not persist the resume cursor of a chunk that stopped \
+                                 partway; a resume will ship its acknowledged batches again"
+                            );
+                        }
+                    }
                     return match self.classify(&error) {
                         Some(reason) => ProjectOutcome::Abort(reason),
                         None => {
@@ -777,7 +808,7 @@ impl CloudBulkActivationWorker {
                             )
                             .await
                         }
-                    }
+                    };
                 }
             };
 

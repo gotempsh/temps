@@ -20,7 +20,7 @@
 use std::net::SocketAddr;
 
 use axum::{routing::post, Json, Router};
-use temps_cloud_client::spool::Spool;
+use temps_cloud_client::spool::{Spool, SpooledSpan};
 use temps_cloud_client::{BackendUrl, CloudClient, CloudError};
 use temps_cloud_protocol::{SpanRecord, TelemetryBatch};
 use uuid::Uuid;
@@ -197,11 +197,15 @@ async fn an_absent_backend_degrades_without_losing_the_batch() {
     let mut spool = Spool::new(100);
     let batch = spans(5);
 
-    spool.push(batch.clone());
+    spool.push(batch.into_iter().map(SpooledSpan::unattributed));
     let attempt = spool.take(5);
 
     let err = client
-        .ship("inst_abc", Uuid::new_v4(), attempt.clone())
+        .ship(
+            "inst_abc",
+            Uuid::new_v4(),
+            attempt.iter().map(|spooled| spooled.span.clone()).collect(),
+        )
         .await
         .unwrap_err();
 

@@ -1401,6 +1401,12 @@ impl TempsPlugin for OtelPlugin {
             // back to disk and would otherwise send them straight back out.
             let local_storage = storage.clone();
             let cloud_link = context.get_service::<temps_cloud_client::CloudLink>();
+            // Mirror batches re-apply each project's current attribute consent
+            // before they are sent, including a batch persisted before a
+            // restart (ADR-040 §10).
+            if let Some(link) = cloud_link.as_ref() {
+                link.set_consent_source(cloud_policy_cache.clone());
+            }
 
             // ── ADR-041 §3: the durable Cloud-primary span outbox ─────────
             //
@@ -1825,6 +1831,7 @@ impl TempsPlugin for OtelPlugin {
                         outbox.clone(),
                         spiller,
                         link.clone(),
+                        cloud_policy_cache.clone(),
                     ),
                 ));
 
@@ -1846,6 +1853,10 @@ impl TempsPlugin for OtelPlugin {
                 let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
                 let worker_link = link.clone();
                 let worker_outbox = outbox.clone();
+                // Queued spans are checked against each project's current
+                // consent before they ship (ADR-040 §10).
+                let worker_consent: Arc<dyn temps_cloud_client::ConsentReprojector> =
+                    cloud_policy_cache.clone();
                 tokio::spawn(async move {
                     // The sender is moved into the task so it lives exactly as
                     // long as the loop that reads it. Dropping it out here would
@@ -1856,6 +1867,7 @@ impl TempsPlugin for OtelPlugin {
                     temps_cloud_client::outbox_worker::run(
                         worker_link,
                         worker_outbox,
+                        worker_consent,
                         cap_source,
                         Some(observer),
                         cancel_rx,

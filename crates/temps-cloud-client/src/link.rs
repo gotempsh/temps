@@ -35,7 +35,8 @@ use temps_cloud_protocol::{
 };
 use uuid::Uuid;
 
-use crate::spool::Spool;
+use crate::consent::{AttributeConsent, ConsentLookupError, ConsentReprojector};
+use crate::spool::{Spool, SpooledSpan};
 use crate::state::{EnrollmentState, PendingSubmission};
 use crate::status::{LinkStatus, MirrorHealth};
 use crate::{BackendUrl, CloudClient, CloudError, CloudFeatureSwitches};
@@ -55,6 +56,13 @@ const SCOPE_SPOOL_CAPACITY: usize = BATCH_SIZE * 2;
 const STATE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const STATE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long a mirror flush waits for the projects' current consent. The read
+/// runs while the flush lock is held, so a stalled database must not hold
+/// back outbox and scoped shipments behind it.
+#[cfg(not(test))]
+const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a flush attempt did. Returned so a caller can log or schedule backoff.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +156,7 @@ pub enum OutboxShipOutcome {
 
 struct IncomingBatch {
     generation: u64,
-    spans: Vec<SpanRecord>,
+    spans: Vec<SpooledSpan>,
 }
 
 struct PostgresStateWrite {
@@ -386,6 +394,10 @@ pub struct CloudLink {
     persistence_poisoned: AtomicBool,
     /// ADR-041 §7c. Set once at startup by whoever owns the write mode.
     telemetry_fallback: RwLock<Option<Arc<dyn CloudTelemetryFallback>>>,
+    /// Reads the projects' current attribute consent, applied to every mirror
+    /// batch before it is sent (ADR-040 §10). Until the host registers one,
+    /// mirror batches ship with no attributes rather than unchecked.
+    consent: RwLock<Option<Arc<dyn ConsentReprojector>>>,
     /// How many projects the most recent fallback handed back to local span
     /// storage.
     ///
@@ -619,6 +631,7 @@ impl CloudLink {
             state_persistence,
             persistence_poisoned: AtomicBool::new(false),
             telemetry_fallback: RwLock::new(None),
+            consent: RwLock::new(None),
             telemetry_reverted_projects: AtomicUsize::new(0),
             telemetry_fallback_pending: AtomicBool::new(false),
         }
@@ -630,6 +643,66 @@ impl CloudLink {
             .telemetry_fallback
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fallback);
+    }
+
+    /// Register where the projects' current Cloud attribute consent is read
+    /// (ADR-040 §10).
+    pub fn set_consent_source(&self, consent: Arc<dyn ConsentReprojector>) {
+        *self
+            .consent
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(consent);
+    }
+
+    /// The spans of `pending` as they may leave now. With no consent source
+    /// registered yet (startup, before the host wires one), every span ships
+    /// in the metered shape: the consent could not be checked, and the mirror
+    /// is best effort.
+    async fn consented_spans(
+        &self,
+        pending: &PendingSubmission,
+    ) -> Result<Vec<SpanRecord>, ConsentLookupError> {
+        let source = self
+            .consent
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let consent = match source {
+            Some(source) => source.current_consent(&pending.projects()).await?,
+            None => AttributeConsent::default(),
+        };
+        Ok(pending.reprojected(&consent, &|domain, value| {
+            self.pseudonymize_telemetry_id(domain, value).ok()
+        }))
+    }
+
+    /// Keep the pending batch of `count` spans for the next attempt and say
+    /// why in the mirror's health, so it never reads "all mirrored" while a
+    /// batch waits. Spans already dropped stay counted.
+    fn retain_pending(&self, count: usize, reason: String) -> FlushOutcome {
+        let spool = self.spool.lock().unwrap_or_else(|p| p.into_inner());
+        let spooled = spool.len() + count;
+        let dropped = spool
+            .dropped()
+            .saturating_add(self.incoming_dropped.load(Ordering::Relaxed));
+        drop(spool);
+
+        *self.health.write().unwrap_or_else(|p| p.into_inner()) = if dropped > 0 {
+            MirrorHealth::Dropping {
+                spooled,
+                dropped,
+                reason: reason.clone(),
+            }
+        } else {
+            MirrorHealth::Buffering {
+                spooled,
+                reason: reason.clone(),
+            }
+        };
+        FlushOutcome::Retained {
+            spans: count,
+            reason,
+        }
     }
 
     fn telemetry_fallback(&self) -> Option<Arc<dyn CloudTelemetryFallback>> {
@@ -1703,7 +1776,16 @@ impl CloudLink {
     /// When the instance is not linked this is a no-op: buffering for a backend
     /// that does not exist would burn memory to no purpose. Telemetry is still
     /// stored locally by the instance itself — that path is untouched.
+    ///
+    /// Spans recorded here carry no project, so they ship with no attributes;
+    /// the ingest path uses [`Self::record_for_projects`].
     pub fn record(&self, spans: Vec<SpanRecord>) {
+        self.record_for_projects(spans.into_iter().map(SpooledSpan::unattributed).collect());
+    }
+
+    /// Offer spans to the mirror with the project each belongs to, so the
+    /// project's consent at send time decides which attributes leave.
+    pub fn record_for_projects(&self, spans: Vec<SpooledSpan>) {
         if spans.is_empty()
             || !self.telemetry_enabled.load(Ordering::Acquire)
             || !self.linked.load(Ordering::Acquire)
@@ -1916,17 +1998,14 @@ impl CloudLink {
                 if spans.is_empty() {
                     None
                 } else {
-                    let next = PendingSubmission {
-                        submission_id: Uuid::new_v4(),
-                        spans,
-                    };
+                    let next = PendingSubmission::from_spooled(Uuid::new_v4(), spans);
                     let mut persisted = state.clone();
                     persisted.pending_submission = Some(next.clone());
                     if let Err(error) = self.save_state(&persisted) {
                         self.spool
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .requeue(next.spans);
+                            .requeue(next.into_spooled());
                         return FlushOutcome::Blocked {
                             spans: 0,
                             reason: format!("persist telemetry retry before upload: {error}"),
@@ -1963,13 +2042,56 @@ impl CloudLink {
             }
         };
 
+        // The batch was projected under the consent in force when it was
+        // captured, possibly before a restart. Re-apply each project's
+        // consent as it is now. When it cannot be read in time nothing is
+        // sent; the batch stays pending for the next attempt. Revoking
+        // telemetry export interrupts the read like it does the upload.
+        let consented = tokio::select! {
+            biased;
+            changed = telemetry_revocations.changed() => {
+                let _ = changed;
+                return FlushOutcome::NotLinked;
+            }
+            read = tokio::time::timeout(CONSENT_READ_TIMEOUT, self.consented_spans(&pending)) => read,
+        };
+        let spans = match consented {
+            Ok(Ok(spans)) => spans,
+            Ok(Err(error)) => return self.retain_pending(count, error.to_string()),
+            Err(_) => {
+                return self.retain_pending(
+                    count,
+                    format!(
+                        "the current Temps Cloud telemetry consent of projects {:?} could not \
+                         be read within {} s, so their queued spans were not sent this cycle",
+                        pending.projects(),
+                        CONSENT_READ_TIMEOUT.as_secs()
+                    ),
+                )
+            }
+        };
+        if spans.len() != count {
+            // A span that may now leave only in the metered shape needs its ids
+            // pseudonymised, which fails only when telemetry export is off or
+            // the link is gone. Keep the whole batch rather than ship part of it
+            // under an id that would then be acknowledged as complete.
+            return self.retain_pending(
+                count,
+                format!(
+                    "{} of {count} queued span(s) could not be reduced to the metered shape \
+                     Temps Cloud telemetry consent now allows, because their ids could not be \
+                     pseudonymised",
+                    count - spans.len()
+                ),
+            );
+        }
         let result = tokio::select! {
             biased;
             changed = telemetry_revocations.changed() => {
                 let _ = changed;
                 return FlushOutcome::NotLinked;
             }
-            result = client.ship(&token, pending.submission_id, pending.spans.clone()) => result,
+            result = client.ship(&token, pending.submission_id, spans) => result,
         };
         if !self.telemetry_enabled.load(Ordering::Acquire)
             || self.generation.load(Ordering::SeqCst) != generation
@@ -2011,28 +2133,7 @@ impl CloudLink {
                 if matches!(e, CloudError::CredentialRejected) {
                     self.credential_rejected.store(true, Ordering::SeqCst);
                 }
-                let spool = self.spool.lock().unwrap_or_else(|p| p.into_inner());
-                let spooled = spool.len() + count;
-                let dropped = spool
-                    .dropped()
-                    .saturating_add(self.incoming_dropped.load(Ordering::Relaxed));
-
-                *self.health.write().unwrap_or_else(|p| p.into_inner()) = if dropped > 0 {
-                    MirrorHealth::Dropping {
-                        spooled,
-                        dropped,
-                        reason: e.to_string(),
-                    }
-                } else {
-                    MirrorHealth::Buffering {
-                        spooled,
-                        reason: e.to_string(),
-                    }
-                };
-                FlushOutcome::Retained {
-                    spans: count,
-                    reason: e.to_string(),
-                }
+                self.retain_pending(count, e.to_string())
             }
 
             Err(e) => {
@@ -2087,7 +2188,13 @@ impl SubmissionScope<'_> {
             .unwrap_or_else(|p| p.into_inner())
             .as_mut()
         {
-            scope.spool.push(spans);
+            // A scope's spans are projected by its caller under the consent
+            // read just before (the backfill reads it per batch) and are
+            // shipped by the same caller, never persisted, so they need no
+            // project to re-apply it.
+            scope
+                .spool
+                .push(spans.into_iter().map(SpooledSpan::unattributed));
         }
     }
 
@@ -2173,10 +2280,7 @@ impl SubmissionScope<'_> {
                     if spans.is_empty() {
                         return FlushOutcome::Idle;
                     }
-                    let next = PendingSubmission {
-                        submission_id: Uuid::new_v4(),
-                        spans,
-                    };
+                    let next = PendingSubmission::from_spooled(Uuid::new_v4(), spans);
                     scope.pending = Some(next.clone());
                     next
                 }
@@ -3217,5 +3321,385 @@ mod first_link_enrollment_tests {
             "the operator's tenant must survive the delayed unattended response"
         );
         assert!(link.is_linked());
+    }
+}
+
+#[cfg(test)]
+mod consent_reprojection_tests {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::net::SocketAddr;
+
+    use axum::{extract::State, routing::post, Json, Router};
+    use temps_cloud_protocol::TelemetryBatch;
+
+    use super::*;
+
+    /// Keeps every batch Cloud accepted, so a test can read the attributes
+    /// that actually left.
+    #[derive(Clone, Default)]
+    struct Stub {
+        accepted: Arc<Mutex<Vec<TelemetryBatch>>>,
+    }
+
+    impl Stub {
+        fn accepted(&self) -> Vec<TelemetryBatch> {
+            self.accepted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    async fn serve(stub: Stub) -> Option<String> {
+        let app = Router::new()
+            .route(
+                "/v1/enroll",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "tenant_id": Uuid::new_v4(),
+                        "instance_token": "inst_consent_reprojection_test"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/telemetry",
+                post(
+                    |State(stub): State<Stub>, Json(batch): Json<TelemetryBatch>| async move {
+                        let spans = batch.spans.len();
+                        let submission_id = batch.submission_id;
+                        stub.accepted
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(batch);
+                        Json(serde_json::json!({
+                            "submission_id": submission_id,
+                            "processed_spans": spans,
+                            "stored_spans": spans,
+                            "metered_bytes": 1
+                        }))
+                    },
+                ),
+            )
+            .with_state(stub);
+        let listener = match tokio::net::TcpListener::bind::<SocketAddr>(
+            "127.0.0.1:0".parse().expect("loopback address must parse"),
+        )
+        .await
+        {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping consent reprojection network test: sandbox denied TCP bind");
+                return None;
+            }
+            Err(error) => panic!("test server must bind: {error}"),
+        };
+        let address = listener.local_addr().expect("test server has an address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Some(format!("http://{address}"))
+    }
+
+    async fn linked_test_link(stub: Stub) -> Option<(Arc<CloudLink>, tempfile::TempDir)> {
+        let directory = tempfile::tempdir().expect("temporary directory must be created");
+        let backend = serve(stub).await?;
+        let link = Arc::new(CloudLink::load_for_loopback_development(
+            directory.path().to_path_buf(),
+            "consent-reprojection-test",
+        ));
+        link.configure(
+            crate::BackendUrl::loopback_development(&backend)
+                .expect("stub backend URL must be accepted"),
+        )
+        .expect("test link must be configured");
+        link.enroll("consent-code")
+            .await
+            .expect("test link must enroll");
+        link.set_feature_switches(crate::CloudFeatureSwitches {
+            telemetry: true,
+            ..Default::default()
+        })
+        .expect("enable telemetry export");
+        Some((link, directory))
+    }
+
+    /// The projects' allowlists as the operator has them right now; a test
+    /// edits it between recording and flushing.
+    #[derive(Default)]
+    struct Allowlists(Mutex<HashMap<i32, BTreeSet<String>>>);
+
+    impl Allowlists {
+        fn set(&self, project_id: i32, keys: &[&str]) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(project_id, keys.iter().map(|key| key.to_string()).collect());
+        }
+    }
+
+    /// Projects in the map are queryable with those keys; any other project
+    /// is answered metered-only.
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for Allowlists {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<AttributeConsent, ConsentLookupError> {
+            let allowlists = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            Ok(AttributeConsent::new(
+                project_ids
+                    .iter()
+                    .map(|id| {
+                        let consent = match allowlists.get(id) {
+                            Some(keys) => crate::consent::ProjectConsent::Queryable {
+                                allowed_keys: keys.clone(),
+                            },
+                            None => crate::consent::ProjectConsent::MeteredOnly,
+                        };
+                        (*id, consent)
+                    })
+                    .collect(),
+            ))
+        }
+    }
+
+    struct UnreadableConsent;
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for UnreadableConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<AttributeConsent, ConsentLookupError> {
+            Err(ConsentLookupError {
+                project_ids: project_ids.to_vec(),
+                reason: "the project table could not be read".into(),
+            })
+        }
+    }
+
+    /// A span as the queryable projection captures it.
+    fn span(name: &str, attributes: &[(&str, &str)]) -> SpanRecord {
+        SpanRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: format!("span-{name}"),
+            name: name.into(),
+            ts_millis: 1,
+            duration_ms: 1.0,
+            attributes: attributes
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            project_ref: "project-pseudonym".into(),
+            ..Default::default()
+        }
+    }
+
+    fn attributes_of(batch: &TelemetryBatch, name: &str) -> BTreeMap<String, String> {
+        batch
+            .spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| panic!("span {name} must have shipped"))
+            .attributes
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_spooled_span_whose_key_was_removed_ships_without_it() {
+        // ADR-040 §10: the span was projected while `user.tier` was allowed,
+        // then waited in the spool while the operator removed it. What leaves
+        // is decided by the consent at flush time, not at capture time.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route", "user.tier"]);
+        link.set_consent_source(consent.clone());
+
+        link.record_for_projects(vec![
+            SpooledSpan {
+                project_id: Some(7),
+                span: span(
+                    "checkout",
+                    &[("http.route", "/checkout"), ("user.tier", "gold")],
+                ),
+            },
+            SpooledSpan {
+                project_id: Some(8),
+                span: span("orphan", &[("http.route", "/orphan")]),
+            },
+        ]);
+        // Project 8 was queryable when its span was captured and is not any
+        // more: the consent source no longer answers for it as queryable.
+        consent.set(7, &["http.route"]);
+
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 2 });
+        let accepted = stub.accepted();
+        assert_eq!(accepted.len(), 1, "one submission must have reached Cloud");
+        assert_eq!(
+            attributes_of(&accepted[0], "checkout"),
+            BTreeMap::from([("http.route".to_string(), "/checkout".to_string())]),
+            "the withdrawn key must not leave; the one still allowed must"
+        );
+        let orphan = accepted[0]
+            .spans
+            .iter()
+            .find(|shipped| shipped.name != "checkout")
+            .expect("the other span must have shipped");
+        assert_eq!(
+            (
+                orphan.name.as_str(),
+                orphan.attributes.len(),
+                orphan.project_ref.as_str()
+            ),
+            ("span", 0, ""),
+            "a project no longer queryable ships only the metered shape: {orphan:?}"
+        );
+        assert_ne!(
+            orphan.span_id, "span-orphan",
+            "its real span id must not leave"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mirror_batch_whose_consent_cannot_be_read_waits_unsent() {
+        // A consent that could not be checked is not a reason to ship the batch
+        // as it was projected, nor to drop it: it stays pending, and the next
+        // attempt applies the consent it can read then.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        link.set_consent_source(Arc::new(UnreadableConsent));
+        link.record_for_projects(vec![SpooledSpan {
+            project_id: Some(7),
+            span: span(
+                "checkout",
+                &[("http.route", "/checkout"), ("user.tier", "gold")],
+            ),
+        }]);
+
+        match link.flush().await {
+            FlushOutcome::Retained { spans, reason } => {
+                assert_eq!(spans, 1);
+                assert!(
+                    reason.contains("consent") && reason.contains('7'),
+                    "the reason must say whose consent could not be read: {reason}"
+                );
+            }
+            other => panic!("an unreadable consent must keep the batch: {other:?}"),
+        }
+        assert!(stub.accepted().is_empty(), "nothing may leave unchecked");
+        match link.health() {
+            MirrorHealth::Buffering { spooled, reason } => {
+                assert_eq!(spooled, 1);
+                assert!(reason.contains("consent"), "{reason}");
+            }
+            other => panic!("health must say a batch is waiting and why, not {other:?}"),
+        }
+
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route"]);
+        link.set_consent_source(consent);
+
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
+        let accepted = stub.accepted();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(
+            attributes_of(&accepted[0], "checkout"),
+            BTreeMap::from([("http.route".to_string(), "/checkout".to_string())])
+        );
+    }
+
+    /// A consent read that never answers, like a query stuck on a database
+    /// that stopped responding. Signals when the read has started.
+    #[derive(Default)]
+    struct StalledConsent {
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for StalledConsent {
+        async fn current_consent(
+            &self,
+            _project_ids: &[i32],
+        ) -> Result<AttributeConsent, ConsentLookupError> {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    fn checkout_span() -> Vec<SpooledSpan> {
+        vec![SpooledSpan {
+            project_id: Some(7),
+            span: span("checkout", &[("http.route", "/checkout")]),
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_consent_read_that_stalls_gives_up_and_keeps_the_batch() {
+        // The read runs under the flush lock, so a stuck database must not
+        // hold every other shipment back: it times out, nothing is sent, and
+        // the batch waits for the next attempt.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        link.set_consent_source(Arc::new(StalledConsent::default()));
+        link.record_for_projects(checkout_span());
+
+        let outcome = tokio::time::timeout(CONSENT_READ_TIMEOUT * 5, link.flush())
+            .await
+            .expect("the flush must give up on the consent read");
+        match outcome {
+            FlushOutcome::Retained { spans, reason } => {
+                assert_eq!(spans, 1);
+                assert!(reason.contains("could not be read within"), "{reason}");
+            }
+            other => panic!("a stalled consent read must keep the batch: {other:?}"),
+        }
+        assert!(stub.accepted().is_empty(), "nothing may leave unchecked");
+        assert!(matches!(
+            link.health(),
+            MirrorHealth::Buffering { spooled: 1, .. }
+        ));
+
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route"]);
+        link.set_consent_source(consent);
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
+    }
+
+    #[tokio::test]
+    async fn revoking_telemetry_export_interrupts_a_stalled_consent_read() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Arc::new(StalledConsent::default());
+        link.set_consent_source(consent.clone());
+        link.record_for_projects(checkout_span());
+
+        let flush = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.flush().await }
+        });
+        consent.entered.notified().await;
+        link.set_feature_switches(crate::CloudFeatureSwitches::default())
+            .expect("disable telemetry export");
+
+        let outcome = tokio::time::timeout(CONSENT_READ_TIMEOUT / 2, flush)
+            .await
+            .expect("revocation must end the flush before the read's own deadline")
+            .expect("the flush task completes");
+        assert_eq!(outcome, FlushOutcome::NotLinked);
+        assert!(stub.accepted().is_empty());
     }
 }

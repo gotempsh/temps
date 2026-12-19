@@ -39,6 +39,7 @@ use std::time::Duration;
 use temps_cloud_protocol::Unavailable;
 use uuid::Uuid;
 
+use crate::consent::{distinct_projects, AttributeConsent, ConsentReprojector};
 use crate::link::{CloudLink, OutboxShipOutcome};
 use crate::outbox::{SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
 
@@ -142,6 +143,23 @@ pub fn next_interval(current: Duration, outcome: &DrainOutcome) -> Duration {
     }
 }
 
+/// Roll back the attempt a claim spent on rows that were never offered to
+/// Cloud. If the rollback itself fails the rows keep that attempt, and a row
+/// on its last one is then claimed no more; say so loudly with the ids, since
+/// nothing else will.
+async fn release_unoffered(outbox: &SpanOutbox, ids: &[i64]) {
+    if let Err(error) = outbox.release_claim(ids).await {
+        tracing::error!(
+            rows = ids.len(),
+            first_id = ids.first().copied(),
+            last_id = ids.last().copied(),
+            %error,
+            "Could not return Temps Cloud telemetry outbox rows that were claimed but never \
+             sent; they keep the attempt, and a row on its last attempt will not be retried"
+        );
+    }
+}
+
 /// Drain the outbox until it is empty, a shipment fails, or `max_batches` have
 /// been shipped.
 ///
@@ -152,12 +170,44 @@ pub fn next_interval(current: Duration, outcome: &DrainOutcome) -> Duration {
 pub async fn drain_until_idle(
     link: &CloudLink,
     outbox: &SpanOutbox,
+    consent: &dyn ConsentReprojector,
     max_batches: usize,
 ) -> DrainOutcome {
     let mut shipped_spans = 0usize;
     let mut shipped_batches = 0usize;
 
     for _ in 0..max_batches {
+        // ADR-040 §10: a row was projected under the consent in force when it
+        // was enqueued. Each project's *current* consent is applied before it
+        // leaves, so a key removed or a fidelity lowered since then is not
+        // sent. It is read before the claim: a consent that cannot be read then
+        // leaves every row exactly as it was, with no attempt spent and
+        // nothing to roll back.
+        let upcoming = match outbox.next_claim_project_ids(OUTBOX_BATCH_SIZE).await {
+            Ok(upcoming) => upcoming,
+            Err(error) => {
+                return DrainOutcome::Failed {
+                    spans: shipped_spans,
+                    batches: shipped_batches,
+                    reason: error.to_string(),
+                }
+            }
+        };
+        let mut current = if upcoming.is_empty() {
+            AttributeConsent::default()
+        } else {
+            match consent.current_consent(&upcoming).await {
+                Ok(current) => current,
+                Err(error) => {
+                    return DrainOutcome::Failed {
+                        spans: shipped_spans,
+                        batches: shipped_batches,
+                        reason: error.to_string(),
+                    }
+                }
+            }
+        };
+
         let claimed = match outbox.claim(OUTBOX_BATCH_SIZE).await {
             Ok(claimed) => claimed,
             Err(error) => {
@@ -181,8 +231,41 @@ pub async fn drain_until_idle(
         }
 
         let ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
-        let spans: Vec<temps_cloud_protocol::SpanRecord> =
-            claimed.iter().map(|row| row.span.clone()).collect();
+        // A row of a project the read above did not see (enqueued, or released
+        // by another drain, in between) is answered now. Only this narrow case
+        // reads after the claim, and a failure here rolls the claim back.
+        let unanswered = distinct_projects(
+            claimed
+                .iter()
+                .filter(|row| !current.covers(row.project_id))
+                .map(|row| Some(row.project_id)),
+        );
+        if !unanswered.is_empty() {
+            match consent.current_consent(&unanswered).await {
+                Ok(more) => current.extend(more),
+                Err(error) => {
+                    release_unoffered(outbox, &ids).await;
+                    return DrainOutcome::Failed {
+                        spans: shipped_spans,
+                        batches: shipped_batches,
+                        reason: error.to_string(),
+                    };
+                }
+            }
+        }
+        let pseudonymize =
+            |domain: &'static str, value: &str| link.pseudonymize_telemetry_id(domain, value).ok();
+        let spans: Vec<temps_cloud_protocol::SpanRecord> = claimed
+            .iter()
+            .filter_map(|row| current.apply(Some(row.project_id), row.span.clone(), &pseudonymize))
+            .collect();
+        if spans.len() != claimed.len() {
+            // A span whose consent now allows only the metered shape needs its
+            // ids pseudonymised, which fails only when telemetry export is off
+            // or the link is gone. Nothing was offered; settle nothing.
+            release_unoffered(outbox, &ids).await;
+            return DrainOutcome::NotLinked;
+        }
         let count = spans.len();
 
         // A fresh submission id per attempt-group. The rows themselves are the
@@ -243,11 +326,11 @@ pub async fn drain_until_idle(
                 // retry budget of every queued span during a disconnect and
                 // dead-letter the queue for a reason that has nothing to do
                 // with the spans.
-                let _ = outbox.release_claim(&ids).await;
+                release_unoffered(outbox, &ids).await;
                 return DrainOutcome::NotLinked;
             }
             OutboxShipOutcome::Idle => {
-                let _ = outbox.release_claim(&ids).await;
+                release_unoffered(outbox, &ids).await;
                 return DrainOutcome::Idle;
             }
         }
@@ -307,6 +390,7 @@ pub trait DrainObserver: Send + Sync {
 pub async fn run(
     link: Arc<CloudLink>,
     outbox: Arc<SpanOutbox>,
+    consent: Arc<dyn ConsentReprojector>,
     cap_source: Option<Arc<dyn OutboxCapSource>>,
     observer: Option<Arc<dyn DrainObserver>>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -347,7 +431,7 @@ pub async fn run(
                     // the rows are durable, which is the entire point.
                     match tokio::time::timeout(
                         SHUTDOWN_DRAIN_TIMEOUT,
-                        drain_until_idle(&link, &outbox, MAX_BATCHES_PER_CYCLE),
+                        drain_until_idle(&link, &outbox, consent.as_ref(), MAX_BATCHES_PER_CYCLE),
                     )
                     .await
                     {
@@ -373,7 +457,8 @@ pub async fn run(
         // drain sees the post-fallback queue.
         link.run_pending_telemetry_fallback().await;
 
-        let outcome = drain_until_idle(&link, &outbox, MAX_BATCHES_PER_CYCLE).await;
+        let outcome =
+            drain_until_idle(&link, &outbox, consent.as_ref(), MAX_BATCHES_PER_CYCLE).await;
         interval = next_interval(interval, &outcome);
 
         // Before logging, so the write-mode owner reacts to a quota refusal in
@@ -473,6 +558,168 @@ async fn refresh_settings(outbox: &SpanOutbox, cap_source: Option<&Arc<dyn Outbo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refuses every batch, as when the project rows cannot be read.
+    struct UnreadableConsent;
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for UnreadableConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<crate::consent::AttributeConsent, crate::consent::ConsentLookupError> {
+            Err(crate::consent::ConsentLookupError {
+                project_ids: project_ids.to_vec(),
+                reason: "connection reset".to_string(),
+            })
+        }
+    }
+
+    /// Answers every project as allowed only the metered shape.
+    struct MeteredOnlyConsent;
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for MeteredOnlyConsent {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<crate::consent::AttributeConsent, crate::consent::ConsentLookupError> {
+            Ok(crate::consent::AttributeConsent::new(
+                project_ids
+                    .iter()
+                    .map(|id| (*id, crate::consent::ProjectConsent::MeteredOnly))
+                    .collect(),
+            ))
+        }
+    }
+
+    fn peeked(project_id: i32) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        std::collections::BTreeMap::from([("project_id", project_id.into())])
+    }
+
+    /// One claimed row of `project_id` holding a span as the queryable
+    /// projection captured it.
+    fn claimed_row(project_id: i32) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        let payload = serde_json::to_string(&temps_cloud_protocol::SpanRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: "00f067aa0ba902b7".into(),
+            name: "GET /orders/{id}".into(),
+            attributes: [("url.path".to_string(), "/orders/42".to_string())].into(),
+            project_ref: "project-pseudonym".into(),
+            ..Default::default()
+        })
+        .expect("serialize span");
+        std::collections::BTreeMap::from([
+            ("id", 11_i64.into()),
+            ("project_id", project_id.into()),
+            ("payload_bytes", (payload.len() as i32).into()),
+            ("payload", payload.into()),
+            ("enqueued_at", chrono::Utc::now().into()),
+        ])
+    }
+
+    fn transaction_log(db: Arc<sea_orm::DatabaseConnection>) -> String {
+        format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("sole test database owner")
+                .into_transaction_log()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_batch_whose_consent_cannot_be_read_is_not_claimed() {
+        // The consent is read before the claim, so an unreadable one leaves
+        // every row as it was: no attempt spent, and nothing whose rollback
+        // could itself fail and strand a row on its last attempt.
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![peeked(7)]])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = CloudLink::load(directory.path().to_path_buf(), "test");
+
+        match drain_until_idle(&link, &outbox, &UnreadableConsent, 1).await {
+            DrainOutcome::Failed { spans, reason, .. } => {
+                assert_eq!(spans, 0);
+                assert!(
+                    reason.contains("consent") && reason.contains('7'),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a failed drain, got {other:?}"),
+        }
+        drop(outbox);
+        let log = transaction_log(db);
+        assert!(
+            !log.contains("attempts = attempts + 1"),
+            "nothing may be claimed on a consent that could not be read: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_project_the_first_read_missed_is_released_when_its_consent_cannot_be_read() {
+        // The narrow race: the rows were enqueued after the pre-claim read.
+        // Their consent is read after the claim, and if that fails the claim
+        // is rolled back rather than counted.
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                    vec![claimed_row(7)],
+                ])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = CloudLink::load(directory.path().to_path_buf(), "test");
+
+        assert!(matches!(
+            drain_until_idle(&link, &outbox, &UnreadableConsent, 1).await,
+            DrainOutcome::Failed { spans: 0, .. }
+        ));
+        drop(outbox);
+        let log = transaction_log(db);
+        assert!(
+            log.contains("GREATEST(attempts - 1, 0)"),
+            "the claim is released without spending an attempt: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_span_that_must_be_metered_but_cannot_be_pseudonymised_is_not_sent() {
+        // The project is no longer queryable, so its queued span may leave only
+        // in the metered shape, with pseudonymised ids. An unlinked instance
+        // cannot pseudonymise: the rows go back unsent, never with real ids.
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![peeked(7)], vec![claimed_row(7)]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = CloudLink::load(directory.path().to_path_buf(), "test");
+
+        assert_eq!(
+            drain_until_idle(&link, &outbox, &MeteredOnlyConsent, 1).await,
+            DrainOutcome::NotLinked
+        );
+        drop(outbox);
+        assert!(transaction_log(db).contains("GREATEST(attempts - 1, 0)"));
+    }
 
     #[test]
     fn progress_returns_to_the_poll_rate_immediately() {

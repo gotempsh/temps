@@ -153,6 +153,13 @@ pub enum SpanOutboxError {
         source: DbErr,
     },
 
+    #[error("Failed to read which projects the next Temps Cloud telemetry outbox batch (batch_size {batch_size}) belongs to: {source}")]
+    PeekProjects {
+        batch_size: u32,
+        #[source]
+        source: DbErr,
+    },
+
     #[error("Failed to mark {row_count} Temps Cloud telemetry outbox row(s) as {state}: {source}")]
     Settle {
         row_count: usize,
@@ -810,6 +817,42 @@ impl SpanOutbox {
                 source,
             })?;
         Ok(())
+    }
+
+    /// The projects of the rows the next [`Self::claim`] of `batch_size`
+    /// would take, without claiming them.
+    ///
+    /// The worker reads their consent before claiming, so a consent that
+    /// cannot be read leaves the rows exactly as they were: no attempt spent,
+    /// nothing to roll back. Same selection as `claim`, minus the lock; a row
+    /// that changes in between is caught by the worker's check that every
+    /// claimed project was answered.
+    pub async fn next_claim_project_ids(
+        &self,
+        batch_size: u32,
+    ) -> Result<Vec<i32>, SpanOutboxError> {
+        #[derive(FromQueryResult)]
+        struct ProjectId {
+            project_id: i32,
+        }
+        let rows = ProjectId::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT next.project_id FROM ( \
+                 SELECT o.project_id FROM cloud_telemetry_outbox o \
+                 WHERE o.entity_type = 'span' AND o.state = 'pending' AND o.attempts < $1 \
+                   AND EXISTS ( \
+                       SELECT 1 FROM projects p \
+                       WHERE p.id = o.project_id AND p.deleted_at IS NULL \
+                   ) \
+                 ORDER BY o.enqueued_at, o.id \
+                 LIMIT $2 \
+             ) next ORDER BY next.project_id",
+            vec![OUTBOX_MAX_ATTEMPTS.into(), (batch_size as i64).into()],
+        ))
+        .all(self.db.as_ref())
+        .await
+        .map_err(|source| SpanOutboxError::PeekProjects { batch_size, source })?;
+        Ok(rows.into_iter().map(|row| row.project_id).collect())
     }
 
     /// Claim up to `batch_size` pending rows, incrementing their attempt count.

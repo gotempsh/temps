@@ -44,7 +44,7 @@ use temps_core::DBDateTime;
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use tracing::debug;
 
-use crate::services::cloud_fidelity::CloudTelemetryPolicy;
+use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError, CloudTelemetryPolicy};
 use crate::services::otel_service::cloud_span;
 use crate::types::{ResourceInfo, SpanKind, SpanRecord, SpanStatusCode};
 
@@ -121,6 +121,17 @@ pub enum CloudBackfillError {
     },
 
     #[error(
+        "Could not re-read the Temps Cloud telemetry policy of project \
+         {project_id} before its next backfill batch, so nothing more was sent: \
+         {source}"
+    )]
+    PolicyLookup {
+        project_id: i32,
+        #[source]
+        source: CloudPolicyError,
+    },
+
+    #[error(
         "Could not project span {span_id} of project {project_id} for Temps \
          Cloud. The link credential is unavailable; re-enroll this instance."
     )]
@@ -142,6 +153,41 @@ pub enum CloudBackfillError {
         resume_from: String,
         reason: String,
     },
+}
+
+/// Where a backfill reads a project's Cloud telemetry policy from.
+///
+/// Read again before every batch (ADR-040 §9): an operator who removes an
+/// allowlist key or lowers fidelity mid-job must see it apply from the next
+/// batch, not after the whole window has shipped under the old consent.
+#[async_trait::async_trait]
+pub trait BackfillPolicySource: Send + Sync {
+    async fn current_policy(
+        &self,
+        project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, CloudPolicyError>;
+}
+
+/// The stored row, read uncached: one query per batch, on a control-plane job.
+#[async_trait::async_trait]
+impl BackfillPolicySource for CloudPolicyCache {
+    async fn current_policy(
+        &self,
+        project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+        self.resolve_project(project_id).await
+    }
+}
+
+/// A fixed policy, for estimates and tests that do not ship.
+#[async_trait::async_trait]
+impl BackfillPolicySource for CloudTelemetryPolicy {
+    async fn current_policy(
+        &self,
+        _project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+        Ok(self.clone())
+    }
 }
 
 /// Where local spans are read from.
@@ -209,6 +255,86 @@ pub struct CloudBackfillReport {
     /// accounting and echoes the authoritative figure back in `IngestAck`.
     pub estimated_metered_bytes: u64,
     pub final_cursor: CloudBackfillCursor,
+    /// The consent each shipped batch was projected under. The policy is read
+    /// again before every batch, so one run can use several.
+    pub policies_applied: AppliedBackfillPolicies,
+}
+
+/// Most distinct policies one run records; changes past it are only counted.
+/// An operator flipping a setting in a loop must not grow an audit entry
+/// without bound.
+pub const MAX_RECORDED_BACKFILL_POLICIES: usize = 16;
+
+/// One consent a backfill shipped batches under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedBackfillPolicy {
+    pub fidelity: CloudTelemetryFidelity,
+    pub attribute_allowlist: Arc<std::collections::BTreeSet<String>>,
+}
+
+impl From<&CloudTelemetryPolicy> for AppliedBackfillPolicy {
+    fn from(policy: &CloudTelemetryPolicy) -> Self {
+        Self {
+            fidelity: policy.fidelity,
+            attribute_allowlist: policy.attribute_allowlist.clone(),
+        }
+    }
+}
+
+/// The consents a run shipped under, in the order they took effect, with
+/// consecutive repeats collapsed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppliedBackfillPolicies {
+    recorded: Vec<AppliedBackfillPolicy>,
+    not_recorded: u64,
+    last: Option<AppliedBackfillPolicy>,
+}
+
+impl AppliedBackfillPolicies {
+    /// Record that a batch shipped under `policy`.
+    pub fn note(&mut self, policy: AppliedBackfillPolicy) {
+        if self.last.as_ref() == Some(&policy) {
+            return;
+        }
+        if self.recorded.len() < MAX_RECORDED_BACKFILL_POLICIES {
+            self.recorded.push(policy.clone());
+        } else {
+            self.not_recorded = self.not_recorded.saturating_add(1);
+        }
+        self.last = Some(policy);
+    }
+
+    /// Append what a later window of the same run shipped under.
+    pub fn extend(&mut self, later: &AppliedBackfillPolicies) {
+        for policy in &later.recorded {
+            self.note(policy.clone());
+        }
+        self.not_recorded = self.not_recorded.saturating_add(later.not_recorded);
+        if later.last.is_some() {
+            self.last = later.last.clone();
+        }
+    }
+
+    /// The policies recorded, oldest first.
+    pub fn recorded(&self) -> &[AppliedBackfillPolicy] {
+        &self.recorded
+    }
+
+    /// Policy changes past [`MAX_RECORDED_BACKFILL_POLICIES`].
+    pub fn not_recorded(&self) -> u64 {
+        self.not_recorded
+    }
+}
+
+/// A window that stopped partway, with what Cloud had already acknowledged.
+///
+/// Batches shipped before the failure are gone and billed, and resuming from
+/// before them would send them again, so a caller keeps `progress` (its totals
+/// and `final_cursor`) exactly as it would a finished window's.
+#[derive(Debug)]
+pub struct CloudBackfillWindowFailure {
+    pub progress: CloudBackfillReport,
+    pub error: CloudBackfillError,
 }
 
 /// What `--dry-run` reports. Nothing has been sent when this is produced.
@@ -395,7 +521,7 @@ pub async fn project_example_span(
 pub async fn backfill_cloud_telemetry_window(
     source: &CloudBackfillSource,
     link: &CloudLink,
-    policy: &CloudTelemetryPolicy,
+    policies: &dyn BackfillPolicySource,
     project_id: i32,
     from: DBDateTime,
     to: DBDateTime,
@@ -403,8 +529,29 @@ pub async fn backfill_cloud_telemetry_window(
     start_cursor: CloudBackfillCursor,
     rate_limit: Option<Duration>,
     mut on_progress: impl FnMut(&CloudBackfillReport),
-) -> Result<CloudBackfillReport, CloudBackfillError> {
-    guard_ready(link, policy, project_id)?;
+) -> Result<CloudBackfillReport, Box<CloudBackfillWindowFailure>> {
+    let mut report = CloudBackfillReport {
+        final_cursor: start_cursor,
+        ..Default::default()
+    };
+    // Every return below carries `report`: whatever Cloud acknowledged before
+    // a failure stays counted, and its cursor stays the resume point.
+    macro_rules! or_stop {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(Box::new(CloudBackfillWindowFailure {
+                        progress: report,
+                        error,
+                    }))
+                }
+            }
+        };
+    }
+
+    let policy = or_stop!(current_policy(policies, project_id).await);
+    or_stop!(guard_ready(link, &policy, project_id));
 
     // ADR-042 §2 (Finding 2): submit through a scope of our own rather than the
     // link's shared spool. On a running instance the live mirror records into
@@ -413,12 +560,12 @@ pub async fn backfill_cloud_telemetry_window(
     // traffic it never read, and its drain-complete test could never settle on
     // a busy instance. The scope is held for the whole window and released when
     // this function returns, however it returns.
-    let scope =
-        link.submission_scope()
-            .map_err(|error| CloudBackfillError::SubmissionScopeBusy {
-                project_id,
-                reason: error.to_string(),
-            })?;
+    let scope = or_stop!(link.submission_scope().map_err(|error| {
+        CloudBackfillError::SubmissionScopeBusy {
+            project_id,
+            reason: error.to_string(),
+        }
+    }));
 
     let batch_size = batch_size.clamp(1, MAX_BATCH_SIZE);
 
@@ -436,21 +583,18 @@ pub async fn backfill_cloud_telemetry_window(
         "cloud telemetry backfill starting window"
     );
 
-    let mut report = CloudBackfillReport {
-        final_cursor: start_cursor,
-        ..Default::default()
-    };
-
     loop {
-        let batch = fetch_batch(
-            source,
-            project_id,
-            from,
-            to,
-            &report.final_cursor,
-            batch_size,
-        )
-        .await?;
+        let batch = or_stop!(
+            fetch_batch(
+                source,
+                project_id,
+                from,
+                to,
+                &report.final_cursor,
+                batch_size,
+            )
+            .await
+        );
         if batch.is_empty() {
             break;
         }
@@ -458,21 +602,12 @@ pub async fn backfill_cloud_telemetry_window(
         let read = batch.len() as u64;
         let next_cursor = cursor_after(&batch);
 
-        let mut projected = Vec::with_capacity(batch.len());
-        let mut batch_bytes = 0u64;
-        for sourced in &batch {
-            let Some(record) = cloud_span(link, &sourced.span, policy) else {
-                return Err(CloudBackfillError::ProjectionFailed {
-                    project_id,
-                    span_id: sourced.span.span_id.clone(),
-                });
-            };
-            batch_bytes = batch_bytes.saturating_add(record_bytes(&record));
-            projected.push(record);
-        }
+        let (projected, batch_bytes, batch_policy) =
+            or_stop!(project_batch(link, policies, project_id, &batch).await);
 
         let offered = projected.len() as u64;
-        let shipped = ship_batch(&scope, project_id, projected, &next_cursor).await?;
+        let shipped = or_stop!(ship_batch(&scope, project_id, projected, &next_cursor).await);
+        report.policies_applied.note((&batch_policy).into());
 
         report.spans_read += read;
         report.spans_offered += offered;
@@ -517,6 +652,51 @@ pub async fn backfill_cloud_telemetry_window(
 // ---------------------------------------------------------------------------
 
 /// Refuse early, and specifically, rather than partway through a paid send.
+/// The project's policy as stored now.
+async fn current_policy(
+    policies: &dyn BackfillPolicySource,
+    project_id: i32,
+) -> Result<CloudTelemetryPolicy, CloudBackfillError> {
+    policies
+        .current_policy(project_id)
+        .await
+        .map_err(|source| CloudBackfillError::PolicyLookup { project_id, source })
+}
+
+/// Project one batch under the policy stored *now*, re-checking that it
+/// still allows a backfill, and return the records with their serialized
+/// size. A removed allowlist key or a lowered fidelity applies from the
+/// batch after the change.
+async fn project_batch(
+    link: &CloudLink,
+    policies: &dyn BackfillPolicySource,
+    project_id: i32,
+    batch: &[SourcedSpan],
+) -> Result<
+    (
+        Vec<temps_cloud_protocol::SpanRecord>,
+        u64,
+        CloudTelemetryPolicy,
+    ),
+    CloudBackfillError,
+> {
+    let policy = current_policy(policies, project_id).await?;
+    guard_ready(link, &policy, project_id)?;
+    let mut projected = Vec::with_capacity(batch.len());
+    let mut batch_bytes = 0u64;
+    for sourced in batch {
+        let Some(record) = cloud_span(link, &sourced.span, &policy) else {
+            return Err(CloudBackfillError::ProjectionFailed {
+                project_id,
+                span_id: sourced.span.span_id.clone(),
+            });
+        };
+        batch_bytes = batch_bytes.saturating_add(record_bytes(&record));
+        projected.push(record);
+    }
+    Ok((projected, batch_bytes, policy))
+}
+
 fn guard_ready(
     link: &CloudLink,
     policy: &CloudTelemetryPolicy,
@@ -967,6 +1147,76 @@ mod tests {
         }
     }
 
+    /// A policy source that answers each lookup with the next policy, as if
+    /// the operator changed the project between batches.
+    struct ChangingPolicies(std::sync::Mutex<std::collections::VecDeque<CloudTelemetryPolicy>>);
+
+    #[async_trait::async_trait]
+    impl BackfillPolicySource for ChangingPolicies {
+        async fn current_policy(
+            &self,
+            _project_id: i32,
+        ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("policy sequence lock")
+                .pop_front()
+                .expect("one policy per batch"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_removed_mid_backfill_is_not_sent_from_the_next_batch() {
+        let (_directory, link) = linked_cloud();
+        let policies = ChangingPolicies(std::sync::Mutex::new(
+            [
+                CloudTelemetryPolicy::queryable(["url.path".to_string()]),
+                CloudTelemetryPolicy::queryable(Vec::<String>::new()),
+            ]
+            .into(),
+        ));
+        let mut span = sourced("00f067aa0ba902b7", Some(1), 1_700_000_000_000);
+        span.span
+            .attributes
+            .insert("url.path".into(), "/orders/42".into());
+        let batch = vec![span];
+
+        let (first, _, _) = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect("first batch projects");
+        assert_eq!(
+            first[0].attributes.get("url.path").map(String::as_str),
+            Some("/orders/42")
+        );
+
+        // The operator removes `url.path` before the next batch.
+        let (second, _, _) = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect("second batch projects");
+        assert!(
+            !second[0].attributes.contains_key("url.path"),
+            "the removal applies from the next batch: {:?}",
+            second[0].attributes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fidelity_lowered_mid_backfill_stops_it_before_the_next_batch() {
+        let (_directory, link) = linked_cloud();
+        let policies = ChangingPolicies(std::sync::Mutex::new(
+            [CloudTelemetryPolicy::metered()].into(),
+        ));
+        let batch = vec![sourced("00f067aa0ba902b7", Some(1), 1_700_000_000_000)];
+        let error = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect_err("a metered project ships no more batches");
+        assert!(matches!(
+            error,
+            CloudBackfillError::FidelityNotQueryable { project_id: 7, .. }
+        ));
+    }
+
     #[test]
     fn a_metered_project_is_refused_with_the_setting_to_change() {
         // Backfilling at `metered` would bill the operator for rows that can
@@ -1201,9 +1451,10 @@ mod tests {
         .expect_err("a metered project must be refused");
 
         assert!(matches!(
-            error,
+            error.error,
             CloudBackfillError::FidelityNotQueryable { project_id: 7, .. }
         ));
+        assert_eq!(error.progress, CloudBackfillReport::default());
         assert_eq!(
             link.spooled(),
             0,
@@ -1243,11 +1494,14 @@ mod tests {
                     |State(stub): State<TelemetryStub>,
                      Json(batch): Json<temps_cloud_protocol::TelemetryBatch>| async move {
                         let spans = batch.spans.len();
+                        // Backfill spans keep their names (a scope ships what
+                        // it was given). Mirror spans recorded without a
+                        // project leave in the metered shape, named `span`.
                         for span in &batch.spans {
-                            if span.name.starts_with("mirror") {
-                                stub.mirror_spans.fetch_add(1, Ordering::SeqCst);
-                            } else {
+                            if span.name.starts_with("backfill") {
                                 stub.backfill_spans.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                stub.mirror_spans.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                         Json(serde_json::json!({
@@ -1438,6 +1692,120 @@ mod tests {
         );
     }
 
+    /// One `otel_spans` page row, as `TIMESCALE_PAGE` selects it.
+    fn page_row(
+        id: i64,
+        start_time: DBDateTime,
+    ) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        std::collections::BTreeMap::from([
+            ("id", id.into()),
+            ("project_id", 7_i32.into()),
+            ("service_name", "orders".into()),
+            ("deployment_environment", "production".into()),
+            ("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736".into()),
+            ("span_id", format!("{id:016x}").into()),
+            ("parent_span_id", sea_orm::Value::String(None)),
+            ("name", format!("backfill-{id}").into()),
+            ("kind", "SERVER".into()),
+            ("start_time", start_time.into()),
+            ("duration_ms", 1.5_f64.into()),
+            ("status_code", "OK".into()),
+            ("attributes", r#"{"url.path":"/orders/42"}"#.into()),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_window_stopped_by_a_lowered_fidelity_keeps_what_cloud_already_acknowledged() {
+        // The first batch ships, then the operator lowers fidelity and the
+        // second batch is refused. The first batch is gone and billed: the
+        // failure must carry it, with the cursor past it, or a resume ships it
+        // again and the totals under-report what left.
+        let stub = TelemetryStub::default();
+        let Some((_directory, link)) = linked_to_stub(stub.clone()).await else {
+            return;
+        };
+        let start = chrono::Utc::now() - chrono::Duration::hours(1);
+        let source = CloudBackfillSource::Timescale(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([
+                    vec![page_row(1, start)],
+                    vec![page_row(2, start + chrono::Duration::seconds(1))],
+                ])
+                .into_connection(),
+        ));
+        let policies = ChangingPolicies(std::sync::Mutex::new(
+            [
+                // Read before the window starts.
+                CloudTelemetryPolicy::queryable(Vec::<String>::new()),
+                // Before the first batch: the operator has just added a key.
+                CloudTelemetryPolicy::queryable(["url.path".to_string()]),
+                // Before the second batch: fidelity lowered.
+                CloudTelemetryPolicy::metered(),
+            ]
+            .into(),
+        ));
+
+        let failure = backfill_cloud_telemetry_window(
+            &source,
+            &link,
+            &policies,
+            7,
+            start - chrono::Duration::minutes(1),
+            start + chrono::Duration::minutes(1),
+            1,
+            CloudBackfillCursor::default(),
+            None,
+            |_| {},
+        )
+        .await
+        .expect_err("the lowered fidelity stops the window");
+
+        assert!(matches!(
+            failure.error,
+            CloudBackfillError::FidelityNotQueryable { project_id: 7, .. }
+        ));
+        assert_eq!(failure.progress.batches, 1);
+        assert_eq!(failure.progress.spans_shipped, 1);
+        assert_eq!(failure.progress.final_cursor.last_row_id, Some(1));
+        assert_eq!(
+            failure
+                .progress
+                .policies_applied
+                .recorded()
+                .iter()
+                .map(|policy| policy.attribute_allowlist.len())
+                .collect::<Vec<_>>(),
+            vec![1],
+            "the batch shipped under the key added mid-run, not the starting allowlist"
+        );
+        assert_eq!(
+            stub.backfill_spans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[test]
+    fn the_policies_of_consecutive_windows_merge_without_repeating_the_boundary() {
+        let queryable = |keys: &[&str]| AppliedBackfillPolicy {
+            fidelity: CloudTelemetryFidelity::Queryable,
+            attribute_allowlist: Arc::new(keys.iter().map(|k| k.to_string()).collect()),
+        };
+        let mut run = AppliedBackfillPolicies::default();
+        run.note(queryable(&["url.path"]));
+        let mut next_window = AppliedBackfillPolicies::default();
+        next_window.note(queryable(&["url.path"]));
+        next_window.note(queryable(&[]));
+
+        run.extend(&next_window);
+
+        assert_eq!(
+            run.recorded(),
+            &[queryable(&["url.path"]), queryable(&[])],
+            "the same consent across a chunk boundary is one entry"
+        );
+    }
+
     #[tokio::test]
     async fn a_second_backfill_is_refused_while_one_holds_the_submission_scope() {
         // Submission concurrency is 1 globally (ADR-041 §3b), so the second
@@ -1465,7 +1833,7 @@ mod tests {
         .expect_err("a second concurrent backfill must be refused");
 
         assert!(matches!(
-            error,
+            error.error,
             CloudBackfillError::SubmissionScopeBusy { project_id: 7, .. }
         ));
         drop(held);

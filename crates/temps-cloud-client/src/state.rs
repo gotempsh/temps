@@ -28,6 +28,70 @@ const ENCRYPTED_STATE_VERSION: u8 = 1;
 pub(crate) struct PendingSubmission {
     pub submission_id: Uuid,
     pub spans: Vec<SpanRecord>,
+    /// The project of each span in `spans`, by position, so its current
+    /// consent can be applied at every attempt (ADR-040 §10). Never sent to
+    /// Cloud. Absent from a batch persisted before it existed; such a batch,
+    /// or one whose lengths disagree, has no known projects and ships in the
+    /// metered shape rather than as it was projected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_ids: Vec<Option<i32>>,
+}
+
+impl PendingSubmission {
+    /// A batch of spooled spans, keeping each span's project.
+    pub fn from_spooled(submission_id: Uuid, spooled: Vec<crate::spool::SpooledSpan>) -> Self {
+        let (project_ids, spans) = spooled
+            .into_iter()
+            .map(|spooled| (spooled.project_id, spooled.span))
+            .unzip();
+        Self {
+            submission_id,
+            spans,
+            project_ids,
+        }
+    }
+
+    /// The project of the span at `index`, or `None` when unknown.
+    pub fn project_of(&self, index: usize) -> Option<i32> {
+        if self.project_ids.len() != self.spans.len() {
+            return None;
+        }
+        self.project_ids.get(index).copied().flatten()
+    }
+
+    /// Back to spooled spans, for a batch that could not be persisted.
+    pub fn into_spooled(self) -> Vec<crate::spool::SpooledSpan> {
+        let project_ids: Vec<Option<i32>> = (0..self.spans.len())
+            .map(|index| self.project_of(index))
+            .collect();
+        self.spans
+            .into_iter()
+            .zip(project_ids)
+            .map(|(span, project_id)| crate::spool::SpooledSpan { project_id, span })
+            .collect()
+    }
+
+    /// The spans as they may leave now under `consent`: each reduced to what
+    /// its project allows, and any that may not leave at all left out (see
+    /// [`crate::consent::AttributeConsent::apply`]).
+    pub fn reprojected(
+        &self,
+        consent: &crate::consent::AttributeConsent,
+        pseudonymize: &dyn Fn(&'static str, &str) -> Option<String>,
+    ) -> Vec<SpanRecord> {
+        self.spans
+            .iter()
+            .enumerate()
+            .filter_map(|(index, span)| {
+                consent.apply(self.project_of(index), span.clone(), pseudonymize)
+            })
+            .collect()
+    }
+
+    /// The distinct known projects in this batch.
+    pub fn projects(&self) -> Vec<i32> {
+        crate::consent::distinct_projects((0..self.spans.len()).map(|index| self.project_of(index)))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -753,5 +817,143 @@ mod tests {
                 "ciphertext {ciphertext:?}"
             );
         }
+    }
+
+    /// A span as the queryable projection captures it.
+    fn span_with(name: &str, attributes: &[(&str, &str)]) -> SpanRecord {
+        SpanRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: format!("span-{name}"),
+            name: name.into(),
+            ts_millis: 1,
+            duration_ms: 1.0,
+            attributes: attributes
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            project_ref: "project-pseudonym".into(),
+            service_name: Some("checkout-service".into()),
+            ..Default::default()
+        }
+    }
+
+    fn pseudonym(domain: &'static str, value: &str) -> Option<String> {
+        Some(format!("{domain}-pseudonym-of-{value}"))
+    }
+
+    fn allow(project_id: i32, keys: &[&str]) -> crate::consent::AttributeConsent {
+        crate::consent::AttributeConsent::new(std::collections::HashMap::from([(
+            project_id,
+            crate::consent::ProjectConsent::Queryable {
+                allowed_keys: keys.iter().map(|key| key.to_string()).collect(),
+            },
+        )]))
+    }
+
+    /// Nothing of the queryable projection is left: no attributes, no real
+    /// ids, no name, no project pseudonym, no service.
+    fn assert_metered(shipped: &[SpanRecord]) {
+        for span in shipped {
+            assert_eq!(span.name, "span", "{span:?}");
+            assert!(span.attributes.is_empty(), "{span:?}");
+            assert!(span.trace_id.starts_with("trace-pseudonym-of-"), "{span:?}");
+            assert!(span.project_ref.is_empty(), "{span:?}");
+            assert_eq!(span.service_name, None, "{span:?}");
+        }
+    }
+
+    #[test]
+    fn a_pending_batch_saved_before_project_ids_loads_and_ships_only_the_metered_shape() {
+        // A state file written by an earlier release has a pending batch with no
+        // `project_ids`. It must still load (the batch holds a reserved
+        // submission id), and since nothing says whose consent applies, it
+        // ships in the metered shape rather than as it was projected then:
+        // every attribute and every queryable-only field is consent-gated.
+        let encryption = temps_core::EncryptionService::new_from_password("state-test-key");
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.token = Some("inst_secret_token".into());
+        let submission_id = Uuid::new_v4();
+        state.pending_submission = Some(PendingSubmission {
+            submission_id,
+            spans: vec![
+                span_with(
+                    "checkout",
+                    &[("http.route", "/checkout"), ("user.tier", "gold")],
+                ),
+                span_with("search", &[("http.route", "/search")]),
+            ],
+            project_ids: vec![Some(7), Some(7)],
+        });
+        let mut old_format = serde_json::to_value(&state).unwrap();
+        assert!(
+            old_format["pending_submission"]
+                .as_object_mut()
+                .unwrap()
+                .remove("project_ids")
+                .is_some(),
+            "the fixture must start from the current format"
+        );
+        let ciphertext = encryption.encrypt_string(&old_format.to_string()).unwrap();
+
+        let loaded =
+            EnrollmentState::from_encrypted_ciphertext(&ciphertext, &encryption, "old-state")
+                .expect("a state file without project ids must still load");
+        let pending = loaded
+            .pending_submission
+            .expect("the pending batch must survive the upgrade");
+
+        assert_eq!(pending.submission_id, submission_id);
+        assert_eq!(pending.project_of(0), None);
+        assert!(pending.projects().is_empty());
+        let shipped = pending.reprojected(&allow(7, &["http.route", "user.tier"]), &pseudonym);
+        assert_eq!(shipped.len(), 2, "every span still ships");
+        assert_metered(&shipped);
+    }
+
+    #[test]
+    fn a_pending_batch_keeps_its_projects_across_a_save_and_reapplies_consent() {
+        let encryption = temps_core::EncryptionService::new_from_password("state-test-key");
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.pending_submission = Some(PendingSubmission {
+            submission_id: Uuid::new_v4(),
+            spans: vec![
+                span_with(
+                    "checkout",
+                    &[("http.route", "/checkout"), ("user.tier", "gold")],
+                ),
+                span_with("unattributed", &[("http.route", "/health")]),
+            ],
+            project_ids: vec![Some(7), None],
+        });
+        let ciphertext = state.to_encrypted_ciphertext(&encryption, "state").unwrap();
+
+        let pending = EnrollmentState::from_encrypted_ciphertext(&ciphertext, &encryption, "state")
+            .unwrap()
+            .pending_submission
+            .unwrap();
+        assert_eq!(pending.project_ids, vec![Some(7), None]);
+        assert_eq!(pending.projects(), vec![7]);
+
+        let shipped = pending.reprojected(&allow(7, &["http.route"]), &pseudonym);
+        assert_eq!(shipped[0].name, "checkout");
+        assert_eq!(
+            shipped[0].attributes,
+            std::collections::BTreeMap::from([("http.route".to_string(), "/checkout".to_string())])
+        );
+        assert_metered(&shipped[1..]);
+    }
+
+    #[test]
+    fn a_pending_batch_whose_project_ids_do_not_line_up_trusts_none_of_them() {
+        let pending = PendingSubmission {
+            submission_id: Uuid::new_v4(),
+            spans: vec![
+                span_with("a", &[("http.route", "/a")]),
+                span_with("b", &[("http.route", "/b")]),
+            ],
+            project_ids: vec![Some(7)],
+        };
+        assert!(pending.projects().is_empty());
+        assert_metered(&pending.reprojected(&allow(7, &["http.route"]), &pseudonym));
     }
 }
