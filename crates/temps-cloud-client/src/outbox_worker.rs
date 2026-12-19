@@ -33,15 +33,17 @@
 //! the outage lasts. That is the property the in-memory spool cannot have at
 //! any size.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use temps_cloud_protocol::Unavailable;
 use uuid::Uuid;
 
-use crate::consent::{distinct_projects, AttributeConsent, ConsentReprojector};
+use crate::consent::ConsentReprojector;
 use crate::link::{CloudLink, OutboxShipOutcome};
 use crate::outbox::{SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
+use crate::spool::SpooledSpan;
 
 /// Poll interval when the queue was empty last cycle.
 ///
@@ -160,6 +162,49 @@ async fn release_unoffered(outbox: &SpanOutbox, ids: &[i64]) {
     }
 }
 
+/// A claim the ship path has not offered to Cloud yet.
+///
+/// Dropping it before [`Self::disarm`] while nothing was offered (the drain
+/// was cancelled while it waited for the flush lock or read consent) returns
+/// the attempt the claim spent. The release runs detached because a drop
+/// cannot await; once the ship path sets `offered` the batch may have reached
+/// Cloud, so the attempt is kept and the claim simply expires.
+struct UnofferedClaim<'a> {
+    outbox: &'a SpanOutbox,
+    ids: Vec<i64>,
+    offered: AtomicBool,
+    armed: bool,
+}
+
+impl<'a> UnofferedClaim<'a> {
+    fn new(outbox: &'a SpanOutbox, ids: Vec<i64>) -> Self {
+        Self {
+            outbox,
+            ids,
+            offered: AtomicBool::new(false),
+            armed: true,
+        }
+    }
+
+    fn offered(&self) -> &AtomicBool {
+        &self.offered
+    }
+
+    /// The ship path returned; the caller settles the rows itself.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnofferedClaim<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.offered.load(Ordering::Acquire) {
+            self.outbox
+                .release_claim_detached(std::mem::take(&mut self.ids));
+        }
+    }
+}
+
 /// Drain the outbox until it is empty, a shipment fails, or `max_batches` have
 /// been shipped.
 ///
@@ -180,9 +225,10 @@ pub async fn drain_until_idle(
         // ADR-040 §10: a row was projected under the consent in force when it
         // was enqueued. Each project's *current* consent is applied before it
         // leaves, so a key removed or a fidelity lowered since then is not
-        // sent. It is read before the claim: a consent that cannot be read then
-        // leaves every row exactly as it was, with no attempt spent and
-        // nothing to roll back.
+        // sent; the ship path applies it. It is also read once here, before
+        // the claim, so a consent store that cannot be answered leaves every
+        // row exactly as it was instead of claiming and releasing a batch on
+        // every retry.
         let upcoming = match outbox.next_claim_project_ids(OUTBOX_BATCH_SIZE).await {
             Ok(upcoming) => upcoming,
             Err(error) => {
@@ -193,20 +239,15 @@ pub async fn drain_until_idle(
                 }
             }
         };
-        let mut current = if upcoming.is_empty() {
-            AttributeConsent::default()
-        } else {
-            match consent.current_consent(&upcoming).await {
-                Ok(current) => current,
-                Err(error) => {
-                    return DrainOutcome::Failed {
-                        spans: shipped_spans,
-                        batches: shipped_batches,
-                        reason: error.to_string(),
-                    }
-                }
+        if !upcoming.is_empty() {
+            if let Err(error) = consent.current_consent(&upcoming).await {
+                return DrainOutcome::Failed {
+                    spans: shipped_spans,
+                    batches: shipped_batches,
+                    reason: error.to_string(),
+                };
             }
-        };
+        }
 
         let claimed = match outbox.claim(OUTBOX_BATCH_SIZE).await {
             Ok(claimed) => claimed,
@@ -231,47 +272,31 @@ pub async fn drain_until_idle(
         }
 
         let ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
-        // A row of a project the read above did not see (enqueued, or released
-        // by another drain, in between) is answered now. Only this narrow case
-        // reads after the claim, and a failure here rolls the claim back.
-        let unanswered = distinct_projects(
-            claimed
-                .iter()
-                .filter(|row| !current.covers(row.project_id))
-                .map(|row| Some(row.project_id)),
-        );
-        if !unanswered.is_empty() {
-            match consent.current_consent(&unanswered).await {
-                Ok(more) => current.extend(more),
-                Err(error) => {
-                    release_unoffered(outbox, &ids).await;
-                    return DrainOutcome::Failed {
-                        spans: shipped_spans,
-                        batches: shipped_batches,
-                        reason: error.to_string(),
-                    };
-                }
-            }
-        }
-        let pseudonymize =
-            |domain: &'static str, value: &str| link.pseudonymize_telemetry_id(domain, value).ok();
-        let spans: Vec<temps_cloud_protocol::SpanRecord> = claimed
-            .iter()
-            .filter_map(|row| current.apply(Some(row.project_id), row.span.clone(), &pseudonymize))
+        let count = claimed.len();
+        let batch: Vec<SpooledSpan> = claimed
+            .into_iter()
+            .map(|row| SpooledSpan {
+                project_id: Some(row.project_id),
+                span: row.span,
+            })
             .collect();
-        if spans.len() != claimed.len() {
-            // A span whose consent now allows only the metered shape needs its
-            // ids pseudonymised, which fails only when telemetry export is off
-            // or the link is gone. Nothing was offered; settle nothing.
-            release_unoffered(outbox, &ids).await;
-            return DrainOutcome::NotLinked;
-        }
-        let count = spans.len();
 
+        // The read above only gates the claim. The consent that decides what
+        // leaves is read again by the ship path once it holds the link's
+        // flush lock, so an allowlist changed while this batch waited behind a
+        // mirror or scoped flush is the one applied. Until the ship path says
+        // it offered the batch, cancelling this drain (shutdown, a dropped
+        // task) gives the attempt back instead of leaving it spent on rows
+        // that never left.
+        let guard = UnofferedClaim::new(outbox, ids.clone());
         // A fresh submission id per attempt-group. The rows themselves are the
         // durable record and the retry unit, so there is no cross-restart id to
         // preserve the way `flush`'s `pending_submission` has to.
-        match link.ship_outbox_batch(Uuid::new_v4(), spans).await {
+        let shipped = link
+            .ship_outbox_batch(Uuid::new_v4(), batch, consent, guard.offered())
+            .await;
+        guard.disarm();
+        match shipped {
             OutboxShipOutcome::Shipped { spans, warning } => {
                 if let Err(error) = outbox.mark_delivered(&ids).await {
                     // Cloud has the spans; we could not record that. Retrying is
@@ -314,6 +339,16 @@ pub async fn drain_until_idle(
             }
             OutboxShipOutcome::Blocked { reason, .. } => {
                 let _ = outbox.record_attempt_failure(&ids, &reason).await;
+                return DrainOutcome::Failed {
+                    spans: shipped_spans,
+                    batches: shipped_batches,
+                    reason,
+                };
+            }
+            OutboxShipOutcome::ConsentUnavailable { reason, .. } => {
+                // Nothing was offered: the consent that would decide what
+                // leaves could not be read. The rows keep their attempt.
+                release_unoffered(outbox, &ids).await;
                 return DrainOutcome::Failed {
                     spans: shipped_spans,
                     batches: shipped_batches,
@@ -660,32 +695,105 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_claimed_project_the_first_read_missed_is_released_when_its_consent_cannot_be_read() {
-        // The narrow race: the rows were enqueued after the pre-claim read.
-        // Their consent is read after the claim, and if that fails the claim
-        // is rolled back rather than counted.
+    /// Answers the pre-claim read with an allowlist, then behaves as `later`
+    /// for the read the ship path makes once it holds the flush lock.
+    struct AnswersOnce {
+        calls: std::sync::atomic::AtomicUsize,
+        later: Later,
+    }
+
+    enum Later {
+        Fails,
+        /// Signals `entered`, then never answers, like a stalled query.
+        Stalls(Arc<tokio::sync::Notify>),
+    }
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for AnswersOnce {
+        async fn current_consent(
+            &self,
+            project_ids: &[i32],
+        ) -> Result<crate::consent::AttributeConsent, crate::consent::ConsentLookupError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(crate::consent::AttributeConsent::new(
+                    project_ids
+                        .iter()
+                        .map(|id| {
+                            (
+                                *id,
+                                crate::consent::ProjectConsent::Queryable {
+                                    allowed_keys: ["url.path".to_string()].into(),
+                                },
+                            )
+                        })
+                        .collect(),
+                ));
+            }
+            match &self.later {
+                Later::Fails => Err(crate::consent::ConsentLookupError {
+                    project_ids: project_ids.to_vec(),
+                    reason: "connection reset".to_string(),
+                }),
+                Later::Stalls(entered) => {
+                    entered.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }
+    }
+
+    /// A link that is enrolled with telemetry export on, pointed at a host
+    /// these tests never reach: each one stops before the request.
+    fn linked_link(directory: &std::path::Path) -> CloudLink {
+        let mut state = crate::EnrollmentState::new("https://cloud.test/");
+        state.token = Some("instance-token".to_string());
+        state.tenant_id = Some(Uuid::new_v4());
+        state
+            .save(&directory.join("cloud-link/state.json"))
+            .expect("persist enrollment state");
+        let link = CloudLink::load(directory.to_path_buf(), "test");
+        link.set_feature_switches(crate::CloudFeatureSwitches {
+            telemetry: true,
+            ..Default::default()
+        })
+        .expect("enable telemetry export");
+        link
+    }
+
+    fn claim_then_release() -> Arc<sea_orm::DatabaseConnection> {
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
-        let db = Arc::new(
+        Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([
-                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
-                    vec![claimed_row(7)],
-                ])
+                .append_query_results([vec![peeked(7)], vec![claimed_row(7)]])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
                 }])
                 .into_connection(),
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn a_claimed_batch_whose_consent_cannot_be_read_under_the_lock_is_released() {
+        // The read that decides what leaves happens once the ship path holds
+        // the flush lock, after the claim. When it fails the claim is rolled
+        // back rather than counted.
+        let db = claim_then_release();
         let outbox = SpanOutbox::new(db.clone(), 1_000_000);
         let directory = tempfile::tempdir().expect("temp dir");
-        let link = CloudLink::load(directory.path().to_path_buf(), "test");
+        let link = linked_link(directory.path());
+        let consent = AnswersOnce {
+            calls: Default::default(),
+            later: Later::Fails,
+        };
 
-        assert!(matches!(
-            drain_until_idle(&link, &outbox, &UnreadableConsent, 1).await,
-            DrainOutcome::Failed { spans: 0, .. }
-        ));
+        match drain_until_idle(&link, &outbox, &consent, 1).await {
+            DrainOutcome::Failed { spans, reason, .. } => {
+                assert_eq!(spans, 0);
+                assert!(reason.contains("connection reset"), "{reason}");
+            }
+            other => panic!("expected a failed drain, got {other:?}"),
+        }
         drop(outbox);
         let log = transaction_log(db);
         assert!(
@@ -695,20 +803,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_span_that_must_be_metered_but_cannot_be_pseudonymised_is_not_sent() {
-        // The project is no longer queryable, so its queued span may leave only
-        // in the metered shape, with pseudonymised ids. An unlinked instance
-        // cannot pseudonymise: the rows go back unsent, never with real ids.
-        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![peeked(7)], vec![claimed_row(7)]])
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
+    async fn a_drain_cancelled_before_its_batch_is_offered_gives_the_attempt_back() {
+        // Shutdown can cancel the drain while the ship path waits for the
+        // flush lock or reads consent. Nothing was offered, so the claim's
+        // attempt is returned instead of left spent on rows that never left.
+        let db = claim_then_release();
+        let outbox = Arc::new(SpanOutbox::new(db.clone(), 1_000_000));
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = Arc::new(linked_link(directory.path()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let consent = Arc::new(AnswersOnce {
+            calls: Default::default(),
+            later: Later::Stalls(entered.clone()),
+        });
+
+        let drain = tokio::spawn({
+            let (link, outbox, consent) = (link.clone(), outbox.clone(), consent.clone());
+            async move { drain_until_idle(&link, &outbox, consent.as_ref(), 1).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), entered.notified())
+            .await
+            .expect("the ship path must reach the consent read");
+        drain.abort();
+        assert!(drain
+            .await
+            .expect_err("the drain was aborted")
+            .is_cancelled());
+        drop(outbox);
+
+        // The release runs detached from the cancelled drain; wait for it to
+        // give up its handle on the database.
+        let mut db = db;
+        let mut released = None;
+        for _ in 0..5_000 {
+            match Arc::try_unwrap(db) {
+                Ok(connection) => {
+                    released = Some(connection);
+                    break;
+                }
+                Err(shared) => {
+                    db = shared;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+        let log = format!(
+            "{:?}",
+            released
+                .expect("the detached release must finish")
+                .into_transaction_log()
         );
+        assert!(
+            log.contains("GREATEST(attempts - 1, 0)"),
+            "a cancelled drain gives the claim's attempt back: {log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_claimed_while_the_instance_is_unlinked_goes_back_unsent() {
+        // An unlinked instance cannot send, nor pseudonymise a span that may
+        // leave only in the metered shape: the rows go back unsent with their
+        // attempt returned, never with real ids.
+        let db = claim_then_release();
         let outbox = SpanOutbox::new(db.clone(), 1_000_000);
         let directory = tempfile::tempdir().expect("temp dir");
         let link = CloudLink::load(directory.path().to_path_buf(), "test");

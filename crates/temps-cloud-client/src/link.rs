@@ -152,6 +152,9 @@ pub enum OutboxShipOutcome {
     /// Refused for a reason retrying cannot fix. The rows are still kept —
     /// never infer from a 4xx that a customer's telemetry is disposable.
     Blocked { spans: usize, reason: String },
+    /// The projects' current consent could not be read in time, so nothing
+    /// was offered. Not a delivery failure: the attempt should be given back.
+    ConsentUnavailable { spans: usize, reason: String },
 }
 
 struct IncomingBatch {
@@ -1864,12 +1867,20 @@ impl CloudLink {
     /// Subscribes to telemetry revocations before starting I/O, exactly as
     /// `flush` does, so switching export off drops the in-flight request rather
     /// than letting it complete after consent was withdrawn.
+    ///
+    /// Each project's current consent (ADR-040 §10) is read and applied only
+    /// once the lock is held, right before the request: the wait for the lock
+    /// can include another submission in flight, and a key removed during that
+    /// wait must not leave. `offered` is set just before the request starts, so
+    /// a caller cancelled before then knows nothing reached Cloud.
     pub async fn ship_outbox_batch(
         &self,
         submission_id: Uuid,
-        spans: Vec<SpanRecord>,
+        claimed: Vec<SpooledSpan>,
+        consent: &dyn ConsentReprojector,
+        offered: &AtomicBool,
     ) -> OutboxShipOutcome {
-        if spans.is_empty() {
+        if claimed.is_empty() {
             return OutboxShipOutcome::Idle;
         }
         let _flush = self.flush_lock.lock().await;
@@ -1884,14 +1895,14 @@ impl CloudLink {
                 return match error {
                     CloudError::NotEnrolled => OutboxShipOutcome::NotLinked,
                     other => OutboxShipOutcome::Blocked {
-                        spans: spans.len(),
+                        spans: claimed.len(),
                         reason: other.to_string(),
                     },
                 }
             }
         };
         let generation = self.generation.load(Ordering::SeqCst);
-        let count = spans.len();
+        let count = claimed.len();
 
         let backend = match self.parse_backend(&base_url) {
             Ok(backend) => backend,
@@ -1912,6 +1923,48 @@ impl CloudLink {
             }
         };
 
+        let projects = crate::consent::distinct_projects(claimed.iter().map(|row| row.project_id));
+        let read = tokio::select! {
+            biased;
+            changed = telemetry_revocations.changed() => {
+                let _ = changed;
+                return OutboxShipOutcome::NotLinked;
+            }
+            read = tokio::time::timeout(CONSENT_READ_TIMEOUT, consent.current_consent(&projects)) => read,
+        };
+        let current = match read {
+            Ok(Ok(current)) => current,
+            Ok(Err(error)) => {
+                return OutboxShipOutcome::ConsentUnavailable {
+                    spans: count,
+                    reason: error.to_string(),
+                }
+            }
+            Err(_) => {
+                return OutboxShipOutcome::ConsentUnavailable {
+                    spans: count,
+                    reason: format!(
+                        "the current Temps Cloud telemetry consent of projects {projects:?} could \
+                         not be read within {} s, so their queued spans were not sent this cycle",
+                        CONSENT_READ_TIMEOUT.as_secs()
+                    ),
+                }
+            }
+        };
+        let pseudonymize =
+            |domain: &'static str, value: &str| self.pseudonymize_telemetry_id(domain, value).ok();
+        let spans: Vec<SpanRecord> = claimed
+            .into_iter()
+            .filter_map(|row| current.apply(row.project_id, row.span, &pseudonymize))
+            .collect();
+        if spans.len() != count {
+            // A span that may now leave only in the metered shape needs its ids
+            // pseudonymised, which fails only when telemetry export is off or
+            // the link is gone. Send nothing rather than part of the batch.
+            return OutboxShipOutcome::NotLinked;
+        }
+
+        offered.store(true, Ordering::Release);
         let result = tokio::select! {
             biased;
             changed = telemetry_revocations.changed() => {
@@ -3723,6 +3776,106 @@ mod consent_reprojection_tests {
             .expect("revocation must end the flush before the read's own deadline")
             .expect("the flush task completes");
         assert_eq!(outcome, FlushOutcome::NotLinked);
+        assert!(stub.accepted().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outbox_batch_waiting_for_the_flush_lock_ships_under_the_consent_in_force_when_it_gets_it(
+    ) {
+        // ADR-040 §10: the primary path waits behind any mirror or scoped
+        // flush for the shared lock. A key the operator removes during that
+        // wait must not leave, so the consent is read once the lock is held.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route", "user.tier"]);
+
+        let held = link.flush_lock.lock().await;
+        let shipping = tokio::spawn({
+            let link = link.clone();
+            let consent = consent.clone();
+            async move {
+                let offered = AtomicBool::new(false);
+                let outcome = link
+                    .ship_outbox_batch(
+                        Uuid::new_v4(),
+                        vec![SpooledSpan {
+                            project_id: Some(7),
+                            span: span(
+                                "checkout",
+                                &[("http.route", "/checkout"), ("user.tier", "gold")],
+                            ),
+                        }],
+                        consent.as_ref(),
+                        &offered,
+                    )
+                    .await;
+                (outcome, offered.load(Ordering::Acquire))
+            }
+        });
+        // Let the ship task reach the lock and park on it before the edit.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !shipping.is_finished(),
+            "the batch must be waiting for the lock"
+        );
+        consent.set(7, &["http.route"]);
+        drop(held);
+
+        let (outcome, offered) = shipping.await.expect("ship task must not panic");
+        assert!(
+            matches!(outcome, OutboxShipOutcome::Shipped { spans: 1, .. }),
+            "{outcome:?}"
+        );
+        assert!(offered);
+        let accepted = stub.accepted();
+        assert_eq!(accepted.len(), 1);
+        let attributes = attributes_of(&accepted[0], "checkout");
+        assert_eq!(
+            attributes.get("http.route").map(String::as_str),
+            Some("/checkout")
+        );
+        assert!(
+            !attributes.contains_key("user.tier"),
+            "a key removed while the batch waited for the lock must not leave: {attributes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outbox_batch_whose_consent_cannot_be_read_is_not_offered() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let offered = AtomicBool::new(false);
+
+        let outcome = link
+            .ship_outbox_batch(
+                Uuid::new_v4(),
+                vec![SpooledSpan {
+                    project_id: Some(7),
+                    span: span("checkout", &[("http.route", "/checkout")]),
+                }],
+                &UnreadableConsent,
+                &offered,
+            )
+            .await;
+
+        match outcome {
+            OutboxShipOutcome::ConsentUnavailable { spans, reason } => {
+                assert_eq!(spans, 1);
+                assert!(reason.contains("project table"), "{reason}");
+            }
+            other => panic!("expected the consent to be unavailable, got {other:?}"),
+        }
+        assert!(
+            !offered.load(Ordering::Acquire),
+            "nothing was offered, so the caller may give the attempt back"
+        );
         assert!(stub.accepted().is_empty());
     }
 }

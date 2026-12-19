@@ -970,24 +970,40 @@ impl SpanOutbox {
     /// dead-letter a queue for a reason that has nothing to do with the spans
     /// in it.
     pub async fn release_claim(&self, ids: &[i64]) -> Result<(), SpanOutboxError> {
+        release_span_claim(self.db.as_ref(), ids).await
+    }
+
+    /// [`Self::release_claim`] from a context that cannot await, such as the
+    /// drop of a drain cancelled before it offered its batch. Runs on the
+    /// current Tokio runtime and logs instead of returning its outcome; with
+    /// no runtime (process teardown) the rows keep the attempt, and that is
+    /// logged too.
+    pub fn release_claim_detached(&self, ids: Vec<i64>) {
         if ids.is_empty() {
-            return Ok(());
+            return;
         }
-        self.db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE cloud_telemetry_outbox \
-                 SET attempts = GREATEST(attempts - 1, 0) \
-                 WHERE id = ANY($1) AND entity_type = 'span' AND state = 'pending'",
-                vec![ids.to_vec().into()],
-            ))
-            .await
-            .map_err(|source| SpanOutboxError::Settle {
-                row_count: ids.len(),
-                state: "pending",
-                source,
-            })?;
-        Ok(())
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                rows = ids.len(),
+                "No runtime left to return claimed Temps Cloud telemetry outbox rows that were \
+                 never sent; they keep the attempt"
+            );
+            return;
+        };
+        let db = Arc::clone(&self.db);
+        runtime.spawn(async move {
+            if let Err(error) = release_span_claim(db.as_ref(), &ids).await {
+                tracing::error!(
+                    rows = ids.len(),
+                    first_id = ids.first().copied(),
+                    last_id = ids.last().copied(),
+                    %error,
+                    "Could not return Temps Cloud telemetry outbox rows claimed by a cancelled \
+                     drain; they keep the attempt, and a row on its last attempt will not be \
+                     retried"
+                );
+            }
+        });
     }
 
     /// Record why an attempt failed without settling the rows — they stay
@@ -1925,6 +1941,27 @@ fn truncate_error(reason: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Undo a claim's attempt increment on the given span rows.
+async fn release_span_claim(db: &DatabaseConnection, ids: &[i64]) -> Result<(), SpanOutboxError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE cloud_telemetry_outbox \
+         SET attempts = GREATEST(attempts - 1, 0) \
+         WHERE id = ANY($1) AND entity_type = 'span' AND state = 'pending'",
+        vec![ids.to_vec().into()],
+    ))
+    .await
+    .map_err(|source| SpanOutboxError::Settle {
+        row_count: ids.len(),
+        state: "pending",
+        source,
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
