@@ -9,17 +9,28 @@
 //!   deterministic ID `consumer_sandbox_<id>`, so the current code (which
 //!   knows nothing about this table) never has to write it.
 //! - `access_service_revisions`: the policy and maximum lifetime of every
-//!   service version. Backfilled with each service's current version, plus
-//!   the older versions that existing grants copied into `policy_snapshot`
-//!   (marked `recovered`, with an unknown maximum lifetime).
+//!   service version: each service's current version, plus the older
+//!   versions that existing grants copied into `policy_snapshot` (marked
+//!   `recovered`, with an unknown maximum lifetime).
 //! - `access_bundle_revisions` and `access_bundle_revision_services`: the
-//!   name, lifetime and services of every bundle version. Backfilled with each
-//!   bundle's current version, plus the older versions sessions were approved
-//!   for, rebuilt from the session's bundle name and the services of its
-//!   grants (marked `recovered`).
+//!   name, lifetime and services of every bundle version: each bundle's
+//!   current version, plus the older versions sessions were approved for,
+//!   rebuilt from a session's bundle name and the services of its grants
+//!   (marked `recovered`; `services_known` is false when no session of that
+//!   version still has every one of its grants).
 //! - `access_vault_services`: the current members of each vault, as rows
 //!   instead of the `access_vaults.service_ids` array. `added_at` is unknown
 //!   (null) for members that predate this migration.
+//!
+//! The migration itself only creates the tables and the triggers that keep
+//! them in step, holding writes to the four source tables off for that long
+//! and never blocking reads. The rows that predate it are copied afterwards
+//! by `crate::access_foundation_backfill`, in committed, resumable batches
+//! that the post-migration maintenance runs (`access_foundation_backfill`
+//! holds its cursor). The triggers record what the backfill would have, so
+//! the result does not depend on when the backfill reaches a row: the first
+//! edit of a row since the upgrade records the version it replaces, and a
+//! vault edit keeps the members it already had as members of unknown age.
 //!
 //! Nothing existing is altered and no existing row is rewritten, so the
 //! previous binary keeps working against this schema. A version that changes
@@ -27,42 +38,45 @@
 //! this) amends its recorded revision; the strict "revisions never change"
 //! rule arrives with the code that reads them (ADR-131, phase 2).
 //!
-//! `down` drops the tables. It refuses when `up` could not rebuild what it
-//! would drop: a revision or a vault membership recorded after the upgrade
-//! (a membership's `added_at` would be lost); a recovered revision
-//! whose source grant or session is gone (a sandbox deletion cascades its
-//! grants away) or no longer matches; or a vault whose membership rows no
-//! longer match its `service_ids`.
+//! `down` drops the tables. It refuses when `up` and the backfill could not
+//! rebuild what it would drop: a revision or a vault membership recorded
+//! after the upgrade (a membership's `added_at` would be lost); a current
+//! version's revision that no longer matches its service or bundle; a
+//! recovered revision whose source grant or session is gone or no longer
+//! matches (a sandbox deletion cascades its grants away); or a vault whose
+//! membership rows no longer match its `service_ids`.
 
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
-/// Every relation `UP` creates a trigger on, drops one from, or points a new
-/// foreign key at, and the tables it creates (present on a rerun).
+/// Every relation `UP` creates a trigger on or points a new foreign key at,
+/// and the tables it creates (present on a rerun).
 const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundles','access_vaults',\
      'access_consumers','access_service_revisions','access_bundle_revisions',\
-     'access_bundle_revision_services','access_vault_services'";
+     'access_bundle_revision_services','access_vault_services','access_foundation_backfill'";
 
 /// The relations the series' later migrations in this binary take, each
-/// migration's list as it declares it. An upgrade applies every pending
-/// migration in one transaction, so a later migration would otherwise lock
-/// them while this one's locks are still held: a request of the previous
-/// binary holding one of them and waiting on one of these could never let
-/// it go, and the later migration would give up after its retries and roll
-/// the whole upgrade back. Taking them here, with the rest, keeps the
-/// upgrade's locks all at once or none. A binary with no later migration of
-/// the series takes only this one's.
+/// migration's list as it declares it, in `ACCESS EXCLUSIVE` mode (the mode
+/// their `ALTER TABLE`s need). An upgrade applies every pending migration in
+/// one transaction, so a later migration would otherwise lock them while
+/// this one's locks are still held: a request of the previous binary holding
+/// one of them and waiting on one of these could never let it go, and the
+/// later migration would give up after its retries and roll the whole
+/// upgrade back. Taking them here, with the rest, keeps the upgrade's locks
+/// all at once or none. A binary with no later migration of the series takes
+/// only this one's.
 const LATER_IN_SERIES: &[&str] = &[];
 
 /// The upgrade's locks, taken before any of its steps. The upgrade runs while
-/// the previous binary still serves; `DROP TRIGGER` takes each table in
-/// `ACCESS EXCLUSIVE` mode, and one taken while it waited for the next could
-/// deadlock with a write that holds the next and then touches the first.
-/// Postgres would fail one of the two. So every relation is taken at once
-/// or not at all, and a failed attempt rolls back to the savepoint,
-/// releasing what it took, and is retried.
+/// the previous binary still serves. `CREATE TRIGGER` and a new foreign key
+/// take their table in `SHARE ROW EXCLUSIVE` mode, which holds writes off
+/// and lets reads through; one taken while it waited for the next could
+/// deadlock with a write that holds the next and then touches the first, and
+/// Postgres would fail one of the two. So every relation is taken at once or
+/// not at all, and a failed attempt rolls back to the savepoint, releasing
+/// what it took, and is retried.
 fn up_locks() -> String {
     lock_up_relations(300)
 }
@@ -72,22 +86,31 @@ fn up_locks() -> String {
 /// of them, held by the previous binary, fails the whole attempt.
 fn lock_up_relations(attempts_allowed: u32) -> String {
     let seconds = f64::from(attempts_allowed) / 10.0;
-    let relations = std::iter::once(UP_RELATIONS)
-        .chain(LATER_IN_SERIES.iter().copied())
-        .collect::<Vec<_>>()
-        .join(",");
+    let later = if LATER_IN_SERIES.is_empty() {
+        "NULL::text".to_string()
+    } else {
+        LATER_IN_SERIES.join(",")
+    };
     format!(
         r#"
 DO $$
 DECLARE
  attempts integer := 0;
+ later text;
+ own text;
  relations text;
 BEGIN
- SELECT string_agg(DISTINCT quote_ident(name), ', ') INTO relations
-  FROM unnest(ARRAY[{relations}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ SELECT string_agg(DISTINCT quote_ident(name), ', ') INTO later
+  FROM unnest(ARRAY[{later}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ SELECT string_agg(DISTINCT quote_ident(name), ', ') INTO own
+  FROM unnest(ARRAY[{UP_RELATIONS}]) AS name WHERE to_regclass(name) IS NOT NULL;
+ relations := concat_ws(', ', later, own);
  LOOP
   BEGIN
-   EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+   IF later IS NOT NULL THEN
+    EXECUTE 'LOCK TABLE ' || later || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+   END IF;
+   EXECUTE 'LOCK TABLE ' || own || ' IN SHARE ROW EXCLUSIVE MODE NOWAIT';
    RETURN;
   EXCEPTION WHEN lock_not_available THEN
    attempts := attempts + 1;
@@ -130,9 +153,11 @@ CREATE TABLE IF NOT EXISTS access_bundle_revisions (
  name text NOT NULL,
  ttl_seconds integer,
  recovered boolean NOT NULL DEFAULT false,
+ services_known boolean NOT NULL DEFAULT true,
  recorded_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY (bundle_id, revision),
- CONSTRAINT access_bundle_revision_lifetime CHECK (ttl_seconds IS NOT NULL OR recovered)
+ CONSTRAINT access_bundle_revision_lifetime CHECK (ttl_seconds IS NOT NULL OR recovered),
+ CONSTRAINT access_bundle_revision_services_known CHECK (services_known OR recovered)
 );
 CREATE TABLE IF NOT EXISTS access_bundle_revision_services (
  bundle_id text NOT NULL,
@@ -152,6 +177,15 @@ CREATE TABLE IF NOT EXISTS access_vault_services (
 );
 CREATE INDEX IF NOT EXISTS access_vault_services_service ON access_vault_services(service_id);
 
+-- Where the backfill of the rows that predate this migration has got to:
+-- the phase it is in and the last key it copied. Deleted when it finishes.
+CREATE TABLE IF NOT EXISTS access_foundation_backfill (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+ phase text NOT NULL CHECK (phase IN ('consumers', 'services', 'bundles', 'vaults')),
+ after_key text NOT NULL DEFAULT ''
+);
+INSERT INTO access_foundation_backfill(phase) VALUES ('consumers') ON CONFLICT DO NOTHING;
+
 CREATE OR REPLACE FUNCTION access_consumer_for_sandbox() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
  INSERT INTO access_consumers(id, kind, sandbox_id, created_at)
@@ -159,14 +193,18 @@ LANGUAGE plpgsql AS $$ BEGIN
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS access_consumer_for_sandbox ON sandboxes;
-CREATE TRIGGER access_consumer_for_sandbox AFTER INSERT ON sandboxes
- FOR EACH ROW EXECUTE FUNCTION access_consumer_for_sandbox();
 
--- A revision is dated by its row's `updated_at`, which the backfill below
--- also uses, so a downgrade and upgrade rebuild the same date.
+-- A revision is dated by its row's `updated_at`, which the backfill also
+-- uses, so a downgrade and upgrade rebuild the same date. The first version
+-- change of a row the backfill has not reached yet records the version it
+-- replaces, as the backfill would have.
 CREATE OR REPLACE FUNCTION access_service_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
+ IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
+  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
+   VALUES (OLD.id, OLD.version, OLD.policy, OLD.max_ttl_seconds, OLD.updated_at)
+   ON CONFLICT (service_id, revision) DO NOTHING;
+ END IF;
  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
   VALUES (NEW.id, NEW.version, NEW.policy, NEW.max_ttl_seconds, NEW.updated_at)
   ON CONFLICT (service_id, revision) DO UPDATE
@@ -176,18 +214,24 @@ LANGUAGE plpgsql AS $$ BEGIN
       OR access_service_revisions.max_ttl_seconds IS DISTINCT FROM EXCLUDED.max_ttl_seconds;
  RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS access_service_revision_history ON sandbox_access_services;
-CREATE TRIGGER access_service_revision_history
- AFTER INSERT OR UPDATE OF version, policy, max_ttl_seconds ON sandbox_access_services
- FOR EACH ROW EXECUTE FUNCTION access_service_record_revision();
 
 CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
+ IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
+  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
+   VALUES (OLD.id, OLD.version, OLD.vault_id, OLD.name, OLD.ttl_seconds, OLD.updated_at)
+   ON CONFLICT (bundle_id, revision) DO NOTHING;
+  IF FOUND THEN
+   INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
+    SELECT OLD.id, OLD.version, service_id FROM unnest(OLD.service_ids) AS service_id
+    ON CONFLICT DO NOTHING;
+  END IF;
+ END IF;
  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
   VALUES (NEW.id, NEW.version, NEW.vault_id, NEW.name, NEW.ttl_seconds, NEW.updated_at)
   ON CONFLICT (bundle_id, revision) DO UPDATE
-   SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name,
-       ttl_seconds = EXCLUDED.ttl_seconds, recovered = false, recorded_at = EXCLUDED.recorded_at;
+   SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name, ttl_seconds = EXCLUDED.ttl_seconds,
+       recovered = false, services_known = true, recorded_at = EXCLUDED.recorded_at;
  DELETE FROM access_bundle_revision_services
   WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (NEW.service_ids);
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
@@ -195,149 +239,149 @@ LANGUAGE plpgsql AS $$ BEGIN
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS access_bundle_revision_history ON access_bundles;
-CREATE TRIGGER access_bundle_revision_history
- AFTER INSERT OR UPDATE OF version, vault_id, name, ttl_seconds, service_ids ON access_bundles
- FOR EACH ROW EXECUTE FUNCTION access_bundle_record_revision();
 
+-- A member the vault already had joined at an unknown time, whether or not
+-- the backfill has reached the vault yet; only the ones this edit adds are
+-- dated.
 CREATE OR REPLACE FUNCTION access_vault_sync_services() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
  DELETE FROM access_vault_services
   WHERE vault_id = NEW.id AND service_id <> ALL (NEW.service_ids);
+ IF TG_OP = 'UPDATE' THEN
+  INSERT INTO access_vault_services(vault_id, service_id)
+   SELECT NEW.id, service_id FROM unnest(OLD.service_ids) AS service_id
+   WHERE service_id = ANY (NEW.service_ids)
+   ON CONFLICT DO NOTHING;
+ END IF;
  INSERT INTO access_vault_services(vault_id, service_id, added_at)
   SELECT NEW.id, service_id, now() FROM unnest(NEW.service_ids) AS service_id
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
-DROP TRIGGER IF EXISTS access_vault_services_sync ON access_vaults;
-CREATE TRIGGER access_vault_services_sync
- AFTER INSERT OR UPDATE OF service_ids ON access_vaults
- FOR EACH ROW EXECUTE FUNCTION access_vault_sync_services();
 
--- Backfill after the triggers exist: CREATE TRIGGER holds a lock that blocks
--- writers until this transaction commits, so no write falls between the two.
-INSERT INTO access_consumers(id, kind, sandbox_id, created_at)
- SELECT 'consumer_sandbox_' || id, 'sandbox', id, created_at FROM sandboxes
- ON CONFLICT DO NOTHING;
-
-INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recorded_at)
- SELECT id, version, policy, max_ttl_seconds, updated_at FROM sandbox_access_services
- ON CONFLICT DO NOTHING;
-INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recovered, recorded_at)
- SELECT DISTINCT ON (g.service_id, g.service_version)
-        g.service_id, g.service_version, g.policy_snapshot, NULL, true, g.created_at
- FROM sandbox_service_grants g
- JOIN sandbox_access_services s ON s.id = g.service_id
- WHERE g.service_version > 0 AND g.service_version < s.version
- ORDER BY g.service_id, g.service_version, g.created_at, g.id
- ON CONFLICT DO NOTHING;
-
-INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recorded_at)
- SELECT id, version, vault_id, name, ttl_seconds, updated_at FROM access_bundles
- ON CONFLICT DO NOTHING;
-INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
- SELECT b.id, b.version, service_id FROM access_bundles b, unnest(b.service_ids) AS service_id
- ON CONFLICT DO NOTHING;
-INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recovered, recorded_at)
- SELECT DISTINCT ON (s.bundle_id, s.bundle_version)
-        s.bundle_id, s.bundle_version, s.vault_id, s.bundle_name, NULL, true, s.created_at
- FROM access_sessions s
- JOIN access_bundles b ON b.id = s.bundle_id
- WHERE s.bundle_version < b.version
- ORDER BY s.bundle_id, s.bundle_version, s.created_at, s.id
- ON CONFLICT DO NOTHING;
-INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
- SELECT DISTINCT r.bundle_id, r.revision, g.service_id
- FROM access_bundle_revisions r
- CROSS JOIN LATERAL (
-  SELECT s.grant_ids FROM access_sessions s
-  WHERE s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
-  ORDER BY s.created_at, s.id LIMIT 1
- ) first_session
- JOIN sandbox_service_grants g ON g.id = ANY (first_session.grant_ids)
- WHERE r.recovered
- ON CONFLICT DO NOTHING;
-
-INSERT INTO access_vault_services(vault_id, service_id)
- SELECT v.id, service_id FROM access_vaults v, unnest(v.service_ids) AS service_id
- ON CONFLICT DO NOTHING;
+-- Created only when missing: `DROP TRIGGER` would take its table in
+-- ACCESS EXCLUSIVE mode and hold reads off too.
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'sandboxes'::regclass
+                 AND tgname = 'access_consumer_for_sandbox') THEN
+  CREATE TRIGGER access_consumer_for_sandbox AFTER INSERT ON sandboxes
+   FOR EACH ROW EXECUTE FUNCTION access_consumer_for_sandbox();
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'sandbox_access_services'::regclass
+                 AND tgname = 'access_service_revision_history') THEN
+  CREATE TRIGGER access_service_revision_history
+   AFTER INSERT OR UPDATE OF version, policy, max_ttl_seconds ON sandbox_access_services
+   FOR EACH ROW EXECUTE FUNCTION access_service_record_revision();
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'access_bundles'::regclass
+                 AND tgname = 'access_bundle_revision_history') THEN
+  CREATE TRIGGER access_bundle_revision_history
+   AFTER INSERT OR UPDATE OF version, vault_id, name, ttl_seconds, service_ids ON access_bundles
+   FOR EACH ROW EXECUTE FUNCTION access_bundle_record_revision();
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'access_vaults'::regclass
+                 AND tgname = 'access_vault_services_sync') THEN
+  CREATE TRIGGER access_vault_services_sync
+   AFTER INSERT OR UPDATE OF service_ids ON access_vaults
+   FOR EACH ROW EXECUTE FUNCTION access_vault_sync_services();
+ END IF;
+END $$;
 "#;
 
-const DOWN: &str = r#"
--- Writes to these tables (and the cascades and triggers they fire) are what
--- the checks below read. Hold them off until the tables are dropped, so a
--- sandbox deleted or a service edited mid-downgrade cannot slip in between
--- a check that passed and the drop that loses what it would have refused.
--- Every table the steps below read, alter or drop is locked, in the mode the
--- strongest of them needs, all at once or not at all: waiting for one while
--- holding another (or for a stronger lock on one already held) could
--- deadlock with a writer that holds the first and wants the second, and
--- Postgres would fail one of the two. A failed attempt rolls back to the
--- savepoint, which releases what it took, and is retried.
-DO $$
-DECLARE
- attempts integer := 0;
-BEGIN
- LOOP
-  BEGIN
-   LOCK TABLE sandboxes, sandbox_access_services, sandbox_service_grants,
-    access_vaults, access_bundles, access_sessions, access_consumers,
-    access_service_revisions, access_bundle_revisions,
-    access_bundle_revision_services, access_vault_services
-    IN ACCESS EXCLUSIVE MODE NOWAIT;
-   RETURN;
-  EXCEPTION WHEN lock_not_available THEN
-   attempts := attempts + 1;
-   IF attempts >= 300 THEN
-    RAISE EXCEPTION 'cannot downgrade the access data model: sandboxes, access services, grants, vaults, bundles or sessions were still being written after 30 seconds; stop every Temps process using this database and run the downgrade again';
-   END IF;
-   PERFORM pg_sleep(0.1);
-  END;
- END LOOP;
-END $$;
+/// The grant each recovered service revision is rebuilt from: per service
+/// version older than its service's current one, the earliest grant of it.
+/// `services` is a relation with each service's `id` and `version`. One
+/// pass over the grants, shared by the backfill and the downgrade's checks.
+pub(crate) fn recovered_service_sources(services: &str) -> String {
+    format!(
+        "SELECT DISTINCT ON (g.service_id, g.service_version)
+         g.service_id, g.service_version, g.policy_snapshot, g.created_at
+  FROM sandbox_service_grants g JOIN {services} s ON s.id = g.service_id
+  WHERE g.service_version > 0 AND g.service_version < s.version
+  ORDER BY g.service_id, g.service_version, g.created_at, g.id"
+    )
+}
+
+/// The session each recovered bundle revision is rebuilt from: per bundle
+/// version older than its bundle's current one, the earliest session whose
+/// grants all still exist, so its services are complete; when no session
+/// has them all, the earliest session, with `services_known` false and no
+/// services. `bundles` is a relation with each bundle's `id` and `version`.
+/// One pass over the sessions, shared by the backfill and the downgrade's
+/// checks so both apply the same rule.
+pub(crate) fn recovered_bundle_sources(bundles: &str) -> String {
+    format!(
+        "SELECT DISTINCT ON (s.bundle_id, s.bundle_version)
+         s.bundle_id, s.bundle_version, s.vault_id, s.bundle_name, s.created_at, s.grant_ids,
+         NOT EXISTS (SELECT 1 FROM unnest(s.grant_ids) AS grant_id
+                     WHERE NOT EXISTS (SELECT 1 FROM sandbox_service_grants g WHERE g.id = grant_id))
+           AS services_known
+  FROM access_sessions s JOIN {bundles} b ON b.id = s.bundle_id
+  WHERE s.bundle_version < b.version
+  ORDER BY s.bundle_id, s.bundle_version, services_known DESC, s.created_at, s.id"
+    )
+}
+
+/// The downgrade, once every table it reads, alters or drops is held.
+fn down_checks() -> String {
+    let service_sources = recovered_service_sources("sandbox_access_services");
+    let bundle_sources = recovered_bundle_sources("access_bundles");
+    format!(
+        r#"
 DO $$
 DECLARE
  services_recorded bigint := 0; bundles_recorded bigint := 0; memberships_recorded bigint := 0;
+ services_diverged bigint := 0; bundles_diverged bigint := 0;
  services_lost bigint := 0; bundles_lost bigint := 0; vaults_lost bigint := 0;
 BEGIN
  IF to_regclass('access_service_revisions') IS NOT NULL THEN
   SELECT count(*) INTO services_recorded FROM access_service_revisions r
    JOIN sandbox_access_services s ON s.id = r.service_id
    WHERE NOT r.recovered AND r.revision <> s.version;
-  -- `up` recovers a revision from its earliest grant's snapshot.
-  -- Its date is that grant's, so a later grant with the same snapshot
-  -- would rebuild it with a different one.
+  -- `up` would rebuild a current version's revision from its service row.
+  SELECT count(*) INTO services_diverged FROM access_service_revisions r
+   JOIN sandbox_access_services s ON s.id = r.service_id AND r.revision = s.version
+   WHERE NOT r.recovered AND (r.policy IS DISTINCT FROM s.policy
+      OR r.max_ttl_seconds IS DISTINCT FROM s.max_ttl_seconds);
+  -- `up` recovers a revision from its earliest grant's snapshot, dated by
+  -- that grant, so a later grant with the same snapshot would rebuild it
+  -- with a different date.
   SELECT count(*) INTO services_lost FROM access_service_revisions r
-   LEFT JOIN LATERAL (
-    SELECT g.policy_snapshot, g.created_at FROM sandbox_service_grants g
-    JOIN sandbox_access_services s ON s.id = g.service_id
-    WHERE g.service_id = r.service_id AND g.service_version = r.revision
-      AND g.service_version < s.version
-    ORDER BY g.created_at, g.id LIMIT 1) first_grant ON true
+   LEFT JOIN ({service_sources}) source
+     ON source.service_id = r.service_id AND source.service_version = r.revision
    WHERE r.recovered AND (
-    first_grant.policy_snapshot IS DISTINCT FROM r.policy
-    OR first_grant.created_at IS DISTINCT FROM r.recorded_at);
+    source.policy_snapshot IS DISTINCT FROM r.policy
+    OR source.created_at IS DISTINCT FROM r.recorded_at);
  END IF;
  IF to_regclass('access_bundle_revisions') IS NOT NULL THEN
   SELECT count(*) INTO bundles_recorded FROM access_bundle_revisions r
    JOIN access_bundles b ON b.id = r.bundle_id
    WHERE NOT r.recovered AND r.revision <> b.version;
-  -- `up` recovers a revision from its earliest session: its name, vault,
-  -- date, and the services of that session's grants.
+  SELECT count(*) INTO bundles_diverged FROM access_bundle_revisions r
+   JOIN access_bundles b ON b.id = r.bundle_id AND r.revision = b.version
+   WHERE NOT r.recovered AND (r.name IS DISTINCT FROM b.name
+      OR r.vault_id IS DISTINCT FROM b.vault_id
+      OR r.ttl_seconds IS DISTINCT FROM b.ttl_seconds
+      OR ARRAY(SELECT DISTINCT x FROM unnest(b.service_ids) AS x ORDER BY 1)
+         IS DISTINCT FROM
+         ARRAY(SELECT m.service_id FROM access_bundle_revision_services m
+               WHERE m.bundle_id = r.bundle_id AND m.revision = r.revision ORDER BY 1));
+  -- `up` recovers a revision from one session (see
+  -- `recovered_bundle_sources`): its name, vault, date, and the services of
+  -- its grants when it still has them all.
   SELECT count(*) INTO bundles_lost FROM access_bundle_revisions r
-   JOIN access_bundles b ON b.id = r.bundle_id
-   LEFT JOIN LATERAL (
-    SELECT s.bundle_name, s.vault_id, s.grant_ids, s.created_at FROM access_sessions s
-    WHERE s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
-      AND s.bundle_version < b.version
-    ORDER BY s.created_at, s.id LIMIT 1) first_session ON true
+   LEFT JOIN ({bundle_sources}) source
+     ON source.bundle_id = r.bundle_id AND source.bundle_version = r.revision
    WHERE r.recovered AND (
-    first_session.grant_ids IS NULL
-    OR first_session.bundle_name IS DISTINCT FROM r.name
-    OR first_session.vault_id IS DISTINCT FROM r.vault_id
-    OR first_session.created_at IS DISTINCT FROM r.recorded_at
-    OR ARRAY(SELECT DISTINCT g.service_id FROM sandbox_service_grants g
-             WHERE g.id = ANY (first_session.grant_ids) ORDER BY 1)
+    source.bundle_id IS NULL
+    OR source.bundle_name IS DISTINCT FROM r.name
+    OR source.vault_id IS DISTINCT FROM r.vault_id
+    OR source.created_at IS DISTINCT FROM r.recorded_at
+    OR source.services_known IS DISTINCT FROM r.services_known
+    OR CASE WHEN source.services_known
+         THEN ARRAY(SELECT DISTINCT g.service_id FROM sandbox_service_grants g
+                    WHERE g.id = ANY (source.grant_ids) ORDER BY 1)
+         ELSE '{{}}'::text[] END
        IS DISTINCT FROM
        ARRAY(SELECT m.service_id FROM access_bundle_revision_services m
              WHERE m.bundle_id = r.bundle_id AND m.revision = r.revision ORDER BY 1));
@@ -350,15 +394,62 @@ BEGIN
   SELECT count(*) INTO vaults_lost FROM access_vaults v
    WHERE ARRAY(SELECT DISTINCT x FROM unnest(v.service_ids) AS x ORDER BY 1)
      IS DISTINCT FROM
-     ARRAY(SELECT m.service_id FROM access_vault_services m WHERE m.vault_id = v.id ORDER BY 1);
+     ARRAY(SELECT m.service_id FROM access_vault_services m WHERE m.vault_id = v.id ORDER BY 1)
+   -- A vault the backfill has not reached yet has no rows to lose.
+   AND EXISTS (SELECT 1 FROM access_vault_services m WHERE m.vault_id = v.id);
  END IF;
  IF services_recorded > 0 OR bundles_recorded > 0 OR memberships_recorded > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service revisions, % bundle revisions and % vault memberships were recorded since the upgrade and cannot be rebuilt', services_recorded, bundles_recorded, memberships_recorded;
+ END IF;
+ IF services_diverged > 0 OR bundles_diverged > 0 THEN
+  RAISE EXCEPTION 'Cannot downgrade the access data model foundation: the revisions recorded for the current version of % services and % bundles no longer match them, and an upgrade would rebuild them from the current rows, losing what they hold', services_diverged, bundles_diverged;
  END IF;
  IF services_lost > 0 OR bundles_lost > 0 OR vaults_lost > 0 THEN
   RAISE EXCEPTION 'Cannot downgrade the access data model foundation: % service and % bundle revisions recovered at the upgrade, and the membership of % vaults, no longer match the grants, sessions and vaults they were rebuilt from', services_lost, bundles_lost, vaults_lost;
  END IF;
 END $$;
+"#
+    )
+}
+
+/// Writes to these tables (and the cascades and triggers they fire) are what
+/// the checks read. Held off until the tables are dropped, so a sandbox
+/// deleted or a service edited mid-downgrade cannot slip in between a check
+/// that passed and the drop that loses what it would have refused. Every
+/// table the steps read, alter or drop is locked, in the mode the strongest
+/// of them needs, all at once or not at all: waiting for one while holding
+/// another (or for a stronger lock on one already held) could deadlock with
+/// a writer that holds the first and wants the second, and Postgres would
+/// fail one of the two. A failed attempt rolls back to the savepoint, which
+/// releases what it took, and is retried.
+const DOWN_LOCKS: &str = r#"
+DO $$
+DECLARE
+ attempts integer := 0;
+ relations text;
+BEGIN
+ SELECT string_agg(quote_ident(name), ', ') INTO relations
+  FROM unnest(ARRAY['sandboxes','sandbox_access_services','sandbox_service_grants',
+   'access_vaults','access_bundles','access_sessions','access_consumers',
+   'access_service_revisions','access_bundle_revisions',
+   'access_bundle_revision_services','access_vault_services','access_foundation_backfill']) AS name
+  WHERE to_regclass(name) IS NOT NULL;
+ LOOP
+  BEGIN
+   EXECUTE 'LOCK TABLE ' || relations || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+   RETURN;
+  EXCEPTION WHEN lock_not_available THEN
+   attempts := attempts + 1;
+   IF attempts >= 300 THEN
+    RAISE EXCEPTION 'cannot downgrade the access data model: sandboxes, access services, grants, vaults, bundles or sessions were still being written after 30 seconds; stop every Temps process using this database and run the downgrade again';
+   END IF;
+   PERFORM pg_sleep(0.1);
+  END;
+ END LOOP;
+END $$;
+"#;
+
+const DOWN_DROP: &str = r#"
 DROP TRIGGER IF EXISTS access_vault_services_sync ON access_vaults;
 DROP TRIGGER IF EXISTS access_bundle_revision_history ON access_bundles;
 DROP TRIGGER IF EXISTS access_service_revision_history ON sandbox_access_services;
@@ -367,6 +458,7 @@ DROP FUNCTION IF EXISTS access_vault_sync_services();
 DROP FUNCTION IF EXISTS access_bundle_record_revision();
 DROP FUNCTION IF EXISTS access_service_record_revision();
 DROP FUNCTION IF EXISTS access_consumer_for_sandbox();
+DROP TABLE IF EXISTS access_foundation_backfill;
 DROP TABLE IF EXISTS access_vault_services;
 DROP TABLE IF EXISTS access_bundle_revision_services;
 DROP TABLE IF EXISTS access_bundle_revisions;
@@ -383,7 +475,8 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager.get_connection().execute_unprepared(DOWN).await?;
+        let sql = format!("{DOWN_LOCKS}{}{DOWN_DROP}", down_checks());
+        manager.get_connection().execute_unprepared(&sql).await?;
         Ok(())
     }
 }
@@ -415,6 +508,16 @@ INSERT INTO sandbox_service_grants(id,project_id,service_id,sandbox_id,service_v
 INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at)
  VALUES('session_v1',9941,'vault_a','bundle_a','Old A',1,'sandbox','sbx_model_one',9941,9941,'{}',ARRAY['grant_v1'],now(),now()+interval '1 hour');
 "#;
+
+    /// The upgrade as an installation sees it: the migration, then the
+    /// post-migration backfill of the rows that predate it.
+    async fn upgrade(db: &sea_orm::DatabaseConnection) {
+        Migration.up(&SchemaManager::new(db)).await.unwrap();
+        let summary = crate::access_foundation_backfill::backfill_access_foundation(db)
+            .await
+            .unwrap();
+        assert!(summary.complete, "{summary:?}");
+    }
 
     async fn rows(db: &sea_orm::DatabaseConnection, sql: &str) -> Vec<String> {
         db.query_all(Statement::from_string(DbBackend::Postgres, sql))
@@ -459,7 +562,28 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         // Start from the schema before this migration, with existing data.
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+
+        // The migration copies nothing itself: it leaves that to the
+        // batched backfill, and a cursor at its start.
         Migration.up(&manager).await.unwrap();
+        assert_eq!(rows(&db, CONSUMERS).await, Vec::<String>::new());
+        assert_eq!(rows(&db, SERVICE_REVISIONS).await, Vec::<String>::new());
+        assert_eq!(rows(&db, BUNDLE_REVISIONS).await, Vec::<String>::new());
+        assert_eq!(rows(&db, VAULT_SERVICES).await, Vec::<String>::new());
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT phase || ' ' || after_key FROM access_foundation_backfill"
+            )
+            .await,
+            ["consumers "]
+        );
+        upgrade(db.as_ref()).await;
+        assert_eq!(
+            rows(&db, "SELECT phase FROM access_foundation_backfill").await,
+            Vec::<String>::new(),
+            "the cursor is gone once everything is copied"
+        );
 
         assert_eq!(
             rows(&db, CONSUMERS).await,
@@ -491,7 +615,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         // Nothing has been recorded since the upgrade, so it can be undone
         // and redone with the same result.
         Migration.down(&manager).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
         assert_eq!(rows(&db, BUNDLE_REVISIONS).await.len(), 2);
         assert_eq!(rows(&db, CONSUMER_DATES).await, consumer_dates);
 
@@ -581,7 +705,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         // The grant of the session bundle_a revision 1 was rebuilt from goes:
         // that revision's services, and svc_one revision 1, are lost.
@@ -638,7 +762,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         db.execute_unprepared(
             "UPDATE access_vaults SET service_ids = ARRAY['svc_one','svc_two','svc_three'] WHERE id = 'vault_a'",
@@ -683,7 +807,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         // Sandbox 9942 holds grant_v2, the only source of the recovered
         // svc_one revision 2. Its deletion is under way, not yet committed.
@@ -730,7 +854,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         db.execute_unprepared(
             "INSERT INTO sandbox_service_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at,created_at) \
@@ -768,7 +892,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         // Rows saved as the service code saves them, with their own
         // `updated_at`, here well before the transaction's start.
@@ -791,8 +915,201 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         );
 
         Migration.down(&manager).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
         assert_eq!(rows(&db, DATES).await, recorded);
+        test.cleanup().await;
+    }
+
+    /// A recovered bundle revision is rebuilt from the earliest session that
+    /// still has every grant it was approved with, so its services are
+    /// complete; when no session has them all, from the earliest session,
+    /// with its services marked unknown. The downgrade applies the same rule.
+    #[tokio::test]
+    async fn a_recovered_bundle_revision_comes_from_a_session_with_all_its_grants() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model complete sessions: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        // An earlier session of bundle_a revision 1, one of whose grants is gone.
+        db.execute_unprepared(
+            "INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at) \
+             VALUES('session_v1_early',9941,'vault_a','bundle_a','Older A',1,'sandbox','sbx_model_one',9941,9941,'{}',ARRAY['grant_v1','grant_gone'],now()-interval '1 hour',now()+interval '1 hour')",
+        )
+        .await
+        .unwrap();
+        const SOURCE: &str = "SELECT s.id || ' ' || r.services_known::text FROM access_bundle_revisions r \
+             JOIN access_sessions s ON s.bundle_id = r.bundle_id AND s.bundle_version = r.revision \
+              AND s.created_at = r.recorded_at AND s.bundle_name = r.name \
+             WHERE r.bundle_id = 'bundle_a' AND r.revision = 1";
+
+        upgrade(db.as_ref()).await;
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await,
+            [
+                "bundle_a 1 Old A ? true svc_one",
+                "bundle_a 2 A 60 false svc_one"
+            ]
+        );
+        assert_eq!(rows(&db, SOURCE).await, ["session_v1 true"]);
+        Migration.down(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
+        assert_eq!(rows(&db, SOURCE).await, ["session_v1 true"]);
+
+        // No session of revision 1 has all its grants any more.
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared("DELETE FROM sandbox_service_grants WHERE id = 'grant_v1'")
+            .await
+            .unwrap();
+        upgrade(db.as_ref()).await;
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await,
+            [
+                "bundle_a 1 Older A ? true ",
+                "bundle_a 2 A 60 false svc_one"
+            ]
+        );
+        assert_eq!(rows(&db, SOURCE).await, ["session_v1_early false"]);
+        Migration.down(&manager).await.unwrap();
+        test.cleanup().await;
+    }
+
+    /// A current version's revision that no longer matches its row (a write
+    /// that bypassed the trigger: a restore, replication with triggers off)
+    /// would be rebuilt from the row, so the downgrade refuses to drop it.
+    #[tokio::test]
+    async fn a_current_revision_that_no_longer_matches_its_row_is_refused() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model divergent revisions: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        upgrade(db.as_ref()).await;
+
+        db.execute_unprepared(
+            r#"ALTER TABLE sandbox_access_services DISABLE TRIGGER access_service_revision_history;
+               UPDATE sandbox_access_services SET policy = '{"v":9}' WHERE id = 'svc_two';
+               ALTER TABLE sandbox_access_services ENABLE TRIGGER access_service_revision_history"#,
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("the current version of 1 services and 0 bundles no longer match"),
+            "{refused}"
+        );
+        assert_eq!(rows(&db, SERVICE_REVISIONS).await.len(), 4, "nothing was dropped");
+
+        db.execute_unprepared(
+            r#"UPDATE access_service_revisions SET policy = '{"v":9}' WHERE service_id = 'svc_two';
+               ALTER TABLE access_bundles DISABLE TRIGGER access_bundle_revision_history;
+               UPDATE access_bundles SET service_ids = ARRAY['svc_one','svc_two'] WHERE id = 'bundle_a';
+               ALTER TABLE access_bundles ENABLE TRIGGER access_bundle_revision_history"#,
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("the current version of 0 services and 1 bundles no longer match"),
+            "{refused}"
+        );
+
+        db.execute_unprepared(
+            "UPDATE access_bundles SET service_ids = ARRAY['svc_one'] WHERE id = 'bundle_a'; \
+             ALTER TABLE access_bundles DISABLE TRIGGER access_bundle_revision_history; \
+             UPDATE access_bundles SET name = 'Renamed' WHERE id = 'bundle_a'; \
+             ALTER TABLE access_bundles ENABLE TRIGGER access_bundle_revision_history",
+        )
+        .await
+        .unwrap();
+        let refused = Migration.down(&manager).await.unwrap_err().to_string();
+        assert!(refused.contains("0 services and 1 bundles"), "{refused}");
+
+        db.execute_unprepared("UPDATE access_bundles SET name = 'A' WHERE id = 'bundle_a'")
+            .await
+            .unwrap();
+        Migration.down(&manager).await.unwrap();
+        test.cleanup().await;
+    }
+
+    /// A row edited after the upgrade but before the backfill reaches it ends
+    /// as if the backfill had copied it first: the version it replaced is
+    /// recorded, with its lifetime and date, and the vault members it kept
+    /// stay members of unknown age.
+    #[tokio::test]
+    async fn an_edit_before_the_backfill_reaches_a_row_keeps_what_it_replaced() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model edits before the backfill: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        Migration.up(&manager).await.unwrap();
+        const SAVED: &str = "SELECT 'service ' || updated_at::text FROM sandbox_access_services WHERE id = 'svc_one' \
+             UNION ALL SELECT 'bundle ' || updated_at::text FROM access_bundles WHERE id = 'bundle_a' ORDER BY 1";
+        let saved = rows(&db, SAVED).await;
+
+        db.execute_unprepared(
+            r#"UPDATE sandbox_access_services SET policy='{"v":4}', version=4, updated_at=now()+interval '1 minute' WHERE id='svc_one';
+               UPDATE access_bundles SET service_ids=ARRAY['svc_one','svc_two'], version=3, updated_at=now()+interval '1 minute' WHERE id='bundle_a';
+               UPDATE access_vaults SET service_ids=ARRAY['svc_two','svc_three'] WHERE id='vault_a'"#,
+        )
+        .await
+        .unwrap();
+        crate::access_foundation_backfill::backfill_access_foundation(db.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rows(&db, SERVICE_REVISIONS).await,
+            [
+                r#"svc_one 1 {"v": 1} ? true"#,
+                r#"svc_one 2 {"v": 2} ? true"#,
+                r#"svc_one 3 {"v": 3} 60 false"#,
+                r#"svc_one 4 {"v": 4} 60 false"#,
+                r#"svc_two 1 {"v": 1} 120 false"#,
+            ]
+        );
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await,
+            [
+                "bundle_a 1 Old A ? true svc_one",
+                "bundle_a 2 A 60 false svc_one",
+                "bundle_a 3 A 60 false svc_one,svc_two",
+            ]
+        );
+        assert_eq!(
+            rows(&db, VAULT_SERVICES).await,
+            ["vault_a svc_three true", "vault_a svc_two false"]
+        );
+        const REPLACED: &str = "SELECT 'service ' || recorded_at::text FROM access_service_revisions \
+             WHERE service_id = 'svc_one' AND revision = 3 \
+             UNION ALL SELECT 'bundle ' || recorded_at::text FROM access_bundle_revisions \
+             WHERE bundle_id = 'bundle_a' AND revision = 2 ORDER BY 1";
+        assert_eq!(rows(&db, REPLACED).await, saved, "dated by the saves they replaced");
         test.cleanup().await;
     }
 
@@ -837,7 +1154,56 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         writer.commit().await.unwrap();
 
         upgrade.await.unwrap().unwrap();
+        crate::access_foundation_backfill::backfill_access_foundation(db.as_ref())
+            .await
+            .unwrap();
         assert_eq!(rows(&db, CONSUMERS).await.len(), 2);
+        test.cleanup().await;
+    }
+
+    /// The upgrade runs while the previous binary serves: it holds writes to
+    /// the tables it puts triggers on for as long as its DDL takes, and never
+    /// holds reads.
+    #[tokio::test]
+    async fn the_upgrade_lets_reads_through() {
+        use sea_orm::TransactionTrait;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model upgrade reads: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+
+        // The upgrade has run every statement and not committed yet.
+        let upgrade = db.begin().await.unwrap();
+        upgrade
+            .execute_unprepared(&format!("{}{UP}", up_locks()))
+            .await
+            .unwrap();
+        for table in [
+            "sandboxes",
+            "sandbox_access_services",
+            "access_bundles",
+            "access_vaults",
+            "sandbox_service_grants",
+            "access_sessions",
+        ] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                db.execute_unprepared(&format!("SELECT count(*) FROM {table}")),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("a read of {table} waited for the upgrade"))
+            .unwrap();
+        }
+        upgrade.commit().await.unwrap();
         test.cleanup().await;
     }
 
@@ -857,21 +1223,36 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             .await
             .unwrap();
         let db = test.connection_arc();
+        // Each relation held at least in SHARE ROW EXCLUSIVE mode, and the
+        // ones held in ACCESS EXCLUSIVE mode, which holds reads off too.
         let held = |tx: sea_orm::DatabaseTransaction| async move {
             tx.execute_unprepared(&up_locks()).await.unwrap();
-            let names = tx
+            let locks = tx
                 .query_all(Statement::from_string(
                     DbBackend::Postgres,
-                    "SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
-                     WHERE l.pid = pg_backend_pid() AND l.mode = 'AccessExclusiveLock' AND l.granted",
+                    "SELECT c.relname::text, l.mode::text FROM pg_locks l \
+                     JOIN pg_class c ON c.oid = l.relation \
+                     WHERE l.pid = pg_backend_pid() AND l.granted \
+                       AND l.mode IN ('ShareRowExclusiveLock', 'AccessExclusiveLock')",
                 ))
                 .await
                 .unwrap()
                 .iter()
-                .map(|row| row.try_get_by_index::<String>(0).unwrap())
+                .map(|row| {
+                    (
+                        row.try_get_by_index::<String>(0).unwrap(),
+                        row.try_get_by_index::<String>(1).unwrap(),
+                    )
+                })
                 .collect::<Vec<_>>();
             tx.rollback().await.unwrap();
-            names
+            let exclusive: Vec<String> = locks
+                .iter()
+                .filter(|(_, mode)| mode == "AccessExclusiveLock")
+                .map(|(name, _)| name.clone())
+                .collect();
+            let names: Vec<String> = locks.into_iter().map(|(name, _)| name).collect();
+            (names, exclusive)
         };
         let existing = [
             "sandboxes",
@@ -885,9 +1266,22 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "access_bundle_revisions",
             "access_bundle_revision_services",
             "access_vault_services",
+            "access_foundation_backfill",
         ];
 
-        let rerun = held(db.begin().await.unwrap()).await;
+        let (rerun, exclusive) = held(db.begin().await.unwrap()).await;
+        let reads_held: Vec<&String> = exclusive
+            .iter()
+            .filter(|name| {
+                !LATER_IN_SERIES
+                    .iter()
+                    .any(|list| list.contains(&format!("'{name}'")))
+            })
+            .collect();
+        assert!(
+            reads_held.is_empty(),
+            "only a later migration's relations are held against reads: {reads_held:?}"
+        );
         let missing: Vec<&str> = existing
             .iter()
             .chain(created.iter())
@@ -905,7 +1299,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         );
 
         Migration.down(&SchemaManager::new(db.as_ref())).await.unwrap();
-        let first = held(db.begin().await.unwrap()).await;
+        let (first, _) = held(db.begin().await.unwrap()).await;
         let missing: Vec<&str> = existing
             .iter()
             .copied()
@@ -970,7 +1364,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         // An approval under way has written a session and is about to touch
         // a sandbox: the last table the downgrade locks, then the first.
@@ -1018,7 +1412,7 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         let manager = SchemaManager::new(db.as_ref());
         Migration.down(&manager).await.unwrap();
         db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        Migration.up(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
 
         // A sandbox change locks its row, then writes it. The downgrade
         // must not take a lock that lets the row lock in and then wait for

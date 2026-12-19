@@ -23,6 +23,10 @@ pub use error_tracking_backfill::{
 };
 mod general_vault_backfill;
 pub use general_vault_backfill::backfill_legacy_vault_links;
+mod access_foundation_backfill;
+pub use access_foundation_backfill::{
+    backfill_access_foundation, backfill_access_foundation_until, AccessFoundationBackfillSummary,
+};
 mod vault_audit_backfill;
 pub use vault_audit_backfill::{backfill_vault_audit_attribution, VaultAuditBackfillSummary};
 mod migration;

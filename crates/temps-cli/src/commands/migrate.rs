@@ -148,6 +148,62 @@ where
     }
 }
 
+/// Runs a phase that checks `stop` between its batches. On interrupt it sets
+/// `stop` and waits for the phase, so the batch under way commits or rolls
+/// back and nothing is left running when the command reports the stop.
+/// Returns the phase's result and whether it was interrupted.
+async fn finish_batch_on_interrupt<P, I, T>(
+    stop: &std::sync::atomic::AtomicBool,
+    phase: P,
+    interrupt: I,
+) -> (T, bool)
+where
+    P: Future<Output = T>,
+    I: Future,
+{
+    tokio::pin!(phase);
+    tokio::select! {
+        result = &mut phase => (result, false),
+        _ = interrupt => {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            (phase.await, true)
+        }
+    }
+}
+
+/// What `temps migrate` prints when Ctrl+C stops a batched backfill. Nothing
+/// in JSON mode, whose stdout carries only NDJSON events; the command's error
+/// reports the stop.
+fn backfill_interrupt_notice(use_json: bool, backfill: &str) -> Option<String> {
+    (!use_json).then(|| format!("Interrupted — finishing the {backfill} batch under way…"))
+}
+
+/// The error for a batched backfill stopped by Ctrl+C, once its batch under
+/// way has returned, with what it had done (`Ok`) or the batch's error. A
+/// batch that returned an error may still have committed (a failed `COMMIT`
+/// reply), and after a lost connection the server may still be running it
+/// until its statement timeout, so it says both are unknown; a rerun is safe
+/// either way, since a batch skips what is already there.
+fn interrupted_backfill_error<E: std::fmt::Display>(
+    backfill: &str,
+    result: Result<String, E>,
+) -> anyhow::Error {
+    match result {
+        Ok(progress) => anyhow::anyhow!(
+            "{backfill} was interrupted after its batch under way committed, so no statement \
+             is left running ({progress}). Re-run `temps migrate`, or start `temps serve`, to \
+             resume it."
+        ),
+        Err(error) => anyhow::anyhow!(
+            "{backfill} was interrupted and its batch under way returned an error: {error}. \
+             Whether that batch committed is unknown, and if the connection was lost \
+             PostgreSQL may still be running it until its 60-second statement timeout. \
+             Re-running is safe, since a batch skips what is already there: re-run \
+             `temps migrate`, or start `temps serve`, to resume it."
+        ),
+    }
+}
+
 async fn interrupted_maintenance_error(
     database_url: &str,
     backend_pid: i32,
@@ -357,6 +413,62 @@ async fn run_post_migration_maintenance(
                 "vault audit attribution",
             )
             .await)
+        }
+    }
+
+    // The access data that predates the access data model foundation, copied
+    // into its tables in committed batches; an interrupted run resumes at
+    // startup. The backfill owns its batches, so Ctrl+C lets the batch under
+    // way finish rather than cancelling a backend that may belong to an
+    // earlier phase.
+    const FOUNDATION_BACKFILL: &str = "access data model backfill";
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stopping = || stop.load(std::sync::atomic::Ordering::SeqCst);
+    let (result, interrupted) = finish_batch_on_interrupt(
+        &stop,
+        temps_schema::run_access_foundation_backfill_until(db, &stopping),
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+            if let Some(notice) = backfill_interrupt_notice(use_json, FOUNDATION_BACKFILL) {
+                println!();
+                println!("{}", notice.yellow());
+            }
+        },
+    )
+    .await;
+    match (result, interrupted) {
+        (Ok(summary), false) => {
+            if summary.batches > 0 {
+                info!(
+                    batches = summary.batches,
+                    rows = summary.rows,
+                    "Copied existing access consumers, revisions and vault members into the access data model"
+                );
+                if !use_json {
+                    println!(
+                        "  {} Copied {} existing access records into the access data model",
+                        "✓".green(),
+                        summary.rows
+                    );
+                }
+            }
+        }
+        (Err(error), false) => {
+            info!("Access data model backfill skipped/failed (the server resumes it at startup): {error}");
+            if !use_json {
+                println!(
+                    "  {} {}",
+                    "!".yellow(),
+                    format!("Access data model backfill skipped: {error} (the server resumes it at startup)")
+                        .yellow()
+                );
+            }
+        }
+        (result, true) => {
+            return Err(interrupted_backfill_error(
+                FOUNDATION_BACKFILL,
+                result.map(|summary| format!("{} rows copied so far", summary.rows)),
+            ))
         }
     }
 
@@ -1422,6 +1534,92 @@ mod tests {
         assert_eq!(finished["table"], "events");
         assert_eq!(finished["per_chunk"], true);
         assert_eq!(finished["elapsed_ms"], 2_000);
+    }
+
+    /// Ctrl+C during a batched backfill lets the batch under way finish and
+    /// starts no other, instead of dropping it mid-transaction.
+    #[tokio::test]
+    async fn an_interrupt_lets_the_batch_under_way_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        let stop = AtomicBool::new(false);
+        let started = AtomicU32::new(0);
+        let finished = AtomicU32::new(0);
+        let (in_batch_tx, in_batch_rx) = tokio::sync::oneshot::channel::<()>();
+        let phase = async {
+            let mut in_batch = Some(in_batch_tx);
+            while !stop.load(Ordering::SeqCst) {
+                started.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = in_batch.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+            finished.load(Ordering::SeqCst)
+        };
+        let interrupt = async {
+            let _ = in_batch_rx.await;
+        };
+
+        let (batches, interrupted) =
+            super::finish_batch_on_interrupt(&stop, phase, interrupt).await;
+
+        assert!(interrupted);
+        assert_eq!(batches, 1, "the batch under way finished");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "no batch started after the interrupt"
+        );
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batched_phase_that_ends_first_is_not_interrupted() {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (result, interrupted) = super::finish_batch_on_interrupt(
+            &stop,
+            std::future::ready(7),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!((result, interrupted), (7, false));
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_backfill_interrupt_notice_stays_out_of_json_output() {
+        assert_eq!(super::backfill_interrupt_notice(true, "a backfill"), None);
+        assert!(super::backfill_interrupt_notice(false, "a backfill")
+            .is_some_and(|notice| notice.contains("a backfill batch under way")));
+    }
+
+    #[test]
+    fn an_interrupted_batch_that_failed_is_not_reported_as_rolled_back() {
+        let failed = super::interrupted_backfill_error::<&str>(
+            "access data model backfill",
+            Err("connection reset during COMMIT"),
+        )
+        .to_string();
+        assert!(!failed.contains("rolled back"), "{failed}");
+        assert!(
+            failed.contains("Whether that batch committed is unknown"),
+            "{failed}"
+        );
+        assert!(!failed.contains("no statement is left running"), "{failed}");
+        assert!(
+            failed.contains("connection reset during COMMIT"),
+            "{failed}"
+        );
+
+        let committed = super::interrupted_backfill_error::<&str>(
+            "access data model backfill",
+            Ok("12 rows copied so far".to_string()),
+        )
+        .to_string();
+        assert!(committed.contains("(12 rows copied so far)"), "{committed}");
+        assert!(committed.starts_with("access data model backfill was interrupted"));
     }
 
     #[tokio::test]
