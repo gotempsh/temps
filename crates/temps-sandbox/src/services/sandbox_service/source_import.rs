@@ -496,10 +496,12 @@ fn repository_root_path(
 /// also lowercases every repository slug, so its clone URL differs in case
 /// from a repository name stored as `MyService`, and Gitea answers with the
 /// repository's own spelling (`team/API.git` for a project stored as
-/// `team/api`). Any other server -- a generic git server, a self-hosted
-/// GitLab or Bitbucket Server -- may serve `acme/api` and `Acme/API` as two
-/// repositories, so its names are compared exactly. The base path a server
-/// is mounted under is always compared exactly.
+/// `team/api`). Any other server -- a generic git server, Bitbucket Server
+/// -- may serve `acme/api` and `Acme/API` as two repositories, so its names
+/// are compared exactly. A self-managed GitLab's stored URL is compared
+/// exactly too; the URL its API answers with is compared without case
+/// ([`provider_clone_url_names_repository`]). The base path a server is
+/// mounted under is always compared exactly.
 fn repository_paths_ignore_case(
     provider: &temps_entities::git_providers::Model,
     base: &url::Url,
@@ -525,15 +527,48 @@ fn repository_paths_ignore_case(
 /// names as case-insensitive ([`repository_paths_ignore_case`]), and
 /// elsewhere must match exactly.
 ///
-/// It confirms an address Temps already has for the project's repository --
-/// the one its provider answered with, or the one stored on a project whose
-/// connection cannot look repositories up -- before the project's grant
-/// covers it. Nothing a caller sends is matched with it.
+/// It confirms the URL stored on a project whose connection cannot look
+/// repositories up before the project's grant covers it. Nothing a caller
+/// sends is matched with it. A URL the provider's API answered with is
+/// confirmed by [`provider_clone_url_names_repository`].
 pub(super) fn clone_url_names_repository(
     clone_url: &str,
     provider: &temps_entities::git_providers::Model,
     owner: &str,
     name: &str,
+) -> bool {
+    clone_url_matches_repository(clone_url, provider, owner, name, false)
+}
+
+/// [`clone_url_names_repository`] for the clone URL `provider`'s API
+/// answered with after confirming the repository is `owner/name`
+/// (`repository_clone_url` compares its `full_name` without case). GitLab,
+/// self-managed included, resolves namespace and project paths without
+/// case and never holds two that differ only in case, and its API answers
+/// with the canonical spelling (`Team/API` for a project stored as
+/// `team/api`), so its owner and name are compared without case here. The
+/// origin and the base path the server is mounted under are still matched
+/// exactly, and a different repository is still refused.
+pub(super) fn provider_clone_url_names_repository(
+    clone_url: &str,
+    provider: &temps_entities::git_providers::Model,
+    owner: &str,
+    name: &str,
+) -> bool {
+    clone_url_matches_repository(clone_url, provider, owner, name, true)
+}
+
+/// Is `clone_url` `<repository root>/<owner>/<name>` (optionally `.git`) at
+/// `provider`'s origin, with no query or fragment? The repository root is
+/// matched exactly; `<owner>/<name>` by the provider's case rule
+/// ([`repository_paths_ignore_case`]), and without case on GitLab when
+/// `provider_confirmed` (the URL its API answered with).
+fn clone_url_matches_repository(
+    clone_url: &str,
+    provider: &temps_entities::git_providers::Model,
+    owner: &str,
+    name: &str,
+    provider_confirmed: bool,
 ) -> bool {
     let Some(base) = effective_base_url(provider).and_then(|base| url::Url::parse(base).ok())
     else {
@@ -554,7 +589,9 @@ pub(super) fn clone_url_names_repository(
         return false;
     };
     let expected = format!("/{}/{}", owner.trim_matches('/'), name.trim_matches('/'));
-    if repository_paths_ignore_case(provider, &base) {
+    let ignore_case = repository_paths_ignore_case(provider, &base)
+        || (provider_confirmed && provider.provider_type.eq_ignore_ascii_case("gitlab"));
+    if ignore_case {
         repository.eq_ignore_ascii_case(&expected)
     } else {
         repository == expected
@@ -985,7 +1022,7 @@ impl SandboxService {
             .repository_clone_url(connection_id, owner, name)
             .await
             .map_err(|error| unresolved(error.to_string()))?;
-        if !clone_url_names_repository(&url, &provider, owner, name) {
+        if !provider_clone_url_names_repository(&url, &provider, owner, name) {
             return Err(unresolved(format!(
                 "the clone URL the provider answered with is not repository {owner}/{name}'s \
                  at the provider's base URL"

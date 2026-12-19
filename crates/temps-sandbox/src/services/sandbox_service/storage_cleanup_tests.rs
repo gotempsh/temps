@@ -16,10 +16,10 @@ use super::{
     source_import::{
         authorize_seed_connection, clean_git_environment, clone_url_names_repository,
         connection_clone_credentials, git_source_network_options, project_clone_url,
-        provider_for_connection, sandbox_image_is_trusted_for_credentials,
-        sanitize_privileged_import_environment, tarball_extract_command,
-        validate_connection_clone_origin, ProjectCloneUrl, ProjectRepositoryGrant,
-        SeedConnectionAuthority, SourceNetworkPin,
+        provider_clone_url_names_repository, provider_for_connection,
+        sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
+        tarball_extract_command, validate_connection_clone_origin, ProjectCloneUrl,
+        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -2182,8 +2182,9 @@ fn a_clone_url_path_ignores_case_only_where_the_provider_does() {
         ));
     }
 
-    // A generic or self-hosted server may serve `acme/api` and `Acme/API`
-    // as two repositories: only the exact path is the project's.
+    // A URL stored on the project, which no provider confirmed, is the
+    // project's only at its exact path on a generic or self-hosted server:
+    // it may serve `acme/api` and `Acme/API` as two repositories.
     for provider in [
         git_provider("generic", Some("https://git.example.test")),
         git_provider("gitlab", Some("https://git.example.test")),
@@ -2210,6 +2211,61 @@ fn a_clone_url_path_ignores_case_only_where_the_provider_does() {
                 provider.provider_type
             );
         }
+    }
+
+    // A self-managed GitLab resolves paths without case, and its API answers
+    // with the canonical spelling: the URL it answered with for a project
+    // stored as `team/api` is `Team/API`'s, beneath its exact mount path.
+    let self_managed = git_provider("gitlab", Some("https://git.example.test/gitlab"));
+    for url in [
+        "https://git.example.test/gitlab/team/api.git",
+        "https://git.example.test/gitlab/Team/API.git",
+        "https://git.example.test/gitlab/TEAM/api",
+    ] {
+        assert!(
+            provider_clone_url_names_repository(url, &self_managed, "team", "api"),
+            "{url}"
+        );
+    }
+    assert!(provider_clone_url_names_repository(
+        "https://git.example.test/gitlab/Group/Sub/API.git",
+        &self_managed,
+        "group/sub",
+        "api"
+    ));
+    // The mount path, the origin and the repository are still exact: another
+    // repository, another prefix or another host is refused.
+    for url in [
+        "https://git.example.test/GitLab/team/api.git",
+        "https://git.example.test/team/api.git",
+        "https://git.example.test/gitlab/other/team/api.git",
+        "https://git.example.test/gitlab/team/other.git",
+        "https://git.example.test/gitlab/team/api.git/extra",
+        "https://git.example.test/gitlab/team/api.git?x=1",
+        "https://elsewhere.example/gitlab/Team/API.git",
+        "http://git.example.test/gitlab/Team/API.git",
+    ] {
+        assert!(
+            !provider_clone_url_names_repository(url, &self_managed, "team", "api"),
+            "{url}"
+        );
+    }
+    // Only GitLab's answer is compared without case: a self-hosted Bitbucket
+    // Server's answer, and a generic server's stored URL, stay exact.
+    for provider in [
+        git_provider("bitbucket", Some("https://git.example.test")),
+        git_provider("generic", Some("https://git.example.test")),
+    ] {
+        assert!(
+            !provider_clone_url_names_repository(
+                "https://git.example.test/Acme/API.git",
+                &provider,
+                "acme",
+                "api"
+            ),
+            "{}",
+            provider.provider_type
+        );
     }
 
     // A base path is matched exactly on a case-sensitive server too.
