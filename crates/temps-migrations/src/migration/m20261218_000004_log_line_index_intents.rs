@@ -8,6 +8,11 @@
 //! into a new forget once the write is over (or, if the reindexer stopped,
 //! once the deadline passes), and is dropped for a chunk that is still live.
 //!
+//! Each write attempt has a row of its own (`id`), not one per chunk: two
+//! reindexers (two servers on one database) can write the same chunk at
+//! once, and the one that finishes first must settle only its own intent,
+//! leaving the other's in place until that write is over too.
+//!
 //! Intents get a table of their own rather than a future-dated row in
 //! `log_line_forget_backlog`: a server of the previous release forgets every
 //! backlog row it finds, without looking at the time or at whether the
@@ -31,7 +36,8 @@ impl MigrationTrait for Migration {
             .get_connection()
             .execute_unprepared(
                 "CREATE TABLE IF NOT EXISTS log_line_index_intents (\
-                    chunk_seq BIGINT PRIMARY KEY, \
+                    id BIGSERIAL PRIMARY KEY, \
+                    chunk_seq BIGINT NOT NULL, \
                     deadline TIMESTAMPTZ NOT NULL)",
             )
             .await?;

@@ -1169,7 +1169,7 @@ impl ManifestRepo {
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) \
                  SELECT seq FROM log_chunks WHERE id = $1 \
-                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at) \
                  RETURNING chunk_seq",
                 [Value::from(id)],
             ))
@@ -1217,7 +1217,7 @@ impl ManifestRepo {
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) \
                  SELECT seq FROM log_chunks WHERE id = $1 \
-                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at) \
                  RETURNING chunk_seq",
                 [Value::from(id)],
             ))
@@ -1586,41 +1586,52 @@ impl ManifestRepo {
     /// Record, before the reindexer writes chunk `seq`'s rows, that the
     /// chunk must be forgotten if it turns out not to be live once the write
     /// is over: a withdrawal, purge or retention may tombstone it, and have
-    /// its forget run, before those rows land. [`Self::finish_index_write`]
-    /// settles the intent; if that never runs (a database error, a stop),
-    /// the forget sweeper settles it after [`INDEX_WRITE_DEADLINE`], by which
-    /// time the write has landed or failed
+    /// its forget run, before those rows land. Returns the intent's id, which
+    /// [`Self::finish_index_write`] takes to settle it; if that never runs (a
+    /// database error, a stop), the forget sweeper settles it after
+    /// [`INDEX_WRITE_DEADLINE`], by which time the write has landed or failed
     /// ([`Self::settle_abandoned_index_intents`]).
+    ///
+    /// Every attempt records an intent of its own. Two reindexers (two
+    /// servers on one database) may write the same chunk at once: if they
+    /// shared one, the first to finish would settle it while the other's
+    /// rows were still landing, and a withdrawal after that, with the other
+    /// stopped before it settled, would leave those rows with no forget owed.
     ///
     /// The intent is kept in `log_line_index_intents`, not as a future-dated
     /// forget request: the forget sweeper of an older release, still running
     /// during a rolling upgrade or back after a rollback, forgets every
     /// request it finds, and would hide the lines of a chunk that is live.
-    pub async fn record_index_intent(&self, seq: i64) -> Result<(), LogAggregatorError> {
-        self.db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
+    pub async fn record_index_intent(&self, seq: i64) -> Result<i64, LogAggregatorError> {
+        let rows = self
+            .query_all(
                 "INSERT INTO log_line_index_intents (chunk_seq, deadline) \
-                 VALUES ($1, now() + make_interval(secs => $2)) \
-                 ON CONFLICT (chunk_seq) DO UPDATE \
-                     SET deadline = GREATEST(log_line_index_intents.deadline, EXCLUDED.deadline)",
-                [seq.into(), (INDEX_WRITE_DEADLINE.as_secs() as f64).into()],
-            ))
-            .await
-            .map_err(LogAggregatorError::Database)?;
-        Ok(())
+                 VALUES ($1, now() + make_interval(secs => $2)) RETURNING id"
+                    .to_string(),
+                vec![seq.into(), (INDEX_WRITE_DEADLINE.as_secs() as f64).into()],
+            )
+            .await?;
+        let row = rows.first().ok_or_else(|| {
+            LogAggregatorError::Database(sea_orm::DbErr::RecordNotFound(format!(
+                "recording a line index write intent for chunk {seq} returned no id"
+            )))
+        })?;
+        Ok(row.try_get::<i64>("", "id")?)
     }
 
-    /// Settle chunk `seq`'s write intent ([`Self::record_index_intent`]) once
-    /// the reindexer's write is over, and return whether the chunk is still
-    /// live. A live chunk's intent is dropped, and the chunk marked indexed
-    /// if `rows_written`. For a chunk tombstoned meanwhile the intent becomes
-    /// a forget request made now, after the rows landed, so a forget that
-    /// starts from here on covers them. Under the chunk's row lock, so a
-    /// withdrawal committing at the same moment is seen either way.
+    /// Settle the write intent `intent` ([`Self::record_index_intent`]) of
+    /// chunk `seq` once the reindexer's write is over, and return whether the
+    /// chunk is still live. A live chunk's intent is dropped, and the chunk
+    /// marked indexed if `rows_written`. For a chunk tombstoned meanwhile the
+    /// intent becomes a forget request made now, after the rows landed, so a
+    /// forget that starts from here on covers them. Under the chunk's row
+    /// lock, so a withdrawal committing at the same moment is seen either
+    /// way. Only this attempt's intent is settled: another attempt writing
+    /// the same chunk keeps its own.
     pub async fn finish_index_write(
         &self,
         seq: i64,
+        intent: i64,
         rows_written: bool,
     ) -> Result<bool, LogAggregatorError> {
         let txn = self.db.begin().await?;
@@ -1642,15 +1653,15 @@ impl ManifestRepo {
             txn.execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO log_line_forget_backlog (chunk_seq) VALUES ($1) \
-                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now()",
+                 ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at)",
                 [seq.into()],
             ))
             .await?;
         }
         txn.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "DELETE FROM log_line_index_intents WHERE chunk_seq = $1",
-            [seq.into()],
+            "DELETE FROM log_line_index_intents WHERE id = $1",
+            [intent.into()],
         ))
         .await?;
         txn.commit().await?;
@@ -1671,10 +1682,10 @@ impl ManifestRepo {
                      RETURNING chunk_seq), \
                  owed AS ( \
                      INSERT INTO log_line_forget_backlog (chunk_seq) \
-                     SELECT d.chunk_seq FROM due d \
+                     SELECT DISTINCT d.chunk_seq FROM due d \
                      WHERE NOT EXISTS (SELECT 1 FROM log_chunks c \
                                        WHERE c.seq = d.chunk_seq AND c.deleted_at IS NULL) \
-                     ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = now() \
+                     ON CONFLICT (chunk_seq) DO UPDATE SET requested_at = GREATEST(log_line_forget_backlog.requested_at, EXCLUDED.requested_at) \
                      RETURNING chunk_seq) \
                  SELECT COUNT(*)::bigint AS n FROM due"
                     .to_string(),
@@ -2539,7 +2550,8 @@ mod tests {
         // A forget starts, and is delayed before it confirms; meanwhile rows
         // written for the deleted chunk land and it is requested again.
         let earlier = repo.forget_clock().await.unwrap();
-        assert!(!repo.finish_index_write(seq, true).await.unwrap());
+        let intent = repo.record_index_intent(seq).await.unwrap();
+        assert!(!repo.finish_index_write(seq, intent, true).await.unwrap());
         repo.resolve_forgets(&[seq], earlier).await.unwrap();
         assert!(
             repo.pending_forgets(10).await.unwrap().contains(&seq),
@@ -2549,6 +2561,123 @@ mod tests {
         let later = repo.forget_clock().await.unwrap();
         repo.resolve_forgets(&[seq], later).await.unwrap();
         assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+    }
+
+    /// When `seq`'s forget was last requested.
+    async fn forget_requested_at(repo: &ManifestRepo, seq: i64) -> DateTime<Utc> {
+        repo.query_all(
+            "SELECT requested_at FROM log_line_forget_backlog WHERE chunk_seq = $1".to_string(),
+            vec![seq.into()],
+        )
+        .await
+        .unwrap()
+        .first()
+        .map(|row| row.try_get::<DateTime<Utc>>("", "requested_at").unwrap())
+        .unwrap()
+    }
+
+    /// A forget request is never renewed to an earlier time. A transaction
+    /// that started before a later renewal (rows that landed after a forget
+    /// ran) and commits after it would otherwise move the request back to
+    /// its own start, and the delayed confirmation of that forget would drop
+    /// the request it does not cover. Every path that renews a request keeps
+    /// the later time: a withdrawal, a merged chunk's withdrawal, a finished
+    /// reindex write and a settled abandoned one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_renewed_forget_request_never_moves_back() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping forget renewal test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("forget renewal test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_014, "container-forget-renewal");
+        let seq = repo.insert(&meta).await.unwrap();
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        // A renewal that committed first, from a transaction that started
+        // after the ones below.
+        repo.query_all(
+            "UPDATE log_line_forget_backlog SET requested_at = now() + interval '1 hour' \
+             WHERE chunk_seq = $1 RETURNING chunk_seq"
+                .to_string(),
+            vec![seq.into()],
+        )
+        .await
+        .unwrap();
+        let renewed = forget_requested_at(&repo, seq).await;
+
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        assert_eq!(forget_requested_at(&repo, seq).await, renewed, "withdraw");
+        assert_eq!(
+            repo.withdraw_merge(meta.id).await.unwrap(),
+            MergeWithdrawal::Withdrawn(seq)
+        );
+        assert_eq!(
+            forget_requested_at(&repo, seq).await,
+            renewed,
+            "withdraw_merge"
+        );
+        let intent = repo.record_index_intent(seq).await.unwrap();
+        assert!(!repo.finish_index_write(seq, intent, true).await.unwrap());
+        assert_eq!(
+            forget_requested_at(&repo, seq).await,
+            renewed,
+            "finish_index_write"
+        );
+        repo.record_index_intent(seq).await.unwrap();
+        pass_intent_deadlines(&repo).await;
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert_eq!(
+            forget_requested_at(&repo, seq).await,
+            renewed,
+            "settle_abandoned_index_intents"
+        );
+    }
+
+    /// Two reindexers writing one chunk at once each settle only their own
+    /// write intent. The first to finish, with the chunk still live, leaves
+    /// the other's in place; the chunk is withdrawn and its forget runs
+    /// before the other's rows land, and that reindexer stops before it
+    /// settles. Its intent still turns into a forget request once its
+    /// deadline passes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn each_write_attempt_settles_only_its_own_intent() {
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping write intent test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("write intent test database setup failed: {error}"),
+        };
+        let repo = ManifestRepo::new(db.connection_arc());
+        let meta = test_chunk_meta(990_015, "container-write-intent-twice");
+        let seq = repo.insert(&meta).await.unwrap();
+        let first = repo.record_index_intent(seq).await.unwrap();
+        let second = repo.record_index_intent(seq).await.unwrap();
+        assert_ne!(first, second);
+        assert!(repo.finish_index_write(seq, first, true).await.unwrap());
+
+        assert_eq!(repo.withdraw(meta.id).await.unwrap(), Some(seq));
+        let at = repo.forget_clock().await.unwrap();
+        repo.resolve_forgets(&[seq], at).await.unwrap();
+        assert!(!repo.pending_forgets(10).await.unwrap().contains(&seq));
+
+        pass_intent_deadlines(&repo).await;
+        assert_eq!(repo.settle_abandoned_index_intents().await.unwrap(), 1);
+        assert!(
+            repo.pending_forgets(10).await.unwrap().contains(&seq),
+            "the second write's rows are still owed a forget"
+        );
     }
 
     /// How the forget sweeper of the release before write intents picks

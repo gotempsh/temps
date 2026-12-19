@@ -130,7 +130,7 @@ impl ReindexService {
         // Durable before any row is written: if the chunk is withdrawn
         // while they are, the obligation to forget them outlives a failed
         // liveness check below, or a stop.
-        self.manifests.record_index_intent(m.seq).await?;
+        let intent = self.manifests.record_index_intent(m.seq).await?;
         let outcome = match tokio::time::timeout(
             INDEX_WRITE_TIMEOUT,
             self.line_index.index_chunk(m.seq, &m.labels, &segments),
@@ -148,7 +148,7 @@ impl ReindexService {
         let rows_written = matches!(outcome, IndexOutcome::Indexed);
         if self
             .manifests
-            .finish_index_write(m.seq, rows_written)
+            .finish_index_write(m.seq, intent, rows_written)
             .await?
         {
             return Ok(rows_written.then_some(count));
