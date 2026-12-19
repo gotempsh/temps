@@ -197,7 +197,7 @@ impl CompactionReport {
 pub struct ReconcileReport {
     pub adopted: u64,
     /// Merged chunks' objects with no manifest left unadopted, since live
-    /// chunks still cover their span.
+    /// chunks still lie within their span.
     pub unadopted_merges: u64,
     pub tombstoned: u64,
     pub failed: u64,
@@ -206,8 +206,8 @@ pub struct ReconcileReport {
 /// What [`CompactorService::adopt`] did with an object no manifest names.
 enum Adoption {
     Adopted,
-    /// A merged chunk's object, left unadopted while live chunks cover its
-    /// span.
+    /// A merged chunk's object, left unadopted while live chunks lie within
+    /// its span.
     Deferred(UnadoptedMerge),
 }
 
@@ -1172,8 +1172,8 @@ impl CompactorService {
     /// §8a.3). Objects without a manifest — a crash between PUT and commit,
     /// or a restored/older Postgres — are re-adopted from their own footer
     /// (the file is self-describing). A merged chunk's object is adopted
-    /// only once no live chunk of its container covers any of its time
-    /// span ([`Self::adopt`]). Live manifests whose object no longer
+    /// only once no live chunk of its container lies within its time span
+    /// ([`Self::adopt`]). Live manifests whose object no longer
     /// exists are tombstoned so searches skip them instead of failing, but
     /// only when the store's listing worked and holds an older live chunk,
     /// or a merged chunk's unadopted object that covers it.
@@ -1393,15 +1393,18 @@ impl CompactorService {
 
     /// Insert a manifest for an object from its footer alone, and say
     /// whether it did. A merged chunk's object with no row is left alone
-    /// (`false`) while a live chunk of its container overlaps its time span:
-    /// a merge that stopped before its row committed (or is committing it
+    /// while a live chunk of its container lies within its time span: a
+    /// merge that stopped before its row committed (or is committing it
     /// right now) never retired its sources, which hold every one of its
     /// lines, and adopted, it would serve each line twice, and the next
     /// compaction would store them twice. Its row alone records those
-    /// sources, so the span is the test. Once no live chunk covers it (a
-    /// Postgres restored from before the merge, whose sources' objects GC
-    /// has deleted since), it is the only copy and is adopted. It is never
-    /// deleted here.
+    /// sources, so the span is the test: a merged chunk spans its sources'
+    /// lines, so each source lies within it. A live chunk that only overlaps
+    /// it cannot be one of them: with late events two merges over different
+    /// sources overlap, and once one of them is adopted after a restore the
+    /// other must be too. Once no live chunk lies within it (a Postgres
+    /// restored from before the merge, whose sources' objects GC has deleted
+    /// since), it is the only copy and is adopted. It is never deleted here.
     async fn adopt(&self, key: &str) -> Result<Adoption, LogAggregatorError> {
         // Adoption is rare, so reading the whole object is fine.
         let bytes = self.storage.read_chunk(key).await?;
@@ -1452,13 +1455,13 @@ impl CompactorService {
         if is_merged_chunk_key(key)
             && self
                 .manifests
-                .live_chunk_overlaps(&l.container_id, l.started_at, l.ended_at)
+                .live_chunk_within(&l.container_id, l.started_at, l.ended_at)
                 .await?
         {
             debug!(
                 storage_key = key,
                 container_id = l.container_id,
-                "reconcile: a merged chunk with no manifest overlaps live chunks; not adopted"
+                "reconcile: live chunks lie within a merged chunk with no manifest; not adopted"
             );
             return Ok(Adoption::Deferred(UnadoptedMerge {
                 container_id: l.container_id.clone(),

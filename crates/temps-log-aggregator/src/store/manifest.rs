@@ -1512,8 +1512,9 @@ impl ManifestRepo {
         Ok((total.max(0) as u64, seqs))
     }
 
-    /// Whether a live chunk of `container_id` overlaps `[start, end]`.
-    pub async fn live_chunk_overlaps(
+    /// Whether a live chunk of `container_id` lies within `[start, end]`,
+    /// as every source of a merged chunk spanning it does.
+    pub async fn live_chunk_within(
         &self,
         container_id: &str,
         start: DateTime<Utc>,
@@ -1523,7 +1524,7 @@ impl ManifestRepo {
             .query_all(
                 "SELECT 1 AS one FROM log_chunks \
                  WHERE deleted_at IS NULL AND container_id = $1 \
-                   AND started_at <= $3 AND ended_at >= $2 \
+                   AND started_at >= $2 AND ended_at <= $3 \
                  LIMIT 1"
                     .to_string(),
                 vec![container_id.into(), start.into(), end.into()],

@@ -475,6 +475,17 @@ struct SwapFixture {
 
 impl SwapFixture {
     async fn new(container: &str) -> Option<Self> {
+        Self::build(container, false).await
+    }
+
+    /// [`Self::new`], with one late event in the second chunk: its time
+    /// falls among the third chunk's lines, so a merge of the first two
+    /// chunks overlaps a merge of the last two. 201 lines in all.
+    async fn with_late_line(container: &str) -> Option<Self> {
+        Self::build(container, true).await
+    }
+
+    async fn build(container: &str, late_line: bool) -> Option<Self> {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
@@ -499,13 +510,20 @@ impl SwapFixture {
         .await
         .unwrap();
         let (start, end) = CompactorService::previous_day(Utc::now());
-        let mut ts = start + chrono::Duration::hours(4);
+        let first = start + chrono::Duration::hours(4);
+        let mut ts = first;
         let mut n = 0usize;
-        for _ in 0..4 {
+        for chunk in 0..4 {
             for _ in 0..50 {
                 ts += chrono::Duration::milliseconds(3);
                 n += 1;
                 writer.write_line(line(container, ts, n)).await.unwrap();
+            }
+            if late_line && chunk == 1 {
+                // The third chunk's lines run from 303 to 450 ms.
+                n += 1;
+                let late = first + chrono::Duration::milliseconds(400);
+                writer.write_line(line(container, late, n)).await.unwrap();
             }
             writer.flush_all().await;
         }
@@ -529,14 +547,18 @@ impl SwapFixture {
     }
 
     async fn group(&self) -> MergeGroup {
+        self.group_of(&self.sources).await
+    }
+
+    async fn group_of(&self, sources: &[Manifest]) -> MergeGroup {
         let compactor = self.compactor();
         let mut lines = Vec::new();
-        for m in &self.sources {
+        for m in sources {
             lines.extend(compactor.read_all(m).await.unwrap());
         }
         MergeGroup {
-            identity: identity_of(&self.sources[0]),
-            sources: self.sources.clone(),
+            identity: identity_of(&sources[0]),
+            sources: sources.to_vec(),
             lines,
             resident: 0,
         }
@@ -1358,6 +1380,120 @@ async fn reconcile_recovers_a_merged_chunk_whose_sources_a_restore_brought_back(
     );
     assert_eq!(fx.live().await.len(), 1);
     assert_eq!(fx.live_lines().await, 200, "every line readable, once");
+}
+
+/// A store that lists its objects in the reverse of `inner`'s order.
+struct ListedInReverse {
+    inner: Arc<dyn LogStorage>,
+}
+
+#[async_trait::async_trait]
+impl LogStorage for ListedInReverse {
+    async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
+        self.inner.write_chunk(key, data).await
+    }
+
+    async fn read_chunk(&self, key: &str) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk(key).await
+    }
+
+    async fn read_chunk_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: Option<u64>,
+    ) -> Result<Vec<u8>, LogAggregatorError> {
+        self.inner.read_chunk_range(key, start, end).await
+    }
+
+    async fn list_chunks(&self, prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
+        let mut keys = self.inner.list_chunks(prefix).await?;
+        keys.reverse();
+        Ok(keys)
+    }
+
+    async fn delete_chunk(&self, key: &str) -> Result<(), LogAggregatorError> {
+        self.inner.delete_chunk(key).await
+    }
+
+    async fn chunk_exists(&self, key: &str) -> Result<bool, LogAggregatorError> {
+        self.inner.chunk_exists(key).await
+    }
+}
+
+/// With late events, two merges over different sources overlap in time. A
+/// Postgres restored from before both, whose sources' objects GC has
+/// deleted since, leaves only the two merged objects. Both are adopted,
+/// whichever the store lists first: the one adopted first overlaps the
+/// other, but is none of its sources, which all lie within a merged
+/// chunk's span.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restore_adopts_both_of_two_overlapping_merged_chunks() {
+    for (container, reversed) in [
+        ("swap-restore-overlap-ab-44", false),
+        ("swap-restore-overlap-ba-44", true),
+    ] {
+        let Some(fx) = SwapFixture::with_late_line(container).await else {
+            return;
+        };
+        let conn = fx.db.connection_arc();
+        conn.execute_unprepared(
+            "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'test: the row is not in the restored database'; END $$; \
+             CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+             FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+             EXECUTE FUNCTION test_refuse_merged_row()",
+        )
+        .await
+        .unwrap();
+        let earlier = fx
+            .compactor()
+            .merge_group(fx.group_of(&fx.sources[..2]).await)
+            .await;
+        let later = fx
+            .compactor()
+            .merge_group(fx.group_of(&fx.sources[2..]).await)
+            .await;
+        conn.execute_unprepared(
+            "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+             DROP FUNCTION test_refuse_merged_row()",
+        )
+        .await
+        .unwrap();
+        assert!(earlier.is_err() && later.is_err(), "{earlier:?} {later:?}");
+        for m in &fx.sources {
+            fx.storage.delete_chunk(&m.storage_key).await.unwrap();
+        }
+        assert_eq!(fx.storage.list_chunks("logs/").await.unwrap().len(), 2);
+
+        let storage: Arc<dyn LogStorage> = if reversed {
+            Arc::new(ListedInReverse {
+                inner: fx.storage.clone(),
+            })
+        } else {
+            fx.storage.clone()
+        };
+        let compactor = CompactorService::new(fx.manifests.clone(), storage, None);
+        let report = compactor.reconcile_once().await;
+        assert_eq!(
+            (report.tombstoned, report.unadopted_merges, report.failed),
+            (4, 2, 0),
+            "reversed {reversed}: {report:?}"
+        );
+        let report = compactor.reconcile_once().await;
+        assert_eq!(
+            (report.adopted, report.unadopted_merges, report.failed),
+            (2, 0, 0),
+            "reversed {reversed}: {report:?}"
+        );
+        assert_eq!(fx.live().await.len(), 2, "reversed {reversed}");
+        assert_eq!(
+            fx.live_lines().await,
+            201,
+            "reversed {reversed}: every line readable, once"
+        );
+    }
 }
 
 /// Storage whose reads of one key fail as an outage would, while the object
