@@ -1205,13 +1205,16 @@
       },
       {
         "type": "object",
-        "required": [
-          "domain",
-          "type"
-        ],
         "properties": {
           "domain": {
             "type": "string"
+          },
+          "domain_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "type": {
             "type": "string",
@@ -1219,7 +1222,11 @@
               "certificate"
             ]
           }
-        }
+        },
+        "required": [
+          "domain",
+          "type"
+        ]
       },
       {
         "type": "object",

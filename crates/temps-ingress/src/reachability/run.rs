@@ -350,8 +350,9 @@ pub trait RunOps: Send + Sync {
         listener: Listener,
     ) -> Result<CertificateState, String>;
     /// Creates the certificate's record, validated by `challenge`
-    /// (`http-01` or `dns-01`); issuing it is [`Self::finish_certificate`].
-    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String>;
+    /// (`http-01` or `dns-01`), and returns its id, which undo deletes by;
+    /// issuing it is [`Self::finish_certificate`].
+    async fn start_certificate(&self, host: &str, challenge: &str) -> Result<i32, String>;
     /// Issues it over `challenge`: for `dns-01` Temps publishes the
     /// challenge record through the zone's DNS provider, waits until public
     /// resolvers see it, then has it validated and removes it again.
@@ -361,7 +362,10 @@ pub trait RunOps: Send + Sync {
         email: &str,
         challenge: &str,
     ) -> Result<(), String>;
-    async fn delete_certificate(&self, host: &str) -> Result<(), String>;
+    /// Undo of a certificate record the run created: the row with id
+    /// `domain_id` only (or, for a journal that never kept it, the row stored
+    /// with exactly `host`), and only while it is still the run's.
+    async fn delete_certificate(&self, host: &str, domain_id: Option<i32>) -> Result<(), String>;
     async fn resolve(&self, host: &str) -> Vec<IpAddr>;
     async fn reachability(&self, host: &str) -> AddressReachability;
     /// Who `host` is for now, on the environment it is attached to.
@@ -2335,16 +2339,19 @@ impl Runner<'_> {
                         Err(hold) => return hold.into(),
                         Ok(Begin::Have(_)) => {}
                         Ok(Begin::Go) => {
-                            if let Err(error) =
-                                self.ops.start_certificate(&address, challenge).await
-                            {
-                                self.finish_failed(&intent, true).await;
-                                return Outcome::Failed(error);
-                            }
+                            let domain_id =
+                                match self.ops.start_certificate(&address, challenge).await {
+                                    Ok(id) => id,
+                                    Err(error) => {
+                                        self.finish_failed(&intent, true).await;
+                                        return Outcome::Failed(error);
+                                    }
+                                };
                             self.finish(
                                 &intent.key(input.run_id),
                                 Some(RunResource::Certificate {
                                     domain: address.clone(),
+                                    domain_id: Some(domain_id),
                                 }),
                             )
                             .await;
@@ -3303,7 +3310,9 @@ pub async fn undo(
                 RunResource::HttpPolicy {
                     hostname, before, ..
                 } => ops.set_http_policy(hostname, *before).await,
-                RunResource::Certificate { domain } => ops.delete_certificate(domain).await,
+                RunResource::Certificate { domain, domain_id } => {
+                    ops.delete_certificate(domain, *domain_id).await
+                }
                 // Only a provider removes its own resources.
                 RunResource::TailscaleServe { .. }
                 | RunResource::TailscaleService { .. }
@@ -3385,6 +3394,9 @@ mod tests {
         PermissionCheck, PermissionState, TokenCheckResult, TokenPermission,
     };
     use temps_entities::tailnet_serve_entries::{REPORT_APPLIED, REPORT_CONFLICT};
+
+    /// The id the fake gives the certificate record a run creates.
+    const FAKE_CERTIFICATE_ROW: i32 = 70;
 
     /// [`super::decide`] with the providers every test run has.
     fn decide(
@@ -3731,9 +3743,10 @@ mod tests {
             self.log(format!("certificate_state {listener:?}"));
             Ok(self.certificate)
         }
-        async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<(), String> {
+        async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<i32, String> {
             self.log(format!("challenge {challenge}"));
             self.result("start_certificate")
+                .map(|()| FAKE_CERTIFICATE_ROW)
         }
         async fn finish_certificate(
             &self,
@@ -3744,8 +3757,12 @@ mod tests {
             self.log(format!("issue over {challenge}"));
             self.result("finish_certificate")
         }
-        async fn delete_certificate(&self, host: &str) -> Result<(), String> {
-            self.log(format!("delete_certificate {host}"));
+        async fn delete_certificate(
+            &self,
+            host: &str,
+            domain_id: Option<i32>,
+        ) -> Result<(), String> {
+            self.log(format!("delete_certificate {host} {domain_id:?}"));
             Ok(())
         }
         async fn resolve(&self, _host: &str) -> Vec<IpAddr> {
@@ -5711,7 +5728,8 @@ mod tests {
                     content: Some("203.0.113.5".into()),
                 },
                 RunResource::Certificate {
-                    domain: "myapp.example.com".into()
+                    domain: "myapp.example.com".into(),
+                    domain_id: Some(FAKE_CERTIFICATE_ROW),
                 },
             ]
         );

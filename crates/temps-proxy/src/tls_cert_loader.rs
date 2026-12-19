@@ -612,10 +612,22 @@ impl CertificateLoader {
         &self,
         domain: &str,
     ) -> Result<Option<(CachedKeyType, Vec<Vec<u8>>, Vec<u8>)>> {
-        let domain_entity = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(domain))
-            .one(self.db.as_ref())
-            .await?;
+        // The row the name means by the rule every writer uses
+        // (`domains::find_by_name`): the canonical row, else the one legacy
+        // row stored with other capitals, so a certificate imported or
+        // issued onto such a row is served. Several legacy rows serve none.
+        let domain_entity = match domains::find_by_name(self.db.as_ref(), domain).await? {
+            domains::NameMatch::One(row) => Some(row),
+            domains::NameMatch::None => None,
+            domains::NameMatch::Ambiguous { first, second } => {
+                warn!(
+                    "No certificate served for {}: several stored domains ({} and {}) differ \
+                     from it only in case and none is stored as its lowercase form",
+                    domain, first, second
+                );
+                None
+            }
+        };
 
         if let Some(domain_row) = domain_entity {
             if let (Some(cert_pem), Some(encrypted_key_pem)) =

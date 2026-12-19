@@ -118,8 +118,13 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// `host` as the request named it; it is looked up by its canonical
+    /// form, the form the snapshot is keyed by.
     fn get(&self, host: &str, token: &str) -> Option<String> {
-        self.challenges.get(host)?.get(token).cloned()
+        self.challenges
+            .get(&domains::normalize_name(host))?
+            .get(token)
+            .cloned()
     }
 }
 
@@ -259,8 +264,12 @@ impl AcmeChallengeCache {
                 }
                 let mut challenges: HashMap<String, HashMap<String, String>> = HashMap::new();
                 for challenge in pending {
+                    // Keyed by the canonical name: a row written before
+                    // names were normalized keeps its capitals
+                    // (`App.Example.com`), while the validation request
+                    // names the host in lowercase.
                     challenges
-                        .entry(challenge.domain)
+                        .entry(domains::normalize_name(&challenge.domain))
                         .or_default()
                         .insert(challenge.token, challenge.key_authorization);
                 }
@@ -352,6 +361,40 @@ mod tests {
             token: token.to_string(),
             key_authorization: format!("{token}.thumbprint"),
         }
+    }
+
+    /// A challenge published on a row stored before names were normalized
+    /// (`App.Example.TEST`) answers the validation request, which names
+    /// the host in lowercase; a different host's token never does.
+    #[tokio::test]
+    async fn a_challenge_on_a_legacy_capitalized_row_answers_the_lowercase_host() {
+        let cache = AcmeChallengeCache::with_pending_for_tests(vec![
+            challenge("App.Example.TEST", "legacy-token"),
+            challenge("other.example.test", "other-token"),
+        ]);
+        assert_eq!(
+            cache
+                .lookup("app.example.test", "legacy-token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-token.thumbprint")
+        );
+        assert_eq!(
+            cache
+                .lookup("App.Example.TEST.", "legacy-token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("legacy-token.thumbprint")
+        );
+        assert_eq!(
+            cache
+                .lookup("app.example.test", "other-token")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     fn policy() -> ReloadPolicy {

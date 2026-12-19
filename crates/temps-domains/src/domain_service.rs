@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use std::sync::Arc;
 use temps_core::acme_order_budget::AcmeOrderBudget;
@@ -1679,24 +1679,22 @@ impl DomainService {
     ///
     /// The row is resolved to at most one, then deleted by its primary key:
     ///
-    /// 1. the row stored under the canonical form of `domain_name`
-    ///    ([`normalize_domain_name`]), so `App.Example.com` deletes the
-    ///    `app.example.com` row `create_domain` stored;
-    /// 2. only if there is none, the row stored with exactly `domain_name`
-    ///    (a row written before names were normalized keeps its capitals).
+    /// 1. the row stored with exactly `domain_name`, so a legacy row kept
+    ///    with its capitals (`App.Example.com`) is deleted by that spelling
+    ///    even when an `app.example.com` row exists too;
+    /// 2. only if there is none, the row stored under the canonical form of
+    ///    `domain_name` ([`normalize_domain_name`]), so `App.Example.com`
+    ///    deletes the `app.example.com` row `create_domain` stored.
     ///
-    /// Case is never folded beyond that. When a canonical row and a legacy
-    /// capitalized row coexist, the canonical row is the target; the legacy
-    /// row is reached only by its exact spelling once no canonical row is
-    /// left. A retried delete under any other spelling, such as the
-    /// canonical one, is `NotFound` and never removes another
-    /// capitalization variant or its certificate.
+    /// Case is never folded beyond that: a name never reaches a legacy row
+    /// stored with other capitals than its own, so a retried delete under the
+    /// canonical spelling is `NotFound` and leaves such a row alone.
     pub async fn delete_domain(&self, domain_name: &str) -> Result<(), DomainServiceError> {
         info!("Deleting domain: {}", domain_name);
 
         let canonical = normalize_domain_name(domain_name);
         let mut domain = None;
-        for name in [canonical.as_str(), domain_name] {
+        for name in [domain_name, canonical.as_str()] {
             if name.is_empty() {
                 continue;
             }
@@ -1725,6 +1723,65 @@ impl DomainService {
 
         info!("Domain deleted successfully: {}", domain_name);
         Ok(())
+    }
+
+    /// Delete the `domains` row a caller created itself, and nothing else:
+    /// the row with id `domain_id` (or, for a caller that never kept the id,
+    /// the row stored with exactly `name`), together with the certificates
+    /// stored under that row's exact name.
+    ///
+    /// A primary key is never reused, so a row someone created later under
+    /// any spelling of `name` is never reached. The row is left alone, and
+    /// [`CreatedDomainRemoval::Replaced`] says why, when it is no longer the
+    /// one the caller made: its name changed, or it now holds an imported
+    /// certificate (`verification_method = manual`), which replaced the one
+    /// the caller ordered. A row already gone is
+    /// [`CreatedDomainRemoval::AlreadyGone`].
+    pub async fn delete_created_domain(
+        &self,
+        domain_id: Option<i32>,
+        name: &str,
+    ) -> Result<CreatedDomainRemoval, DomainServiceError> {
+        let txn = self.db.begin().await?;
+        let row = match domain_id {
+            Some(id) => domains::Entity::find_by_id(id).one(&txn).await?,
+            None => {
+                domains::Entity::find()
+                    .filter(domains::Column::Domain.eq(name))
+                    .one(&txn)
+                    .await?
+            }
+        };
+        let Some(row) = row else {
+            return Ok(CreatedDomainRemoval::AlreadyGone);
+        };
+        if normalize_domain_name(&row.domain) != normalize_domain_name(name) {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!("it is now named {} instead of {name}", row.domain),
+            });
+        }
+        if row.verification_method == "manual" {
+            return Ok(CreatedDomainRemoval::Replaced {
+                domain_id: row.id,
+                reason: format!(
+                    "it now holds a certificate imported for {} after it was created",
+                    row.domain
+                ),
+            });
+        }
+        domains::Entity::delete_by_id(row.id).exec(&txn).await?;
+        tls_acme_certificates::Entity::delete_many()
+            .filter(tls_acme_certificates::Column::Domain.eq(row.domain.as_str()))
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        info!(
+            domain_id = row.id,
+            domain = %row.domain,
+            "Deleted the domain row its creator asked to remove"
+        );
+        Ok(CreatedDomainRemoval::Deleted { domain_id: row.id })
     }
 
     /// Cancel an existing ACME order for a domain and allow creating a new one
@@ -2716,56 +2773,33 @@ impl DomainService {
     }
 }
 
-/// Find the `domains` row a caller means by `name`, the way every by-name
-/// lookup resolves it:
+/// Find the `domains` row a caller means by `name`, by the one rule the
+/// proxy, ACME challenge publishing, certificate import and reachability
+/// share ([`temps_entities::domains::find_by_name`]):
 ///
-/// 1. the row stored with exactly `name` (rows written before names were
-///    normalized keep their original spelling and stay reachable by it);
-/// 2. the row stored under the canonical form of `name`
+/// 1. the row stored under the canonical form of `name`
 ///    ([`normalize_domain_name`]), so `App.Example.com` finds the
 ///    `app.example.com` row `create_domain` wrote;
-/// 3. the one row whose name equals the canonical form ignoring case (a
-///    legacy `APP.example.com` row asked for as `App.Example.com`).
+/// 2. else the one row whose name equals it ignoring case (a legacy
+///    `App.Example.com` row written before names were normalized).
 ///
-/// Several rows matching step 3 is refused rather than guessed: acting on
-/// the wrong row would order or replace another domain's certificate.
+/// Several legacy rows and no canonical one is refused rather than guessed:
+/// acting on the wrong row would order or replace another domain's
+/// certificate, and the proxy serves none of them either.
 pub async fn find_domain_row_by_name<C: sea_orm::ConnectionTrait>(
     db: &C,
     name: &str,
 ) -> Result<Option<domains::Model>, DomainServiceError> {
-    if let Some(row) = domains::Entity::find()
-        .filter(domains::Column::Domain.eq(name))
-        .one(db)
-        .await?
-    {
-        return Ok(Some(row));
-    }
-    let canonical = normalize_domain_name(name);
-    if canonical.is_empty() {
-        return Ok(None);
-    }
-    if canonical != name {
-        if let Some(row) = domains::Entity::find()
-            .filter(domains::Column::Domain.eq(canonical.as_str()))
-            .one(db)
-            .await?
-        {
-            return Ok(Some(row));
+    match domains::find_by_name(db, name).await? {
+        domains::NameMatch::None => Ok(None),
+        domains::NameMatch::One(row) => Ok(Some(row)),
+        domains::NameMatch::Ambiguous { first, second } => {
+            Err(DomainServiceError::InvalidDomain(format!(
+                "Domain name {name} matches several stored domains ({first} and {second}, \
+                 maybe more) and none is stored as {}; remove the duplicate by its id",
+                normalize_domain_name(name)
+            )))
         }
-    }
-    let mut variants = domains::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(domains::Column::Domain))).eq(canonical.as_str()))
-        .order_by_asc(domains::Column::Id)
-        .limit(2)
-        .all(db)
-        .await?;
-    match variants.len() {
-        0 | 1 => Ok(variants.pop()),
-        _ => Err(DomainServiceError::InvalidDomain(format!(
-            "Domain name {} matches several stored domains ({} and {}, maybe more); \
-             use the exact stored name",
-            name, variants[0].domain, variants[1].domain
-        ))),
     }
 }
 
@@ -2809,20 +2843,10 @@ fn domain_insert_error(domain_name: &str, error: sea_orm::DbErr) -> DomainServic
 
 /// Normalize a DNS name to its canonical lowercase form: trim surrounding
 /// whitespace, strip trailing dots and whitespace until stable, and
-/// ASCII-lowercase. Wildcard prefixes (`*.`) are preserved.
-///
-/// This is idempotent: `normalize_domain_name(normalize_domain_name(name))`
-/// always equals `normalize_domain_name(name)`.
+/// ASCII-lowercase. Wildcard prefixes (`*.`) are preserved. The one
+/// definition is [`temps_entities::domains::normalize_name`].
 pub fn normalize_domain_name(name: &str) -> String {
-    let mut normalized = name.trim();
-    loop {
-        let trimmed = normalized.trim_end_matches('.').trim_end();
-        if trimmed == normalized {
-            break;
-        }
-        normalized = trimmed;
-    }
-    normalized.to_ascii_lowercase()
+    domains::normalize_name(name)
 }
 
 #[derive(Debug, Clone)]
@@ -2845,6 +2869,17 @@ pub struct ChallengeData {
 pub struct OnDemandAttemptWithDomain {
     pub attempt: on_demand_cert_attempts::Model,
     pub domain: Option<domains::Model>,
+}
+
+/// What [`DomainService::delete_created_domain`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedDomainRemoval {
+    /// The row and its certificates were deleted.
+    Deleted { domain_id: i32 },
+    /// No such row is left: nothing to delete.
+    AlreadyGone,
+    /// The row is no longer the one its creator made, so it was kept.
+    Replaced { domain_id: i32, reason: String },
 }
 
 /// What [`DomainService::find_or_create_domain`] did for a name.
@@ -5655,8 +5690,8 @@ mod tests {
     }
 
     /// Every by-name lookup finds a row `create_domain` stored in canonical
-    /// form under any spelling of its name, still finds a legacy row by its
-    /// exact spelling, and refuses to guess between several legacy spellings.
+    /// form under any spelling of its name, finds a lone legacy row under
+    /// any spelling, and refuses to guess between several legacy spellings.
     #[tokio::test]
     async fn test_by_name_lookups_resolve_canonical_and_legacy_rows() {
         let Some((test_db, service)) =
@@ -5687,8 +5722,9 @@ mod tests {
             );
         }
 
-        // A legacy spelling next to the canonical row: its exact spelling
-        // reaches it, every other spelling reaches the canonical row.
+        // A legacy spelling next to the canonical row: every spelling,
+        // its own included, means the canonical row, the one the proxy
+        // serves for the name.
         let legacy = legacy_row("APP.Example.TEST").insert(db).await.unwrap();
         assert_eq!(
             service
@@ -5696,7 +5732,7 @@ mod tests {
                 .await
                 .unwrap()
                 .map(|r| r.id),
-            Some(legacy.id)
+            Some(created.id)
         );
         assert_eq!(
             service
@@ -5718,22 +5754,17 @@ mod tests {
             Some(lone.id)
         );
 
-        // Two legacy spellings and no canonical row: refused, not guessed.
-        let first = legacy_row("Twin.Example.TEST").insert(db).await.unwrap();
+        // Two legacy spellings and no canonical row: refused under every
+        // spelling, its own included, not guessed.
+        legacy_row("Twin.Example.TEST").insert(db).await.unwrap();
         legacy_row("TWIN.Example.TEST").insert(db).await.unwrap();
-        let err = service.get_domain("twin.example.test").await.unwrap_err();
-        assert!(
-            matches!(&err, DomainServiceError::InvalidDomain(m) if m.contains("several stored domains")),
-            "{err:?}"
-        );
-        assert_eq!(
-            service
-                .get_domain("Twin.Example.TEST")
-                .await
-                .unwrap()
-                .map(|r| r.id),
-            Some(first.id)
-        );
+        for spelling in ["twin.example.test", "Twin.Example.TEST"] {
+            let err = service.get_domain(spelling).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainServiceError::InvalidDomain(m) if m.contains("several stored domains")),
+                "{spelling:?}: {err:?}"
+            );
+        }
 
         // A name nobody stored is not found.
         assert!(service
@@ -5742,7 +5773,7 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // Delete resolves the canonical row first, under any spelling; the
+        // A spelling no row is stored under deletes the canonical row; the
         // legacy row sharing its name ignoring case survives.
         service.delete_domain("App.Example.TEST").await.unwrap();
         assert!(domains::Entity::find_by_id(created.id)
@@ -5824,47 +5855,51 @@ mod tests {
     }
 
     /// A canonical row and a legacy row differing only in capitals, each
-    /// with a certificate. The legacy spelling deletes the canonical row
-    /// (the target whenever it exists) and nothing else; the canonical
-    /// spelling retried is then `NotFound` and the legacy row and its
-    /// certificate survive. Only its exact spelling, once no canonical row
-    /// is left, reaches the legacy row.
+    /// with a certificate, deleted in either order. Each spelling deletes
+    /// the row stored exactly so, with its certificate, and nothing else;
+    /// the canonical spelling retried is then `NotFound` and never reaches
+    /// the legacy row.
     #[tokio::test]
-    async fn test_delete_domain_retry_keeps_a_case_variant_and_its_certificate() {
+    async fn test_delete_domain_deletes_the_exact_spelling_in_either_order() {
         let Some((test_db, service)) =
-            normalization_test_service("delete retry keeps case variant").await
+            normalization_test_service("delete exact spelling first").await
         else {
             return;
         };
         let db = test_db.db.as_ref();
-        delete_test_row("shop.example.test")
-            .insert(db)
-            .await
-            .unwrap();
-        delete_test_cert("shop.example.test")
-            .insert(db)
-            .await
-            .unwrap();
-        let legacy = delete_test_row("Shop.Example.TEST")
-            .insert(db)
-            .await
-            .unwrap();
-        let legacy_cert = delete_test_cert("Shop.Example.TEST")
-            .insert(db)
-            .await
-            .unwrap();
+        let pair = |canonical: &'static str, legacy: &'static str| async move {
+            let c = delete_test_row(canonical).insert(db).await.unwrap();
+            let c_cert = delete_test_cert(canonical).insert(db).await.unwrap();
+            let l = delete_test_row(legacy).insert(db).await.unwrap();
+            let l_cert = delete_test_cert(legacy).insert(db).await.unwrap();
+            ((c.id, c_cert.id), (l.id, l_cert.id))
+        };
 
+        // Legacy spelling first: only the legacy row goes.
+        let ((c, c_cert), (_, _)) = pair("shop.example.test", "Shop.Example.TEST").await;
         service.delete_domain("Shop.Example.TEST").await.unwrap();
-        assert_eq!(
-            remaining(db).await,
-            (vec![legacy.id], vec![legacy_cert.id]),
-            "only the canonical row and its certificate are gone"
-        );
+        assert_eq!(remaining(db).await, (vec![c], vec![c_cert]));
+        // Then the canonical spelling, and its retries find nothing.
+        service.delete_domain("shop.example.test").await.unwrap();
+        for retry in ["shop.example.test", "shop.example.test."] {
+            let err = service.delete_domain(retry).await.unwrap_err();
+            assert!(
+                matches!(&err, DomainServiceError::NotFound(n) if n == retry),
+                "{retry:?}: {err:?}"
+            );
+        }
+        assert_eq!(remaining(db).await, (vec![], vec![]));
 
+        // Canonical spelling first: only the canonical row goes, and no
+        // retry under it, or any spelling but the legacy one, reaches the
+        // legacy row.
+        let ((_, _), (l, l_cert)) = pair("cart.example.test", "Cart.Example.TEST").await;
+        service.delete_domain("cart.example.test").await.unwrap();
+        assert_eq!(remaining(db).await, (vec![l], vec![l_cert]));
         for retry in [
-            "shop.example.test",
-            "SHOP.example.test",
-            "shop.example.test.",
+            "cart.example.test",
+            "CART.example.test",
+            "cart.example.test.",
         ] {
             let err = service.delete_domain(retry).await.unwrap_err();
             assert!(
@@ -5874,11 +5909,10 @@ mod tests {
         }
         assert_eq!(
             remaining(db).await,
-            (vec![legacy.id], vec![legacy_cert.id]),
+            (vec![l], vec![l_cert]),
             "the legacy row and its certificate survive every retry"
         );
-
-        service.delete_domain("Shop.Example.TEST").await.unwrap();
+        service.delete_domain("Cart.Example.TEST").await.unwrap();
         assert_eq!(remaining(db).await, (vec![], vec![]));
     }
 

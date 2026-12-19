@@ -2132,9 +2132,10 @@ struct ImportedDomainRow {
 
 /// Store an imported certificate on the `domains` row `requested` names.
 ///
-/// The row is found the way the API finds it
-/// ([`temps_domains::find_domain_row_by_name`]): the exact spelling first,
-/// then its canonical lowercase form. An existing row is replaced only with
+/// The row is found the way the API finds it and the proxy serves it
+/// ([`temps_domains::find_domain_row_by_name`]): the row stored under the
+/// canonical lowercase name, else the one legacy row stored with other
+/// capitals. An existing row is replaced only with
 /// `force`; a new row is stored under the canonical name, as `POST /domains`
 /// stores it, so the two never hold one hostname under two spellings.
 async fn store_imported_certificate<C: sea_orm::ConnectionTrait>(
@@ -2311,6 +2312,68 @@ mod tests {
             .unwrap()
             .expect("canonical row");
         assert!(stored.is_wildcard);
+    }
+
+    /// A certificate imported under the lowercase name onto the only row for
+    /// it, a legacy one stored with capitals, is the one the proxy serves
+    /// for that name: import and the proxy resolve a name to a row by the
+    /// same rule.
+    #[tokio::test]
+    async fn a_certificate_imported_onto_a_legacy_row_is_served_by_the_proxy() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping legacy import test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let legacy = domains::ActiveModel {
+            domain: Set("Legacy.Example.TEST".to_string()),
+            status: Set("pending".to_string()),
+            is_wildcard: Set(false),
+            verification_method: Set("http-01".to_string()),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let encryption = std::sync::Arc::new(
+            temps_core::EncryptionService::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+        );
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["legacy.example.test".to_string()]).unwrap();
+        let encrypted_key = encryption
+            .encrypt_string(&signing_key.serialize_pem())
+            .unwrap();
+
+        let imported = store_imported_certificate(
+            db,
+            "legacy.example.test",
+            true,
+            &cert.pem(),
+            encrypted_key,
+            Utc::now() + chrono::Duration::days(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.id, legacy.id, "the legacy row is the one updated");
+        assert!(!imported.created);
+
+        let loader =
+            temps_proxy::tls_cert_loader::CertificateLoader::new(test_db.db.clone(), encryption);
+        let served = loader
+            .load_certificate("legacy.example.test")
+            .await
+            .unwrap()
+            .expect("the proxy serves the imported certificate");
+        assert_eq!(served.0[0].as_ref(), cert.der().as_ref());
     }
 
     /// A pending answer without TXT records is an HTTP-01 challenge: the hint
