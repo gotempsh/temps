@@ -370,6 +370,12 @@ impl TelemetryWriteModeService {
     /// keys whose values may leave this instance for it. One query for all of
     /// `project_ids`; a project with no row is absent, and callers treat
     /// absence as an empty allowlist, which sends nothing.
+    ///
+    /// The allowlist is consent only while the project is at `queryable`
+    /// fidelity (ADR-040 §1). Lowering fidelity to `metered` keeps the stored
+    /// keys, so a project whose fidelity is not queryable *now* gets an empty
+    /// allowlist here: a filter on a historical Cloud window must not send a
+    /// new attribute or path value after the operator withdrew consent.
     pub async fn cloud_attribute_allowlists(
         &self,
         project_ids: &[i32],
@@ -380,12 +386,14 @@ impl TelemetryWriteModeService {
         #[derive(FromQueryResult)]
         struct Allowlist {
             id: i32,
+            cloud_telemetry_fidelity: CloudTelemetryFidelity,
             cloud_telemetry_attribute_allowlist: Vec<String>,
         }
         Ok(projects::Entity::find()
             .select_only()
             .columns([
                 projects::Column::Id,
+                projects::Column::CloudTelemetryFidelity,
                 projects::Column::CloudTelemetryAttributeAllowlist,
             ])
             .filter(projects::Column::Id.is_in(project_ids.to_vec()))
@@ -394,12 +402,14 @@ impl TelemetryWriteModeService {
             .await?
             .into_iter()
             .map(|row| {
-                (
-                    row.id,
+                let keys = if row.cloud_telemetry_fidelity.is_queryable() {
                     row.cloud_telemetry_attribute_allowlist
                         .into_iter()
-                        .collect(),
-                )
+                        .collect()
+                } else {
+                    Default::default()
+                };
+                (row.id, keys)
             })
             .collect())
     }
@@ -1656,6 +1666,54 @@ mod tests {
             drop(service);
             assert_eq!(Arc::try_unwrap(db).unwrap().into_transaction_log().len(), 2);
         }
+    }
+
+    fn allowlist_row(
+        id: i32,
+        fidelity: CloudTelemetryFidelity,
+        keys: &[&str],
+    ) -> std::collections::BTreeMap<String, sea_orm::Value> {
+        std::collections::BTreeMap::from([
+            ("id".into(), id.into()),
+            (
+                "cloud_telemetry_fidelity".into(),
+                fidelity.to_string().into(),
+            ),
+            (
+                "cloud_telemetry_attribute_allowlist".into(),
+                keys.iter()
+                    .map(|key| key.to_string())
+                    .collect::<Vec<String>>()
+                    .into(),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_metered_project_sends_no_attribute_filter_even_with_a_stored_allowlist() {
+        // Saving `metered` keeps the allowlist the project had at
+        // `queryable`. A historical Cloud-window read must still send none of
+        // those keys' values: consent ended with the downgrade.
+        use sea_orm::MockDatabase;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![
+                    allowlist_row(7, CloudTelemetryFidelity::Metered, &["url.path"]),
+                    allowlist_row(8, CloudTelemetryFidelity::Queryable, &["url.path"]),
+                ]])
+                .into_connection(),
+        );
+        let service = TelemetryWriteModeService::new(db);
+        let allowlists = service.cloud_attribute_allowlists(&[7, 8]).await.unwrap();
+        assert!(
+            allowlists.get(&7).is_none_or(|keys| keys.is_empty()),
+            "a metered project must expose no Cloud attribute keys: {allowlists:?}"
+        );
+        assert_eq!(
+            allowlists.get(&8).map(|keys| keys.contains("url.path")),
+            Some(true),
+            "a queryable project keeps its allowlist: {allowlists:?}"
+        );
     }
 
     fn interval(

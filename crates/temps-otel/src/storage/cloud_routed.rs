@@ -1271,6 +1271,7 @@ impl CloudRoutedOtelStorage {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 
     fn global_query(cloud_scopes: &[bool]) -> super::super::global_traces::GlobalTraceQuery {
         let from = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
@@ -1904,6 +1905,19 @@ mod tests {
         Arc<CountingCloudSource>,
         chrono::DateTime<chrono::Utc>,
     ) {
+        cloud_served_with_policy(reads, CloudTelemetryFidelity::Queryable, allowlist)
+    }
+
+    /// [`cloud_served_with_allowlist`] for a project at `fidelity` now.
+    fn cloud_served_with_policy(
+        reads: usize,
+        fidelity: CloudTelemetryFidelity,
+        allowlist: &[&str],
+    ) -> (
+        CloudRoutedOtelStorage,
+        Arc<CountingCloudSource>,
+        chrono::DateTime<chrono::Utc>,
+    ) {
         use sea_orm::{DatabaseBackend, MockDatabase, Value};
         use std::collections::BTreeMap;
         use temps_entities::project_telemetry_write_intervals::{
@@ -1922,6 +1936,10 @@ mod tests {
         let allowlist: Vec<String> = allowlist.iter().map(|key| key.to_string()).collect();
         let row = BTreeMap::from([
             ("id", Value::Int(Some(7))),
+            (
+                "cloud_telemetry_fidelity",
+                Value::from(fidelity.to_string()),
+            ),
             (
                 "cloud_telemetry_attribute_allowlist",
                 Value::from(allowlist),
@@ -2071,6 +2089,44 @@ mod tests {
         );
     }
 
+    /// A project lowered back to `metered` keeps its stored allowlist, but a
+    /// historical Cloud window's page breakdown must send Cloud no path at
+    /// all: the allowlist is consent only at `queryable`. Both keys are
+    /// reported as not looked up, and the local vitals still answer.
+    #[tokio::test]
+    async fn a_page_breakdown_sends_no_path_to_cloud_after_a_downgrade_to_metered() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        let (routed, cloud, now) = cloud_served_with_policy(
+            2,
+            CloudTelemetryFidelity::Metered,
+            &["url.path", "http.target"],
+        );
+        let vitals = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![BTreeMap::from([
+                    ("page_loads", Value::from(12_i64)),
+                    ("ttfb", Value::from(Some(400.0_f64))),
+                    ("fcp", Value::from(None::<f64>)),
+                    ("lcp", Value::from(None::<f64>)),
+                    ("inp", Value::from(None::<f64>)),
+                ])]])
+                .into_connection(),
+        );
+        let service = crate::services::OperationTrendService::new(vitals, Arc::new(routed));
+        let page = service
+            .page_backend(7, "/customers/4821", now - chrono::Duration::hours(1), now)
+            .await
+            .expect("the breakdown answers");
+        assert_eq!(page.vitals.page_loads, 12);
+        assert_eq!(
+            cloud.query_spans.load(Ordering::SeqCst),
+            0,
+            "no path filter reaches Cloud once fidelity is metered"
+        );
+        assert_eq!(page.unavailable_path_keys, vec!["url.path", "http.target"]);
+    }
+
     /// A routed store whose database answers one allowlist lookup with
     /// project 7's `allowlist`.
     fn global_routed(allowlist: &[&str]) -> (CloudRoutedOtelStorage, Arc<CountingCloudSource>) {
@@ -2080,6 +2136,10 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![
             BTreeMap::from([
                 ("id", Value::Int(Some(7))),
+                (
+                    "cloud_telemetry_fidelity",
+                    Value::from(CloudTelemetryFidelity::Queryable.to_string()),
+                ),
                 (
                     "cloud_telemetry_attribute_allowlist",
                     Value::from(allowlist),
