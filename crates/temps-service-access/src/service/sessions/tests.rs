@@ -507,14 +507,35 @@ async fn sessions_reference_their_consumer_and_read_approved_revisions() {
         .unwrap();
     assert_eq!(listed.items[0].bundle_name, "Approved name");
 
-    // Vault membership is read from its rows: a bundle can only hold a
-    // service that is a member there.
-    db.execute_unprepared(&format!(
+    // Until the foundation copy is complete a missing membership row means
+    // "not copied yet": the vault's own list still holds the service, so a
+    // bundle naming it saves.
+    let drop_membership = format!(
         "DELETE FROM access_vault_services WHERE vault_id='{}' AND service_id='{}'",
         vault.id, ids[1]
-    ))
-    .await
-    .unwrap();
+    );
+    db.execute_unprepared(&drop_membership).await.unwrap();
+    service
+        .save_bundle(
+            9711,
+            &vault.id,
+            None,
+            SaveAccessBundle {
+                name: "Saved while copying".into(),
+                service_ids: vec![ids[1].clone()],
+                ttl_seconds: 300,
+                expected_version: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Once the copy is complete vault membership is read from its rows: a
+    // bundle can only hold a service that is a member there.
+    temps_migrations::backfill_access_foundation(db.as_ref())
+        .await
+        .unwrap();
+    db.execute_unprepared(&drop_membership).await.unwrap();
     let refused = service
         .save_bundle(
             9711,

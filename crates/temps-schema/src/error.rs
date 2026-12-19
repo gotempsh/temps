@@ -52,6 +52,19 @@ pub enum SchemaError {
         #[source]
         source: sea_orm::DbErr,
     },
+    #[error(
+        "Cannot validate the revision references of access grants and sessions: these name a \
+         service or bundle version that has no recorded revision, which the previous schema \
+         allowed (a version newer than the service's or bundle's current one, or zero) and \
+         which cannot be enforced: grants {grants:?}, sessions {sessions:?} (at most {listed} of \
+         each are listed). Delete them, or set their version to one their service or bundle \
+         has recorded, then restart Temps or run `temps migrate` to finish the upgrade",
+        listed = temps_migrations::UNRECORDED_LISTED
+    )]
+    AccessUnrecordedReferences {
+        grants: Vec<String>,
+        sessions: Vec<String>,
+    },
     #[error(transparent)]
     LockSlotsExhausted(Box<LockSlotsExhausted>),
 
@@ -76,7 +89,8 @@ impl From<SchemaError> for ServiceError {
             | SchemaError::VaultAuditBackfill { .. }
             | SchemaError::AccessFoundationBackfill { .. }
             | SchemaError::AccessConsumerBackfill { .. }
-            | SchemaError::AccessReferenceForeignKeys { .. }) => {
+            | SchemaError::AccessReferenceForeignKeys { .. }
+            | SchemaError::AccessUnrecordedReferences { .. }) => {
                 ServiceError::Database(error.to_string())
             }
             // A server setting the operator has to change.

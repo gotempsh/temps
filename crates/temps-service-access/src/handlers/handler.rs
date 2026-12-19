@@ -604,7 +604,7 @@ pub async fn revoke_service_grant(
         project_id,
         &state.project_access_checker
     );
-    let response = state
+    let revoked = state
         .service
         .revoke_grant(
             project_id,
@@ -615,17 +615,19 @@ pub async fn revoke_service_grant(
             request.expected_version,
         )
         .await?;
+    // The revocation has committed: audit it even when its policy cannot be
+    // decoded for the response.
     audit(
         &state,
         &auth,
         metadata,
         project_id,
-        &response.id,
-        response.version,
+        &revoked.id,
+        revoked.version,
         "SANDBOX_SERVICE_GRANT_REVOKED",
     )
     .await;
-    Ok((StatusCode::OK, Json(response)))
+    Ok((StatusCode::OK, Json(revoked.response?)))
 }
 
 #[cfg(test)]

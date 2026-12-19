@@ -55,17 +55,28 @@ impl PolicyPlanner {
         // (`policy_snapshot`); otherwise it needs fresh consent. EXISTS mirrors
         // current session role resolution (admin role, otherwise User),
         // without a query per row.
+        //
+        // Until the foundation copy is complete, a grant whose revision is
+        // not copied yet is checked as before phase 2: against the live
+        // service at its version, which is what the copy records. A missing
+        // revision is never read as "not eligible" then, which would retire
+        // the runtime for good.
+        let copied = self
+            .foundation_copy
+            .complete(&tx)
+            .await
+            .map_err(|e| database(boot_id, "read access data model copy progress", e))?;
         let grants = Candidate::find_by_statement(Statement::from_sql_and_values(DatabaseBackend::Postgres,
             r#"SELECT r.id AS runtime_id,
                CASE WHEN direct.allowed THEN NULL ELSE a.project_id END AS project_id, a.approved_by,
                EXISTS(SELECT 1 FROM user_roles ur JOIN roles role ON role.id=ur.role_id
                       WHERE ur.user_id=a.approved_by AND role.name='admin') AS admin,
-               g.id AS grant_id, g.service_id, g.service_version, rev.policy AS policy,
+               g.id AS grant_id, g.service_id, g.service_version, COALESCE(rev.policy, s.policy) AS policy,
                s.max_ttl_seconds, g.expires_at, s.credential_encrypted
             FROM sandbox_access_authorizations a
             JOIN access_grants g ON g.id=a.grant_id AND g.sandbox_id=a.sandbox_id
             JOIN access_services s ON s.id=g.service_id
-            JOIN access_service_revisions rev ON rev.service_id=g.service_id AND rev.revision=g.service_version
+            LEFT JOIN access_service_revisions rev ON rev.service_id=g.service_id AND rev.revision=g.service_version
             JOIN sandbox_access_runtime_records r ON r.id=a.runtime_id AND r.sandbox_id=a.sandbox_id
             JOIN sandboxes b ON b.id=r.sandbox_id
             CROSS JOIN LATERAL (SELECT (s.policy->'github_repository' IS NULL AND EXISTS (
@@ -117,9 +128,11 @@ impl PolicyPlanner {
                 WHERE session.grant_ids @> ARRAY[g.id] AND session.revoked_at IS NULL AND session.expires_at>now()
                   AND link.revoked_at IS NULL AND link.vault_id=session.vault_id
                   AND (link.sandbox_id=b.id OR link.project_id=b.project_id)))
-              AND s.version=g.service_version AND rev.policy=g.policy_snapshot
+              AND s.version=g.service_version
+              AND CASE WHEN rev.service_id IS NOT NULL THEN rev.policy=g.policy_snapshot
+                       ELSE NOT $5 AND s.policy=g.policy_snapshot END
             ORDER BY r.id,g.id LIMIT $3"#,
-            [boot_id.into(), authority.node_id.into(), ((MAX_GRANTS + 1) as i64).into(), runtime_ids.into()]))
+            [boot_id.into(), authority.node_id.into(), ((MAX_GRANTS + 1) as i64).into(), runtime_ids.into(), copied.into()]))
             .all(&tx).await.map_err(|e| database(boot_id, "read eligible approved grants", e))?;
         if grants.len() > MAX_GRANTS {
             return Err(invalid(

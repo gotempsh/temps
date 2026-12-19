@@ -615,6 +615,33 @@ async fn postgres_planner_rechecks_consent_and_preserves_other_services_on_revoc
             .collect::<Vec<_>>()
     );
     assert!(rules.contains("api.example.com"), "{rules}");
+    // Until the foundation copy is complete, a grant whose revision it has
+    // not written yet is still planned, against the live service at its
+    // version, rather than retired for a missing row; the copy then records
+    // that revision from the live service.
+    assert!(!crate::foundation_copy::FoundationCopy::default()
+        .complete(db.as_ref())
+        .await
+        .unwrap());
+    let uncopied = grants[0].grant_id.clone();
+    db.execute_unprepared(&format!(
+        "DELETE FROM access_service_revisions r USING access_grants g \
+         WHERE g.id='{uncopied}' AND r.service_id=g.service_id AND r.revision=g.service_version"
+    ))
+    .await
+    .unwrap();
+    let pending = planner.prepare(identity.boot_id).await.unwrap();
+    assert!(pending.retire.is_empty());
+    assert_eq!(pending.bindings[0].plan.grants().len(), 2);
+    assert!(
+        temps_migrations::backfill_access_foundation(db.as_ref())
+            .await
+            .unwrap()
+            .complete
+    );
+    let copied = planner.prepare(identity.boot_id).await.unwrap();
+    assert!(copied.retire.is_empty());
+    assert_eq!(copied.bindings[0].plan.grants().len(), 2);
     for grant in &grants {
         let prepared = plan.bindings[0]
             .plan

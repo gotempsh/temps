@@ -35,6 +35,7 @@ pub struct ServiceAccessService {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,
     broker: Arc<dyn ServiceAccessBroker>,
+    foundation_copy: crate::foundation_copy::FoundationCopy,
 }
 impl ServiceAccessService {
     pub fn new(
@@ -46,6 +47,16 @@ impl ServiceAccessService {
             db,
             encryption,
             broker,
+            foundation_copy: Default::default(),
+        }
+    }
+    /// For tests on a mock database: the foundation copy is complete, so no
+    /// query reads its progress.
+    #[cfg(test)]
+    pub(crate) fn assume_foundation_copied(self) -> Self {
+        Self {
+            foundation_copy: crate::foundation_copy::FoundationCopy::completed(),
+            ..self
         }
     }
     pub fn capability(&self) -> AccessCapability {
@@ -83,13 +94,14 @@ impl ServiceAccessService {
     ) -> Result<AccessServiceResponse, AccessError> {
         let project_id = project_id.into();
         self.project(self.db.as_ref(), project_id).await?;
+        let visible =
+            project_visible_service(self.foundation_copied(self.db.as_ref(), project_id).await?);
         let model = services::Entity::find_by_id(service_id)
             .filter(services::Column::RetiredAt.is_null())
             .apply_if(project_id, |q, id| {
-                q.filter(services::Column::ProjectId.eq(id)).filter(sea_orm::sea_query::Expr::cust_with_values(
-                    "(NOT EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id) OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id JOIN access_vault_links l ON l.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id AND l.project_id=$1 AND l.revoked_at IS NULL))",
-                    [id],
-                ))
+                q.filter(services::Column::ProjectId.eq(id)).filter(
+                    sea_orm::sea_query::Expr::cust_with_values(visible.clone(), [id]),
+                )
             })
             .one(self.db.as_ref())
             .await
@@ -105,14 +117,15 @@ impl ServiceAccessService {
     ) -> Result<AccessServiceList, AccessError> {
         let project_id = project_id.into();
         self.project(self.db.as_ref(), project_id).await?;
+        let visible =
+            project_visible_service(self.foundation_copied(self.db.as_ref(), project_id).await?);
         let (page, page_size) = query.normalized();
         let pages = services::Entity::find()
             .filter(services::Column::RetiredAt.is_null())
             .apply_if(project_id, |q, id| {
-                q.filter(services::Column::ProjectId.eq(id)).filter(sea_orm::sea_query::Expr::cust_with_values(
-                    "(NOT EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id) OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_services m ON m.vault_id=v.id JOIN access_vault_links l ON l.vault_id=v.id WHERE v.retired_at IS NULL AND m.service_id=access_services.id AND l.project_id=$1 AND l.revoked_at IS NULL))",
-                    [id],
-                ))
+                q.filter(services::Column::ProjectId.eq(id)).filter(
+                    sea_orm::sea_query::Expr::cust_with_values(visible.clone(), [id]),
+                )
             })
             .order_by_desc(services::Column::CreatedAt)
             .order_by_desc(services::Column::Id)
@@ -295,7 +308,8 @@ impl ServiceAccessService {
             self.validate_linked_sources(&tx, None, Some(&result.id))
                 .await?;
         }
-        capture_service_audit_scope(&tx, &result.id, result.version).await?;
+        let copied = self.foundation_copied(&tx, project_id).await?;
+        capture_service_audit_scope(&tx, &result.id, result.version, copied).await?;
         tx.commit()
             .await
             .map_err(|e| AccessError::database("commit service save", project_id, e))?;
@@ -354,12 +368,13 @@ impl ServiceAccessService {
             .await
             .map_err(|e| AccessError::database("list grants", project_id, e))?;
         let now = Utc::now();
-        let policies = Self::grant_policies(
-            self.db.as_ref(),
-            &rows.iter().map(|(grant, _)| grant).collect::<Vec<_>>(),
-            project_id,
-        )
-        .await?;
+        let policies = self
+            .grant_policies(
+                self.db.as_ref(),
+                &rows.iter().map(|(grant, _)| grant).collect::<Vec<_>>(),
+                project_id,
+            )
+            .await?;
         let mut items: Vec<ServiceGrantResponse> = rows
             .into_iter()
             .map(|(grant, service)| {
@@ -426,7 +441,7 @@ impl ServiceAccessService {
                 "a destroyed sandbox cannot request access",
             ));
         }
-        let consumer = Self::sandbox_consumer(&tx, sandbox.id, project_id).await?;
+        let consumer = self.sandbox_consumer(&tx, sandbox.id, project_id).await?;
         let now = Utc::now();
         let grant = grants::ActiveModel {
             assignment_id: Set(None),
@@ -463,7 +478,7 @@ impl ServiceAccessService {
         user_id: i32,
         admin: bool,
         version: i32,
-    ) -> Result<ServiceGrantResponse, AccessError> {
+    ) -> Result<RevokedGrant, AccessError> {
         let tx = self
             .db
             .begin()
@@ -516,13 +531,18 @@ impl ServiceAccessService {
             .await
             .map_err(|e| AccessError::database("commit request revocation", project_id, e))?;
         // The policy is read for the response only, after the revocation
-        // commits, so a failure to read it cannot undo the revocation. Then
-        // the response shows the policy the grant copied when it was saved.
-        let policy = match Self::grant_policies(self.db.as_ref(), &[&grant], project_id)
+        // commits, so a failure to read it cannot undo the revocation. The
+        // recorded revision comes first, then the policy the grant copied
+        // when it was saved, and a policy neither can supply still leaves
+        // the caller the revoked grant's ID and version to audit.
+        let id = grant.id.clone();
+        let revoked_version = grant.version;
+        let recorded = match self
+            .grant_policies(self.db.as_ref(), &[&grant], project_id)
             .await
             .and_then(|policies| enforced_policy(&policies, &grant))
         {
-            Ok(policy) => policy,
+            Ok(policy) => Some(policy),
             Err(error) => {
                 tracing::warn!(
                     project_id,
@@ -532,14 +552,55 @@ impl ServiceAccessService {
                     error = %error,
                     "Revoked a grant but could not read its service revision; answering with the policy copied on the grant"
                 );
-                grant.policy_snapshot.clone()
+                None
             }
         };
-        let mut result = grant_response(grant, policy, &service, sandbox_id, now)?;
-        // This mutation acknowledges intent only. The list endpoint resolves
-        // whether the worker has removed it or its signed lease has expired.
-        result.enforcement = GrantEnforcement::Stopping;
-        Ok(result)
+        let policy = readable_policy(recorded, &grant);
+        let response =
+            grant_response(grant, policy, &service, sandbox_id, now).map(|mut result| {
+                // This mutation acknowledges intent only. The list endpoint
+                // resolves whether the worker has removed it or its signed lease
+                // has expired.
+                result.enforcement = GrantEnforcement::Stopping;
+                result
+            });
+        if let Err(error) = &response {
+            tracing::error!(
+                project_id,
+                grant_id,
+                error = %error,
+                "Revoked a grant but neither its service revision nor its copied policy can be decoded"
+            );
+        }
+        Ok(RevokedGrant {
+            id,
+            version: revoked_version,
+            response,
+        })
+    }
+}
+
+/// A committed revocation. The grant's ID and version are known whether or
+/// not its policy can be decoded for the response, so the handler can audit
+/// the revocation before it answers.
+#[derive(Debug)]
+pub struct RevokedGrant {
+    pub id: String,
+    pub version: i32,
+    pub response: Result<ServiceGrantResponse, AccessError>,
+}
+
+/// The recorded revision's policy when it decodes, otherwise the policy the
+/// grant copied when it was saved.
+fn readable_policy(
+    recorded: Option<serde_json::Value>,
+    grant: &grants::Model,
+) -> serde_json::Value {
+    match recorded {
+        Some(policy) if serde_json::from_value::<SandboxAccessPolicy>(policy.clone()).is_ok() => {
+            policy
+        }
+        _ => grant.policy_snapshot.clone(),
     }
 }
 
@@ -629,14 +690,28 @@ fn service_response(model: services::Model) -> Result<AccessServiceResponse, Acc
     })
 }
 
-/// The policy a grant enforces: its service revision's, read in one query for
-/// the page by `grant_policies`.
+/// SQL true when the service row `access_services` is visible to project
+/// `$1`: it belongs to no active vault, or to one linked to the project.
+/// Membership comes from the vaults' arrays until the foundation copy is
+/// complete, so a vault not copied yet never makes its service look
+/// standalone.
+fn project_visible_service(copied: bool) -> String {
+    let member = crate::foundation_copy::vault_has_service(copied, "v", "access_services.id");
+    format!(
+        "(NOT EXISTS (SELECT 1 FROM access_vaults v WHERE v.retired_at IS NULL AND {member}) \
+         OR EXISTS (SELECT 1 FROM access_vaults v JOIN access_vault_links l ON l.vault_id=v.id \
+           WHERE v.retired_at IS NULL AND {member} AND l.project_id=$1 AND l.revoked_at IS NULL))"
+    )
+}
+
+/// The policy a grant enforces, as read for the page by `grant_policies`,
+/// which answers for every grant it is given.
 fn enforced_policy(
-    policies: &std::collections::HashMap<(String, i32), serde_json::Value>,
+    policies: &std::collections::HashMap<String, serde_json::Value>,
     grant: &grants::Model,
 ) -> Result<serde_json::Value, AccessError> {
     policies
-        .get(&(grant.service_id.clone(), grant.service_version))
+        .get(&grant.id)
         .cloned()
         .ok_or_else(|| AccessError::RevisionMissing {
             kind: "service",

@@ -31,8 +31,23 @@ struct RevisionName {
 }
 
 impl ServiceAccessService {
-    /// The consumer row of a sandbox. Every sandbox has one, created with it.
+    /// Whether the foundation copy (ADR-131 phase 1) is complete, cached once
+    /// it is ([`crate::foundation_copy`]). Until then a missing consumer,
+    /// revision or membership row means "not copied yet".
+    pub(crate) async fn foundation_copied<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        project_id: Option<i32>,
+    ) -> Result<bool, AccessError> {
+        self.foundation_copy.complete(db).await.map_err(|e| {
+            AccessError::database("read access data model copy progress", project_id, e)
+        })
+    }
+
+    /// The consumer row of a sandbox. Every sandbox has one, created with it
+    /// or, for one from before the upgrade, by the foundation copy.
     pub(crate) async fn sandbox_consumer<C: ConnectionTrait>(
+        &self,
         db: &C,
         sandbox_id: i32,
         project_id: impl Into<Option<i32>>,
@@ -46,39 +61,17 @@ impl ServiceAccessService {
         if let Some(row) = row {
             return Ok(row.id);
         }
-        // A sandbox from before the upgrade gets its row from the foundation
-        // copy. Until the copy reaches it, its ID is the one the copy will
+        // Until the copy reaches the sandbox, its ID is the one the copy will
         // write; nothing enforces the reference before the copy completes.
-        if Self::foundation_copy_pending(db, project_id).await? {
+        if !self.foundation_copied(db, project_id).await? {
             return Ok(format!("consumer_sandbox_{sandbox_id}"));
         }
         Err(AccessError::ConsumerMissing { sandbox_id })
     }
 
-    /// Whether the copy of the access data from before the upgrade (ADR-131
-    /// phase 1) is still under way: its cursor row exists. Read only when a
-    /// consumer or revision is missing, to tell "not copied yet" from a
-    /// broken invariant.
-    pub(crate) async fn foundation_copy_pending<C: ConnectionTrait>(
-        db: &C,
-        project_id: Option<i32>,
-    ) -> Result<bool, AccessError> {
-        #[derive(FromQueryResult)]
-        struct Pending {
-            pending: bool,
-        }
-        Ok(Pending::find_by_statement(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT EXISTS (SELECT 1 FROM access_foundation_backfill) AS pending",
-        ))
-        .one(db)
-        .await
-        .map_err(|e| AccessError::database("read access data model copy progress", project_id, e))?
-        .is_some_and(|row| row.pending))
-    }
-
     /// `known` when the caller already read it, otherwise the sandbox's row.
     pub(crate) async fn known_consumer<C: ConnectionTrait>(
+        &self,
         db: &C,
         known: Option<String>,
         sandbox_id: i32,
@@ -86,12 +79,13 @@ impl ServiceAccessService {
     ) -> Result<String, AccessError> {
         match known {
             Some(consumer) => Ok(consumer),
-            None => Self::sandbox_consumer(db, sandbox_id, project_id).await,
+            None => self.sandbox_consumer(db, sandbox_id, project_id).await,
         }
     }
 
     /// The name, lifetime and services a bundle had at one version.
     pub(crate) async fn bundle_revision<C: ConnectionTrait>(
+        &self,
         db: &C,
         bundle_id: &str,
         revision: i32,
@@ -102,7 +96,9 @@ impl ServiceAccessService {
             .await
             .map_err(|e| AccessError::database("read bundle revision", project_id, e))?;
         let Some(row) = recorded else {
-            return Self::uncopied_bundle_revision(db, bundle_id, revision, project_id).await;
+            return self
+                .uncopied_bundle_revision(db, bundle_id, revision, project_id)
+                .await;
         };
         let services = temps_entities::access_bundle_revision_services::Entity::find()
             .filter(temps_entities::access_bundle_revision_services::Column::BundleId.eq(bundle_id))
@@ -120,6 +116,7 @@ impl ServiceAccessService {
     /// bundle, when it is still at that version (what the copy records as
     /// its current revision). Any other missing revision is an error.
     async fn uncopied_bundle_revision<C: ConnectionTrait>(
+        &self,
         db: &C,
         bundle_id: &str,
         revision: i32,
@@ -130,7 +127,7 @@ impl ServiceAccessService {
             id: bundle_id.into(),
             revision,
         };
-        if !Self::foundation_copy_pending(db, project_id).await? {
+        if self.foundation_copied(db, project_id).await? {
             return Err(missing());
         }
         let bundle = temps_entities::access_bundles::Entity::find_by_id(bundle_id.to_owned())
@@ -154,13 +151,20 @@ impl ServiceAccessService {
         })
     }
 
-    /// The policy each grant enforces, from the service revision it
-    /// references. One query for any number of grants.
+    /// The policy each grant enforces, by grant ID, from the service
+    /// revision it references. One query for any number of grants. Until the
+    /// foundation copy is complete, a grant whose revision is not copied yet
+    /// enforces the live service's policy when the service is still at its
+    /// version (what the copy records), and otherwise its own policy snapshot
+    /// (what the copy rebuilds an older revision from); one such grant never
+    /// fails the others. Once the copy is complete, a missing revision is a
+    /// broken invariant and an error.
     pub(crate) async fn grant_policies<C: ConnectionTrait>(
+        &self,
         db: &C,
         grants: &[&grants::Model],
         project_id: impl Into<Option<i32>>,
-    ) -> Result<HashMap<(String, i32), serde_json::Value>, AccessError> {
+    ) -> Result<HashMap<String, serde_json::Value>, AccessError> {
         let project_id = project_id.into();
         if grants.is_empty() {
             return Ok(HashMap::new());
@@ -169,7 +173,7 @@ impl ServiceAccessService {
             .iter()
             .map(|g| (g.service_id.clone(), g.service_version))
             .unzip();
-        let mut policies = RevisionPolicy::find_by_statement(Statement::from_sql_and_values(
+        let recorded = RevisionPolicy::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT r.service_id, r.revision, r.policy FROM access_service_revisions r \
              JOIN unnest($1::text[], $2::int[]) AS wanted(service_id, revision) \
@@ -182,39 +186,49 @@ impl ServiceAccessService {
         .into_iter()
         .map(|row| ((row.service_id, row.revision), row.policy))
         .collect::<HashMap<_, _>>();
-        let uncopied: Vec<String> = grants
+        let uncopied: Vec<&&grants::Model> = grants
             .iter()
-            .filter(|g| !policies.contains_key(&(g.service_id.clone(), g.service_version)))
-            .map(|g| g.service_id.clone())
+            .filter(|g| !recorded.contains_key(&(g.service_id.clone(), g.service_version)))
             .collect();
-        // A service from before the upgrade gets its revisions from the
-        // foundation copy. Until the copy reaches it, its current version's
-        // policy is the live row's, which is what the copy records.
-        if !uncopied.is_empty() && Self::foundation_copy_pending(db, project_id).await? {
-            let live = services::Entity::find()
-                .filter(services::Column::Id.is_in(uncopied))
+        let mut live = HashMap::new();
+        if let Some(missing) = uncopied.first() {
+            if self.foundation_copied(db, project_id).await? {
+                return Err(AccessError::RevisionMissing {
+                    kind: "service",
+                    id: missing.service_id.clone(),
+                    revision: missing.service_version,
+                });
+            }
+            live = services::Entity::find()
+                .filter(
+                    services::Column::Id.is_in(
+                        uncopied
+                            .iter()
+                            .map(|g| g.service_id.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                )
                 .all(db)
                 .await
                 .map_err(|e| {
                     AccessError::database("read services for their revisions", project_id, e)
-                })?;
-            for service in live {
-                policies
-                    .entry((service.id, service.version))
-                    .or_insert(service.policy);
-            }
+                })?
+                .into_iter()
+                .map(|service| ((service.id, service.version), service.policy))
+                .collect();
         }
-        if let Some(missing) = grants
+        Ok(grants
             .iter()
-            .find(|g| !policies.contains_key(&(g.service_id.clone(), g.service_version)))
-        {
-            return Err(AccessError::RevisionMissing {
-                kind: "service",
-                id: missing.service_id.clone(),
-                revision: missing.service_version,
-            });
-        }
-        Ok(policies)
+            .map(|g| {
+                let key = (g.service_id.clone(), g.service_version);
+                let policy = recorded
+                    .get(&key)
+                    .or_else(|| live.get(&key))
+                    .cloned()
+                    .unwrap_or_else(|| g.policy_snapshot.clone());
+                (g.id.clone(), policy)
+            })
+            .collect())
     }
 
     /// The name each session's bundle had at the approved version. One query
@@ -288,11 +302,12 @@ INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
     }
 
     /// Until the foundation copy reaches a record from before the upgrade,
-    /// the readers use the consumer ID the copy will write and the live
-    /// service or bundle at its current version; once the copy is complete a
-    /// missing row is an error again.
+    /// the readers use the consumer ID the copy will write, the live service
+    /// or bundle at its current version, and an older grant's own snapshot,
+    /// so a page mixing copied and uncopied grants reads; once the copy is
+    /// complete a missing row is an error again.
     #[tokio::test]
-    async fn reads_before_the_foundation_copy_use_the_live_rows() {
+    async fn reads_before_the_foundation_copy_use_the_legacy_rows() {
         if !temps_test_utils::external_database_configured()
             && !temps_test_utils::docker_available().await
         {
@@ -302,25 +317,37 @@ INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
         let mut test = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
-        let db = test.connection_arc();
+        let db_arc = test.connection_arc();
         // Back to before the foundation and phase 2 migrations, the newest two.
-        temps_migrations::Migrator::down(db.as_ref(), Some(2))
+        temps_migrations::Migrator::down(db_arc.as_ref(), Some(2))
             .await
             .unwrap();
-        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
-        temps_migrations::Migrator::up(db.as_ref(), None)
+        db_arc.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        temps_migrations::Migrator::up(db_arc.as_ref(), None)
             .await
             .unwrap();
-        let db = db.as_ref();
-        assert!(ServiceAccessService::foundation_copy_pending(db, None)
+        // A service created after the upgrade has its revision recorded.
+        db_arc
+            .execute_unprepared(
+                r#"INSERT INTO access_services(id,project_id,name,policy,max_ttl_seconds,enabled,version)
+                   VALUES('svc_recorded',9961,'Recorded','{"recorded":1}',600,true,1)"#,
+            )
             .await
-            .unwrap());
+            .unwrap();
+        let service = ServiceAccessService::new(
+            db_arc.clone(),
+            super::super::tests::encryption(),
+            Arc::new(crate::broker::UnavailableTokenlessBroker),
+        );
+        let db = db_arc.as_ref();
+        assert!(!service.foundation_copied(db, None).await.unwrap());
 
-        let consumer = ServiceAccessService::sandbox_consumer(db, 9961, None)
-            .await
-            .unwrap();
-        assert_eq!(consumer, "consumer_sandbox_9961");
-        let revision = ServiceAccessService::bundle_revision(db, "bundle_revisions", 1, None)
+        assert_eq!(
+            service.sandbox_consumer(db, 9961, None).await.unwrap(),
+            "consumer_sandbox_9961"
+        );
+        let revision = service
+            .bundle_revision(db, "bundle_revisions", 1, None)
             .await
             .unwrap();
         assert_eq!(
@@ -331,24 +358,30 @@ INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
             revision.services,
             BTreeSet::from(["svc_revisions".to_string()])
         );
+        assert!(matches!(
+            service
+                .bundle_revision(db, "bundle_revisions", 3, None)
+                .await,
+            Err(AccessError::RevisionMissing { revision: 3, .. })
+        ));
+
+        // One page: a grant whose revision is recorded, one at the uncopied
+        // service's current version, and one at an older version.
+        let mut recorded = grant(1);
+        recorded.id = "grant_recorded".into();
+        recorded.service_id = "svc_recorded".into();
         let current = grant(2);
-        let policies = ServiceAccessService::grant_policies(db, &[&current], None)
+        let older = grant(1);
+        let policies = service
+            .grant_policies(db, &[&recorded, &current, &older], None)
             .await
             .unwrap();
         assert_eq!(
-            policies[&("svc_revisions".to_string(), 2)],
-            serde_json::json!({ "v": 2 })
+            policies["grant_recorded"],
+            serde_json::json!({ "recorded": 1 })
         );
-        // A version other than the live one has no stand-in.
-        let older = grant(1);
-        assert!(matches!(
-            ServiceAccessService::grant_policies(db, &[&older], None).await,
-            Err(AccessError::RevisionMissing { revision: 1, .. })
-        ));
-        assert!(matches!(
-            ServiceAccessService::bundle_revision(db, "bundle_revisions", 3, None).await,
-            Err(AccessError::RevisionMissing { revision: 3, .. })
-        ));
+        assert_eq!(policies["grant_revisions_2"], serde_json::json!({ "v": 2 }));
+        assert_eq!(policies["grant_revisions_1"], serde_json::json!({ "v": 1 }));
 
         // Once the copy is complete the rows are read, and a missing one is
         // a broken invariant again.
@@ -358,23 +391,25 @@ INSERT INTO access_bundles(id,vault_id,name,service_ids,ttl_seconds,version)
                 .unwrap()
                 .complete
         );
-        assert!(!ServiceAccessService::foundation_copy_pending(db, None)
-            .await
-            .unwrap());
+        assert!(service.foundation_copied(db, None).await.unwrap());
         assert_eq!(
-            ServiceAccessService::sandbox_consumer(db, 9961, None)
-                .await
-                .unwrap(),
+            service.sandbox_consumer(db, 9961, None).await.unwrap(),
             "consumer_sandbox_9961"
         );
-        assert!(
-            ServiceAccessService::bundle_revision(db, "bundle_revisions", 1, None)
-                .await
-                .is_ok()
-        );
+        assert!(service
+            .bundle_revision(db, "bundle_revisions", 1, None)
+            .await
+            .is_ok());
         assert!(matches!(
-            ServiceAccessService::sandbox_consumer(db, 9962, None).await,
+            service.sandbox_consumer(db, 9962, None).await,
             Err(AccessError::ConsumerMissing { sandbox_id: 9962 })
+        ));
+        let unrecorded = grant(7);
+        assert!(matches!(
+            service
+                .grant_policies(db, &[&current, &unrecorded], None)
+                .await,
+            Err(AccessError::RevisionMissing { revision: 7, .. })
         ));
         test.cleanup().await;
     }

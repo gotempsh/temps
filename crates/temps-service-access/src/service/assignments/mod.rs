@@ -165,12 +165,13 @@ impl ServiceAccessService {
             .all(self.db.as_ref())
             .await
             .map_err(|e| AccessError::database("read access enforcement grants", project_id, e))?;
-        let policies = Self::grant_policies(
-            self.db.as_ref(),
-            &grant_rows.iter().map(|(g, _)| g).collect::<Vec<_>>(),
-            project_id,
-        )
-        .await?;
+        let policies = self
+            .grant_policies(
+                self.db.as_ref(),
+                &grant_rows.iter().map(|(g, _)| g).collect::<Vec<_>>(),
+                project_id,
+            )
+            .await?;
         let mut receipts = grant_rows
             .into_iter()
             .map(|(g, s)| {

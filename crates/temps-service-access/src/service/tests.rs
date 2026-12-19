@@ -15,6 +15,7 @@ fn service(db: MockDatabase) -> ServiceAccessService {
         encryption(),
         Arc::new(UnavailableTokenlessBroker),
     )
+    .assume_foundation_copied()
 }
 fn db() -> MockDatabase {
     MockDatabase::new(DatabaseBackend::Postgres)
@@ -448,6 +449,8 @@ async fn revoke_is_scoped_versioned_and_idempotent() {
     let response = s
         .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
         .await
+        .unwrap()
+        .response
         .unwrap();
     assert_eq!(response.status, ServiceGrantStatus::Revoked);
     assert_eq!(response.enforcement, GrantEnforcement::Stopping);
@@ -498,6 +501,8 @@ async fn revoke_commits_when_the_service_revision_cannot_be_read() {
     let response = s
         .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
         .await
+        .unwrap()
+        .response
         .unwrap();
     assert_eq!(response.status, ServiceGrantStatus::Revoked);
     assert_eq!(response.enforcement, GrantEnforcement::Stopping);
@@ -516,6 +521,61 @@ async fn revoke_commits_when_the_service_revision_cannot_be_read() {
         committed < read,
         "the revision is read after the commit: {log}"
     );
+}
+/// A recorded revision whose policy no longer decodes falls back to the
+/// policy the grant copied, and when that cannot be decoded either the
+/// committed revocation still reports the grant's ID and version.
+#[tokio::test]
+async fn revoke_tolerates_an_unreadable_recorded_policy() {
+    let malformed = serde_json::json!({ "origin": 7 });
+    let revision = |policy: serde_json::Value| {
+        BTreeMap::from([
+            ("service_id".to_string(), "svc_test".into()),
+            ("revision".to_string(), 1_i32.into()),
+            ("policy".to_string(), policy.into()),
+        ])
+    };
+    let mut revoked = grant();
+    revoked.version = 2;
+    revoked.revoked_at = Some(Utc::now());
+    let s = service(
+        db().append_query_results([vec![sandbox()]])
+            .append_query_results([vec![grant()]])
+            .append_query_results([vec![row()]])
+            .append_query_results([vec![revoked.clone()]])
+            .append_query_results([vec![revision(malformed.clone())]]),
+    );
+    let response = s
+        .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
+        .await
+        .unwrap()
+        .response
+        .unwrap();
+    assert_eq!(response.policy, policy());
+    assert_eq!(response.version, 2);
+
+    let mut unreadable = grant();
+    unreadable.policy_snapshot = malformed.clone();
+    let mut revoked = unreadable.clone();
+    revoked.version = 2;
+    revoked.revoked_at = Some(Utc::now());
+    let s = service(
+        db().append_query_results([vec![sandbox()]])
+            .append_query_results([vec![unreadable]])
+            .append_query_results([vec![row()]])
+            .append_query_results([vec![revoked]])
+            .append_query_results([vec![revision(malformed)]]),
+    );
+    let outcome = s
+        .revoke_grant(7, "sbx_test", "grant_test", 1, false, 1)
+        .await
+        .unwrap();
+    assert_eq!(outcome.id, "grant_test");
+    assert_eq!(outcome.version, 2);
+    assert!(matches!(
+        outcome.response,
+        Err(AccessError::StoredPolicy { ref id, project_id: Some(7), .. }) if id == "grant_test"
+    ));
 }
 #[tokio::test]
 async fn list_services_uses_bounded_page_and_stable_order() {

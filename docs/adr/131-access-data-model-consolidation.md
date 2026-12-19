@@ -301,9 +301,15 @@ compares the two merges; only merging branches that are up to date with
     A mismatched grant is not enforced and needs fresh consent, and the
     check goes when phase 4 drops the column;
   - membership checks (bundle contents, retirement, audit scopes, project
-    visibility) read `access_vault_services`. Vault responses still list
-    `service_ids` in their saved order until phase 3, since membership rows
-    have no order and the trigger keeps both identical.
+    visibility, the standalone approval guard, linked GitHub sources) read
+    `access_vault_services` and the bundle revision members once phase 1's
+    copy is complete. Until then they read the `service_ids` arrays, which
+    phase 2 still keeps exact: a membership row the copy has not written yet
+    must never make a vault-managed service standalone or visible to a
+    project the vault is not linked to, or hide a bundle from a vault edit
+    or a retirement. Vault responses still list `service_ids` in their saved
+    order until phase 3, since membership rows have no order and the trigger
+    keeps both identical.
 - Sessions and grants get a consumer reference and revision references:
   - `access_consumer_id`, a foreign key to `access_consumers`. Sessions
     already have a `consumer_id` column (the sandbox's public ID, read by the
@@ -331,11 +337,30 @@ compares the two merges; only merging branches that are up to date with
     `temps migrate` and detached at startup). The migration's `down` drops
     them by name or with their column, so it works before and after they
     are added.
-  - Until the copy reaches a record, the new binary's readers use what the
-    copy will write: the deterministic consumer ID `consumer_sandbox_<id>`,
-    and the live service or bundle when it is still at the version asked
-    for. Any other missing consumer or revision once the copy is complete
-    is a broken invariant and an error.
+  - Until the copy is complete, a missing consumer, revision or membership
+    row means "not copied yet", never an answer. Readers use the legacy
+    source of truth instead: the deterministic consumer ID
+    `consumer_sandbox_<id>`, the arrays, the live service or bundle when it
+    is still at the version asked for, and otherwise the grant's
+    `policy_snapshot` or the session's copied bundle name. The worker
+    planner checks a grant whose revision is not copied against its live
+    service as before phase 2, so a runtime is never retired over data the
+    copy has not written. Whether the copy is complete is one read of its
+    cursor table, cached in the process once it is. Once the copy is
+    complete, any missing consumer or revision is a broken invariant and an
+    error.
+  - The old schema allowed a grant or session to name a version its parent
+    never reached, and phase 1 recovers only versions below the current
+    one, so no revision can exist for it and its foreign key would fail to
+    validate on every run. The post-copy step looks for these before it
+    validates and fails with an error naming up to 20 of them, which an
+    operator deletes or points at a recorded version.
+  - The post-copy step checks for a stop before each transaction and
+    cancels a validation under way when asked to stop, since one can scan a
+    table for minutes. `temps migrate` reports an interrupted run as
+    interrupted, and `temps serve` waits up to 30 seconds at a plain
+    shutdown, as it does at a handover, for the batch under way to commit
+    or roll back.
   - `access_grants.session_id` is left to phase 3, with the arrays.
 - `sandbox_service_grants` is renamed to `access_grants` and
   `sandbox_access_services` to `access_services`. A writable view keeps the
@@ -355,7 +380,12 @@ compares the two merges; only merging branches that are up to date with
   at once or not at all, retrying for up to 30 seconds, instead of renaming
   the grants while it waits for the services.
 - Revisions become strict: a content change without a new version is
-  refused (SQLSTATE 23000), from the service code and from manual SQL alike.
+  refused (SQLSTATE 23000), from the service code and from manual SQL alike,
+  whether or not the copy has recorded that version yet. The first version
+  change of a service or bundle the copy has not reached still records the
+  version it replaces, with its members, as phase 1's triggers do. `down`
+  restores phase 1's functions from the same SQL the foundation migration
+  creates them with.
 - ADR-132's API key consumers land here, as a second kind in
   `access_consumers` (`api_key_id`, exactly one target per kind). Nothing
   issues one until ADR-132 phase 2. The downgrade refuses while one exists.
@@ -363,8 +393,10 @@ compares the two merges; only merging branches that are up to date with
   foreign keys point at, in `ACCESS EXCLUSIVE` mode up front, all at once or not at all like
   phase 1's, so an approval writing a session and then its grants, or a
   writer that locked an API key first, cannot deadlock with it.
-  The table has a row per sandbox, so its new foreign key and checks are
-  added `NOT VALID`: every write is checked from the migration on; the
+  Its refusal check goes through the partial `api_key_id` index, and it
+  restores both previous checks in one `ALTER TABLE`, so it scans
+  `access_consumers` once. The table has a row per sandbox, so its new
+  foreign key and checks are added `NOT VALID`: every write is checked from the migration on; the
   same post-copy step validates them against existing rows, and the
   post-migration maintenance builds the `api_key_id` index concurrently. The column needs no unique
   index: the consumer ID, the primary key, is derived from it.
@@ -453,8 +485,15 @@ compares the two merges; only merging branches that are up to date with
 - **Phase 2** (in the migration's test, against a real database): the old
   names read, insert (with `RETURNING`), lock and update rows; rows written
   through them get their consumer; the batched backfill fills history, and
-  a second run walks no batch; the revision references validate on existing history; a
-  same-version content change is refused; a downgrade refuses while an API
+  a second run walks no batch, and a row keyed by the empty string is
+  filled; each batch reaches its rows by primary key, not a table scan; the
+  revision references validate on existing history, and a reference no
+  revision can record is named; a stop during validation cancels it and
+  leaves the rest to the next run; a same-version content change is refused
+  and a version change before the copy keeps the version it replaced; `down`
+  restores phase 1's functions exactly and scans `access_consumers` once;
+  until the copy is complete, reads and membership checks use the legacy
+  rows and the planner keeps a grant whose revision is not copied; a downgrade refuses while an API
   key consumer exists and otherwise restores the previous schema; neither
   the upgrade nor the downgrade deadlocks with an approval under way. Starting from `main`'s schema,
   upgrading and rolling back one step reverts this phase's migration. The

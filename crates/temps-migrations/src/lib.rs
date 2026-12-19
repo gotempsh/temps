@@ -130,5 +130,6 @@ pub use migration::m20261113_000002_general_access_vaults::{
 /// once the foundation copy is complete, and every constraint
 /// `temps_schema::run_access_data_model_backfill_until` validates then.
 pub use migration::m20261221_000002_access_data_model_references::{
-    add_post_copy_foreign_keys, ACCESS_REFERENCE_CONSTRAINTS, POST_COPY_FOREIGN_KEYS,
+    add_post_copy_foreign_keys, unrecorded_references, PostCopyForeignKeys, UnrecordedReferences,
+    ACCESS_REFERENCE_CONSTRAINTS, POST_COPY_FOREIGN_KEYS, UNRECORDED_LISTED,
 };

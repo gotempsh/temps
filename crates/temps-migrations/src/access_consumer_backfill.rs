@@ -7,7 +7,8 @@
 //! Rows written since the migration get the reference from the service code
 //! or, for the previous binary, from a trigger, so only older rows are left.
 //! Each batch takes the next rows still missing the reference, by primary key,
-//! and fills them; it commits on its own, so a batch holds row locks on at
+//! and fills them by primary key (`id = ANY(..)`, an index lookup per row
+//! rather than a join that can scan the table); it commits on its own, so a batch holds row locks on at
 //! most `BATCH_SIZE` rows for one short transaction, and an interrupted run
 //! loses at most one batch of work. The rows left are found through partial
 //! indexes that hold only them (`access_sessions_consumer_unfilled` and
@@ -52,11 +53,12 @@ const TABLES: [(&str, &str); 2] = [
         r#"
 WITH batch AS MATERIALIZED (
  SELECT id FROM access_sessions
- WHERE id > $1 AND access_consumer_id IS NULL AND sandbox_id IS NOT NULL
+ WHERE ($1::text IS NULL OR id > $1) AND access_consumer_id IS NULL AND sandbox_id IS NOT NULL
  ORDER BY id LIMIT $2
 ), filled AS (
  UPDATE access_sessions s SET access_consumer_id = 'consumer_sandbox_' || s.sandbox_id
- FROM batch WHERE s.id = batch.id AND s.access_consumer_id IS NULL AND s.sandbox_id IS NOT NULL
+ WHERE s.id = ANY (ARRAY(SELECT id FROM batch))
+   AND s.access_consumer_id IS NULL AND s.sandbox_id IS NOT NULL
  RETURNING 1
 )
 SELECT (SELECT max(id) FROM batch) AS last_id, (SELECT count(*) FROM filled) AS filled
@@ -67,11 +69,12 @@ SELECT (SELECT max(id) FROM batch) AS last_id, (SELECT count(*) FROM filled) AS 
         r#"
 WITH batch AS MATERIALIZED (
  SELECT id FROM access_grants
- WHERE id > $1 AND access_consumer_id IS NULL AND sandbox_id IS NOT NULL
+ WHERE ($1::text IS NULL OR id > $1) AND access_consumer_id IS NULL AND sandbox_id IS NOT NULL
  ORDER BY id LIMIT $2
 ), filled AS (
  UPDATE access_grants g SET access_consumer_id = 'consumer_sandbox_' || g.sandbox_id
- FROM batch WHERE g.id = batch.id AND g.access_consumer_id IS NULL AND g.sandbox_id IS NOT NULL
+ WHERE g.id = ANY (ARRAY(SELECT id FROM batch))
+   AND g.access_consumer_id IS NULL AND g.sandbox_id IS NOT NULL
  RETURNING 1
 )
 SELECT (SELECT max(id) FROM batch) AS last_id, (SELECT count(*) FROM filled) AS filled
@@ -114,7 +117,9 @@ pub(crate) async fn backfill_in_batches(
         return Ok(summary);
     }
     for (table, sql) in TABLES {
-        let mut after = String::new();
+        // None until a batch has run: '' is a valid key, so no string can
+        // stand for "before every key".
+        let mut after: Option<String> = None;
         loop {
             if stop() {
                 summary.stopped = true;
@@ -144,7 +149,7 @@ pub(crate) async fn backfill_in_batches(
                 "access_sessions" => summary.sessions += filled,
                 _ => summary.grants += filled,
             }
-            after = last;
+            after = Some(last);
         }
     }
     Ok(summary)
@@ -164,4 +169,61 @@ pub(crate) async fn references_present(db: &DatabaseConnection) -> Result<bool, 
             DbErr::Custom("Cannot check for the access consumer reference columns".into())
         })?;
     row.try_get::<bool>("", "present")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each batch reaches the rows it fills through the primary key, never
+    /// through a scan of the whole table: a join against the batch let the
+    /// planner hash-join a sequential scan of every row, once per batch.
+    #[tokio::test]
+    async fn a_batch_fills_its_rows_by_key_without_scanning_the_table() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access consumer batch plans: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        db.execute_unprepared(
+            r#"INSERT INTO users(id,name,email) VALUES(9961,'Fixture','consumer-plan@example.com');
+               INSERT INTO projects(id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at)
+                VALUES(9961,'Fixture','repo','owner','/','main','nodejs','consumer-plan',now(),now());
+               INSERT INTO sandboxes(id,public_id,name,user_id,project_id,status,backend)
+                VALUES(9961,'sbx_consumer_plan','Plan',9961,9961,'running','docker');
+               INSERT INTO access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version)
+                VALUES('svc_consumer_plan',9961,'Plan','{"v":1}',600,true,'encrypted-fixture',1);
+               INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at)
+                SELECT 'grant_plan_' || lpad(n::text, 6, '0'),9961,'svc_consumer_plan',9961,1,'{"v":1}',9961,now()+interval '1 hour'
+                FROM generate_series(1, 50000) AS n;
+               UPDATE access_grants SET access_consumer_id = NULL;
+               ANALYZE access_grants;"#,
+        )
+        .await
+        .unwrap();
+        let (_, sql) = TABLES[1];
+        let plan = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("EXPLAIN {sql}"),
+                [Option::<String>::None.into(), BATCH_SIZE.into()],
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !plan.contains("Seq Scan on access_grants g"),
+            "the rows a batch fills are found by key:\n{plan}"
+        );
+        drop(db);
+        test.cleanup().await;
+    }
 }

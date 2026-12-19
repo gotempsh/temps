@@ -148,6 +148,10 @@ impl ReleaseSignal {
     }
 }
 
+/// How long a plain shutdown waits for the holders of
+/// [`HandoffGates::drain`] to finish their unit of work.
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The signals one `temps serve` process holds for a handoff.
 ///
 /// Threaded through startup as one value so a new listener or background task
@@ -161,6 +165,11 @@ pub struct HandoffGates {
     pub start: ReleaseSignal,
     /// Fires when this process must stop them so a successor can take over.
     pub stop: ReleaseSignal,
+    /// Fires when this process shuts down without a successor (Ctrl+C or
+    /// SIGINT). A task whose unit of work must not be cut off midway (a
+    /// committed batch) holds it and watches it, and the shutdown releases
+    /// it, waiting a bounded time for those units to finish.
+    pub drain: ReleaseSignal,
 }
 
 impl HandoffGates {
@@ -170,6 +179,7 @@ impl HandoffGates {
         Self {
             start: ReleaseSignal::fired(),
             stop: ReleaseSignal::pending(),
+            drain: ReleaseSignal::pending(),
         }
     }
 
@@ -178,6 +188,7 @@ impl HandoffGates {
         Self {
             start: ReleaseSignal::pending(),
             stop: ReleaseSignal::pending(),
+            drain: ReleaseSignal::pending(),
         }
     }
 

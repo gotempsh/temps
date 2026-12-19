@@ -53,11 +53,13 @@ pub struct AccessDataModelBackfillSummary {
 /// The access data model's work after the migrations commit, in order: copy
 /// what predates the foundation migration, then fill the consumer reference
 /// of older sessions and grants, then add phase 2's foreign keys and
-/// validate its references against existing rows. Each step relies on the one before (the references point
-/// at the copied consumers and revisions), so a later step never starts
-/// before the earlier one is complete. Checks `stop` between batches and
-/// between steps; a batch already started always commits or rolls back
-/// first. Safe on every startup, and a few reads once complete.
+/// validate its references against existing rows. Each step relies on the
+/// one before (the references point at the copied consumers and
+/// revisions), so a later step never starts before the earlier one is
+/// complete. Checks `stop` before every transaction it starts (each batch,
+/// each foreign key, each validation), so a stop waits for at most the one
+/// under way, which always commits or rolls back first. Safe on every
+/// startup, and a few catalog reads once complete.
 pub async fn run_access_data_model_backfill_until(
     db: &DatabaseConnection,
     stop: &(dyn Fn() -> bool + Send + Sync),
@@ -83,42 +85,357 @@ pub async fn run_access_data_model_backfill_until(
         summary.stopped = consumers.stopped;
         return Ok(summary);
     }
+    if references_validated(db).await? {
+        summary.references_validated = true;
+        return Ok(summary);
+    }
     if stop() {
         summary.stopped = true;
         return Ok(summary);
     }
-    let present = temps_migrations::add_post_copy_foreign_keys(db)
+    match temps_migrations::add_post_copy_foreign_keys(db, stop)
+        .await
+        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?
+    {
+        temps_migrations::PostCopyForeignKeys::NotApplicable => return Ok(summary),
+        temps_migrations::PostCopyForeignKeys::Stopped => {
+            summary.stopped = true;
+            return Ok(summary);
+        }
+        temps_migrations::PostCopyForeignKeys::Added => {}
+    }
+    // A row no revision can record fails validation on every run; name it
+    // instead, so an operator can fix it.
+    let unrecorded = temps_migrations::unrecorded_references(db)
         .await
         .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?;
-    if !present {
+    if !unrecorded.is_empty() {
+        return Err(SchemaError::AccessUnrecordedReferences {
+            grants: unrecorded.grants,
+            sessions: unrecorded.sessions,
+        });
+    }
+    if !validate_access_references(db, stop).await? {
+        summary.stopped = true;
         return Ok(summary);
     }
-    validate_access_references(db).await?;
     summary.references_validated = true;
     Ok(summary)
 }
 
-/// Validate the constraints phase 2 added `NOT VALID`. Each is one short
+/// Whether every constraint of phase 2's references is present and
+/// validated: one catalog read, so a complete run does nothing else.
+async fn references_validated(db: &DatabaseConnection) -> SchemaResult<bool> {
+    let names: Vec<String> = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS
+        .iter()
+        .map(|(constraint, _)| (*constraint).to_string())
+        .collect();
+    let expected = names.len() as i64;
+    let row = db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS validated FROM pg_constraint c \
+             JOIN pg_namespace n ON n.oid = c.connamespace \
+             WHERE n.nspname = current_schema() AND c.conname = ANY($1) AND c.convalidated",
+            [names.into()],
+        ))
+        .await
+        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?;
+    let validated = row
+        .map(|row| row.try_get::<i64>("", "validated"))
+        .transpose()
+        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?
+        .unwrap_or(0);
+    Ok(validated == expected)
+}
+
+/// How often an in-flight validation looks at `stop`.
+const VALIDATION_STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Validate the constraints phase 2 added `NOT VALID`. Each is one
 /// transaction: `VALIDATE CONSTRAINT` takes a lock that lets reads and
 /// writes through, and an already validated constraint is skipped at once.
-async fn validate_access_references(db: &DatabaseConnection) -> SchemaResult<()> {
+/// Checks `stop` before each, and while one runs: a validation scans its
+/// whole table and may take minutes, longer than a shutdown or handover
+/// waits, so on a stop its statement is cancelled and rolled back. Returns
+/// false once stopped; the ones left are validated by the next run.
+async fn validate_access_references(
+    db: &DatabaseConnection,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+) -> SchemaResult<bool> {
     for &(constraint, table) in temps_migrations::ACCESS_REFERENCE_CONSTRAINTS {
-        let validate = async {
-            let tx = db.begin().await?;
-            tx.execute_unprepared(&format!(
-                "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='600s'; \
-                 ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
-            ))
-            .await?;
-            tx.commit().await
+        if stop() {
+            return Ok(false);
+        }
+        let failed = |error: sea_orm::DbErr| SchemaError::VaultConstraint {
+            constraint,
+            table,
+            reason: error.to_string(),
         };
-        validate
+        let tx = db.begin().await.map_err(failed)?;
+        let pid: i32 = tx
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ))
             .await
-            .map_err(|error: sea_orm::DbErr| SchemaError::VaultConstraint {
-                constraint,
-                table,
-                reason: error.to_string(),
-            })?;
+            .map_err(failed)?
+            .map(|row| row.try_get::<i32>("", "pid"))
+            .transpose()
+            .map_err(failed)?
+            .unwrap_or_default();
+        let sql = format!(
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='600s'; \
+             ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
+        );
+        let mut cancelled = false;
+        let result = {
+            let validate = tx.execute_unprepared(&sql);
+            tokio::pin!(validate);
+            loop {
+                tokio::select! {
+                    result = &mut validate => break result,
+                    () = tokio::time::sleep(VALIDATION_STOP_POLL), if !cancelled => {
+                        if stop() {
+                            cancelled = true;
+                            // A failed cancel only means the validation finishes.
+                            let _ = db
+                                .execute(sea_orm::Statement::from_sql_and_values(
+                                    sea_orm::DatabaseBackend::Postgres,
+                                    "SELECT pg_cancel_backend($1)",
+                                    [pid.into()],
+                                ))
+                                .await;
+                        }
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(_) => tx.commit().await.map_err(failed)?,
+            Err(_) if cancelled => {
+                tracing::info!(
+                    constraint,
+                    table,
+                    "Stopped validating an access reference; the next run validates it"
+                );
+                return Ok(false);
+            }
+            Err(error) => return Err(failed(error)),
+        }
     }
-    Ok(())
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, Statement};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// A sandbox with a grant and a session keyed by the empty string, the
+    /// lowest key there is, both written without their consumer reference as
+    /// the previous binary left them.
+    const FIXTURE: &str = r#"
+INSERT INTO users (id,name,email) VALUES (9721,'Backfill user','access-backfill@example.com');
+INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,created_at,updated_at)
+ VALUES (9721,'Backfill','repo','owner','/','main','nodejs','access-backfill-tests',now(),now());
+INSERT INTO sandboxes (id,public_id,name,user_id,project_id,status,backend)
+ VALUES (9721,'sbx_backfill','backfill',9721,9721,'running','docker');
+INSERT INTO access_services(id,project_id,name,policy,max_ttl_seconds,enabled,credential_encrypted,version)
+ VALUES ('svc_backfill',9721,'Backfill','{"v":1}',600,true,'encrypted-fixture',1);
+INSERT INTO access_vaults(id,project_id,name,service_ids) VALUES ('vault_backfill',9721,'Backfill',ARRAY['svc_backfill']);
+INSERT INTO access_bundles(id,project_id,vault_id,name,service_ids,ttl_seconds,version)
+ VALUES ('bundle_backfill',9721,'vault_backfill','Backfill',ARRAY['svc_backfill'],60,1);
+INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at)
+ VALUES ('',9721,'svc_backfill',9721,1,'{"v":1}',9721,now()+interval '1 hour');
+INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_version,consumer_kind,consumer_id,sandbox_id,created_by,consent,grant_ids,created_at,expires_at)
+ VALUES ('',9721,'vault_backfill','bundle_backfill','Backfill',1,'sandbox','sbx_backfill',9721,9721,'{}',ARRAY[''],now(),now()+interval '1 hour');
+UPDATE access_grants SET access_consumer_id = NULL WHERE id = '';
+UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
+"#;
+
+    async fn strings(db: &DatabaseConnection, sql: &str) -> Vec<String> {
+        db.query_all(Statement::from_string(DatabaseBackend::Postgres, sql))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).unwrap())
+            .collect()
+    }
+
+    /// Phase 2's reference constraints not validated yet.
+    async fn unvalidated(db: &DatabaseConnection) -> Vec<String> {
+        let names = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS
+            .iter()
+            .map(|(name, _)| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        strings(
+            db,
+            &format!(
+                "SELECT c.conname::text FROM pg_constraint c \
+                 JOIN pg_namespace n ON n.oid = c.connamespace \
+                 WHERE n.nspname = current_schema() AND NOT c.convalidated \
+                   AND c.conname IN ({names}) ORDER BY 1"
+            ),
+        )
+        .await
+    }
+
+    async fn database() -> Option<temps_test_utils::TestDatabase> {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model backfill: database unavailable");
+            return None;
+        }
+        Some(
+            temps_test_utils::TestDatabase::with_migrations()
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// The fill starts before every key, so a row keyed by the empty string
+    /// is filled on both tables.
+    #[tokio::test]
+    async fn the_lowest_key_of_each_table_is_filled() {
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        db.execute_unprepared(FIXTURE).await.unwrap();
+        let summary = run_access_data_model_backfill_until(db.as_ref(), &|| false)
+            .await
+            .unwrap();
+        assert!(summary.references_validated, "{summary:?}");
+        assert_eq!(
+            strings(
+                &db,
+                "SELECT 'grant ' || access_consumer_id FROM access_grants WHERE id = '' \
+                 UNION ALL SELECT 'session ' || access_consumer_id FROM access_sessions WHERE id = '' ORDER BY 1"
+            )
+            .await,
+            [
+                "grant consumer_sandbox_9721",
+                "session consumer_sandbox_9721"
+            ]
+        );
+        drop(db);
+        test.cleanup().await;
+    }
+
+    /// A grant at a version its service never reached (the old schema
+    /// allowed one) has no revision to point at. The run names it instead of
+    /// failing to validate on every start, and finishes once it is fixed.
+    #[tokio::test]
+    async fn a_reference_no_revision_records_is_named() {
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        db.execute_unprepared(FIXTURE).await.unwrap();
+        db.execute_unprepared(
+            r#"INSERT INTO access_grants(id,project_id,service_id,sandbox_id,service_version,policy_snapshot,created_by,expires_at)
+               VALUES ('grant_ahead',9721,'svc_backfill',9721,5,'{"v":5}',9721,now()+interval '1 hour')"#,
+        )
+        .await
+        .unwrap();
+        let error = run_access_data_model_backfill_until(db.as_ref(), &|| false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, SchemaError::AccessUnrecordedReferences { grants, sessions }
+                if grants == &["grant_ahead".to_string()] && sessions.is_empty()),
+            "{error}"
+        );
+        assert!(error.to_string().contains("grant_ahead"), "{error}");
+        assert!(!unvalidated(&db).await.is_empty());
+
+        db.execute_unprepared(
+            "UPDATE access_grants SET service_version = 1 WHERE id = 'grant_ahead'",
+        )
+        .await
+        .unwrap();
+        let summary = run_access_data_model_backfill_until(db.as_ref(), &|| false)
+            .await
+            .unwrap();
+        assert!(summary.references_validated, "{summary:?}");
+        assert!(unvalidated(&db).await.is_empty());
+        drop(db);
+        test.cleanup().await;
+    }
+
+    /// A stop while a validation waits is honoured at once: that validation
+    /// is cancelled and rolled back and the ones after it are not started,
+    /// and the next run validates them all.
+    #[tokio::test]
+    async fn a_stop_during_validation_leaves_the_rest_to_the_next_run() {
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        db.execute_unprepared(FIXTURE).await.unwrap();
+        temps_migrations::backfill_access_foundation(db.as_ref())
+            .await
+            .unwrap();
+        temps_migrations::backfill_access_consumer_references(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            temps_migrations::add_post_copy_foreign_keys(db.as_ref(), &|| false)
+                .await
+                .unwrap(),
+            temps_migrations::PostCopyForeignKeys::Added
+        );
+        let pending = unvalidated(&db).await;
+        assert_eq!(
+            pending.len(),
+            temps_migrations::ACCESS_REFERENCE_CONSTRAINTS.len()
+        );
+
+        // Another session holds the first constraint's table, so its
+        // validation waits on the lock until the stop cancels it.
+        let (first, table) = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS[0];
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared(&format!(
+                "LOCK TABLE {table} IN SHARE UPDATE EXCLUSIVE MODE"
+            ))
+            .await
+            .unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = {
+            let stopping = stopping.clone();
+            move || stopping.load(Ordering::Acquire)
+        };
+        let run = {
+            let db = db.clone();
+            tokio::spawn(async move { validate_access_references(db.as_ref(), &stop).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stopping.store(true, Ordering::Release);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(3), run)
+            .await
+            .expect("the stop cancels a waiting validation before its lock timeout")
+            .unwrap()
+            .unwrap();
+        assert!(!finished, "the run reports that it stopped");
+        holder.rollback().await.unwrap();
+        assert_eq!(
+            unvalidated(&db).await,
+            pending,
+            "neither {first} nor any constraint after it was validated"
+        );
+
+        let summary = run_access_data_model_backfill_until(db.as_ref(), &|| false)
+            .await
+            .unwrap();
+        assert!(summary.references_validated, "{summary:?}");
+        assert!(unvalidated(&db).await.is_empty());
+        drop(db);
+        test.cleanup().await;
+    }
 }
