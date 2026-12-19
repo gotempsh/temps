@@ -179,8 +179,9 @@ fn backfill_interrupt_notice(use_json: bool, backfill: &str) -> Option<String> {
 }
 
 /// The error for a batched backfill stopped by Ctrl+C, once its batch under
-/// way has returned: what it had done (`Ok(Some(..))`), nothing because the
-/// stop came before its first batch (`Ok(None)`), or the batch's error. A
+/// way has returned: what it had copied (`Ok(Some(..))`), no rows
+/// (`Ok(None)`; it may still have committed a step with nothing to copy), or
+/// the batch's error. A
 /// batch that returned an error may still have committed (a failed `COMMIT`
 /// reply), and after a lost connection the server may still be running it
 /// until its statement timeout, so it says both are unknown; a rerun is safe
@@ -191,8 +192,9 @@ fn interrupted_backfill_error<E: std::fmt::Display>(
 ) -> anyhow::Error {
     match result {
         Ok(None) => anyhow::anyhow!(
-            "{backfill} was interrupted before it started a batch, so nothing is left \
-             running. Re-run `temps migrate`, or start `temps serve`, to run it."
+            "{backfill} was interrupted before it copied any rows, and its batch under way \
+             has returned, so nothing is left running. Re-run `temps migrate`, or start \
+             `temps serve`, to resume it."
         ),
         Ok(Some(progress)) => anyhow::anyhow!(
             "{backfill} was interrupted after its batch under way committed, so no statement \
@@ -240,6 +242,25 @@ enum MaintenanceOutcome {
     /// A batched backfill failed and was left to `temps serve`, which
     /// resumes it from startup. Its warning has been printed.
     BackfillDeferred,
+}
+
+/// `maintenance_backfill_deferred` NDJSON line for `--progress-format=json`:
+/// a batched backfill failed and was left to `temps serve`.
+#[derive(serde::Serialize)]
+struct BackfillDeferredLine {
+    event: &'static str,
+    phase: &'static str,
+    error: String,
+}
+
+impl BackfillDeferredLine {
+    fn new(phase: &'static str, error: &impl std::fmt::Display) -> Self {
+        Self {
+            event: "maintenance_backfill_deferred",
+            phase,
+            error: error.to_string(),
+        }
+    }
 }
 
 /// `maintenance_indexes_deferred` NDJSON line for `--progress-format=json`.
@@ -406,7 +427,15 @@ async fn run_post_migration_maintenance(
         MaintenanceRace::Completed(Err(error)) => {
             outcome = MaintenanceOutcome::BackfillDeferred;
             info!("Vault audit attribution skipped/failed (the server resumes it at startup): {error}");
-            if !use_json {
+            if use_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&BackfillDeferredLine::new(
+                        "vault audit attribution",
+                        &error
+                    ))?
+                );
+            } else {
                 println!(
                     "  {} {}",
                     "!".yellow(),
@@ -466,7 +495,12 @@ async fn run_post_migration_maintenance(
         (Err(error), false) => {
             outcome = MaintenanceOutcome::BackfillDeferred;
             info!("Access data model backfill skipped/failed (the server resumes it at startup): {error}");
-            if !use_json {
+            if use_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&BackfillDeferredLine::new(FOUNDATION_BACKFILL, &error))?
+                );
+            } else {
                 println!(
                     "  {} {}",
                     "!".yellow(),
@@ -1686,10 +1720,23 @@ mod tests {
             super::interrupted_backfill_error::<&str>("access data model backfill", Ok(None))
                 .to_string();
         assert!(!before_any.contains("committed"), "{before_any}");
+        assert!(!before_any.contains("started"), "{before_any}");
         assert!(
-            before_any.contains("before it started a batch"),
+            before_any.contains("before it copied any rows"),
             "{before_any}"
         );
+    }
+
+    #[test]
+    fn a_deferred_backfill_has_its_own_json_event() {
+        let line = serde_json::to_value(super::BackfillDeferredLine::new(
+            "access data model backfill",
+            &"lock timeout",
+        ))
+        .unwrap();
+        assert_eq!(line["event"], "maintenance_backfill_deferred");
+        assert_eq!(line["phase"], "access data model backfill");
+        assert_eq!(line["error"], "lock timeout");
     }
 
     #[tokio::test]
