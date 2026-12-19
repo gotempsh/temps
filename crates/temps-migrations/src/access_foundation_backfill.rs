@@ -116,7 +116,8 @@ WITH batch AS MATERIALIZED (
 ), current_services AS (
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
  SELECT b.id, b.version, service_id
- FROM batch b JOIN current_revisions c ON c.bundle_id = b.id, unnest(b.service_ids) AS service_id
+ FROM batch b JOIN current_revisions c ON c.bundle_id = b.id,
+      unnest(array_remove(b.service_ids, NULL)) AS service_id
  ON CONFLICT DO NOTHING RETURNING 1
 ), sources AS MATERIALIZED (
  {sources}
@@ -151,7 +152,7 @@ WITH batch AS MATERIALIZED (
  FOR SHARE NOWAIT
 ), members AS (
  INSERT INTO access_vault_services(vault_id, service_id)
- SELECT b.id, service_id FROM batch b, unnest(b.service_ids) AS service_id
+ SELECT b.id, service_id FROM batch b, unnest(array_remove(b.service_ids, NULL)) AS service_id
  ON CONFLICT DO NOTHING RETURNING 1
 )
 SELECT (SELECT max(id) FROM batch) AS last_key, (SELECT count(*) FROM members) AS written

@@ -215,6 +215,9 @@ LANGUAGE plpgsql AS $$ BEGIN
  RETURN NULL;
 END $$;
 
+-- `service_ids` arrays have no rule against NULL elements; every use below
+-- drops them (`array_remove`), since a NULL member is no member and would
+-- fail the NOT NULL columns.
 CREATE OR REPLACE FUNCTION access_bundle_record_revision() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
  IF TG_OP = 'UPDATE' AND OLD.version IS DISTINCT FROM NEW.version THEN
@@ -223,7 +226,7 @@ LANGUAGE plpgsql AS $$ BEGIN
    ON CONFLICT (bundle_id, revision) DO NOTHING;
   IF FOUND THEN
    INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
-    SELECT OLD.id, OLD.version, service_id FROM unnest(OLD.service_ids) AS service_id
+    SELECT OLD.id, OLD.version, service_id FROM unnest(array_remove(OLD.service_ids, NULL)) AS service_id
     ON CONFLICT DO NOTHING;
   END IF;
  END IF;
@@ -233,9 +236,9 @@ LANGUAGE plpgsql AS $$ BEGIN
    SET vault_id = EXCLUDED.vault_id, name = EXCLUDED.name, ttl_seconds = EXCLUDED.ttl_seconds,
        recovered = false, services_known = true, recorded_at = EXCLUDED.recorded_at;
  DELETE FROM access_bundle_revision_services
-  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (NEW.service_ids);
+  WHERE bundle_id = NEW.id AND revision = NEW.version AND service_id <> ALL (array_remove(NEW.service_ids, NULL));
  INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
-  SELECT NEW.id, NEW.version, service_id FROM unnest(NEW.service_ids) AS service_id
+  SELECT NEW.id, NEW.version, service_id FROM unnest(array_remove(NEW.service_ids, NULL)) AS service_id
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
@@ -246,15 +249,15 @@ END $$;
 CREATE OR REPLACE FUNCTION access_vault_sync_services() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN
  DELETE FROM access_vault_services
-  WHERE vault_id = NEW.id AND service_id <> ALL (NEW.service_ids);
+  WHERE vault_id = NEW.id AND service_id <> ALL (array_remove(NEW.service_ids, NULL));
  IF TG_OP = 'UPDATE' THEN
   INSERT INTO access_vault_services(vault_id, service_id)
-   SELECT NEW.id, service_id FROM unnest(OLD.service_ids) AS service_id
+   SELECT NEW.id, service_id FROM unnest(array_remove(OLD.service_ids, NULL)) AS service_id
    WHERE service_id = ANY (NEW.service_ids)
    ON CONFLICT DO NOTHING;
  END IF;
  INSERT INTO access_vault_services(vault_id, service_id, added_at)
-  SELECT NEW.id, service_id, now() FROM unnest(NEW.service_ids) AS service_id
+  SELECT NEW.id, service_id, now() FROM unnest(array_remove(NEW.service_ids, NULL)) AS service_id
   ON CONFLICT DO NOTHING;
  RETURN NULL;
 END $$;
@@ -362,7 +365,7 @@ BEGIN
    WHERE NOT r.recovered AND (r.name IS DISTINCT FROM b.name
       OR r.vault_id IS DISTINCT FROM b.vault_id
       OR r.ttl_seconds IS DISTINCT FROM b.ttl_seconds
-      OR ARRAY(SELECT DISTINCT x FROM unnest(b.service_ids) AS x ORDER BY 1)
+      OR ARRAY(SELECT DISTINCT x FROM unnest(array_remove(b.service_ids, NULL)) AS x ORDER BY 1)
          IS DISTINCT FROM
          ARRAY(SELECT m.service_id FROM access_bundle_revision_services m
                WHERE m.bundle_id = r.bundle_id AND m.revision = r.revision ORDER BY 1));
@@ -392,7 +395,7 @@ BEGIN
   SELECT count(*) INTO memberships_recorded FROM access_vault_services
    WHERE added_at IS NOT NULL;
   SELECT count(*) INTO vaults_lost FROM access_vaults v
-   WHERE ARRAY(SELECT DISTINCT x FROM unnest(v.service_ids) AS x ORDER BY 1)
+   WHERE ARRAY(SELECT DISTINCT x FROM unnest(array_remove(v.service_ids, NULL)) AS x ORDER BY 1)
      IS DISTINCT FROM
      ARRAY(SELECT m.service_id FROM access_vault_services m WHERE m.vault_id = v.id ORDER BY 1)
    -- A vault the backfill has not reached yet has no rows to lose.
@@ -1121,6 +1124,73 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
              UNION ALL SELECT 'bundle ' || recorded_at::text FROM access_bundle_revisions \
              WHERE bundle_id = 'bundle_a' AND revision = 2 ORDER BY 1";
         assert_eq!(rows(&db, REPLACED).await, saved, "dated by the saves they replaced");
+        test.cleanup().await;
+    }
+
+    /// `service_ids` arrays allow NULL elements. A NULL is no member: the
+    /// copy, the triggers and the downgrade's checks skip it instead of
+    /// failing on it or comparing against it.
+    #[tokio::test]
+    async fn null_members_in_legacy_arrays_are_skipped() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping access data model NULL members: database unavailable");
+            return;
+        }
+        let mut test = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let db = test.connection_arc();
+        let manager = SchemaManager::new(db.as_ref());
+        Migration.down(&manager).await.unwrap();
+        db.execute_unprepared(PRE_UPGRADE).await.unwrap();
+        // Rows from before the vault history trigger, which refuses any edit
+        // of a vault whose array holds a NULL; bundles have no such guard.
+        db.execute_unprepared(
+            "ALTER TABLE access_vaults DISABLE TRIGGER USER; \
+             UPDATE access_vaults SET service_ids = ARRAY['svc_one', NULL, 'svc_two'] WHERE id = 'vault_a'; \
+             ALTER TABLE access_vaults ENABLE TRIGGER USER; \
+             UPDATE access_bundles SET service_ids = ARRAY['svc_one', NULL] WHERE id = 'bundle_a'",
+        )
+        .await
+        .unwrap();
+
+        upgrade(db.as_ref()).await;
+        assert_eq!(
+            rows(&db, VAULT_SERVICES).await,
+            ["vault_a svc_one false", "vault_a svc_two false"]
+        );
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await,
+            [
+                "bundle_a 1 Old A ? true svc_one",
+                "bundle_a 2 A 60 false svc_one"
+            ]
+        );
+        Migration.down(&manager).await.unwrap();
+        upgrade(db.as_ref()).await;
+
+        db.execute_unprepared(
+            "UPDATE access_bundles SET service_ids = ARRAY['svc_two', NULL], version = 3 WHERE id = 'bundle_a'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await[2],
+            "bundle_a 3 A 60 false svc_two"
+        );
+        // A same-version edit drops the members the array no longer has,
+        // NULL in it or not.
+        db.execute_unprepared(
+            "UPDATE access_bundles SET service_ids = ARRAY['svc_one', NULL] WHERE id = 'bundle_a'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&db, BUNDLE_REVISIONS).await[2],
+            "bundle_a 3 A 60 false svc_one"
+        );
         test.cleanup().await;
     }
 

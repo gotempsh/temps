@@ -175,8 +175,29 @@ writer while holding rows: a batch that meets a write in progress fails at
 once and is retried. The triggers record what the copy would have: the first
 version change of a service or bundle since the upgrade also records the
 version it replaces (with its lifetime and date), and a vault edit keeps the
-members it already had as members of unknown age. Nothing reads the new
-tables until phase 2, which completes the copy before relying on it.
+members it already had as members of unknown age. A NULL element of a
+`service_ids` array is no member: the copy, the triggers and the downgrade's
+checks skip it. Nothing reads the new tables until phase 2, which completes
+the copy before relying on it: the copy is complete exactly when
+`access_foundation_backfill` has no row. A successful `temps migrate` does
+not say so. It reports a failed copy and leaves it to `temps serve`, and the
+previous binary, if restored, keeps the triggers but has no copy to resume.
+
+Accepted limits of copying after the upgrade:
+- A recovered revision is rebuilt from the grants and sessions that exist
+  when the copy reaches its service or bundle. One whose only source is
+  deleted between the upgrade and then (a sandbox deletion cascades its
+  grants away) is not recovered, as an upgrade run at that moment would not
+  recover it. The window is the copy's run after startup, and recovered
+  revisions are best effort.
+- A schema downgrade drops the triggers. A versioned service or bundle edit
+  made before upgrading again leaves the version it replaced recoverable
+  only from a surviving grant or session, without its lifetime, or not at
+  all, and `down` cannot refuse what happens after it returns. So an
+  operator who downgrades the schema makes no access service, bundle or
+  vault edits until the upgrade is applied again and the copy has finished.
+  Rolling back the binary only, which keeps the schema, keeps the triggers
+  and loses nothing.
 
 A change that does not move the version number only happens through manual
 SQL and test fixtures: the service code bumps the version on every edit.
