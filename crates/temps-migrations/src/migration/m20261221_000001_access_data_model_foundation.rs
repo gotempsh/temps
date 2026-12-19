@@ -29,8 +29,10 @@
 //! that the post-migration maintenance runs (`access_foundation_backfill`
 //! holds its cursor). The triggers record what the backfill would have, so
 //! the result does not depend on when the backfill reaches a row: the first
-//! edit of a row since the upgrade records the version it replaces, and a
-//! vault edit keeps the members it already had as members of unknown age.
+//! edit of a row since the upgrade records the version it replaces, a vault
+//! edit keeps the members it already had as members of unknown age, and a
+//! grant or session deleted before the backfill reaches its service or
+//! bundle first records the revisions the backfill would recover from it.
 //!
 //! Nothing existing is altered and no existing row is rewritten, so the
 //! previous binary keeps working against this schema. A version that changes
@@ -54,7 +56,7 @@ pub struct Migration;
 /// Every relation `UP` creates a trigger on or points a new foreign key at,
 /// and the tables it creates (present on a rerun).
 const UP_RELATIONS: &str = "'sandboxes','sandbox_access_services','access_bundles','access_vaults',\
-     'access_consumers','access_service_revisions','access_bundle_revisions',\
+     'sandbox_service_grants','access_sessions','access_consumers','access_service_revisions','access_bundle_revisions',\
      'access_bundle_revision_services','access_vault_services','access_foundation_backfill'";
 
 /// The relations the series' later migrations in this binary take, each
@@ -325,6 +327,102 @@ pub(crate) fn recovered_bundle_sources(bundles: &str) -> String {
     )
 }
 
+/// Record the recovered revisions of the bundles in `bundles` (a relation
+/// with each bundle's `id` and `version`), with their services, as the
+/// backfill's bundle batch does.
+fn insert_recovered_bundles(bundles: &str) -> String {
+    format!(
+        "WITH sources AS MATERIALIZED ({sources}),
+ recovered AS (
+  INSERT INTO access_bundle_revisions(bundle_id, revision, vault_id, name, ttl_seconds, recovered, services_known, recorded_at)
+  SELECT bundle_id, bundle_version, vault_id, bundle_name, NULL, true, services_known, created_at FROM sources
+  ON CONFLICT DO NOTHING RETURNING bundle_id, revision)
+ INSERT INTO access_bundle_revision_services(bundle_id, revision, service_id)
+ SELECT DISTINCT r.bundle_id, r.revision, g.service_id
+ FROM recovered r
+ JOIN sources s ON s.bundle_id = r.bundle_id AND s.bundle_version = r.revision
+ JOIN sandbox_service_grants g ON g.id = ANY (s.grant_ids)
+ WHERE s.services_known
+ ON CONFLICT DO NOTHING",
+        sources = recovered_bundle_sources(bundles)
+    )
+}
+
+/// The triggers that keep what the backfill would recover from a grant or a
+/// session that is deleted before the backfill reaches its service or
+/// bundle (a sandbox deletion cascades both away).
+///
+/// Each one runs before the row goes, while the copy is unfinished and has
+/// not reached the service or bundle yet, and records the revisions the copy
+/// would recover from the rows as they stand, deleted row included: a grant
+/// is the source of its service's older revisions, and one of the grants
+/// that decide whether the sessions naming it have every grant; a session
+/// is a source of its bundle's. Once the copy has finished, it is one
+/// primary-key read of an empty table.
+///
+/// It reads the cursor `FOR SHARE`, which a batch holds `FOR UPDATE` until
+/// it commits, so a deletion and a batch never both write a revision: the
+/// deletion waits for the batch in progress and then sees how far it got,
+/// and a batch waits (up to its lock timeout, then retries) for a deletion
+/// that has recorded what it had to.
+fn keep_recovery_sources() -> String {
+    let services = recovered_service_sources(
+        "(SELECT id, version FROM sandbox_access_services WHERE id = OLD.service_id)",
+    );
+    let bundles_of_grant = insert_recovered_bundles(
+        "(SELECT id, version FROM access_bundles
+          WHERE id IN (SELECT bundle_id FROM access_sessions WHERE OLD.id = ANY (grant_ids))
+            AND (copy_phase <> 'bundles' OR id > copy_after))",
+    );
+    let bundle_of_session =
+        insert_recovered_bundles("(SELECT id, version FROM access_bundles WHERE id = OLD.bundle_id)");
+    format!(
+        r#"
+CREATE OR REPLACE FUNCTION access_foundation_keep_grant() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE copy_phase text; copy_after text;
+BEGIN
+ SELECT phase, after_key INTO copy_phase, copy_after FROM access_foundation_backfill
+  WHERE singleton FOR SHARE;
+ IF NOT FOUND OR copy_phase = 'vaults' THEN RETURN OLD; END IF;
+ IF copy_phase = 'consumers' OR (copy_phase = 'services' AND OLD.service_id > copy_after) THEN
+  INSERT INTO access_service_revisions(service_id, revision, policy, max_ttl_seconds, recovered, recorded_at)
+   SELECT service_id, service_version, policy_snapshot, NULL, true, created_at FROM ({services}) source
+   ON CONFLICT DO NOTHING;
+ END IF;
+ {bundles_of_grant};
+ RETURN OLD;
+END $$;
+
+CREATE OR REPLACE FUNCTION access_foundation_keep_session() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE copy_phase text; copy_after text;
+BEGIN
+ SELECT phase, after_key INTO copy_phase, copy_after FROM access_foundation_backfill
+  WHERE singleton FOR SHARE;
+ IF NOT FOUND OR copy_phase = 'vaults' THEN RETURN OLD; END IF;
+ IF copy_phase <> 'bundles' OR OLD.bundle_id > copy_after THEN
+  {bundle_of_session};
+ END IF;
+ RETURN OLD;
+END $$;
+
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'sandbox_service_grants'::regclass
+                 AND tgname = 'access_foundation_keep_grant') THEN
+  CREATE TRIGGER access_foundation_keep_grant BEFORE DELETE ON sandbox_service_grants
+   FOR EACH ROW EXECUTE FUNCTION access_foundation_keep_grant();
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'access_sessions'::regclass
+                 AND tgname = 'access_foundation_keep_session') THEN
+  CREATE TRIGGER access_foundation_keep_session BEFORE DELETE ON access_sessions
+   FOR EACH ROW EXECUTE FUNCTION access_foundation_keep_session();
+ END IF;
+END $$;
+"#
+    )
+}
+
 /// The downgrade, once every table it reads, alters or drops is held.
 fn down_checks() -> String {
     let service_sources = recovered_service_sources("sandbox_access_services");
@@ -453,6 +551,10 @@ END $$;
 "#;
 
 const DOWN_DROP: &str = r#"
+DROP TRIGGER IF EXISTS access_foundation_keep_session ON access_sessions;
+DROP TRIGGER IF EXISTS access_foundation_keep_grant ON sandbox_service_grants;
+DROP FUNCTION IF EXISTS access_foundation_keep_session();
+DROP FUNCTION IF EXISTS access_foundation_keep_grant();
 DROP TRIGGER IF EXISTS access_vault_services_sync ON access_vaults;
 DROP TRIGGER IF EXISTS access_bundle_revision_history ON access_bundles;
 DROP TRIGGER IF EXISTS access_service_revision_history ON sandbox_access_services;
@@ -472,7 +574,7 @@ DROP TABLE IF EXISTS access_consumers;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let sql = format!("{}{UP}", up_locks());
+        let sql = format!("{}{UP}{}", up_locks(), keep_recovery_sources());
         manager.get_connection().execute_unprepared(&sql).await?;
         Ok(())
     }
@@ -907,14 +1009,15 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
         )
         .await
         .unwrap();
-        const DATES: &str = "SELECT 'service ' || recorded_at::text FROM access_service_revisions \
-             WHERE service_id = 'svc_dated' \
-             UNION ALL SELECT 'bundle ' || recorded_at::text FROM access_bundle_revisions \
-             WHERE bundle_id = 'bundle_dated' ORDER BY 1";
+        // In UTC, so the text does not depend on the session's time zone.
+        const DATES: &str = "SELECT 'service ' || (recorded_at AT TIME ZONE 'UTC')::text \
+             FROM access_service_revisions WHERE service_id = 'svc_dated' \
+             UNION ALL SELECT 'bundle ' || (recorded_at AT TIME ZONE 'UTC')::text \
+             FROM access_bundle_revisions WHERE bundle_id = 'bundle_dated' ORDER BY 1";
         let recorded = rows(&db, DATES).await;
         assert_eq!(
             recorded,
-            ["bundle 2026-01-02 03:04:06+00", "service 2026-01-02 03:04:05+00"]
+            ["bundle 2026-01-02 03:04:06", "service 2026-01-02 03:04:05"]
         );
 
         Migration.down(&manager).await.unwrap();
@@ -1340,6 +1443,8 @@ INSERT INTO access_sessions(id,project_id,vault_id,bundle_id,bundle_name,bundle_
             "sandbox_access_services",
             "access_bundles",
             "access_vaults",
+            "sandbox_service_grants",
+            "access_sessions",
         ];
         let created = [
             "access_consumers",

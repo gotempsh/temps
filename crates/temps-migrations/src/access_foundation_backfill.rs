@@ -233,6 +233,7 @@ pub(crate) async fn backfill_in_batches(
             })?;
         let last: Option<String> = row.try_get("", "last_key")?;
         let written: i64 = row.try_get("", "written")?;
+        let finished = last.is_none() && next.is_none();
         match (&last, next) {
             (Some(key), _) => {
                 tx.execute(Statement::from_sql_and_values(
@@ -259,6 +260,10 @@ pub(crate) async fn backfill_in_batches(
         if last.is_some() {
             summary.batches += 1;
             summary.rows += written;
+        }
+        if finished {
+            summary.complete = true;
+            return Ok(summary);
         }
     }
 }
@@ -345,7 +350,7 @@ UNION ALL SELECT 'member ' || vault_id || ' ' || service_id || ' ' || coalesce(a
 ORDER BY 1
 "#;
 
-    async fn rows(db: &DatabaseConnection, sql: &str) -> Vec<String> {
+    async fn rows<C: ConnectionTrait>(db: &C, sql: &str) -> Vec<String> {
         db.query_all(Statement::from_string(DatabaseBackend::Postgres, sql))
             .await
             .unwrap()
@@ -447,6 +452,85 @@ ORDER BY 1
         let again = backfill_in_batches(db, 2, &|| false).await.unwrap();
         assert_eq!((again.batches, again.rows, again.complete), (0, 0, true));
         test.cleanup().await;
+    }
+
+    /// The copy finishing is reported as complete even when its caller asks
+    /// it to stop right after the last commit.
+    #[tokio::test]
+    async fn the_last_batch_reports_the_copy_complete() {
+        let Some(mut test) = fixture_database().await else {
+            eprintln!("Skipping the access data model backfill end: database unavailable");
+            return;
+        };
+        let db = test.connection();
+        // One batch per table and one per phase change, the last deleting the
+        // cursor: the ninth check comes after that commit.
+        let checks = AtomicUsize::new(0);
+        let after_eight = || checks.fetch_add(1, Ordering::SeqCst) >= 8;
+        let summary = backfill_in_batches(db, 1_000_000, &after_eight)
+            .await
+            .unwrap();
+        assert!(summary.complete && !summary.stopped, "{summary:?}");
+        assert!(rows(db, "SELECT phase FROM access_foundation_backfill")
+            .await
+            .is_empty());
+        test.cleanup().await;
+    }
+
+    /// A sandbox deleted before the copy reaches its grants and sessions (the
+    /// deletion cascades them away) leaves what the copy would have recovered
+    /// from them, whether the copy has not started or is part way through
+    /// the bundles.
+    #[tokio::test]
+    async fn a_deletion_before_the_copy_reaches_its_rows_keeps_what_they_recover() {
+        for stop_after in [0, 14] {
+            let Some(mut test) = fixture_database().await else {
+                eprintln!("Skipping the access data model deletion capture: database unavailable");
+                return;
+            };
+            let db = test.connection();
+            // What the copy recovers, with the sandbox deleted after it.
+            backfill_in_batches(db, 1_000_000, &|| false).await.unwrap();
+            let after = db.begin().await.unwrap();
+            after
+                .execute_unprepared("DELETE FROM sandboxes WHERE id = 9952")
+                .await
+                .unwrap();
+            let expected = rows(&after, EVERYTHING).await;
+            after.rollback().await.unwrap();
+            assert!(
+                expected
+                    .iter()
+                    .any(|row| row.starts_with("service svc_f_06 1 {\"k\": 1")),
+                "svc_f_06 version 1 is recovered from a grant of the sandbox: {expected:#?}"
+            );
+            reapply(db).await;
+
+            let checks = AtomicUsize::new(0);
+            let stop = || checks.fetch_add(1, Ordering::SeqCst) >= stop_after;
+            backfill_in_batches(db, 2, &stop).await.unwrap();
+            if stop_after > 0 {
+                assert_eq!(
+                    rows(
+                        db,
+                        "SELECT phase || ' ' || after_key FROM access_foundation_backfill"
+                    )
+                    .await,
+                    ["bundles bundle_f_4"],
+                    "part way through the bundles"
+                );
+            }
+            db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9952")
+                .await
+                .unwrap();
+            backfill_in_batches(db, 2, &|| false).await.unwrap();
+            assert_eq!(
+                rows(db, EVERYTHING).await,
+                expected,
+                "stopped after {stop_after}"
+            );
+            test.cleanup().await;
+        }
     }
 
     /// A batch never waits for a writer while holding rows: it fails at once
