@@ -287,8 +287,23 @@ async fn validate_access_references_with(
         };
         match result {
             // Finished before the cancel reached it: keep it, and stop at
-            // the next constraint.
-            Ok(_) => tx.commit().await.map_err(failed)?,
+            // the next constraint. A cancel still on its way is waited for
+            // first, while this transaction holds the backend idle, where
+            // PostgreSQL ignores it; sent later, it could cancel the
+            // `COMMIT` or whatever the pooled backend runs next.
+            Ok(_) => {
+                if let Some(request) = cancelling.take() {
+                    if let Ok(Err(reason)) = request.await {
+                        tracing::debug!(
+                            constraint,
+                            table,
+                            reason,
+                            "The validation finished before its cancel could be sent"
+                        );
+                    }
+                }
+                tx.commit().await.map_err(failed)?
+            }
             Err(error) => {
                 let cancel_outcome = match cancelling {
                     Some(request) => Some(
@@ -688,5 +703,103 @@ UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
             "{message}"
         );
         assert!(!message.contains("add the"), "{message}");
+    }
+
+    /// A validation that finishes while its cancel is still connecting
+    /// waits for that cancel before it commits and hands the backend back,
+    /// so the late cancel never lands on the next statement the pooled
+    /// backend runs.
+    #[tokio::test]
+    async fn a_late_cancel_never_reaches_the_next_statement() {
+        use sqlx::Connection;
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        references_to_validate(db.as_ref()).await;
+        let mut options = sea_orm::ConnectOptions::new(test.database_url.clone());
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .sqlx_logging(false);
+        let single = Arc::new(sea_orm::Database::connect(options).await.unwrap());
+
+        // A session of its own holds the first table, so the validation
+        // waits until the cancel request lets it go.
+        let (_, table) = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS[0];
+        let mut holder = sqlx::PgConnection::connect(&test.database_url)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+        sqlx::query(&format!(
+            "LOCK TABLE {table} IN SHARE UPDATE EXCLUSIVE MODE"
+        ))
+        .execute(&mut holder)
+        .await
+        .unwrap();
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let run = {
+            let single = single.clone();
+            let db = db.clone();
+            let stopping = stopping.clone();
+            tokio::spawn(async move {
+                // The request is slow to connect: the validation finishes
+                // first, and only then is the cancel sent.
+                let late = move |pid: i32| -> CancelRequest {
+                    let db = db.clone();
+                    Box::pin(async move {
+                        db.execute(Statement::from_sql_and_values(
+                            DatabaseBackend::Postgres,
+                            "SELECT pg_terminate_backend($1)",
+                            [holder_pid.into()],
+                        ))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        db.execute(Statement::from_sql_and_values(
+                            DatabaseBackend::Postgres,
+                            "SELECT pg_cancel_backend($1)",
+                            [pid.into()],
+                        ))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        Ok(true)
+                    })
+                };
+                validate_access_references_with(
+                    single.as_ref(),
+                    &move || stopping.load(Ordering::Acquire),
+                    &late,
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stopping.store(true, Ordering::Release);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("the validation returns")
+            .unwrap()
+            .unwrap();
+        assert!(!finished, "it stops after the constraint it finished");
+        drop(holder);
+        assert_eq!(
+            unvalidated(&db).await.len(),
+            temps_migrations::ACCESS_REFERENCE_CONSTRAINTS.len() - 1,
+            "the constraint that finished was committed"
+        );
+        // The pool's only backend runs the next statement untouched.
+        single
+            .execute_unprepared("SELECT pg_sleep(1)")
+            .await
+            .expect("no cancel lands on the next statement");
+        drop(single);
+        drop(db);
+        test.cleanup().await;
     }
 }
