@@ -151,6 +151,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [130](./130-zero-downtime-self-update-socket-handoff.md) | Zero-downtime self-update through a socket handoff | Proposed |  |
 | [131](./131-access-data-model-consolidation.md) | Consolidate the vault and access data model | Draft |  |
 | [132](./132-agent-access-keys-for-vaults.md) | Vault access for outside agents through bundle-scoped API keys, with an access log and alerts | Draft |  |
+| [134](./134-trust-zones-and-component-placement.md) | Trust zones and component placement | Proposed |  |
 
 ## Supporting documents
 
