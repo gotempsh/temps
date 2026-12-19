@@ -251,6 +251,7 @@ pub mod session_replay_ingest_batches;
 pub mod session_replay_sessions;
 pub mod settings;
 pub mod telemetry_gap_windows;
+pub mod vault_access_events;
 pub mod visitor;
 pub mod visitor_identity_source;
 
@@ -391,11 +392,16 @@ pub mod functions;
 // ADR-055 Phase 10: Firecracker for deployments
 pub mod environment_workload_isolation;
 
+pub mod access_bundle_revision_services;
+pub mod access_bundle_revisions;
 pub mod access_bundles;
+pub mod access_consumers;
 pub mod access_service_audit_scopes;
+pub mod access_service_revisions;
 pub mod access_sessions;
 pub mod access_vault_links;
 pub mod access_vault_service_history;
+pub mod access_vault_services;
 pub mod access_vaults;
 pub mod external_plugin_actors;
 pub mod plugin_chat_watches;

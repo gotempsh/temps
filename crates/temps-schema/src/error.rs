@@ -30,6 +30,13 @@ pub enum SchemaError {
         #[source]
         source: sea_orm::DbErr,
     },
+    #[error(
+        "Failed to copy the access data that predates the access data model foundation: {source}"
+    )]
+    AccessFoundationBackfill {
+        #[source]
+        source: sea_orm::DbErr,
+    },
     #[error(transparent)]
     LockSlotsExhausted(Box<LockSlotsExhausted>),
 
@@ -51,7 +58,10 @@ impl From<SchemaError> for ServiceError {
         match error {
             error @ (SchemaError::VaultIndex { .. }
             | SchemaError::VaultConstraint { .. }
-            | SchemaError::VaultAuditBackfill { .. }) => ServiceError::Database(error.to_string()),
+            | SchemaError::VaultAuditBackfill { .. }
+            | SchemaError::AccessFoundationBackfill { .. }) => {
+                ServiceError::Database(error.to_string())
+            }
             // A server setting the operator has to change.
             SchemaError::LockSlotsExhausted(error) => ServiceError::Configuration {
                 message: error.to_string(),

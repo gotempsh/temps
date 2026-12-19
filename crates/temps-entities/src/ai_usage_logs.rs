@@ -48,6 +48,10 @@ pub struct Model {
     /// self-hosted model no price list covers). NULL for rows older than the
     /// column, which are priced exactly when their cost is positive.
     pub price_known: Option<bool>,
+    /// Id the row was written under, fixed when its request finished, so a
+    /// write repeated after a lost reply or a restart inserts it only once.
+    /// NULL for rows older than the column.
+    pub write_id: Option<String>,
 }
 
 /// SQL condition for a row that used tokens but whose cost no known price
