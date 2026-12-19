@@ -257,6 +257,29 @@ test('a failed check of the other environments offers a retry, not the setup pro
   await waitFor(() => expect(probes()).toBeGreaterThan(before))
 })
 
+test('Refresh over a custom window re-checks the rest of the project too', async () => {
+  // The project-wide check first finds nothing; a log then arrives in
+  // another environment. Refresh must ask again, not keep the cached empty
+  // answer and its setup prompt.
+  let projectLogs = 0
+  const requests = renderWithBar(
+    stagingSelection,
+    '/logs?env=staging&range=custom:2026-01-01T00:00:00.000Z/2026-01-02T00:00:00.000Z',
+    (url) => emptyEnvironment(projectLogs)(url)
+  )
+
+  expect(await screen.findByText('No telemetry logs yet')).toBeTruthy()
+  const probes = () =>
+    requests.filter((url) => !url.searchParams.has('environment_id')).length
+  const before = probes()
+  projectLogs = 1
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  await waitFor(() => expect(probes()).toBeGreaterThan(before))
+  expect(await screen.findByText('No logs in Staging')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'All environments' })).toBeTruthy()
+  expect(screen.queryByText('No telemetry logs yet')).toBeNull()
+})
+
 test('a trace link lifts the environment the bar remembered', async () => {
   // "Open in Logs explorer" on a staging trace carries only `?trace=`; the
   // bar may still remember production.

@@ -352,6 +352,11 @@ export default function LogsList({ project }: LogsListProps) {
               setPage(1)
               // Absolute windows and trace filters keep the same query key.
               if (traceId || timeRange.startsWith('custom:')) void refetch()
+              // So does the project-wide check of an empty environment over
+              // an absolute window: refresh it too, or a log that arrived
+              // elsewhere still reads as "no logs yet" with setup steps.
+              if (probeOtherEnvironments && timeRange.startsWith('custom:'))
+                void projectProbe.refetch()
             }}
             disabled={isFetching}
           >
