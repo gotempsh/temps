@@ -21,6 +21,7 @@ pub(super) struct CoreServices {
     pub(super) retention_resolver_slot: Arc<temps_core::RetentionResolverSlot>,
     pub(super) project_ip_gate_slot: Arc<temps_core::ProjectIpGateSlot>,
     pub(super) request_policy_gate_slot: Arc<temps_core::RequestPolicyGateSlot>,
+    pub(super) control_plane_process: Arc<temps_core::topology::ControlPlaneProcess>,
     pub(super) overlay_dns_slot: temps_dns::OverlayDnsSlot,
     pub(super) dns_policy_slot: temps_dns::DnsPolicySlot,
     pub(super) update_status: Arc<temps_core::UpdateStatusSlot>,
@@ -59,6 +60,7 @@ pub(super) async fn register_core_services(
         retention_resolver_slot,
         project_ip_gate_slot,
         request_policy_gate_slot,
+        control_plane_process,
         overlay_dns_slot,
         dns_policy_slot,
         update_status,
@@ -95,6 +97,9 @@ pub(super) async fn register_core_services(
         temps_core::LocalWorkloadPolicy::control_plane(docker_available)
     });
     service_context.register_service(local_workload_policy.clone());
+    // Where this process runs, next to what it may run: the topology status
+    // reads both (ADR-134).
+    service_context.register_service(control_plane_process);
     // Host or container: how a deployment container's internal address is
     // reached from this process (workflow executors, ADR-106).
     service_context.register_service(runtime_context);

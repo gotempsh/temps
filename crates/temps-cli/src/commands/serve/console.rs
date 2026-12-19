@@ -2145,6 +2145,9 @@ pub struct ConsoleApiParams {
     /// further objects to the shared-slot pattern without their own review.
     pub project_ip_gate_slot: Arc<temps_core::ProjectIpGateSlot>,
     pub request_policy_gate_slot: Arc<temps_core::RequestPolicyGateSlot>,
+    /// What this process knows about where it runs, for the topology status
+    /// (ADR-134). Built by the caller, the only code that knows the role.
+    pub control_plane_process: Arc<temps_core::topology::ControlPlaneProcess>,
     /// Resolver address published by the proxy-owned DNS listener. The
     /// deployer reads this slot for each new container and never assumes that
     /// an enabled setting means a listener actually started.

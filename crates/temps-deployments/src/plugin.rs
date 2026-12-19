@@ -1588,6 +1588,21 @@ impl TempsPlugin for DeploymentsPlugin {
                     .get_service::<dyn temps_core::ProjectAccessChecker>(),
             }));
 
+        // ADR-134: which roles run on which machines. The serve bootstrap
+        // registers the process facts; without them (an embedded or test
+        // context) the status reports each of them as unknown.
+        let topology_routes = handlers::topology::configure_routes().with_state(Arc::new(
+            handlers::topology::TopologyAppState {
+                topology_service: Arc::new(temps_nodes::services::topology::TopologyService::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    temps_core::policy_or_default(
+                        context.get_service::<temps_core::LocalWorkloadPolicy>(),
+                    ),
+                    context.get_service::<temps_core::topology::ControlPlaneProcess>(),
+                )),
+            },
+        ));
+
         let compose_placement_routes = handlers::compose_placement::configure_routes().with_state(
             Arc::new(handlers::compose_placement::ComposePlacementAppState {
                 placement_service: Arc::new(
@@ -1652,6 +1667,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 })),
             )
             .merge(compose_placement_routes)
+            .merge(topology_routes)
             // The environment's own URLs and authorization over the
             // recording service every workload kind shares.
             .merge(handlers::egress_recording::routes().with_state(Arc::new(
@@ -1724,6 +1740,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 <handlers::workload_placement::WorkloadPlacementApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::workload_volumes::WorkloadVolumesApiDoc as UtoimaOpenApi>::openapi(),
                 compose_placement_schema,
+                <handlers::topology::TopologyApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::egress_recording::EnvironmentEgressApiDoc as UtoimaOpenApi>::openapi(),
             ],
         ))

@@ -53,10 +53,10 @@ pub use disk_status::{
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
 pub use installation_secrets::{
-    bootstrap_stateless_requested, inspect_installation_secrets_with, resolve_installation_secrets,
-    InspectedSecret, InstallationSecrets, InstallationSecretsInspection, SecretSource,
-    AUTH_SECRET_ENV, AUTH_SECRET_FILE_ENV, ENCRYPTION_KEY_ENV, ENCRYPTION_KEY_FILE_ENV,
-    STATELESS_ENV,
+    bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,
+    resolve_installation_secrets, InspectedSecret, InstallationSecrets,
+    InstallationSecretsInspection, SecretSource, AUTH_SECRET_ENV, AUTH_SECRET_FILE_ENV,
+    ENCRYPTION_KEY_ENV, ENCRYPTION_KEY_FILE_ENV, STATELESS_ENV,
 };
 pub use retention::{settings_retention_resolver, RETENTION_REFRESH_INTERVAL};
 pub use service::{

@@ -21,6 +21,7 @@ pub mod node_state;
 pub mod remote_log_source;
 pub mod resolver_coverage;
 pub mod standalone_address_queue;
+pub mod topology;
 pub mod wireguard_mesh;
 pub mod worker_metrics_collector;
 

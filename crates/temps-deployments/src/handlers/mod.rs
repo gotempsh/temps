@@ -26,6 +26,7 @@ pub use temps_nodes::handlers::nodes;
 pub use temps_nodes::handlers::primary_endpoints;
 pub mod node_operations;
 pub mod remote_deployments;
+pub use temps_nodes::handlers::topology;
 pub use temps_traefik_discovery::handlers::traefik_discovery;
 pub mod types;
 pub use temps_nodes::handlers::wireguard_mesh;

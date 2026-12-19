@@ -16,6 +16,7 @@ mod shutdown;
 pub(crate) mod startup_failure;
 pub(crate) mod stateless;
 mod static_files;
+mod topology;
 mod tunnel_connectors;
 pub(crate) mod upgrade_telemetry;
 
@@ -1766,6 +1767,10 @@ impl ServeCommand {
             traefik_discovery: traefik_discovery_handle,
             external_plugin_registry,
             profile: self.profile,
+            control_plane_process: Arc::new(topology::control_plane_process(
+                self.role,
+                &serve_config,
+            )),
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),
