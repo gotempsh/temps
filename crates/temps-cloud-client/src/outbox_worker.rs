@@ -40,7 +40,7 @@ use temps_cloud_protocol::Unavailable;
 use uuid::Uuid;
 
 use crate::link::{CloudLink, OutboxShipOutcome};
-use crate::outbox::{SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
+use crate::outbox::{ClaimedSpan, SpanOutbox, DEAD_LETTER_PAYLOAD_RETENTION, OUTBOX_BATCH_SIZE};
 
 /// Poll interval when the queue was empty last cycle.
 ///
@@ -152,6 +152,7 @@ pub fn next_interval(current: Duration, outcome: &DrainOutcome) -> Duration {
 pub async fn drain_until_idle(
     link: &CloudLink,
     outbox: &SpanOutbox,
+    consent: &dyn ConsentReprojector,
     max_batches: usize,
 ) -> DrainOutcome {
     let mut shipped_spans = 0usize;
@@ -181,6 +182,20 @@ pub async fn drain_until_idle(
         }
 
         let ids: Vec<i64> = claimed.iter().map(|row| row.id).collect();
+        // ADR-040 §10: a row was projected under the consent in force when it
+        // was enqueued. Re-apply each project's *current* consent before it
+        // leaves, so an attribute key removed since then is not sent. When the
+        // consent cannot be read, nothing ships: the rows go back unchanged and
+        // without spending an attempt, since nothing was offered to Cloud.
+        let mut claimed = claimed;
+        if let Err(error) = consent.reproject(&mut claimed).await {
+            let _ = outbox.release_claim(&ids).await;
+            return DrainOutcome::Failed {
+                spans: shipped_spans,
+                batches: shipped_batches,
+                reason: error.to_string(),
+            };
+        }
         let spans: Vec<temps_cloud_protocol::SpanRecord> =
             claimed.iter().map(|row| row.span.clone()).collect();
         let count = spans.len();
@@ -289,6 +304,29 @@ pub trait OutboxCapSource: Send + Sync {
     async fn outbox_max_bytes(&self) -> Option<u64>;
 }
 
+/// Why queued spans could not be checked against their projects' current
+/// Cloud consent.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Could not read the current Temps Cloud telemetry consent of projects \
+     {project_ids:?}, so their queued spans were not sent this cycle: {reason}"
+)]
+pub struct ConsentLookupError {
+    pub project_ids: Vec<i32>,
+    pub reason: String,
+}
+
+/// Re-applies each project's current Cloud consent to claimed spans before
+/// they ship (ADR-040 §10).
+///
+/// A trait for the same reason as [`OutboxCapSource`]: the consent lives on
+/// the project row, which this crate does not read. The host implements it,
+/// and may only remove what a project no longer allows, never add.
+#[async_trait::async_trait]
+pub trait ConsentReprojector: Send + Sync {
+    async fn reproject(&self, spans: &mut [ClaimedSpan]) -> Result<(), ConsentLookupError>;
+}
+
 /// Notified of every drain outcome.
 ///
 /// The worker itself knows nothing about projects or write modes — it moves
@@ -307,6 +345,7 @@ pub trait DrainObserver: Send + Sync {
 pub async fn run(
     link: Arc<CloudLink>,
     outbox: Arc<SpanOutbox>,
+    consent: Arc<dyn ConsentReprojector>,
     cap_source: Option<Arc<dyn OutboxCapSource>>,
     observer: Option<Arc<dyn DrainObserver>>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -347,7 +386,7 @@ pub async fn run(
                     // the rows are durable, which is the entire point.
                     match tokio::time::timeout(
                         SHUTDOWN_DRAIN_TIMEOUT,
-                        drain_until_idle(&link, &outbox, MAX_BATCHES_PER_CYCLE),
+                        drain_until_idle(&link, &outbox, consent.as_ref(), MAX_BATCHES_PER_CYCLE),
                     )
                     .await
                     {
@@ -373,7 +412,8 @@ pub async fn run(
         // drain sees the post-fallback queue.
         link.run_pending_telemetry_fallback().await;
 
-        let outcome = drain_until_idle(&link, &outbox, MAX_BATCHES_PER_CYCLE).await;
+        let outcome =
+            drain_until_idle(&link, &outbox, consent.as_ref(), MAX_BATCHES_PER_CYCLE).await;
         interval = next_interval(interval, &outcome);
 
         // Before logging, so the write-mode owner reacts to a quota refusal in
@@ -473,6 +513,68 @@ async fn refresh_settings(outbox: &SpanOutbox, cap_source: Option<&Arc<dyn Outbo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refuses every batch, as when the project rows cannot be read.
+    struct UnreadableConsent;
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for UnreadableConsent {
+        async fn reproject(&self, spans: &mut [ClaimedSpan]) -> Result<(), ConsentLookupError> {
+            Err(ConsentLookupError {
+                project_ids: spans.iter().map(|span| span.project_id).collect(),
+                reason: "connection reset".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_whose_consent_cannot_be_read_is_put_back_unsent() {
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Value};
+        let payload = serde_json::to_string(&temps_cloud_protocol::SpanRecord {
+            attributes: [("url.path".to_string(), "/orders/42".to_string())].into(),
+            ..Default::default()
+        })
+        .expect("serialize span");
+        let row = std::collections::BTreeMap::<&str, Value>::from([
+            ("id", 11_i64.into()),
+            ("project_id", 7_i32.into()),
+            ("payload_bytes", (payload.len() as i32).into()),
+            ("payload", payload.into()),
+            ("enqueued_at", chrono::Utc::now().into()),
+        ]);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let outbox = SpanOutbox::new(db.clone(), 1_000_000);
+        let directory = tempfile::tempdir().expect("temp dir");
+        let link = CloudLink::load(directory.path().to_path_buf(), "test");
+
+        let outcome = drain_until_idle(&link, &outbox, &UnreadableConsent, 1).await;
+        match outcome {
+            DrainOutcome::Failed { spans, reason, .. } => {
+                assert_eq!(spans, 0);
+                assert!(reason.contains("consent"), "{reason}");
+            }
+            other => panic!("expected a failed drain, got {other:?}"),
+        }
+        drop(outbox);
+        let log = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("sole test database owner")
+                .into_transaction_log()
+        );
+        assert!(
+            log.contains("GREATEST(attempts - 1, 0)"),
+            "the claim is released without spending an attempt: {log}"
+        );
+    }
 
     #[test]
     fn progress_returns_to_the_poll_rate_immediately() {

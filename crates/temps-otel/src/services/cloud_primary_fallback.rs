@@ -188,6 +188,9 @@ pub struct CloudPrimaryFallback {
     outbox: Arc<SpanOutbox>,
     spiller: Arc<OutboxSpiller>,
     link: Arc<CloudLink>,
+    /// Re-applies each project's current consent to what the final drain
+    /// ships (ADR-040 §10), as the outbox worker does.
+    consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
 }
 
 impl CloudPrimaryFallback {
@@ -196,12 +199,14 @@ impl CloudPrimaryFallback {
         outbox: Arc<SpanOutbox>,
         local_storage: Arc<dyn OtelStorage>,
         link: Arc<CloudLink>,
+        consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
     ) -> Self {
         Self::with_spiller(
             write_modes,
             outbox.clone(),
             Arc::new(OutboxSpiller::new(outbox, local_storage)),
             link,
+            consent,
         )
     }
 
@@ -213,12 +218,14 @@ impl CloudPrimaryFallback {
         outbox: Arc<SpanOutbox>,
         spiller: Arc<OutboxSpiller>,
         link: Arc<CloudLink>,
+        consent: Arc<dyn temps_cloud_client::ConsentReprojector>,
     ) -> Self {
         Self {
             write_modes,
             outbox,
             spiller,
             link,
+            consent,
         }
     }
 
@@ -235,7 +242,12 @@ impl CloudPrimaryFallback {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let drained = tokio::time::timeout(
                 remaining,
-                temps_cloud_client::outbox_worker::drain_until_idle(&self.link, &self.outbox, 1),
+                temps_cloud_client::outbox_worker::drain_until_idle(
+                    &self.link,
+                    &self.outbox,
+                    self.consent.as_ref(),
+                    1,
+                ),
             )
             .await;
 

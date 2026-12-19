@@ -56,7 +56,9 @@ pub use outbox::{
     TelemetryOutboxError, DEAD_LETTER_PAYLOAD_RETENTION, DELIVERY_GAP_SEPARATION,
     OUTBOX_BATCH_SIZE, OUTBOX_MAX_ATTEMPTS,
 };
-pub use outbox_worker::{DrainObserver, DrainOutcome, OutboxCapSource};
+pub use outbox_worker::{
+    ConsentLookupError, ConsentReprojector, DrainObserver, DrainOutcome, OutboxCapSource,
+};
 pub use state::EnrollmentState;
 pub use status::{LinkStatus, MirrorHealth, TelemetryDurability};
 pub use status_provider::{StatusProvider, StatusSnapshot};

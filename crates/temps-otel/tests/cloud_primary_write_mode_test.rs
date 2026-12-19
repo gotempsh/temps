@@ -1417,6 +1417,7 @@ async fn disconnecting_cloud_flips_every_project_closes_the_ledger_and_spills_qu
             outbox.clone(),
             local_storage,
             harness.link.clone(),
+            Arc::new(CloudPolicyCache::new(harness.db.clone())),
         )));
 
     // The real disconnect path: `revoke()` runs the fallback first, then tries
@@ -1573,6 +1574,7 @@ async fn a_disconnect_gives_a_local_home_to_every_queued_span_not_only_the_decla
             outbox.clone(),
             local_storage,
             harness.link.clone(),
+            Arc::new(CloudPolicyCache::new(harness.db.clone())),
         )));
     let _ = harness.link.revoke().await;
 

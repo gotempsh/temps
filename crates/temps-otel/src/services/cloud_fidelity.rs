@@ -447,6 +447,53 @@ impl CloudPolicyCache {
     }
 }
 
+/// Re-applies each project's current consent to Cloud-primary spans claimed
+/// from the outbox (ADR-040 §10). Reads the rows uncached: a key removed a
+/// moment ago must not be served from a cache entry filled before it.
+#[async_trait::async_trait]
+impl temps_cloud_client::ConsentReprojector for CloudPolicyCache {
+    async fn reproject(
+        &self,
+        spans: &mut [temps_cloud_client::ClaimedSpan],
+    ) -> Result<(), temps_cloud_client::ConsentLookupError> {
+        let mut project_ids: Vec<i32> = spans.iter().map(|span| span.project_id).collect();
+        project_ids.sort_unstable();
+        project_ids.dedup();
+        if project_ids.is_empty() {
+            return Ok(());
+        }
+        let generation = self.generation();
+        let rows = self
+            .fetch_policy_rows(&project_ids)
+            .await
+            .map_err(|error| temps_cloud_client::ConsentLookupError {
+                project_ids: project_ids.clone(),
+                reason: error.to_string(),
+            })?;
+        let policies: HashMap<i32, CloudTelemetryPolicy> =
+            self.cache_rows(&rows, generation).into_iter().collect();
+        for claimed in spans.iter_mut() {
+            reproject_attributes(&mut claimed.span, policies.get(&claimed.project_id));
+        }
+        Ok(())
+    }
+}
+
+/// Keep only the attributes `policy` allows now. No policy (the project
+/// vanished after the claim) or a fidelity below `queryable` allows none.
+/// Only ever removes: a key added since enqueue was never captured.
+fn reproject_attributes(
+    span: &mut temps_cloud_protocol::SpanRecord,
+    policy: Option<&CloudTelemetryPolicy>,
+) {
+    match policy {
+        Some(policy) if policy.fidelity.is_queryable() => span
+            .attributes
+            .retain(|key, _| policy.allows_attribute(key)),
+        _ => span.attributes.clear(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,6 +803,96 @@ mod tests {
         assert!(
             !policy.allows_attribute("url.path"),
             "the next lookup must read the row written after the invalidation"
+        );
+    }
+
+    fn claimed(project_id: i32, attributes: &[(&str, &str)]) -> temps_cloud_client::ClaimedSpan {
+        temps_cloud_client::ClaimedSpan {
+            id: 1,
+            project_id,
+            span: temps_cloud_protocol::SpanRecord {
+                attributes: attributes
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            },
+            bytes: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_span_loses_a_key_removed_after_it_was_enqueued() {
+        use temps_cloud_client::ConsentReprojector;
+        // Enqueued while `url.path` and `gen_ai.request.model` were allowed;
+        // the operator has since removed `url.path`. A cached entry from before
+        // the removal must not be what decides.
+        let cache = cache_with(vec![
+            vec![row(
+                7,
+                CloudTelemetryFidelity::Queryable,
+                &["url.path", "gen_ai.request.model"],
+            )],
+            vec![row(
+                7,
+                CloudTelemetryFidelity::Queryable,
+                &["gen_ai.request.model"],
+            )],
+        ]);
+        assert!(cache.policy_for(7).await.allows_attribute("url.path"));
+
+        let mut spans = vec![claimed(
+            7,
+            &[("url.path", "/orders/42"), ("gen_ai.request.model", "m-1")],
+        )];
+        cache.reproject(&mut spans).await.expect("consent read");
+        let kept: Vec<&str> = spans[0]
+            .span
+            .attributes
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(kept, vec!["gen_ai.request.model"]);
+    }
+
+    #[tokio::test]
+    async fn queued_spans_of_a_project_below_queryable_or_gone_keep_no_attributes() {
+        use temps_cloud_client::ConsentReprojector;
+        let cache = cache_with(vec![vec![row(
+            7,
+            CloudTelemetryFidelity::Metered,
+            &["url.path"],
+        )]]);
+        let mut spans = vec![
+            claimed(7, &[("url.path", "/orders/42")]),
+            claimed(8, &[("url.path", "/cart")]),
+        ];
+        cache.reproject(&mut spans).await.expect("consent read");
+        assert!(spans[0].span.attributes.is_empty(), "metered allows none");
+        assert!(
+            spans[1].span.attributes.is_empty(),
+            "a vanished project allows none"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_consent_that_cannot_be_read_fails_the_batch_instead_of_guessing() {
+        use temps_cloud_client::ConsentReprojector;
+        let cache = CloudPolicyCache::new(Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        ));
+        let mut spans = vec![claimed(7, &[("url.path", "/orders/42")])];
+        let error = cache
+            .reproject(&mut spans)
+            .await
+            .expect_err("the lookup failed");
+        assert_eq!(error.project_ids, vec![7]);
+        assert_eq!(
+            spans[0].span.attributes.len(),
+            1,
+            "the batch is not shipped, so it is left as it was"
         );
     }
 

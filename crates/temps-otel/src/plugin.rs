@@ -1825,6 +1825,7 @@ impl TempsPlugin for OtelPlugin {
                         outbox.clone(),
                         spiller,
                         link.clone(),
+                        cloud_policy_cache.clone(),
                     ),
                 ));
 
@@ -1846,6 +1847,10 @@ impl TempsPlugin for OtelPlugin {
                 let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
                 let worker_link = link.clone();
                 let worker_outbox = outbox.clone();
+                // Queued spans are checked against each project's current
+                // consent before they ship (ADR-040 §10).
+                let worker_consent: Arc<dyn temps_cloud_client::ConsentReprojector> =
+                    cloud_policy_cache.clone();
                 tokio::spawn(async move {
                     // The sender is moved into the task so it lives exactly as
                     // long as the loop that reads it. Dropping it out here would
@@ -1856,6 +1861,7 @@ impl TempsPlugin for OtelPlugin {
                     temps_cloud_client::outbox_worker::run(
                         worker_link,
                         worker_outbox,
+                        worker_consent,
                         cap_source,
                         Some(observer),
                         cancel_rx,
