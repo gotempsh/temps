@@ -55,18 +55,21 @@ pub fn compare_versions(proxy: &str, console: Option<&str>) -> SkewStatus {
     }
 }
 
-/// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout
+/// Shutdown signal implementation for Ctrl+C with resource cleanup and timeout.
+///
+/// Holds no database handle (ADR-134): this process's cleanup is the
+/// temporary directory under its data directory, and the connection pool is
+/// closed when the process exits. Every dependency a proxy component keeps is
+/// one more place the control plane's credentials are reachable from.
 struct CtrlCShutdownSignal {
     cleanup_timeout: Duration,
-    db: Arc<DbConnection>,
     data_dir: PathBuf,
 }
 
 impl CtrlCShutdownSignal {
-    fn new(cleanup_timeout: Duration, db: Arc<DbConnection>, data_dir: PathBuf) -> Self {
+    fn new(cleanup_timeout: Duration, data_dir: PathBuf) -> Self {
         Self {
             cleanup_timeout,
-            db,
             data_dir,
         }
     }
@@ -76,9 +79,6 @@ impl CtrlCShutdownSignal {
         info!("Starting resource cleanup...");
 
         let cleanup_future = async {
-            // Database cleanup
-            self.cleanup_database().await;
-
             // File system cleanup
             self.cleanup_files().await;
 
@@ -97,19 +97,6 @@ impl CtrlCShutdownSignal {
                 );
             }
         }
-    }
-
-    async fn cleanup_database(&self) {
-        debug!("Cleaning up database connections...");
-
-        // Close the database connection gracefully
-        // if let Err(e) = &self.db.close().await {
-        //     warn!("Error closing database connection: {}", e);
-        // } else {
-        //     debug!("Database connection closed successfully");
-        // }
-
-        debug!("Database cleanup completed");
     }
 
     async fn cleanup_files(&self) {
@@ -139,7 +126,6 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = temps_proxy::ProxyShutdownKind> + Send>>
     {
         let cleanup_timeout = self.cleanup_timeout;
-        let db = Arc::clone(&self.db);
         let data_dir = self.data_dir.clone();
 
         Box::pin(async move {
@@ -155,7 +141,7 @@ impl ProxyShutdownSignal for CtrlCShutdownSignal {
             info!("Received Ctrl+C, initiating graceful shutdown...");
 
             // Create a new instance for cleanup since we moved into the async block
-            let cleanup_handler = CtrlCShutdownSignal::new(cleanup_timeout, db, data_dir);
+            let cleanup_handler = CtrlCShutdownSignal::new(cleanup_timeout, data_dir);
             cleanup_handler.cleanup_resources().await;
 
             info!("Graceful shutdown completed");
@@ -753,7 +739,6 @@ impl ProxyCommand {
 
         let shutdown_signal = Box::new(CtrlCShutdownSignal::new(
             Duration::from_secs(30),
-            db.clone(),
             data_dir.clone(),
         )) as Box<dyn ProxyShutdownSignal>;
         let stateless_instance_id =
@@ -957,6 +942,42 @@ mod on_demand_callback_tests {
             "a domain absent from the latest load must be cleared"
         );
         assert!(manager.get_sleeping_environment("b.example.com").is_some());
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    /// The standalone proxy's shutdown path is built from the data directory
+    /// alone: it takes and keeps no database handle (ADR-134), and its
+    /// cleanup removes its own temporary directory and nothing beside it.
+    #[tokio::test]
+    async fn shutdown_cleanup_is_built_from_the_data_directory_alone() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let temp = dir.path().join("temp");
+        std::fs::create_dir_all(temp.join("upload")).expect("create temp");
+        std::fs::write(temp.join("upload").join("part"), b"partial").expect("write temp file");
+        let kept = dir.path().join("dns");
+        std::fs::create_dir_all(&kept).expect("create a sibling directory");
+        std::fs::write(kept.join("snapshot.json"), b"{}").expect("write a sibling file");
+
+        let signal = CtrlCShutdownSignal::new(Duration::from_secs(5), dir.path().to_path_buf());
+        signal.cleanup_resources().await;
+
+        assert!(!temp.exists(), "the temporary directory is removed");
+        assert!(
+            kept.join("snapshot.json").exists(),
+            "nothing else in the data directory is touched"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cleanup_without_a_temporary_directory_does_nothing() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let signal = CtrlCShutdownSignal::new(Duration::from_secs(5), dir.path().to_path_buf());
+        signal.cleanup_resources().await;
+        assert!(dir.path().exists());
     }
 }
 
