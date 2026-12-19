@@ -12,10 +12,14 @@ use std::time::Duration;
 use temps_core::{ServiceError, ServiceResult};
 use tracing::debug;
 
+mod access_foundation_backfill;
 mod access_vault_indexes;
 mod audit_scope_indexes;
 mod vault_audit_backfill;
 
+pub use access_foundation_backfill::{
+    run_access_foundation_backfill_until, AccessFoundationBackfillSummary,
+};
 pub(crate) use access_vault_indexes::prepare_consumer_constraints;
 pub use vault_audit_backfill::{run_vault_audit_backfill, VaultAuditBackfillSummary};
 
@@ -251,6 +255,21 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: Some("project_id, status, last_seen"),
         partial: false,
         predicate: None,
+        hypertable: false,
+        unique: false,
+    },
+    // Not a reference either: each log compaction run looks up the
+    // containers that have an unfinished merge (`log_chunks.merged_from`,
+    // normally none). Building it reads every stored chunk, so it is not in
+    // `m20261218_000003_log_chunks_merged_from`; until it exists the lookup
+    // scans `log_chunks` and returns the same rows.
+    ReferenceIndex {
+        name: "idx_log_chunks_unfinished_merges",
+        table: "log_chunks",
+        column: "merged_from",
+        key: Some("container_id"),
+        partial: true,
+        predicate: Some("deleted_at IS NULL AND merged_from IS NOT NULL"),
         hypertable: false,
         unique: false,
     },
@@ -1750,6 +1769,19 @@ mod tests {
             index.create_sql(),
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_error_groups_project_status_last_seen \
              ON error_groups (project_id, status, last_seen)"
+        );
+    }
+
+    #[test]
+    fn unfinished_log_merges_are_indexed_after_boot() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_log_chunks_unfinished_merges")
+            .expect("the unfinished log merges index is built");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_log_chunks_unfinished_merges ON \
+             log_chunks (container_id) WHERE deleted_at IS NULL AND merged_from IS NOT NULL"
         );
     }
 

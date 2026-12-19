@@ -282,8 +282,7 @@ impl LogStorage for S3Storage {
         {
             Ok(_) => Ok(true),
             Err(e) => {
-                let err_str = e.to_string();
-                if err_str.contains("NotFound") || err_str.contains("404") {
+                if head_reports_missing(&e) {
                     Ok(false)
                 } else {
                     Err(LogAggregatorError::S3 {
@@ -297,9 +296,65 @@ impl LogStorage for S3Storage {
     }
 }
 
+/// Whether a failed `HeadObject` says the object is not there: the typed
+/// `NotFound` error, or a bare 404. The error's text cannot tell: a service
+/// error displays as just "service error". Anything else (a denied request,
+/// a transport failure) is an error, never absence.
+fn head_reports_missing(
+    e: &aws_sdk_s3::error::SdkError<
+        aws_sdk_s3::operation::head_object::HeadObjectError,
+        aws_sdk_s3::config::http::HttpResponse,
+    >,
+) -> bool {
+    e.as_service_error()
+        .is_some_and(aws_sdk_s3::operation::head_object::HeadObjectError::is_not_found)
+        || e.raw_response()
+            .is_some_and(|response| response.status().as_u16() == 404)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn head_error(
+        error: aws_sdk_s3::operation::head_object::HeadObjectError,
+        status: u16,
+    ) -> aws_sdk_s3::error::SdkError<
+        aws_sdk_s3::operation::head_object::HeadObjectError,
+        aws_sdk_s3::config::http::HttpResponse,
+    > {
+        aws_sdk_s3::error::SdkError::service_error(
+            error,
+            aws_sdk_s3::config::http::HttpResponse::new(
+                status.try_into().unwrap(),
+                aws_sdk_s3::primitives::SdkBody::empty(),
+            ),
+        )
+    }
+
+    /// A missing object is told apart by the typed error or the status, not
+    /// by the error's text ("service error"); a denied request is not absence.
+    #[test]
+    fn head_object_not_found_is_absence_and_denied_is_not() {
+        use aws_sdk_s3::error::ErrorMetadata;
+        use aws_sdk_s3::operation::head_object::HeadObjectError;
+        let not_found = head_error(
+            HeadObjectError::NotFound(aws_sdk_s3::types::error::NotFound::builder().build()),
+            404,
+        );
+        assert!(!not_found.to_string().contains("404"), "{not_found}");
+        assert!(head_reports_missing(&not_found));
+        let bare_404 = head_error(
+            HeadObjectError::generic(ErrorMetadata::builder().build()),
+            404,
+        );
+        assert!(head_reports_missing(&bare_404));
+        let denied = head_error(
+            HeadObjectError::generic(ErrorMetadata::builder().code("AccessDenied").build()),
+            403,
+        );
+        assert!(!head_reports_missing(&denied));
+    }
 
     #[test]
     fn test_full_key_with_prefix() {
