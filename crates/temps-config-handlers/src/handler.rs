@@ -411,6 +411,74 @@ impl AuditOperation for GeoLicenseKeyUpdatedAudit {
     }
 }
 
+/// One security setting's value before and after a save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct SecuritySettingChange {
+    from: bool,
+    to: bool,
+}
+
+/// `SECURITY_SETTINGS_UPDATED` — a setting that decides how accounts and
+/// worker nodes prove who they are changed: whether administrators must use
+/// a second factor, whether nodes must present a client certificate, and
+/// whether the shared enrollment token is still accepted.
+///
+/// A separate event from `SETTINGS_UPDATED`, which carries no field values:
+/// under that row alone, turning one of these off cannot be told apart from
+/// an unrelated save. Keyed by setting name, with both sides. The security
+/// notifications announce this event to the instance's administrators.
+#[derive(Debug, Clone, serde::Serialize)]
+struct SecuritySettingsUpdatedAudit {
+    context: AuditContext,
+    changes: std::collections::BTreeMap<&'static str, SecuritySettingChange>,
+}
+
+impl AuditOperation for SecuritySettingsUpdatedAudit {
+    fn operation_type(&self) -> String {
+        temps_core::security_events::SECURITY_SETTINGS_OPERATION.to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// The security settings whose value differs between `previous` and `next`.
+fn security_setting_changes(
+    previous: &AppSettings,
+    next: &AppSettings,
+) -> std::collections::BTreeMap<&'static str, SecuritySettingChange> {
+    [
+        (
+            "require_mfa_for_admins",
+            previous.require_mfa_for_admins,
+            next.require_mfa_for_admins,
+        ),
+        (
+            "multi_node.require_mtls",
+            previous.multi_node.require_mtls,
+            next.multi_node.require_mtls,
+        ),
+        (
+            "multi_node.legacy_shared_token_enabled",
+            previous.multi_node.legacy_shared_token_enabled,
+            next.multi_node.legacy_shared_token_enabled,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, from, to)| from != to)
+    .map(|(setting, from, to)| (setting, SecuritySettingChange { from, to }))
+    .collect()
+}
+
 /// Audit record for a console-triggered platform update. Written before the
 /// process exits, so the trail survives the restart it causes.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4251,6 +4319,7 @@ async fn update_settings(
         TrustedPrivateNetworksIntent::Unchanged
     };
 
+    let security_changes = security_setting_changes(&stored_settings, &settings);
     let expected_revision =
         revision_for_settings_write(expected_revision, &settings, &stored_settings);
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
@@ -4286,6 +4355,29 @@ async fn update_settings(
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
+            }
+
+            if !security_changes.is_empty() {
+                info!(
+                    user_id = auth.user_id(),
+                    changes = ?security_changes,
+                    "Security settings changed"
+                );
+                let security_audit = SecuritySettingsUpdatedAudit {
+                    context: AuditContext {
+                        user_id: auth.user_id(),
+                        ip_address: Some(metadata.ip_address.clone()),
+                        user_agent: metadata.user_agent.clone(),
+                    },
+                    changes: security_changes,
+                };
+                if let Err(e) = app_state
+                    .audit_service
+                    .create_audit_log(&security_audit)
+                    .await
+                {
+                    error!("Failed to create the security settings audit log: {}", e);
+                }
             }
 
             // ADR-042 §6.3: a change to either bulk-activation guard gets its
@@ -8730,6 +8822,134 @@ mod tests {
                 && payload["previous_enabled"] == false
                 && payload["new_enabled"] == true
         }));
+    }
+
+    /// Saves `payload` over the default settings as an administrator and
+    /// returns the audit events it left.
+    async fn audits_of_a_settings_save(payload: &'static str) -> Vec<(String, String)> {
+        use tower::ServiceExt;
+        let now = chrono::Utc::now();
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: AppSettings::default().to_json(),
+            created_at: now,
+            updated_at: now,
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![row]; 8])
+                .append_exec_results(vec![sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let audit = Arc::new(IdentityAudit::default());
+        let state = settings_test_state(db, audit.clone());
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri("/settings")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(guard_principal(temps_auth::Role::Admin))
+            .extension(RequestMetadata {
+                ip_address: "127.0.0.1".to_string(),
+                user_agent: "test".to_string(),
+                headers: Default::default(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            })
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let response = configure_routes()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let events = audit.0.lock().unwrap().clone();
+        events
+    }
+
+    /// `SETTINGS_UPDATED` says only that somebody saved. Turning off a
+    /// setting that decides how accounts and nodes authenticate is recorded
+    /// with the setting and both values, as an event the security
+    /// notifications announce.
+    #[tokio::test]
+    async fn changing_a_security_setting_is_audited_with_both_values() {
+        let events = audits_of_a_settings_save(
+            r#"{"require_mfa_for_admins":true,"multi_node":{"require_mtls":false,"legacy_shared_token_enabled":false}}"#,
+        )
+        .await;
+
+        let (operation, payload) = events
+            .iter()
+            .find(|(operation, _)| operation == "SECURITY_SETTINGS_UPDATED")
+            .expect("the change is audited on its own");
+        let stored: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(
+            stored["changes"],
+            serde_json::json!({
+                "multi_node.legacy_shared_token_enabled": {"from": true, "to": false},
+                "multi_node.require_mtls": {"from": true, "to": false},
+                "require_mfa_for_admins": {"from": false, "to": true},
+            })
+        );
+        let event =
+            temps_core::security_events::classify_security_event(operation, Some(71), payload)
+                .unwrap()
+                .expect("a security settings change is a security event");
+        assert_eq!(event.rule.key, "security_settings_changed");
+        assert_eq!(event.details.len(), 1);
+        assert_eq!(event.details[0].0, "Changes");
+        assert_eq!(
+            event.details[0].1,
+            "multi_node.legacy_shared_token_enabled: {from: yes, to: no}, \
+             multi_node.require_mtls: {from: yes, to: no}, \
+             require_mfa_for_admins: {from: no, to: yes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_save_that_leaves_the_security_settings_alone_records_no_security_event() {
+        let events = audits_of_a_settings_save(r#"{"expose_platform_identity":true}"#).await;
+
+        assert!(events.iter().any(|(event, _)| event == "SETTINGS_UPDATED"));
+        assert!(
+            !events
+                .iter()
+                .any(|(event, _)| event == "SECURITY_SETTINGS_UPDATED"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_security_settings_that_differ_are_reported() {
+        let previous = AppSettings::default();
+        assert!(security_setting_changes(&previous, &previous).is_empty());
+
+        let mut next = previous.clone();
+        next.multi_node.require_mtls = !previous.multi_node.require_mtls;
+        next.preview_domain = "preview.example.test".to_string();
+
+        let changes = security_setting_changes(&previous, &next);
+        assert_eq!(
+            changes.into_iter().collect::<Vec<_>>(),
+            vec![(
+                "multi_node.require_mtls",
+                SecuritySettingChange {
+                    from: previous.multi_node.require_mtls,
+                    to: next.multi_node.require_mtls,
+                }
+            )]
+        );
     }
 
     #[tokio::test]

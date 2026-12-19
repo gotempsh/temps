@@ -1965,6 +1965,30 @@ async fn registration_private_address(
     Ok(private_address)
 }
 
+/// Records that `node` registered. No user made the request, so the actor is
+/// `0`, the convention for one that is not a user. A failed audit write is
+/// logged and the registration stands: the node already holds its credential.
+async fn audit_node_registered(
+    app_state: &NodeAppState,
+    node: &temps_entities::nodes::Model,
+    peer: std::net::SocketAddr,
+) {
+    let audit = crate::handlers::audit::NodeRegisteredAudit {
+        context: AuditContext {
+            user_id: 0,
+            ip_address: Some(peer.ip().to_string()),
+            user_agent: format!("temps-agent/node-{}", node.id),
+        },
+        node_id: node.id,
+        name: node.name.clone(),
+        role: node.role.clone(),
+        address: node.address.clone(),
+    };
+    if let Err(error) = app_state.audit_service.create_audit_log(&audit).await {
+        error!(node_id = node.id, %error, "a node registered but its audit record failed");
+    }
+}
+
 async fn register_node_inner(
     State(app_state): State<Arc<NodeAppState>>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
@@ -2239,6 +2263,7 @@ async fn register_node_inner(
         .remediate_overlay_allocation(node.id)
         .await;
     enable_cluster_dns_for_worker(&app_state, &node, addr).await;
+    audit_node_registered(&app_state, &node, addr).await;
 
     Ok((
         StatusCode::CREATED,
@@ -6420,6 +6445,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingAuditLogger {
         operations: std::sync::Mutex<Vec<String>>,
+        /// Each operation with the payload it would store.
+        payloads: std::sync::Mutex<Vec<(String, String)>>,
     }
 
     #[async_trait::async_trait]
@@ -6432,6 +6459,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(operation.operation_type());
+            self.payloads
+                .lock()
+                .unwrap()
+                .push((operation.operation_type(), operation.serialize()?));
             Ok(())
         }
     }
@@ -7039,6 +7070,86 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    /// A node that registers is recorded in the audit trail, as an event the
+    /// security notifications announce, naming the node and not its token.
+    #[tokio::test]
+    async fn a_registered_node_is_audited_without_its_token() {
+        let node = sample_node();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![
+                crate::handlers::wireguard_mesh::admin_test_support::network_config(false, false),
+            ]])
+            .append_query_results(vec![Vec::<nodes::Model>::new()])
+            .append_query_results(vec![Vec::<temps_entities::node_pairings::Model>::new()])
+            .append_query_results(vec![Vec::<nodes::Model>::new()])
+            .append_query_results(vec![Vec::<nodes::Model>::new()])
+            .append_query_results(vec![vec![node.clone()]])
+            .into_connection();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let app = make_app_with_audit(
+            Arc::new(db),
+            config_service_with(settings_with_join_token()),
+            Arc::new(
+                temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+            ),
+            // No enrollment token matches, so the shared join token is used.
+            Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![
+                        Vec::<temps_entities::node_enrollment_tokens::Model>::new(),
+                    ])
+                    .into_connection(),
+            ),
+            audit.clone(),
+        );
+        let body = serde_json::json!({
+            "name": "worker-1",
+            "token": "test-token",
+            "join_token": "test-join-token",
+            "address": "https://10.100.0.2:3100",
+            "private_address": "10.100.0.2"
+        });
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/nodes/register")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let payloads = audit.payloads.lock().unwrap().clone();
+        let (operation, payload) = payloads
+            .iter()
+            .find(|(operation, _)| operation == "NODE_REGISTERED")
+            .expect("the registration is audited");
+        assert!(!payload.contains("test-token"), "{payload}");
+        assert!(!payload.contains("test-join-token"), "{payload}");
+        let event = temps_core::security_events::classify_security_event(operation, None, payload)
+            .unwrap()
+            .expect("a registered node is a security event");
+        assert_eq!(event.rule.key, "worker_node_enrolled");
+        let details: Vec<String> = event
+            .details
+            .iter()
+            .map(|(label, value)| format!("{label}: {value}"))
+            .collect();
+        assert_eq!(
+            details,
+            vec![
+                format!("Node: {}", node.name),
+                format!("Node ID: {}", node.id),
+                format!("Role: {}", node.role),
+                format!("Node address: {}", node.address),
+            ]
+        );
     }
 
     #[tokio::test]

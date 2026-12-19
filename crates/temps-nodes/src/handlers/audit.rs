@@ -188,6 +188,20 @@ pub struct NodePairingCreatedAudit {
     pub node_endpoint: Option<String>,
 }
 
+/// A node registered with the control plane: a new one, or one registering
+/// again under the name it already holds. From here on it can be given
+/// workloads and their configuration, so it is recorded even though no user
+/// made the request (a holder of an enrollment token did). It names the node
+/// and never the token.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeRegisteredAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub name: String,
+    pub role: String,
+    pub address: String,
+}
+
 /// A worker proved it is node `node_id` (its WireGuard key, name and current
 /// agent credential) and started joining the same control plane again, which
 /// updates that node in place when it registers (ADR 060).
@@ -385,6 +399,10 @@ impl_audit_operation!(NodeRemovalAudit, "NODE_REMOVAL");
 impl_audit_operation!(NodeDrainAudit, "NODE_DRAIN");
 impl_audit_operation!(WireguardMeshEnabledAudit, "WIREGUARD_MESH_ENABLED");
 impl_audit_operation!(WireguardMeshDisabledAudit, "WIREGUARD_MESH_DISABLED");
+impl_audit_operation!(
+    NodeRegisteredAudit,
+    temps_core::security_events::NODE_REGISTERED_OPERATION
+);
 impl_audit_operation!(NodePairingCreatedAudit, "NODE_PAIRING_CREATED");
 impl_audit_operation!(NodeRejoinStartedAudit, "NODE_REJOIN_STARTED");
 impl_audit_operation!(NodePairingCancelledAudit, "NODE_PAIRING_CANCELLED");
