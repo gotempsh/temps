@@ -31,8 +31,8 @@ pub(crate) struct PendingSubmission {
     /// The project of each span in `spans`, by position, so its current
     /// consent can be applied at every attempt (ADR-040 §10). Never sent to
     /// Cloud. Absent from a batch persisted before it existed; such a batch,
-    /// or one whose lengths disagree, has no known projects and ships with no
-    /// attributes rather than with what it was projected under.
+    /// or one whose lengths disagree, has no known projects and ships in the
+    /// metered shape rather than as it was projected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_ids: Vec<Option<i32>>,
 }
@@ -71,16 +71,19 @@ impl PendingSubmission {
             .collect()
     }
 
-    /// The spans as they may leave now: each with only the attributes its
-    /// project allows under `consent`.
-    pub fn reprojected(&self, consent: &crate::consent::AttributeConsent) -> Vec<SpanRecord> {
+    /// The spans as they may leave now under `consent`: each reduced to what
+    /// its project allows, and any that may not leave at all left out (see
+    /// [`crate::consent::AttributeConsent::apply`]).
+    pub fn reprojected(
+        &self,
+        consent: &crate::consent::AttributeConsent,
+        pseudonymize: &dyn Fn(&'static str, &str) -> Option<String>,
+    ) -> Vec<SpanRecord> {
         self.spans
             .iter()
             .enumerate()
-            .map(|(index, span)| {
-                let mut span = span.clone();
-                consent.apply(self.project_of(index), &mut span);
-                span
+            .filter_map(|(index, span)| {
+                consent.apply(self.project_of(index), span.clone(), pseudonymize)
             })
             .collect()
     }
@@ -816,6 +819,7 @@ mod tests {
         }
     }
 
+    /// A span as the queryable projection captures it.
     fn span_with(name: &str, attributes: &[(&str, &str)]) -> SpanRecord {
         SpanRecord {
             trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
@@ -827,26 +831,44 @@ mod tests {
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
+            project_ref: "project-pseudonym".into(),
+            service_name: Some("checkout-service".into()),
             ..Default::default()
         }
     }
 
-    fn allow_everything_for(project_id: i32) -> crate::consent::AttributeConsent {
+    fn pseudonym(domain: &'static str, value: &str) -> Option<String> {
+        Some(format!("{domain}-pseudonym-of-{value}"))
+    }
+
+    fn allow(project_id: i32, keys: &[&str]) -> crate::consent::AttributeConsent {
         crate::consent::AttributeConsent::new(std::collections::HashMap::from([(
             project_id,
-            ["http.route", "user.tier"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            crate::consent::ProjectConsent::Queryable {
+                allowed_keys: keys.iter().map(|key| key.to_string()).collect(),
+            },
         )]))
     }
 
+    /// Nothing of the queryable projection is left: no attributes, no real
+    /// ids, no name, no project pseudonym, no service.
+    fn assert_metered(shipped: &[SpanRecord]) {
+        for span in shipped {
+            assert_eq!(span.name, "span", "{span:?}");
+            assert!(span.attributes.is_empty(), "{span:?}");
+            assert!(span.trace_id.starts_with("trace-pseudonym-of-"), "{span:?}");
+            assert!(span.project_ref.is_empty(), "{span:?}");
+            assert_eq!(span.service_name, None, "{span:?}");
+        }
+    }
+
     #[test]
-    fn a_pending_batch_saved_before_project_ids_loads_and_ships_no_attributes() {
+    fn a_pending_batch_saved_before_project_ids_loads_and_ships_only_the_metered_shape() {
         // A state file written by an earlier release has a pending batch with no
         // `project_ids`. It must still load (the batch holds a reserved
-        // submission id), and since nothing says whose consent applies, every
-        // attribute is dropped rather than shipped as it was projected then.
+        // submission id), and since nothing says whose consent applies, it
+        // ships in the metered shape rather than as it was projected then:
+        // every attribute and every queryable-only field is consent-gated.
         let encryption = temps_core::EncryptionService::new_from_password("state-test-key");
         let mut state = EnrollmentState::new("https://cloud.test");
         state.token = Some("inst_secret_token".into());
@@ -883,19 +905,9 @@ mod tests {
         assert_eq!(pending.submission_id, submission_id);
         assert_eq!(pending.project_of(0), None);
         assert!(pending.projects().is_empty());
-        let shipped = pending.reprojected(&allow_everything_for(7));
-        assert_eq!(
-            shipped
-                .iter()
-                .map(|span| span.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["checkout", "search"],
-            "every span still ships"
-        );
-        assert!(
-            shipped.iter().all(|span| span.attributes.is_empty()),
-            "no consent-gated key may leave a batch of unknown projects: {shipped:?}"
-        );
+        let shipped = pending.reprojected(&allow(7, &["http.route", "user.tier"]), &pseudonym);
+        assert_eq!(shipped.len(), 2, "every span still ships");
+        assert_metered(&shipped);
     }
 
     #[test]
@@ -922,16 +934,13 @@ mod tests {
         assert_eq!(pending.project_ids, vec![Some(7), None]);
         assert_eq!(pending.projects(), vec![7]);
 
-        let consent = crate::consent::AttributeConsent::new(std::collections::HashMap::from([(
-            7,
-            std::iter::once("http.route".to_string()).collect(),
-        )]));
-        let shipped = pending.reprojected(&consent);
+        let shipped = pending.reprojected(&allow(7, &["http.route"]), &pseudonym);
+        assert_eq!(shipped[0].name, "checkout");
         assert_eq!(
             shipped[0].attributes,
             std::collections::BTreeMap::from([("http.route".to_string(), "/checkout".to_string())])
         );
-        assert!(shipped[1].attributes.is_empty());
+        assert_metered(&shipped[1..]);
     }
 
     #[test]
@@ -945,9 +954,6 @@ mod tests {
             project_ids: vec![Some(7)],
         };
         assert!(pending.projects().is_empty());
-        assert!(pending
-            .reprojected(&allow_everything_for(7))
-            .iter()
-            .all(|span| span.attributes.is_empty()));
+        assert_metered(&pending.reprojected(&allow(7, &["http.route"]), &pseudonym));
     }
 }

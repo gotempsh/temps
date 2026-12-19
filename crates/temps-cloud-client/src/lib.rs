@@ -42,7 +42,7 @@ pub mod state;
 pub mod status;
 pub mod status_provider;
 
-pub use consent::{AttributeConsent, ConsentLookupError, ConsentReprojector};
+pub use consent::{AttributeConsent, ConsentLookupError, ConsentReprojector, ProjectConsent};
 pub use console_proxy::{
     ConsoleDispatchSlot, ConsoleDispatchTarget, ConsoleOidcSink, ConsoleProxyWorker,
     ConsoleRouterHandle, NoopConsoleOidcSink,

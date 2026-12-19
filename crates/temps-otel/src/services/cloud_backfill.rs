@@ -1387,11 +1387,14 @@ mod tests {
                     |State(stub): State<TelemetryStub>,
                      Json(batch): Json<temps_cloud_protocol::TelemetryBatch>| async move {
                         let spans = batch.spans.len();
+                        // Backfill spans keep their names (a scope ships what
+                        // it was given). Mirror spans recorded without a
+                        // project leave in the metered shape, named `span`.
                         for span in &batch.spans {
-                            if span.name.starts_with("mirror") {
-                                stub.mirror_spans.fetch_add(1, Ordering::SeqCst);
-                            } else {
+                            if span.name.starts_with("backfill") {
                                 stub.backfill_spans.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                stub.mirror_spans.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                         Json(serde_json::json!({

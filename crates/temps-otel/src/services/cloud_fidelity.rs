@@ -48,7 +48,7 @@
 //! there. [`CloudPolicyCache::resolve_project`] keeps the three outcomes apart
 //! for callers that can act on the difference.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -227,10 +227,11 @@ struct ProjectPolicyRow {
     cloud_telemetry_attribute_allowlist: Vec<String>,
     cloud_telemetry_write_mode: CloudTelemetryWriteMode,
     cloud_analytics_write_mode: CloudAnalyticsWriteMode,
-    /// Read, but only acted on by [`CloudPolicyCache::resolve_project`]: a
-    /// soft-deleted project is "gone" to an operator naming it on a command
-    /// line, while the ingest path has no reason to care — spans still arriving
-    /// for it are still spans it was told to mirror.
+    /// Acted on by [`CloudPolicyCache::resolve_project`], where a soft-deleted
+    /// project is "gone" to an operator naming it on a command line, and by
+    /// the consent read before queued spans leave, where it consents to the
+    /// metered shape only. The ingest path has no reason to care: spans still
+    /// arriving for it are still spans it was told to mirror.
     deleted_at: Option<DBDateTime>,
 }
 
@@ -468,16 +469,33 @@ impl temps_cloud_client::ConsentReprojector for CloudPolicyCache {
                 reason: error.to_string(),
             }
         })?;
+        // Live rows only: a project deleted after its spans were queued no
+        // longer consents to anything beyond the metered shape, even though
+        // the cache (which the ingest path reads) still holds its row.
+        let live: HashSet<i32> = rows
+            .iter()
+            .filter(|row| row.deleted_at.is_none())
+            .map(|row| row.id)
+            .collect();
+        let policies: HashMap<i32, CloudTelemetryPolicy> =
+            self.cache_rows(&rows, generation).into_iter().collect();
+        // Every project asked about is answered, so the caller can tell
+        // "answered: metered only" from "never asked".
         Ok(temps_cloud_client::AttributeConsent::new(
-            self.cache_rows(&rows, generation)
-                .into_iter()
-                .map(|(project_id, policy)| {
-                    let keys = if policy.fidelity.is_queryable() {
-                        policy.attribute_allowlist.iter().cloned().collect()
-                    } else {
-                        Default::default()
+            project_ids
+                .iter()
+                .map(|project_id| {
+                    let consent = match policies.get(project_id) {
+                        Some(policy)
+                            if live.contains(project_id) && policy.fidelity.is_queryable() =>
+                        {
+                            temps_cloud_client::ProjectConsent::Queryable {
+                                allowed_keys: policy.attribute_allowlist.iter().cloned().collect(),
+                            }
+                        }
+                        _ => temps_cloud_client::ProjectConsent::MeteredOnly,
                     };
-                    (project_id, keys)
+                    (*project_id, consent)
                 })
                 .collect(),
         ))
@@ -796,14 +814,36 @@ mod tests {
         );
     }
 
+    /// A queued span as the queryable projection captured it.
     fn wire_span(attributes: &[(&str, &str)]) -> temps_cloud_protocol::SpanRecord {
         temps_cloud_protocol::SpanRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: "00f067aa0ba902b7".into(),
+            name: "GET /orders/{id}".into(),
             attributes: attributes
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            project_ref: "project-pseudonym".into(),
+            service_name: Some("orders".into()),
             ..Default::default()
         }
+    }
+
+    fn pseudonym(domain: &'static str, value: &str) -> Option<String> {
+        Some(format!("{domain}-pseudonym-of-{value}"))
+    }
+
+    fn assert_metered_shape(span: &temps_cloud_protocol::SpanRecord) {
+        assert_eq!(
+            span,
+            &temps_cloud_protocol::SpanRecord {
+                trace_id: "trace-pseudonym-of-4bf92f3577b34da6a3ce929d0e0e4736".into(),
+                span_id: "span-pseudonym-of-00f067aa0ba902b7".into(),
+                name: "span".into(),
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]
@@ -827,14 +867,23 @@ mod tests {
         assert!(cache.policy_for(7).await.allows_attribute("url.path"));
 
         let consent = cache.current_consent(&[7]).await.expect("consent read");
-        let mut span = wire_span(&[("url.path", "/orders/42"), ("gen_ai.request.model", "m-1")]);
-        consent.apply(Some(7), &mut span);
+        let span = consent
+            .apply(
+                Some(7),
+                wire_span(&[("url.path", "/orders/42"), ("gen_ai.request.model", "m-1")]),
+                &pseudonym,
+            )
+            .expect("still queryable, so it leaves");
         let kept: Vec<&str> = span.attributes.keys().map(String::as_str).collect();
         assert_eq!(kept, vec!["gen_ai.request.model"]);
+        assert_eq!(span.name, "GET /orders/{id}");
     }
 
     #[tokio::test]
-    async fn queued_spans_of_a_project_below_queryable_or_gone_keep_no_attributes() {
+    async fn queued_spans_of_a_project_below_queryable_or_gone_leave_only_the_metered_shape() {
+        // ADR-040 §10: lowering fidelity reaches what is already queued.
+        // Removing attributes alone would still send the real name and ids,
+        // the service and the project pseudonym.
         use temps_cloud_client::ConsentReprojector;
         let cache = cache_with(vec![vec![row(
             7,
@@ -842,12 +891,43 @@ mod tests {
             &["url.path"],
         )]]);
         let consent = cache.current_consent(&[7, 8]).await.expect("consent read");
-        let mut metered = wire_span(&[("url.path", "/orders/42")]);
-        consent.apply(Some(7), &mut metered);
-        assert!(metered.attributes.is_empty(), "metered allows none");
-        let mut gone = wire_span(&[("url.path", "/cart")]);
-        consent.apply(Some(8), &mut gone);
-        assert!(gone.attributes.is_empty(), "a vanished project allows none");
+        assert!(
+            consent.covers(8),
+            "a vanished project is answered, not skipped"
+        );
+        for project_id in [7, 8] {
+            let shipped = consent
+                .apply(
+                    Some(project_id),
+                    wire_span(&[("url.path", "/orders/42")]),
+                    &pseudonym,
+                )
+                .expect("the metered shape still leaves");
+            assert_metered_shape(&shipped);
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_spans_of_a_project_deleted_after_they_were_claimed_leave_only_the_metered_shape(
+    ) {
+        // The claim checks `deleted_at` before the deletion fence is set; the
+        // consent read happens after. A deleted project's row still reads
+        // back queryable, and must not be what lets its spans leave as such.
+        use temps_cloud_client::ConsentReprojector;
+        let cache = cache_with(vec![vec![
+            row(6, CloudTelemetryFidelity::Queryable, &["url.path"]),
+            deleted_row(7, CloudTelemetryFidelity::Queryable, &["url.path"]),
+        ]]);
+        let consent = cache.current_consent(&[6, 7]).await.expect("consent read");
+
+        let live = consent
+            .apply(Some(6), wire_span(&[("url.path", "/a")]), &pseudonym)
+            .expect("a live queryable project's span leaves");
+        assert_eq!(live.attributes.len(), 1, "the live project keeps its key");
+        let deleted = consent
+            .apply(Some(7), wire_span(&[("url.path", "/b")]), &pseudonym)
+            .expect("the metered shape still leaves");
+        assert_metered_shape(&deleted);
     }
 
     #[tokio::test]

@@ -25,7 +25,7 @@ pub const DEFAULT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
 /// The project id never leaves the instance (the wire record carries only the
 /// pseudonymous `project_ref`); it is kept so the project's *current* consent
 /// can be applied when the span is finally shipped (ADR-040 §10). `None` means
-/// unknown, and such a span ships with no attributes.
+/// unknown, and such a span ships only in the metered shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpooledSpan {
     pub project_id: Option<i32>,
@@ -33,8 +33,8 @@ pub struct SpooledSpan {
 }
 
 impl SpooledSpan {
-    /// A span whose project is not known; it ships with no attributes once a
-    /// consent is applied.
+    /// A span whose project is not known; once a consent is applied it ships
+    /// only in the metered shape.
     pub fn unattributed(span: SpanRecord) -> Self {
         Self {
             project_id: None,

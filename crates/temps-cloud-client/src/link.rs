@@ -649,8 +649,8 @@ impl CloudLink {
 
     /// The spans of `pending` as they may leave now. With no consent source
     /// registered yet (startup, before the host wires one), every span ships
-    /// with no attributes: the consent could not be checked, and the mirror is
-    /// best effort.
+    /// in the metered shape: the consent could not be checked, and the mirror
+    /// is best effort.
     async fn consented_spans(
         &self,
         pending: &PendingSubmission,
@@ -664,7 +664,9 @@ impl CloudLink {
             Some(source) => source.current_consent(&pending.projects()).await?,
             None => AttributeConsent::default(),
         };
-        Ok(pending.reprojected(&consent))
+        Ok(pending.reprojected(&consent, &|domain, value| {
+            self.pseudonymize_telemetry_id(domain, value).ok()
+        }))
     }
 
     fn telemetry_fallback(&self) -> Option<Arc<dyn CloudTelemetryFallback>> {
@@ -2017,6 +2019,21 @@ impl CloudLink {
                 }
             }
         };
+        if spans.len() != count {
+            // A span that may now leave only in the metered shape needs its ids
+            // pseudonymised, which fails only when telemetry export is off or
+            // the link is gone. Keep the whole batch rather than ship part of it
+            // under an id that would then be acknowledged as complete.
+            return FlushOutcome::Retained {
+                spans: count,
+                reason: format!(
+                    "{} of {count} queued span(s) could not be reduced to the metered shape \
+                     Temps Cloud telemetry consent now allows, because their ids could not be \
+                     pseudonymised",
+                    count - spans.len()
+                ),
+            };
+        }
         let result = tokio::select! {
             biased;
             changed = telemetry_revocations.changed() => {
@@ -3390,17 +3407,33 @@ mod consent_reprojection_tests {
         }
     }
 
+    /// Projects in the map are queryable with those keys; any other project
+    /// is answered metered-only.
+
     #[async_trait::async_trait]
     impl ConsentReprojector for Allowlists {
         async fn current_consent(
             &self,
-            _project_ids: &[i32],
+            project_ids: &[i32],
         ) -> Result<AttributeConsent, ConsentLookupError> {
+            let allowlists = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             Ok(AttributeConsent::new(
-                self.0
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone(),
+                project_ids
+                    .iter()
+                    .map(|id| {
+                        let consent = match allowlists.get(id) {
+                            Some(keys) => crate::consent::ProjectConsent::Queryable {
+                                allowed_keys: keys.clone(),
+                            },
+                            None => crate::consent::ProjectConsent::MeteredOnly,
+                        };
+                        (*id, consent)
+                    })
+                    .collect(),
             ))
         }
     }
@@ -3420,6 +3453,7 @@ mod consent_reprojection_tests {
         }
     }
 
+    /// A span as the queryable projection captures it.
     fn span(name: &str, attributes: &[(&str, &str)]) -> SpanRecord {
         SpanRecord {
             trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
@@ -3431,6 +3465,7 @@ mod consent_reprojection_tests {
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect(),
+            project_ref: "project-pseudonym".into(),
             ..Default::default()
         }
     }
@@ -3471,6 +3506,8 @@ mod consent_reprojection_tests {
                 span: span("orphan", &[("http.route", "/orphan")]),
             },
         ]);
+        // Project 8 was queryable when its span was captured and is not any
+        // more: the consent source no longer answers for it as queryable.
         consent.set(7, &["http.route"]);
 
         assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 2 });
@@ -3481,9 +3518,23 @@ mod consent_reprojection_tests {
             BTreeMap::from([("http.route".to_string(), "/checkout".to_string())]),
             "the withdrawn key must not leave; the one still allowed must"
         );
-        assert!(
-            attributes_of(&accepted[0], "orphan").is_empty(),
-            "a project the consent source does not answer for allows nothing"
+        let orphan = accepted[0]
+            .spans
+            .iter()
+            .find(|shipped| shipped.name != "checkout")
+            .expect("the other span must have shipped");
+        assert_eq!(
+            (
+                orphan.name.as_str(),
+                orphan.attributes.len(),
+                orphan.project_ref.as_str()
+            ),
+            ("span", 0, ""),
+            "a project no longer queryable ships only the metered shape: {orphan:?}"
+        );
+        assert_ne!(
+            orphan.span_id, "span-orphan",
+            "its real span id must not leave"
         );
     }
 
