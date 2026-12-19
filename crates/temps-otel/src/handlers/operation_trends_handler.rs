@@ -471,7 +471,7 @@ fn page_backend_response(
         let reason = if looked_up.is_empty() {
             // Only here was the path asked of Cloud by no key at all.
             format!(
-                "The backend requests for {path} could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and neither url.path nor http.target is in this project's Cloud attribute allowlist (which applies only at queryable fidelity). Turn on \"Allow request paths in Cloud\" in the project's telemetry settings; spans recorded before that change do not carry these attributes and still cannot be matched."
+                "The backend requests for {path} could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and this project's telemetry settings do not currently allow url.path or http.target to be sent there (they must be in its Cloud attribute allowlist, at queryable fidelity). To look them up, set queryable fidelity and turn on \"Allow request paths in Cloud\" in the project's telemetry settings. Spans sent while request paths were not allowed don't carry them."
             )
         } else {
             // The other key's query did send the path to Cloud: name only
@@ -885,7 +885,16 @@ mod tests {
         assert!(reason.contains("could not be looked up"), "{reason}");
         assert!(reason.contains("not sent to Temps Cloud"), "{reason}");
         assert!(reason.contains("Allow request paths in Cloud"), "{reason}");
-        assert!(reason.contains("spans recorded before"), "{reason}");
+        assert!(reason.contains("do not currently allow"), "{reason}");
+        assert!(reason.contains("set queryable fidelity"), "{reason}");
+        // The history claim is qualified: spans sent while the keys were
+        // allowed still carry them and match once they are allowed again.
+        assert!(
+            reason.contains("Spans sent while request paths were not allowed don't carry them."),
+            "{reason}"
+        );
+        assert!(!reason.contains("still cannot be matched"), "{reason}");
+        assert!(!reason.contains("recorded before"), "{reason}");
         assert!(!reason.contains("was traced in this window"), "{reason}");
         assert_eq!(
             unavailable.setup_path.as_deref(),

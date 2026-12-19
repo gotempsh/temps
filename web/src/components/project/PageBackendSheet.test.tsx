@@ -52,7 +52,7 @@ describe('PageBackendContent', () => {
     const html = render({
       ...base,
       reason:
-        'The backend requests for /pricing could not be looked up, and the path was not sent to Temps Cloud.',
+        "The backend requests for /pricing could not be looked up, and the path was not sent to Temps Cloud: Cloud serves this window, and this project's telemetry settings do not currently allow url.path or http.target to be sent there. Spans sent while request paths were not allowed don't carry them.",
       setup_path: 'settings/telemetry',
     })
     expect(html).toContain('could not be looked up')
