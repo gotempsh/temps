@@ -21,9 +21,34 @@ export function withCloudRequestPath(
     : keys.filter((key) => !paths.has(key))
 }
 
-/** Whether every request path key is in `keys`. */
-export function cloudRequestPathAllowed(keys: string[]): boolean {
-  return CLOUD_REQUEST_PATH_KEYS.every((key) => keys.includes(key))
+/** The request path keys that `keys` allows. */
+export function allowedRequestPathKeys(keys: string[]): string[] {
+  return CLOUD_REQUEST_PATH_KEYS.filter((key) => keys.includes(key))
+}
+
+/**
+ * The request path toggle's state for `keys`: `true` when both keys are
+ * allowed, `false` when neither is, and `'indeterminate'` when only one is,
+ * so a single allowed key is shown (and can be cleared) rather than read as
+ * none.
+ */
+export function cloudRequestPathState(
+  keys: string[]
+): boolean | 'indeterminate' {
+  const allowed = allowedRequestPathKeys(keys).length
+  if (allowed === 0) return false
+  return allowed === CLOUD_REQUEST_PATH_KEYS.length ? true : 'indeterminate'
+}
+
+/**
+ * The change to save for a toggle at `draft` that was `saved`: `true` adds
+ * both keys, `false` removes whichever are saved, and `null` changes nothing.
+ */
+export function requestPathChange(
+  draft: boolean | 'indeterminate',
+  saved: boolean | 'indeterminate'
+): boolean | null {
+  return draft === saved || draft === 'indeterminate' ? null : draft
 }
 
 /**

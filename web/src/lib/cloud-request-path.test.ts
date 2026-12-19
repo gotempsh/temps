@@ -4,8 +4,9 @@
 import { describe, expect, test } from 'bun:test'
 import { CLOUD_AI_METADATA_KEYS } from './cloud-ai-metadata'
 import {
-  cloudRequestPathAllowed,
+  cloudRequestPathState,
   nextCloudAllowlist,
+  requestPathChange,
   withCloudRequestPath,
 } from './cloud-request-path'
 
@@ -13,9 +14,18 @@ describe('Cloud request path consent', () => {
   test('adds and removes exactly the two request path keys', () => {
     const added = withCloudRequestPath(['service.version'], true)
     expect(added).toEqual(['service.version', 'url.path', 'http.target'])
-    expect(cloudRequestPathAllowed(added)).toBe(true)
+    expect(cloudRequestPathState(added)).toBe(true)
     expect(withCloudRequestPath(added, false)).toEqual(['service.version'])
-    expect(cloudRequestPathAllowed(['url.path'])).toBe(false)
+    expect(cloudRequestPathState(['service.version'])).toBe(false)
+  })
+
+  test('one allowed key is partial consent, and clearing it is a change', () => {
+    expect(cloudRequestPathState(['http.target'])).toBe('indeterminate')
+    expect(withCloudRequestPath(['a', 'http.target'], false)).toEqual(['a'])
+    expect(requestPathChange(false, 'indeterminate')).toBe(false)
+    expect(requestPathChange(true, 'indeterminate')).toBe(true)
+    expect(requestPathChange('indeterminate', 'indeterminate')).toBeNull()
+    expect(requestPathChange(true, true)).toBeNull()
   })
 
   test('applies both changes to the latest allowlist, keeping other keys', () => {

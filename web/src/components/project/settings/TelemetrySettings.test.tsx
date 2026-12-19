@@ -45,8 +45,9 @@ const settings = {
   retrying_spans: 0,
 } as unknown as ProjectCloudTelemetryResponse
 
-/** Renders the page against `settings`, recording each saved body. */
-function renderSettings() {
+/** Renders the page against `settings` with `allowlist`, recording each saved body. */
+function renderSettings(allowlist = settings.attribute_allowlist) {
+  const current = { ...settings, attribute_allowlist: allowlist }
   const saved: Array<{ attribute_allowlist?: string[] }> = []
   client.setConfig({
     baseUrl: 'https://console.example.test/api',
@@ -62,7 +63,7 @@ function renderSettings() {
           const body = request ? await request.text() : String(init?.body)
           saved.push(JSON.parse(body))
         }
-        return new Response(JSON.stringify(settings), {
+        return new Response(JSON.stringify(current), {
           headers: { 'Content-Type': 'application/json' },
         })
       },
@@ -98,4 +99,21 @@ test('allowing request paths in Cloud adds url.path and http.target to the allow
     'url.path',
     'http.target',
   ])
+})
+
+test('a single allowed request path key shows as partial and clearing it removes it', async () => {
+  const saved = renderSettings(['service.version', 'url.path'])
+  const toggle = await screen.findByRole('checkbox', {
+    name: 'Allow request paths in Cloud',
+  })
+  expect(toggle.getAttribute('aria-checked')).toBe('mixed')
+  expect(screen.getByText(/Only url\.path is allowed now/)).toBeTruthy()
+  // Partial → both → none: the operator can clear the one saved key.
+  fireEvent.click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => expect(saved.length).toBe(1))
+  expect(saved[0].attribute_allowlist).toEqual(['service.version'])
 })
