@@ -56,6 +56,13 @@ const SCOPE_SPOOL_CAPACITY: usize = BATCH_SIZE * 2;
 const STATE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const STATE_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// How long a mirror flush waits for the projects' current consent. The read
+/// runs while the flush lock is held, so a stalled database must not hold
+/// back outbox and scoped shipments behind it.
+#[cfg(not(test))]
+const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const CONSENT_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What a flush attempt did. Returned so a caller can log or schedule backoff.
 #[derive(Debug, Clone, PartialEq)]
@@ -667,6 +674,35 @@ impl CloudLink {
         Ok(pending.reprojected(&consent, &|domain, value| {
             self.pseudonymize_telemetry_id(domain, value).ok()
         }))
+    }
+
+    /// Keep the pending batch of `count` spans for the next attempt and say
+    /// why in the mirror's health, so it never reads "all mirrored" while a
+    /// batch waits. Spans already dropped stay counted.
+    fn retain_pending(&self, count: usize, reason: String) -> FlushOutcome {
+        let spool = self.spool.lock().unwrap_or_else(|p| p.into_inner());
+        let spooled = spool.len() + count;
+        let dropped = spool
+            .dropped()
+            .saturating_add(self.incoming_dropped.load(Ordering::Relaxed));
+        drop(spool);
+
+        *self.health.write().unwrap_or_else(|p| p.into_inner()) = if dropped > 0 {
+            MirrorHealth::Dropping {
+                spooled,
+                dropped,
+                reason: reason.clone(),
+            }
+        } else {
+            MirrorHealth::Buffering {
+                spooled,
+                reason: reason.clone(),
+            }
+        };
+        FlushOutcome::Retained {
+            spans: count,
+            reason,
+        }
     }
 
     fn telemetry_fallback(&self) -> Option<Arc<dyn CloudTelemetryFallback>> {
@@ -2008,15 +2044,30 @@ impl CloudLink {
 
         // The batch was projected under the consent in force when it was
         // captured, possibly before a restart. Re-apply each project's
-        // consent as it is now. When it cannot be read nothing is sent; the
-        // batch stays pending for the next attempt.
-        let spans = match self.consented_spans(&pending).await {
-            Ok(spans) => spans,
-            Err(error) => {
-                return FlushOutcome::Retained {
-                    spans: count,
-                    reason: error.to_string(),
-                }
+        // consent as it is now. When it cannot be read in time nothing is
+        // sent; the batch stays pending for the next attempt. Revoking
+        // telemetry export interrupts the read like it does the upload.
+        let consented = tokio::select! {
+            biased;
+            changed = telemetry_revocations.changed() => {
+                let _ = changed;
+                return FlushOutcome::NotLinked;
+            }
+            read = tokio::time::timeout(CONSENT_READ_TIMEOUT, self.consented_spans(&pending)) => read,
+        };
+        let spans = match consented {
+            Ok(Ok(spans)) => spans,
+            Ok(Err(error)) => return self.retain_pending(count, error.to_string()),
+            Err(_) => {
+                return self.retain_pending(
+                    count,
+                    format!(
+                        "the current Temps Cloud telemetry consent of projects {:?} could not \
+                         be read within {} s, so their queued spans were not sent this cycle",
+                        pending.projects(),
+                        CONSENT_READ_TIMEOUT.as_secs()
+                    ),
+                )
             }
         };
         if spans.len() != count {
@@ -2024,15 +2075,15 @@ impl CloudLink {
             // pseudonymised, which fails only when telemetry export is off or
             // the link is gone. Keep the whole batch rather than ship part of it
             // under an id that would then be acknowledged as complete.
-            return FlushOutcome::Retained {
-                spans: count,
-                reason: format!(
+            return self.retain_pending(
+                count,
+                format!(
                     "{} of {count} queued span(s) could not be reduced to the metered shape \
                      Temps Cloud telemetry consent now allows, because their ids could not be \
                      pseudonymised",
                     count - spans.len()
                 ),
-            };
+            );
         }
         let result = tokio::select! {
             biased;
@@ -2082,28 +2133,7 @@ impl CloudLink {
                 if matches!(e, CloudError::CredentialRejected) {
                     self.credential_rejected.store(true, Ordering::SeqCst);
                 }
-                let spool = self.spool.lock().unwrap_or_else(|p| p.into_inner());
-                let spooled = spool.len() + count;
-                let dropped = spool
-                    .dropped()
-                    .saturating_add(self.incoming_dropped.load(Ordering::Relaxed));
-
-                *self.health.write().unwrap_or_else(|p| p.into_inner()) = if dropped > 0 {
-                    MirrorHealth::Dropping {
-                        spooled,
-                        dropped,
-                        reason: e.to_string(),
-                    }
-                } else {
-                    MirrorHealth::Buffering {
-                        spooled,
-                        reason: e.to_string(),
-                    }
-                };
-                FlushOutcome::Retained {
-                    spans: count,
-                    reason: e.to_string(),
-                }
+                self.retain_pending(count, e.to_string())
             }
 
             Err(e) => {
@@ -3567,6 +3597,13 @@ mod consent_reprojection_tests {
             other => panic!("an unreadable consent must keep the batch: {other:?}"),
         }
         assert!(stub.accepted().is_empty(), "nothing may leave unchecked");
+        match link.health() {
+            MirrorHealth::Buffering { spooled, reason } => {
+                assert_eq!(spooled, 1);
+                assert!(reason.contains("consent"), "{reason}");
+            }
+            other => panic!("health must say a batch is waiting and why, not {other:?}"),
+        }
 
         let consent = Arc::new(Allowlists::default());
         consent.set(7, &["http.route"]);
@@ -3579,5 +3616,90 @@ mod consent_reprojection_tests {
             attributes_of(&accepted[0], "checkout"),
             BTreeMap::from([("http.route".to_string(), "/checkout".to_string())])
         );
+    }
+
+    /// A consent read that never answers, like a query stuck on a database
+    /// that stopped responding. Signals when the read has started.
+    #[derive(Default)]
+    struct StalledConsent {
+        entered: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ConsentReprojector for StalledConsent {
+        async fn current_consent(
+            &self,
+            _project_ids: &[i32],
+        ) -> Result<AttributeConsent, ConsentLookupError> {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    fn checkout_span() -> Vec<SpooledSpan> {
+        vec![SpooledSpan {
+            project_id: Some(7),
+            span: span("checkout", &[("http.route", "/checkout")]),
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_consent_read_that_stalls_gives_up_and_keeps_the_batch() {
+        // The read runs under the flush lock, so a stuck database must not
+        // hold every other shipment back: it times out, nothing is sent, and
+        // the batch waits for the next attempt.
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        link.set_consent_source(Arc::new(StalledConsent::default()));
+        link.record_for_projects(checkout_span());
+
+        let outcome = tokio::time::timeout(CONSENT_READ_TIMEOUT * 5, link.flush())
+            .await
+            .expect("the flush must give up on the consent read");
+        match outcome {
+            FlushOutcome::Retained { spans, reason } => {
+                assert_eq!(spans, 1);
+                assert!(reason.contains("could not be read within"), "{reason}");
+            }
+            other => panic!("a stalled consent read must keep the batch: {other:?}"),
+        }
+        assert!(stub.accepted().is_empty(), "nothing may leave unchecked");
+        assert!(matches!(
+            link.health(),
+            MirrorHealth::Buffering { spooled: 1, .. }
+        ));
+
+        let consent = Arc::new(Allowlists::default());
+        consent.set(7, &["http.route"]);
+        link.set_consent_source(consent);
+        assert_eq!(link.flush().await, FlushOutcome::Shipped { spans: 1 });
+    }
+
+    #[tokio::test]
+    async fn revoking_telemetry_export_interrupts_a_stalled_consent_read() {
+        let stub = Stub::default();
+        let Some((link, _directory)) = linked_test_link(stub.clone()).await else {
+            return;
+        };
+        let consent = Arc::new(StalledConsent::default());
+        link.set_consent_source(consent.clone());
+        link.record_for_projects(checkout_span());
+
+        let flush = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { link.flush().await }
+        });
+        consent.entered.notified().await;
+        link.set_feature_switches(crate::CloudFeatureSwitches::default())
+            .expect("disable telemetry export");
+
+        let outcome = tokio::time::timeout(CONSENT_READ_TIMEOUT / 2, flush)
+            .await
+            .expect("revocation must end the flush before the read's own deadline")
+            .expect("the flush task completes");
+        assert_eq!(outcome, FlushOutcome::NotLinked);
+        assert!(stub.accepted().is_empty());
     }
 }
