@@ -214,9 +214,8 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
     // `resolve_project` rather than `policy_for`: the latter answers `Metered`
     // for a project that does not exist, which would send the operator off to
     // raise a fidelity setting on a project id they mistyped.
-    let policy = CloudPolicyCache::new(db.clone())
-        .resolve_project(args.project)
-        .await?;
+    let policies = CloudPolicyCache::new(db.clone());
+    let policy = policies.resolve_project(args.project).await?;
 
     print_plan(&args, &source, &policy, from, to);
 
@@ -331,7 +330,9 @@ async fn run_async(args: CloudTelemetryBackfillArgs) -> anyhow::Result<()> {
         let report = match backfill_cloud_telemetry_window(
             &source,
             &link,
-            &policy,
+            // Re-read before every batch, so a consent change made while the
+            // backfill runs applies from the next batch.
+            &policies,
             args.project,
             chunk_from,
             chunk_to,

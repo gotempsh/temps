@@ -44,7 +44,7 @@ use temps_core::DBDateTime;
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 use tracing::debug;
 
-use crate::services::cloud_fidelity::CloudTelemetryPolicy;
+use crate::services::cloud_fidelity::{CloudPolicyCache, CloudPolicyError, CloudTelemetryPolicy};
 use crate::services::otel_service::cloud_span;
 use crate::types::{ResourceInfo, SpanKind, SpanRecord, SpanStatusCode};
 
@@ -121,6 +121,17 @@ pub enum CloudBackfillError {
     },
 
     #[error(
+        "Could not re-read the Temps Cloud telemetry policy of project \
+         {project_id} before its next backfill batch, so nothing more was sent: \
+         {source}"
+    )]
+    PolicyLookup {
+        project_id: i32,
+        #[source]
+        source: CloudPolicyError,
+    },
+
+    #[error(
         "Could not project span {span_id} of project {project_id} for Temps \
          Cloud. The link credential is unavailable; re-enroll this instance."
     )]
@@ -142,6 +153,41 @@ pub enum CloudBackfillError {
         resume_from: String,
         reason: String,
     },
+}
+
+/// Where a backfill reads a project's Cloud telemetry policy from.
+///
+/// Read again before every batch (ADR-040 §9): an operator who removes an
+/// allowlist key or lowers fidelity mid-job must see it apply from the next
+/// batch, not after the whole window has shipped under the old consent.
+#[async_trait::async_trait]
+pub trait BackfillPolicySource: Send + Sync {
+    async fn current_policy(
+        &self,
+        project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, CloudPolicyError>;
+}
+
+/// The stored row, read uncached: one query per batch, on a control-plane job.
+#[async_trait::async_trait]
+impl BackfillPolicySource for CloudPolicyCache {
+    async fn current_policy(
+        &self,
+        project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+        self.resolve_project(project_id).await
+    }
+}
+
+/// A fixed policy, for estimates and tests that do not ship.
+#[async_trait::async_trait]
+impl BackfillPolicySource for CloudTelemetryPolicy {
+    async fn current_policy(
+        &self,
+        _project_id: i32,
+    ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+        Ok(self.clone())
+    }
 }
 
 /// Where local spans are read from.
@@ -395,7 +441,7 @@ pub async fn project_example_span(
 pub async fn backfill_cloud_telemetry_window(
     source: &CloudBackfillSource,
     link: &CloudLink,
-    policy: &CloudTelemetryPolicy,
+    policies: &dyn BackfillPolicySource,
     project_id: i32,
     from: DBDateTime,
     to: DBDateTime,
@@ -404,7 +450,8 @@ pub async fn backfill_cloud_telemetry_window(
     rate_limit: Option<Duration>,
     mut on_progress: impl FnMut(&CloudBackfillReport),
 ) -> Result<CloudBackfillReport, CloudBackfillError> {
-    guard_ready(link, policy, project_id)?;
+    let policy = current_policy(policies, project_id).await?;
+    guard_ready(link, &policy, project_id)?;
 
     // ADR-042 §2 (Finding 2): submit through a scope of our own rather than the
     // link's shared spool. On a running instance the live mirror records into
@@ -458,18 +505,7 @@ pub async fn backfill_cloud_telemetry_window(
         let read = batch.len() as u64;
         let next_cursor = cursor_after(&batch);
 
-        let mut projected = Vec::with_capacity(batch.len());
-        let mut batch_bytes = 0u64;
-        for sourced in &batch {
-            let Some(record) = cloud_span(link, &sourced.span, policy) else {
-                return Err(CloudBackfillError::ProjectionFailed {
-                    project_id,
-                    span_id: sourced.span.span_id.clone(),
-                });
-            };
-            batch_bytes = batch_bytes.saturating_add(record_bytes(&record));
-            projected.push(record);
-        }
+        let (projected, batch_bytes) = project_batch(link, policies, project_id, &batch).await?;
 
         let offered = projected.len() as u64;
         let shipped = ship_batch(&scope, project_id, projected, &next_cursor).await?;
@@ -517,6 +553,44 @@ pub async fn backfill_cloud_telemetry_window(
 // ---------------------------------------------------------------------------
 
 /// Refuse early, and specifically, rather than partway through a paid send.
+/// The project's policy as stored now.
+async fn current_policy(
+    policies: &dyn BackfillPolicySource,
+    project_id: i32,
+) -> Result<CloudTelemetryPolicy, CloudBackfillError> {
+    policies
+        .current_policy(project_id)
+        .await
+        .map_err(|source| CloudBackfillError::PolicyLookup { project_id, source })
+}
+
+/// Project one batch under the policy stored *now*, re-checking that it
+/// still allows a backfill, and return the records with their serialized
+/// size. A removed allowlist key or a lowered fidelity applies from the
+/// batch after the change.
+async fn project_batch(
+    link: &CloudLink,
+    policies: &dyn BackfillPolicySource,
+    project_id: i32,
+    batch: &[SourcedSpan],
+) -> Result<(Vec<temps_cloud_protocol::SpanRecord>, u64), CloudBackfillError> {
+    let policy = current_policy(policies, project_id).await?;
+    guard_ready(link, &policy, project_id)?;
+    let mut projected = Vec::with_capacity(batch.len());
+    let mut batch_bytes = 0u64;
+    for sourced in batch {
+        let Some(record) = cloud_span(link, &sourced.span, &policy) else {
+            return Err(CloudBackfillError::ProjectionFailed {
+                project_id,
+                span_id: sourced.span.span_id.clone(),
+            });
+        };
+        batch_bytes = batch_bytes.saturating_add(record_bytes(&record));
+        projected.push(record);
+    }
+    Ok((projected, batch_bytes))
+}
+
 fn guard_ready(
     link: &CloudLink,
     policy: &CloudTelemetryPolicy,
@@ -965,6 +1039,76 @@ mod tests {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// A policy source that answers each lookup with the next policy, as if
+    /// the operator changed the project between batches.
+    struct ChangingPolicies(std::sync::Mutex<std::collections::VecDeque<CloudTelemetryPolicy>>);
+
+    #[async_trait::async_trait]
+    impl BackfillPolicySource for ChangingPolicies {
+        async fn current_policy(
+            &self,
+            _project_id: i32,
+        ) -> Result<CloudTelemetryPolicy, CloudPolicyError> {
+            Ok(self
+                .0
+                .lock()
+                .expect("policy sequence lock")
+                .pop_front()
+                .expect("one policy per batch"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_removed_mid_backfill_is_not_sent_from_the_next_batch() {
+        let (_directory, link) = linked_cloud();
+        let policies = ChangingPolicies(std::sync::Mutex::new(
+            [
+                CloudTelemetryPolicy::queryable(["url.path".to_string()]),
+                CloudTelemetryPolicy::queryable(Vec::<String>::new()),
+            ]
+            .into(),
+        ));
+        let mut span = sourced("00f067aa0ba902b7", Some(1), 1_700_000_000_000);
+        span.span
+            .attributes
+            .insert("url.path".into(), "/orders/42".into());
+        let batch = vec![span];
+
+        let (first, _) = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect("first batch projects");
+        assert_eq!(
+            first[0].attributes.get("url.path").map(String::as_str),
+            Some("/orders/42")
+        );
+
+        // The operator removes `url.path` before the next batch.
+        let (second, _) = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect("second batch projects");
+        assert!(
+            !second[0].attributes.contains_key("url.path"),
+            "the removal applies from the next batch: {:?}",
+            second[0].attributes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fidelity_lowered_mid_backfill_stops_it_before_the_next_batch() {
+        let (_directory, link) = linked_cloud();
+        let policies = ChangingPolicies(std::sync::Mutex::new(
+            [CloudTelemetryPolicy::metered()].into(),
+        ));
+        let batch = vec![sourced("00f067aa0ba902b7", Some(1), 1_700_000_000_000)];
+        let error = project_batch(&link, &policies, 7, &batch)
+            .await
+            .expect_err("a metered project ships no more batches");
+        assert!(matches!(
+            error,
+            CloudBackfillError::FidelityNotQueryable { project_id: 7, .. }
+        ));
     }
 
     #[test]

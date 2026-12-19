@@ -200,6 +200,7 @@ impl From<CloudBackfillError> for Problem {
 
             CloudBackfillError::Database { .. }
             | CloudBackfillError::ClickHouse { .. }
+            | CloudBackfillError::PolicyLookup { .. }
             | CloudBackfillError::ProjectionFailed { .. }
             | CloudBackfillError::ShipmentRefused { .. } => {
                 problemdetails::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
