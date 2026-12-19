@@ -475,17 +475,23 @@ struct SwapFixture {
 
 impl SwapFixture {
     async fn new(container: &str) -> Option<Self> {
-        Self::build(container, false).await
+        Self::build(container, false, false).await
+    }
+
+    /// [`Self::new`], with event times to the nanosecond, as Docker
+    /// reports them: the first line is at `.123456789`.
+    async fn with_nanosecond_times(container: &str) -> Option<Self> {
+        Self::build(container, false, true).await
     }
 
     /// [`Self::new`], with one late event in the second chunk: its time
     /// falls among the third chunk's lines, so a merge of the first two
     /// chunks overlaps a merge of the last two. 201 lines in all.
     async fn with_late_line(container: &str) -> Option<Self> {
-        Self::build(container, true).await
+        Self::build(container, true, false).await
     }
 
-    async fn build(container: &str, late_line: bool) -> Option<Self> {
+    async fn build(container: &str, late_line: bool, nanos: bool) -> Option<Self> {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
             Err(error)
@@ -510,7 +516,10 @@ impl SwapFixture {
         .await
         .unwrap();
         let (start, end) = CompactorService::previous_day(Utc::now());
-        let first = start + chrono::Duration::hours(4);
+        let mut first = start + chrono::Duration::hours(4);
+        if nanos {
+            first += chrono::Duration::nanoseconds(120_456_789);
+        }
         let mut ts = first;
         let mut n = 0usize;
         for chunk in 0..4 {
@@ -1339,6 +1348,29 @@ async fn reconcile_recovers_a_merged_chunk_whose_sources_a_restore_brought_back(
     let Some(fx) = SwapFixture::new("swap-restore-orphan-000043").await else {
         return;
     };
+    restore_recovers_the_merged_chunk(&fx).await;
+}
+
+/// [`reconcile_recovers_a_merged_chunk_whose_sources_a_restore_brought_back`]
+/// with event times to the nanosecond. The merged chunk's footer keeps its
+/// first line's nanosecond, its oldest source's row only the microsecond:
+/// compared as they are, that source would never count as covered, stay
+/// live, and keep the merged chunk unadopted for good.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_restore_with_nanosecond_event_times_recovers_the_merged_chunk() {
+    let Some(fx) = SwapFixture::with_nanosecond_times("swap-restore-nanos-000045").await else {
+        return;
+    };
+    let first = fx.compactor().read_all(&fx.sources[0]).await.unwrap()[0].ts;
+    assert_eq!(first.timestamp_subsec_nanos(), 123_456_789);
+    restore_recovers_the_merged_chunk(&fx).await;
+}
+
+/// Merge `fx`'s sources with no row recorded for the merge, delete the
+/// sources' objects, and check that two reconcile runs tombstone the
+/// sources and adopt the merged chunk.
+async fn restore_recovers_the_merged_chunk(fx: &SwapFixture) {
     let conn = fx.db.connection_arc();
     conn.execute_unprepared(
         "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
@@ -1382,13 +1414,14 @@ async fn reconcile_recovers_a_merged_chunk_whose_sources_a_restore_brought_back(
     assert_eq!(fx.live_lines().await, 200, "every line readable, once");
 }
 
-/// A store that lists its objects in the reverse of `inner`'s order.
-struct ListedInReverse {
+/// A store that lists `inner`'s objects in another order.
+struct Relisted {
     inner: Arc<dyn LogStorage>,
+    reorder: fn(&mut Vec<String>),
 }
 
 #[async_trait::async_trait]
-impl LogStorage for ListedInReverse {
+impl LogStorage for Relisted {
     async fn write_chunk(&self, key: &str, data: &[u8]) -> Result<u64, LogAggregatorError> {
         self.inner.write_chunk(key, data).await
     }
@@ -1408,7 +1441,7 @@ impl LogStorage for ListedInReverse {
 
     async fn list_chunks(&self, prefix: &str) -> Result<Vec<String>, LogAggregatorError> {
         let mut keys = self.inner.list_chunks(prefix).await?;
-        keys.reverse();
+        (self.reorder)(&mut keys);
         Ok(keys)
     }
 
@@ -1468,8 +1501,9 @@ async fn a_restore_adopts_both_of_two_overlapping_merged_chunks() {
         assert_eq!(fx.storage.list_chunks("logs/").await.unwrap().len(), 2);
 
         let storage: Arc<dyn LogStorage> = if reversed {
-            Arc::new(ListedInReverse {
+            Arc::new(Relisted {
                 inner: fx.storage.clone(),
+                reorder: |keys| keys.reverse(),
             })
         } else {
             fx.storage.clone()
@@ -1494,6 +1528,63 @@ async fn a_restore_adopts_both_of_two_overlapping_merged_chunks() {
             "reversed {reversed}: every line readable, once"
         );
     }
+}
+
+/// A Postgres restored from before the chunks a merge read were sealed,
+/// within GC's grace period after the merge: the store holds those chunks'
+/// objects and the merged chunk's, and no row names any of them. Every
+/// chunk is adopted before the merged one, whatever order the store lists
+/// them in, so the merged chunk finds them live and is left unadopted,
+/// rather than adopted next to them with every line served twice.
+#[tokio::test]
+#[serial_test::serial]
+async fn reconcile_adopts_a_merges_sources_before_the_merge() {
+    let Some(fx) = SwapFixture::new("swap-restore-writers-00046").await else {
+        return;
+    };
+    let conn = fx.db.connection_arc();
+    conn.execute_unprepared(
+        "CREATE FUNCTION test_refuse_merged_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'test: the row is not in the restored database'; END $$; \
+         CREATE TRIGGER test_refuse_merged_row BEFORE INSERT ON log_chunks \
+         FOR EACH ROW WHEN (NEW.merged_from IS NOT NULL) \
+         EXECUTE FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    let merge = fx.compactor().merge_group(fx.group().await).await;
+    conn.execute_unprepared(
+        "DROP TRIGGER test_refuse_merged_row ON log_chunks; \
+         DROP FUNCTION test_refuse_merged_row()",
+    )
+    .await
+    .unwrap();
+    assert!(merge.is_err(), "{merge:?}");
+    conn.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM log_chunks WHERE id = ANY($1::uuid[])",
+        [sea_orm::Value::from(fx.source_ids())],
+    ))
+    .await
+    .unwrap();
+
+    let storage: Arc<dyn LogStorage> = Arc::new(Relisted {
+        inner: fx.storage.clone(),
+        reorder: |keys| keys.sort_by_key(|key| !is_merged_chunk_key(key)),
+    });
+    assert!(is_merged_chunk_key(
+        &storage.list_chunks("logs/").await.unwrap()[0]
+    ));
+    let report = CompactorService::new(fx.manifests.clone(), storage, None)
+        .reconcile_once()
+        .await;
+    assert_eq!(
+        (report.adopted, report.unadopted_merges, report.failed),
+        (4, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(fx.live().await.len(), 4);
+    assert_eq!(fx.live_lines().await, 200, "every line readable, once");
 }
 
 /// Storage whose reads of one key fail as an outage would, while the object

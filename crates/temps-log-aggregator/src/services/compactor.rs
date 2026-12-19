@@ -211,8 +211,15 @@ enum Adoption {
     Deferred(UnadoptedMerge),
 }
 
+/// `t` as a manifest row stores it: event times are kept to the nanosecond
+/// in a chunk's footer, and to the microsecond (truncated) in `log_chunks`.
+fn at_manifest_precision(t: DateTime<Utc>) -> DateTime<Utc> {
+    chrono::DurationRound::duration_trunc(t, chrono::Duration::microseconds(1)).unwrap_or(t)
+}
+
 /// A merged chunk's object reconciliation left unadopted: its container and
-/// the span of its lines, read from its own footer.
+/// the span of its lines, read from its own footer, at manifest precision
+/// ([`at_manifest_precision`]), so it compares with its sources' rows.
 struct UnadoptedMerge {
     container_id: String,
     started_at: DateTime<Utc>,
@@ -1194,28 +1201,46 @@ impl CompactorService {
                     .cloned()
                     .collect();
                 let listed: std::collections::HashSet<String> = keys.into_iter().collect();
+                // Every other object is adopted before any merged chunk's,
+                // whatever order the store lists them in: a merged chunk
+                // decides by the live chunks within its span, and a source
+                // of it that has no row yet (a Postgres restored from before
+                // the source was sealed, within GC's grace period after the
+                // merge) must be live by then, or both would be adopted and
+                // every line served twice. While any such object may still
+                // become live (a lookup or a read that a retry may fix), no
+                // merged chunk is adopted this run.
+                let mut orphans = Vec::new();
+                let mut others_settled = true;
                 for batch in v2.chunks(500) {
-                    let known = match self.manifests.known_storage_keys(batch).await {
-                        Ok(k) => k,
+                    match self.manifests.known_storage_keys(batch).await {
+                        Ok(known) => orphans.extend(batch.iter().filter(|k| !known.contains(*k))),
                         Err(e) => {
                             error!(error = %e, "reconcile: manifest lookup failed");
                             report.failed += 1;
-                            continue;
-                        }
-                    };
-                    for key in batch.iter().filter(|k| !known.contains(*k)) {
-                        match self.adopt(key).await {
-                            Ok(Adoption::Adopted) => report.adopted += 1,
-                            Ok(Adoption::Deferred(merge)) => {
-                                report.unadopted_merges += 1;
-                                unadopted.push(merge);
-                            }
-                            Err(e) => {
-                                warn!(storage_key = key, error = %e, "reconcile: could not adopt object");
-                                report.failed += 1;
-                            }
+                            others_settled = false;
                         }
                     }
+                }
+                let (merges, others): (Vec<&String>, Vec<&String>) =
+                    orphans.into_iter().partition(|k| is_merged_chunk_key(k));
+                for key in others {
+                    if let Err(e) = self.adopt_into(key, &mut report, &mut unadopted).await {
+                        // One that can never be read never becomes live.
+                        others_settled &= is_unservable(&e);
+                    }
+                }
+                if others_settled {
+                    for key in merges {
+                        let _ = self.adopt_into(key, &mut report, &mut unadopted).await;
+                    }
+                } else if !merges.is_empty() {
+                    warn!(
+                        objects = merges.len(),
+                        "reconcile: merged chunks with no manifest are left for the next run, \
+                         since other objects with no manifest could not be adopted yet"
+                    );
+                    report.failed += 1;
                 }
                 Some(listed)
             }
@@ -1318,6 +1343,30 @@ impl CompactorService {
             );
         }
         report
+    }
+
+    /// [`Self::adopt`] the object `key`, counting the outcome in `report` and
+    /// recording a merged chunk left unadopted in `unadopted`. A failure is
+    /// logged and counted, and returned.
+    async fn adopt_into(
+        &self,
+        key: &str,
+        report: &mut ReconcileReport,
+        unadopted: &mut Vec<UnadoptedMerge>,
+    ) -> Result<(), LogAggregatorError> {
+        match self.adopt(key).await {
+            Ok(Adoption::Adopted) => report.adopted += 1,
+            Ok(Adoption::Deferred(merge)) => {
+                report.unadopted_merges += 1;
+                unadopted.push(merge);
+            }
+            Err(e) => {
+                warn!(storage_key = key, error = %e, "reconcile: could not adopt object");
+                report.failed += 1;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Tombstone `chunks` of `container_id`, whose objects are missing, and
@@ -1452,10 +1501,15 @@ impl CompactorService {
             footer_len: Some(trailer.footer_len() as u32),
             bloom_len: trailer.bloom_len,
         };
+        // Compared with rows, so at their precision: a source's row starts
+        // at its first line's microsecond, its footer and this one's at the
+        // nanosecond.
+        let started_at = at_manifest_precision(l.started_at);
+        let ended_at = at_manifest_precision(l.ended_at);
         if is_merged_chunk_key(key)
             && self
                 .manifests
-                .live_chunk_within(&l.container_id, l.started_at, l.ended_at)
+                .live_chunk_within(&l.container_id, started_at, ended_at)
                 .await?
         {
             debug!(
@@ -1465,8 +1519,8 @@ impl CompactorService {
             );
             return Ok(Adoption::Deferred(UnadoptedMerge {
                 container_id: l.container_id.clone(),
-                started_at: l.started_at,
-                ended_at: l.ended_at,
+                started_at,
+                ended_at,
             }));
         }
         self.manifests.insert(&meta).await?;
