@@ -32,7 +32,7 @@
 //! service deletes the objects — and then the rows — once a tombstone is
 //! older than [`GC_GRACE`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,6 +157,22 @@ struct MergeGroup {
     resident: usize,
 }
 
+/// What a step that fails for a reason a retry may fix (an index or
+/// database error, a lost compaction lock) does with a merged chunk whose
+/// sources it did not retire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnFailure {
+    /// A merge this pass just wrote: its sources are untouched and hold
+    /// every one of its lines, so it is withdrawn, and merged again later.
+    Withdraw,
+    /// An unfinished merge a stopped pass left. Reconciliation keeps a
+    /// source whose object is lost live for as long as this merged chunk
+    /// holds its lines, so withdrawing it on a passing error would leave
+    /// those lines in no live chunk, and GC would delete the last copy. It
+    /// stays unfinished, and a later pass tries again.
+    KeepUnfinished,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CompactionReport {
     pub containers: u64,
@@ -185,6 +201,33 @@ pub struct ReconcileReport {
     pub unadopted_merges: u64,
     pub tombstoned: u64,
     pub failed: u64,
+}
+
+/// What [`CompactorService::adopt`] did with an object no manifest names.
+enum Adoption {
+    Adopted,
+    /// A merged chunk's object, left unadopted while live chunks cover its
+    /// span.
+    Deferred(UnadoptedMerge),
+}
+
+/// A merged chunk's object reconciliation left unadopted: its container and
+/// the span of its lines, read from its own footer.
+struct UnadoptedMerge {
+    container_id: String,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+}
+
+impl UnadoptedMerge {
+    /// Whether every line `m` can hold lies in this merged chunk's span. A
+    /// merge reads its sources from the store it writes to, so this object
+    /// is proof that the store is the one that held such a chunk.
+    fn covers(&self, m: &Manifest) -> bool {
+        self.container_id == m.labels.container_id
+            && self.started_at <= m.labels.started_at
+            && m.labels.ended_at <= self.ended_at
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -405,7 +448,14 @@ impl CompactorService {
                 .map(|l| decoded_to_log_line(&m.labels, l))
                 .collect();
             if !self
-                .index_replacement(m.id, m.seq, &m.storage_key, &m.labels, lines)
+                .index_replacement(
+                    m.id,
+                    m.seq,
+                    &m.storage_key,
+                    &m.labels,
+                    lines,
+                    OnFailure::KeepUnfinished,
+                )
                 .await?
             {
                 return Ok(CompactionReport::default());
@@ -421,6 +471,7 @@ impl CompactorService {
                 &sources,
                 &seqs,
                 lease,
+                OnFailure::KeepUnfinished,
             )
             .await?;
         Ok(if retired {
@@ -532,7 +583,9 @@ impl CompactorService {
     /// first), so its forget is queued in the same transaction as its
     /// tombstone, and GC removes the row and the object after the grace
     /// period. Its key is its own, so the tombstone stands in no later
-    /// merge's way.
+    /// merge's way. With [`OnFailure::KeepUnfinished`] (an unfinished merge
+    /// being finished) nothing is withdrawn: the error is returned and the
+    /// merge stays unfinished for a later pass.
     async fn index_replacement(
         &self,
         id: uuid::Uuid,
@@ -540,6 +593,7 @@ impl CompactorService {
         storage_key: &str,
         labels: &crate::chunk::ChunkLabels,
         lines: Vec<LogLine>,
+        on_failure: OnFailure,
     ) -> Result<bool, LogAggregatorError> {
         let segments = [Arc::new(lines)];
         match self.line_index.index_chunk(seq, labels, &segments).await {
@@ -547,8 +601,14 @@ impl CompactorService {
                 if let Err(e) = self.manifests.mark_indexed(seq).await {
                     // The sources are untouched; without this the merged
                     // chunk and its sources would both stay live.
-                    self.settle_unretired(Retirement::NotApplied(e), id, seq, storage_key)
-                        .await?;
+                    self.settle_unretired(
+                        Retirement::NotApplied(e),
+                        id,
+                        seq,
+                        storage_key,
+                        on_failure,
+                    )
+                    .await?;
                     return Ok(false);
                 }
                 Ok(true)
@@ -558,6 +618,10 @@ impl CompactorService {
             // covers the sources' window, so retiring them is refused and
             // the merged chunk is settled as withdrawn.
             Ok(IndexOutcome::Withdrawn) => Ok(true),
+            Err(e) if on_failure == OnFailure::KeepUnfinished => {
+                warn!(seq, storage_key, error = %e, "line index rejected an unfinished merge's chunk; keeping it and its sources until a later pass");
+                Err(e)
+            }
             Err(e) => {
                 warn!(seq, storage_key, error = %e, "line index rejected compacted chunk; keeping sources");
                 // A failed withdrawal is logged there; the index error is
@@ -570,8 +634,9 @@ impl CompactorService {
 
     /// Retire `sources` in favour of the merged chunk `id`, unless the
     /// compaction lock was lost or a source is no longer live, in which case
-    /// the merged chunk is taken back instead. Returns whether the sources
-    /// were retired.
+    /// the merged chunk is taken back instead (on a lost lock or a retirement
+    /// that did not commit, only with [`OnFailure::Withdraw`]). Returns
+    /// whether the sources were retired.
     #[allow(
         clippy::too_many_arguments,
         reason = "the merged chunk's id, seq and key and its sources' ids and seqs are all used"
@@ -585,16 +650,25 @@ impl CompactorService {
         sources: &[uuid::Uuid],
         source_seqs: &[i64],
         lease: &mut CompactionLease,
+        on_failure: OnFailure,
     ) -> Result<bool, LogAggregatorError> {
         // A pass that lost its lock may overlap another one over the same
         // sources by now: stop before retiring anything, and take back the
-        // merged chunk, unless the other pass has already swapped it in.
+        // merged chunk, unless the other pass has already swapped it in. An
+        // unfinished merge being finished is left to the pass that holds the
+        // lock now.
         if !lease.still_held().await {
             warn!(
                 container_id,
                 seq, storage_key, "compaction lock lost before retiring the sources; keeping them"
             );
-            let outcome = self.lock_lost_outcome(id, seq, storage_key).await;
+            let outcome = match on_failure {
+                OnFailure::Withdraw => self.lock_lost_outcome(id, seq, storage_key).await,
+                OnFailure::KeepUnfinished => {
+                    "the sources stay, and so does the merged chunk, its swap unfinished, for \
+                     the pass that holds the lock now"
+                }
+            };
             return Err(LogAggregatorError::CompactionLockLost {
                 container_id: container_id.to_string(),
                 seq,
@@ -607,7 +681,7 @@ impl CompactorService {
         // deleted: withdraw it rather than publish them again.
         let retirement = self.manifests.retire_if_all_live(Some(id), sources).await;
         if !matches!(retirement, Retirement::Retired) {
-            self.settle_unretired(retirement, id, seq, storage_key)
+            self.settle_unretired(retirement, id, seq, storage_key, on_failure)
                 .await?;
             return Ok(false);
         }
@@ -663,13 +737,16 @@ impl CompactorService {
     /// a duplicate, or holds lines a purge removed meanwhile). Withdrawing
     /// also forgets its index rows, even when a purge already tombstoned it.
     /// When the commit's outcome is unknown the replacement stays: if the
-    /// sources were retired it is the only live copy of their lines.
+    /// sources were retired it is the only live copy of their lines. A
+    /// transaction that did not commit leaves an unfinished merge being
+    /// finished ([`OnFailure::KeepUnfinished`]) as it was, for a later pass.
     async fn settle_unretired(
         &self,
         retirement: Retirement,
         id: uuid::Uuid,
         seq: i64,
         storage_key: &str,
+        on_failure: OnFailure,
     ) -> Result<CompactionReport, LogAggregatorError> {
         match retirement {
             Retirement::Retired => Ok(CompactionReport::default()),
@@ -681,6 +758,15 @@ impl CompactorService {
                 );
                 self.withdraw_replacement(id, seq, storage_key).await?;
                 Ok(CompactionReport::default())
+            }
+            Retirement::NotApplied(e) if on_failure == OnFailure::KeepUnfinished => {
+                warn!(
+                    seq,
+                    storage_key,
+                    error = %e,
+                    "could not retire an unfinished merge's sources; keeping it unfinished until a later pass"
+                );
+                Err(e)
             }
             Retirement::NotApplied(e) => {
                 // A failed withdrawal is logged there; the error that stopped
@@ -1016,7 +1102,14 @@ impl CompactorService {
         };
 
         if !self
-            .index_replacement(id, seq, &storage_key, labels, log_lines)
+            .index_replacement(
+                id,
+                seq,
+                &storage_key,
+                labels,
+                log_lines,
+                OnFailure::Withdraw,
+            )
             .await?
         {
             return Ok(CompactionReport::default());
@@ -1052,6 +1145,7 @@ impl CompactorService {
                 &ids,
                 &seqs,
                 lease,
+                OnFailure::Withdraw,
             )
             .await?
         {
@@ -1081,9 +1175,11 @@ impl CompactorService {
     /// only once no live chunk of its container covers any of its time
     /// span ([`Self::adopt`]). Live manifests whose object no longer
     /// exists are tombstoned so searches skip them instead of failing, but
-    /// only when the store's listing worked and holds an older live chunk.
+    /// only when the store's listing worked and holds an older live chunk,
+    /// or a merged chunk's unadopted object that covers it.
     pub async fn reconcile_once(&self) -> ReconcileReport {
         let mut report = ReconcileReport::default();
+        let mut unadopted: Vec<UnadoptedMerge> = Vec::new();
 
         // Pass 1: bucket → manifests.
         let listed = match self.storage.list_chunks("logs/").await {
@@ -1109,8 +1205,11 @@ impl CompactorService {
                     };
                     for key in batch.iter().filter(|k| !known.contains(*k)) {
                         match self.adopt(key).await {
-                            Ok(true) => report.adopted += 1,
-                            Ok(false) => report.unadopted_merges += 1,
+                            Ok(Adoption::Adopted) => report.adopted += 1,
+                            Ok(Adoption::Deferred(merge)) => {
+                                report.unadopted_merges += 1;
+                                unadopted.push(merge);
+                            }
                             Err(e) => {
                                 warn!(storage_key = key, error = %e, "reconcile: could not adopt object");
                                 report.failed += 1;
@@ -1135,7 +1234,12 @@ impl CompactorService {
         // fixed. So nothing is checked unless the listing worked, and a
         // chunk counts as missing only when the listing holds an older live
         // chunk, proof that this store is the one that held them. Pages
-        // come oldest first, so that proof carries over to later pages.
+        // come oldest first, so that proof carries over to later pages. A
+        // merged chunk's object left unadopted is that proof for the chunks
+        // whose span it covers: a Postgres restored from before a merge,
+        // whose sources' objects GC has deleted since, may hold no older
+        // live chunk, and those sources would otherwise stay live, keeping
+        // the merged chunk that holds their lines from being adopted.
         let mut vouched = false;
         let mut unvouched = 0u64;
         let mut after = 0i64;
@@ -1159,75 +1263,33 @@ impl CompactorService {
                 report.failed += 1;
                 break;
             };
-            let mut missing = Vec::new();
-            let mut missing_seqs = Vec::new();
+            let mut missing: BTreeMap<&str, Vec<(uuid::Uuid, i64)>> = BTreeMap::new();
             for m in &page {
                 after = after.max(m.seq);
                 if listed.contains(&m.storage_key) {
                     vouched = true;
                     continue;
                 }
-                if !vouched {
+                if !vouched && !unadopted.iter().any(|merge| merge.covers(m)) {
                     unvouched += 1;
                     continue;
                 }
                 // Written since the listing, or really gone: ask.
                 match self.storage.chunk_exists(&m.storage_key).await {
                     Ok(true) => {}
-                    Ok(false) => {
-                        missing.push(m.id);
-                        missing_seqs.push(m.seq);
-                    }
+                    Ok(false) => missing
+                        .entry(m.labels.container_id.as_str())
+                        .or_default()
+                        .push((m.id, m.seq)),
                     Err(e) => {
                         warn!(storage_key = m.storage_key, error = %e, "reconcile: exists check failed");
                         report.failed += 1;
                     }
                 }
             }
-            // A source of an unfinished merge whose object is gone still has
-            // its lines in the merged chunk: tombstoning it would make the
-            // next compaction pass withdraw that chunk as one that lost a
-            // source to a purge, deleting the only copy left. It stays live
-            // for that pass to finish the swap, which retires it.
-            if !missing.is_empty() {
-                match self
-                    .manifests
-                    .unfinished_merge_sources_among(&missing)
-                    .await
-                {
-                    Ok(merging) if !merging.is_empty() => {
-                        info!(
-                            chunks = merging.len(),
-                            "reconcile: objects of unfinished merges' sources are missing; left \
-                             for compaction to finish those merges"
-                        );
-                        (missing, missing_seqs) = missing
-                            .iter()
-                            .copied()
-                            .zip(missing_seqs.iter().copied())
-                            .filter(|(id, _)| !merging.contains(id))
-                            .unzip();
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        error!(error = %e, "reconcile: could not tell missing objects from unfinished merges' sources; tombstoning none");
-                        report.failed += 1;
-                        missing.clear();
-                        missing_seqs.clear();
-                    }
-                }
-            }
-            if !missing.is_empty() {
-                match self.manifests.mark_deleted(&missing).await {
-                    Ok(n) => {
-                        report.tombstoned += n;
-                        self.forget_in_index(&missing_seqs, "object missing").await;
-                    }
-                    Err(e) => {
-                        error!(error = %e, "reconcile: tombstoning missing objects failed");
-                        report.failed += 1;
-                    }
-                }
+            for (container_id, chunks) in missing {
+                self.tombstone_missing(container_id, chunks, &mut report)
+                    .await;
             }
         }
         if unvouched > 0 {
@@ -1258,7 +1320,78 @@ impl CompactorService {
         report
     }
 
-    /// Insert a manifest for an object from its footer alone, and return
+    /// Tombstone `chunks` of `container_id`, whose objects are missing, and
+    /// forget their index rows. Under the container's compaction lock, taken
+    /// from the compaction pass itself: a pass that read a source just
+    /// before its object went missing may be about to record its merge, and
+    /// the merged chunk then holds the only copy of that source's lines.
+    /// While a pass holds the lock nothing is tombstoned; the next run checks
+    /// again. A source of an unfinished merge whose object is gone still has
+    /// its lines in the merged chunk: tombstoning it would make the next
+    /// compaction pass withdraw that chunk as one that lost a source to a
+    /// purge, deleting the only copy left. It stays live for that pass to
+    /// finish the swap, which retires it.
+    async fn tombstone_missing(
+        &self,
+        container_id: &str,
+        chunks: Vec<(uuid::Uuid, i64)>,
+        report: &mut ReconcileReport,
+    ) {
+        let lease = match self.manifests.try_lock_compaction(container_id).await {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                info!(
+                    container_id,
+                    chunks = chunks.len(),
+                    "reconcile: a compaction pass holds this container; its missing objects are \
+                     checked again next run"
+                );
+                return;
+            }
+            Err(e) => {
+                warn!(container_id, chunks = chunks.len(), error = %e, "reconcile: could not lock the container to tombstone its missing objects");
+                report.failed += 1;
+                return;
+            }
+        };
+        let ids: Vec<uuid::Uuid> = chunks.iter().map(|(id, _)| *id).collect();
+        let merging = match self.manifests.unfinished_merge_sources_among(&ids).await {
+            Ok(merging) => merging,
+            Err(e) => {
+                error!(container_id, error = %e, "reconcile: could not tell missing objects from unfinished merges' sources; tombstoning none");
+                report.failed += 1;
+                lease.release().await;
+                return;
+            }
+        };
+        if !merging.is_empty() {
+            info!(
+                container_id,
+                chunks = merging.len(),
+                "reconcile: objects of unfinished merges' sources are missing; left for \
+                 compaction to finish those merges"
+            );
+        }
+        let (gone, gone_seqs): (Vec<uuid::Uuid>, Vec<i64>) = chunks
+            .into_iter()
+            .filter(|(id, _)| !merging.contains(id))
+            .unzip();
+        if !gone.is_empty() {
+            match self.manifests.mark_deleted(&gone).await {
+                Ok(n) => {
+                    report.tombstoned += n;
+                    self.forget_in_index(&gone_seqs, "object missing").await;
+                }
+                Err(e) => {
+                    error!(container_id, error = %e, "reconcile: tombstoning missing objects failed");
+                    report.failed += 1;
+                }
+            }
+        }
+        lease.release().await;
+    }
+
+    /// Insert a manifest for an object from its footer alone, and say
     /// whether it did. A merged chunk's object with no row is left alone
     /// (`false`) while a live chunk of its container overlaps its time span:
     /// a merge that stopped before its row committed (or is committing it
@@ -1269,7 +1402,7 @@ impl CompactorService {
     /// Postgres restored from before the merge, whose sources' objects GC
     /// has deleted since), it is the only copy and is adopted. It is never
     /// deleted here.
-    async fn adopt(&self, key: &str) -> Result<bool, LogAggregatorError> {
+    async fn adopt(&self, key: &str) -> Result<Adoption, LogAggregatorError> {
         // Adoption is rare, so reading the whole object is fine.
         let bytes = self.storage.read_chunk(key).await?;
         let total = bytes.len();
@@ -1327,7 +1460,11 @@ impl CompactorService {
                 container_id = l.container_id,
                 "reconcile: a merged chunk with no manifest overlaps live chunks; not adopted"
             );
-            return Ok(false);
+            return Ok(Adoption::Deferred(UnadoptedMerge {
+                container_id: l.container_id.clone(),
+                started_at: l.started_at,
+                ended_at: l.ended_at,
+            }));
         }
         self.manifests.insert(&meta).await?;
         debug!(
@@ -1335,7 +1472,7 @@ impl CompactorService {
             lines = l.line_count,
             "reconcile: adopted orphaned chunk"
         );
-        Ok(true)
+        Ok(Adoption::Adopted)
     }
 
     /// Delete objects (then rows) of manifests tombstoned before `now - GC_GRACE`.
