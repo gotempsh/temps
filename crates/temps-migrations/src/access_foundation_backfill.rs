@@ -289,6 +289,24 @@ pub(crate) async fn backfill_in_batches(
     }
 }
 
+/// Whether the copy of what predates the foundation migration is still under
+/// way: its cursor row exists. False once complete, and on a schema without
+/// the foundation tables. Anything that relies on the copied rows (phase 2's
+/// consumer references and their validation) waits until this is false.
+pub async fn access_foundation_copy_pending(db: &DatabaseConnection) -> Result<bool, DbErr> {
+    if !cursor_table_present(db).await? {
+        return Ok(false);
+    }
+    let row = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM access_foundation_backfill) AS pending",
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom("Cannot read the access data model backfill cursor".into()))?;
+    row.try_get::<bool>("", "pending")
+}
+
 /// Older schemas (and a downgraded one) have no foundation tables.
 async fn cursor_table_present(db: &DatabaseConnection) -> Result<bool, DbErr> {
     let row = db
@@ -397,6 +415,11 @@ ORDER BY 1
             .await
             .unwrap();
         let db = test.connection();
+        // Phase 2 references these tables, so it comes off first.
+        crate::migration::m20261221_000002_access_data_model_references::Migration
+            .down(&SchemaManager::new(db))
+            .await
+            .unwrap();
         Migration.down(&SchemaManager::new(db)).await.unwrap();
         db.execute_unprepared(FIXTURE).await.unwrap();
         Migration.up(&SchemaManager::new(db)).await.unwrap();
@@ -589,6 +612,11 @@ ORDER BY 1
             .await
             .unwrap();
         let db = test.connection();
+        // Phase 2 references these tables, so it comes off first.
+        crate::migration::m20261221_000002_access_data_model_references::Migration
+            .down(&SchemaManager::new(db))
+            .await
+            .unwrap();
         Migration.down(&SchemaManager::new(db)).await.unwrap();
         db.execute_unprepared(FIXTURE).await.unwrap();
         db.execute_unprepared(

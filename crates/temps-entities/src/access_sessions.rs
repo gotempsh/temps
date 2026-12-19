@@ -24,6 +24,11 @@ pub struct Model {
     pub created_at: temps_core::DBDateTime,
     pub expires_at: temps_core::DBDateTime,
     pub revoked_at: Option<temps_core::DBDateTime>,
+    /// The consumer the session was approved for (`access_consumers`).
+    /// `consumer_id` above is the sandbox's public ID, kept for the previous
+    /// binary. Null only on rows older than the reference that the backfill
+    /// has not reached yet; their consumer is the sandbox's.
+    pub access_consumer_id: Option<String>,
 }
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {

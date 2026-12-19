@@ -62,6 +62,8 @@ pub(super) struct LockedConsentBatch {
     pub user_id: i32,
     pub admin: bool,
     pub selections: Vec<(Uuid, RequestServiceGrant, services::Model)>,
+    /// The sandbox's `access_consumers` row, when the caller already read it.
+    pub consumer: Option<String>,
 }
 
 impl ServiceAccessService {
@@ -133,6 +135,7 @@ impl ServiceAccessService {
                     user_id,
                     admin,
                     selections: vec![(request_id, request, service)],
+                    consumer: None,
                 },
                 observed,
                 issued_at,
@@ -156,6 +159,7 @@ impl ServiceAccessService {
             user_id,
             admin,
             selections,
+            consumer,
         } = batch;
         if selections.is_empty()
             || selections.len() > crate::tokenless::MAX_BINDING_GRANTS
@@ -361,7 +365,7 @@ impl ServiceAccessService {
             }
         };
         let count = tx.query_one(sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres,
-            "SELECT count(*) AS count FROM sandbox_access_authorizations a JOIN sandbox_service_grants g ON g.id=a.grant_id WHERE a.runtime_id=$1 AND g.revoked_at IS NULL AND g.expires_at>now()",
+            "SELECT count(*) AS count FROM sandbox_access_authorizations a JOIN access_grants g ON g.id=a.grant_id WHERE a.runtime_id=$1 AND g.revoked_at IS NULL AND g.expires_at>now()",
             [runtime.id.into()])).await.map_err(|e| AccessError::database("count active sandbox grants", project_id, e))?
             .ok_or_else(|| invalid("grants", "cannot determine the sandbox grant count"))?
             .try_get::<i64>("", "count").map_err(|e| AccessError::database("read active sandbox grant count", project_id, e))?;
@@ -371,6 +375,9 @@ impl ServiceAccessService {
                 "the sandbox would exceed 16 active grants; revoke grants before adding more",
             ));
         }
+        let consumer = self
+            .known_consumer(tx, consumer, sandbox.id, project_id)
+            .await?;
         // PostgreSQL retains microseconds. Use the same precision for the
         // initial receipt and persisted grants so consent replays are exact.
         let now = issued_at.trunc_subsecs(6);
@@ -393,6 +400,7 @@ impl ServiceAccessService {
                 created_at: Set(now),
                 expires_at: Set(expires_at),
                 revoked_at: Set(None),
+                access_consumer_id: Set(Some(consumer.clone())),
             });
             authorization_models.push(authorizations::ActiveModel {
                 grant_id: Set(grant_id.clone()),
