@@ -12965,6 +12965,21 @@ export type DeployFromStaticRequest = {
 };
 
 /**
+ * Query parameters for deploying an uploaded source archive
+ */
+export type DeployFromUploadedSourceQuery = {
+    /**
+     * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+     * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+     * unique per project and environment. A retry with the same ID gets the
+     * deployment the first attempt started instead of deploying again, and
+     * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+     * response. Without it every call starts a new deployment.
+     */
+    upload_request_id?: string | null;
+};
+
+/**
  * Deployment configuration shared between projects and environments
  *
  * This configuration can be set at the project level (as defaults) and
@@ -29803,7 +29818,9 @@ export type PageBackendResponse = {
     p95_ms?: number | null;
     path: string;
     /**
-     * Why none were, when `configured` is false.
+     * Why none were, when `configured` is false; when `configured` is true,
+     * why the requests found are partial (a path key Temps Cloud could not
+     * be asked about). Null for a complete result.
      */
     reason?: string | null;
     /**
@@ -97319,7 +97336,7 @@ export type DeployFromImageUploadErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload
      */
     409: unknown;
     /**
@@ -97395,13 +97412,23 @@ export type DeployFromUploadedSourceData = {
         project_id: number;
         environment_id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Client-generated ID for this upload attempt (a UUID): 1 to 128 ASCII
+         * letters, digits, `-`, `_` or `.`. It is stored on the deployment,
+         * unique per project and environment. A retry with the same ID gets the
+         * deployment the first attempt started instead of deploying again, and
+         * `GET …/deploy/source/{upload_request_id}` finds it after a lost
+         * response. Without it every call starts a new deployment.
+         */
+        upload_request_id?: string | null;
+    };
     url: '/projects/{project_id}/environments/{environment_id}/deploy/source';
 };
 
 export type DeployFromUploadedSourceErrors = {
     /**
-     * Invalid source archive
+     * Invalid source archive or upload_request_id
      */
     400: unknown;
     /**
@@ -97409,19 +97436,71 @@ export type DeployFromUploadedSourceErrors = {
      */
     404: unknown;
     /**
-     * Deployment method unavailable in stateless mode
+     * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
 };
 
 export type DeployFromUploadedSourceResponses = {
     /**
-     * Source deployment started
+     * Source deployment started, or the deployment an earlier request with the same upload_request_id started
      */
     202: RemoteDeploymentResponse;
 };
 
 export type DeployFromUploadedSourceResponse = DeployFromUploadedSourceResponses[keyof DeployFromUploadedSourceResponses];
+
+export type GetSourceDeploymentByUploadRequestIdData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+        /**
+         * The upload_request_id sent with the original source upload
+         */
+        upload_request_id: string;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/deploy/source/{upload_request_id}';
+};
+
+export type GetSourceDeploymentByUploadRequestIdErrors = {
+    /**
+     * Invalid upload_request_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No source deployment for this upload request
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponses = {
+    /**
+     * Deployment started by this source upload
+     */
+    200: RemoteDeploymentResponse;
+};
+
+export type GetSourceDeploymentByUploadRequestIdResponse = GetSourceDeploymentByUploadRequestIdResponses[keyof GetSourceDeploymentByUploadRequestIdResponses];
 
 export type DeployFromStaticData = {
     body: DeployFromStaticRequest;

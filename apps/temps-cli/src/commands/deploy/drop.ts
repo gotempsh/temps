@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,6 +11,7 @@ import {
   deleteProject,
   deployFromUploadedSource,
   getEnvironments,
+  getSourceDeploymentByUploadRequestId,
   getProject,
   getProjectBySlug,
   inspectDropArchive,
@@ -444,7 +446,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     startSpinner(candidate.isStatic ? 'Uploading static site...' : 'Uploading source and starting deployment...')
     const deployForm = new FormData()
     deployForm.append('file', archive, 'source.zip')
-    let deployment: { id: number; slug: string }
+    let deployment: StartedDeployment
     if (candidate.isStatic) {
       const upload = await fetch(`${apiUrl}/projects/${target.id}/upload/static`, {
         method: 'POST', headers, body: deployForm,
@@ -462,18 +464,26 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
       if (!response.ok) throw new Error(await response.text())
       deployment = (await response.json()) as { id: number; slug: string }
     } else {
-      const sourceDeployment = await deployFromUploadedSource({
-        client,
-        path: { project_id: target.id, environment_id: environment.id },
-        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+      deployment = await deployUploadedSource({
+        projectId: target.id,
+        environmentId: environment.id,
+        archive,
+        uploadRequestId: randomUUID(),
       })
-      if (sourceDeployment.error || !sourceDeployment.data) {
-        throw new Error(JSON.stringify(sourceDeployment.error || 'Deployment returned no data'))
-      }
-      deployment = sourceDeployment.data
+    }
+    const dashboard = `${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`
+    if (deploymentEndedUnsuccessfully(deployment)) {
+      // A lost answer recovered by lookup can find the upload's deployment
+      // already ended: it failed before it started. Report it, `--no-wait`
+      // included, instead of calling it running.
+      failSpinner(`Deployment ${deployment.slug} ${deployment.state} before it started`)
+      if (deployment.failureDetail) warning(`Reason: ${deployment.failureDetail}`)
+      info(`Dashboard: ${dashboard}`)
+      process.exitCode = 1
+      return
     }
     succeedSpinner(`Deployment started: ${deployment.slug}`)
-    info(`Dashboard: ${config.get('apiUrl').replace(/\/api\/?$/, '')}/projects/${target.slug}/deployments/${deployment.id}`)
+    info(`Dashboard: ${dashboard}`)
     if (options.wait !== false) {
       const result = await watchDeployment({
         projectId: target.id,
@@ -488,13 +498,227 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
     }
   } catch (error) {
     failSpinner('Drop failed')
-    if (projectId) {
-      const deleted = await deleteProject({ client, path: { id: projectId } })
-      if (deleted.error) warning(`Could not remove incomplete project ${projectId}`)
-      else info(`Removed incomplete project ${projectId}`)
-    }
+    if (projectId) await removeIncompleteProject(projectId, error)
     throw error
   } finally {
     await cleanup()
   }
+}
+
+/**
+ * After a failed drop, remove the project this command created for it,
+ * unless the upload's outcome is unknown: the upload may have started a
+ * deployment there, which removing the project would remove too.
+ */
+export async function removeIncompleteProject(
+  projectId: number,
+  error: unknown,
+  remove: (id: number) => Promise<{ error?: unknown }> = (id) =>
+    deleteProject({ client, path: { id } }),
+): Promise<void> {
+  if (error instanceof UploadOutcomeUnknownError) {
+    warning(
+      `Kept project ${projectId}: the upload's outcome is unknown, and it may have started a deployment there. Check the project before dropping again.`
+    )
+    return
+  }
+  const deleted = await remove(projectId)
+  if (deleted.error) warning(`Could not remove incomplete project ${projectId}`)
+  else info(`Removed incomplete project ${projectId}`)
+}
+
+/** A deployment a drop started, as the server reports it. */
+export type StartedDeployment = {
+  id: number
+  slug: string
+  state?: string
+  /**
+   * Why the upload's deployment ended before it started, when the server
+   * said so in its answer to the upload (a Problem's detail) and a lookup
+   * then confirmed the deployment ended.
+   */
+  failureDetail?: string
+}
+
+type SourceUploadResult = {
+  data?: StartedDeployment
+  error?: unknown
+  response?: { status: number }
+}
+
+/**
+ * What a Problem Details answer says went wrong: its `detail`, else its
+ * `title`. `undefined` for anything that is not a Problem with either.
+ */
+export function problemDetail(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const { detail, title } = error as { detail?: unknown; title?: unknown }
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (typeof title === 'string' && title.trim()) return title
+  return undefined
+}
+
+/** Whether `deployment` has already ended without succeeding. */
+export function deploymentEndedUnsuccessfully(deployment: StartedDeployment): boolean {
+  return deployment.state === 'failed' || deployment.state === 'cancelled'
+}
+
+/**
+ * The upload's answer was lost and no lookup found the deployment it may have
+ * started: it may have started one, or not. A lookup's 404 only says no
+ * deployment holds the upload's ID yet; the upload can still be validating
+ * the archive or waiting for the environment, and commit after the last
+ * lookup. Nothing it may have created is removed.
+ */
+export class UploadOutcomeUnknownError extends Error {
+  constructor(
+    readonly uploadRequestId: string,
+    cause: unknown,
+    /** Whether a lookup answered that no deployment holds the ID yet. */
+    readonly notFoundYet = false
+  ) {
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    super(
+      notFoundYet
+        ? `The source upload's answer was lost (${reason}) and the server had no deployment for upload ${uploadRequestId} yet; the upload may still start one`
+        : `The source upload's answer was lost (${reason}) and the server could not be asked whether upload ${uploadRequestId} started a deployment`
+    )
+    this.name = 'UploadOutcomeUnknownError'
+  }
+}
+
+export interface DeployUploadedSourceOptions {
+  projectId: number
+  environmentId: number
+  archive: Blob
+  /** Sent with the upload and stored on the deployment it starts. */
+  uploadRequestId: string
+  attempts?: number
+  delayMs?: number
+  /** Deadline of one recovery lookup, response body included. */
+  lookupTimeoutMs?: number
+  upload?: (options: {
+    projectId: number
+    environmentId: number
+    archive: Blob
+    uploadRequestId: string
+  }) => Promise<SourceUploadResult>
+  lookup?: (
+    path: {
+      project_id: number
+      environment_id: number
+      upload_request_id: string
+    },
+    signal: AbortSignal
+  ) => Promise<{ data?: StartedDeployment; response?: { status: number } }>
+}
+
+/**
+ * Run `operation` with an abort signal that fires after `timeoutMs`, and
+ * settle with `undefined` at that deadline even if the operation ignores the
+ * signal, so a silent or endlessly streaming answer cannot hold the caller.
+ */
+async function withDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number
+): Promise<T | undefined> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<undefined>((resolveDeadline) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolveDeadline(undefined)
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([operation(controller.signal).catch(() => undefined), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Upload a source archive and start its deployment.
+ *
+ * The upload carries a client-generated `upload_request_id`. The server
+ * stores the bundle and commits the deployment before it answers, so a lost
+ * answer (a dropped connection, a timeout, a proxy's 5xx) does not mean
+ * nothing started. Before reporting a failure, ask the server for the
+ * deployment this exact upload started, by ID; only a definite refusal of
+ * the upload itself (a 4xx) is a known failure. When no lookup finds the
+ * deployment the outcome stays unknown, a lookup's 404 included: it means
+ * "not committed yet", not "will never be".
+ */
+export async function deployUploadedSource(
+  options: DeployUploadedSourceOptions
+): Promise<StartedDeployment> {
+  const upload =
+    options.upload ??
+    (async ({ projectId, environmentId, archive, uploadRequestId }) =>
+      deployFromUploadedSource({
+        client,
+        path: { project_id: projectId, environment_id: environmentId },
+        query: { upload_request_id: uploadRequestId },
+        body: { file: new File([archive], 'source.zip', { type: 'application/zip' }) },
+      }))
+  const lookup =
+    options.lookup ??
+    (async (path, signal) => {
+      const { data, response } = await getSourceDeploymentByUploadRequestId({
+        client,
+        path,
+        signal,
+      })
+      return { data, response: response ? { status: response.status } : undefined }
+    })
+
+  let result: SourceUploadResult | undefined
+  let failure: unknown
+  try {
+    result = await upload(options)
+  } catch (error) {
+    failure = error
+  }
+  if (result?.data) return result.data
+  const status = result?.response?.status
+  if (status !== undefined && status >= 400 && status < 500) {
+    // The server answered and refused: nothing was started.
+    throw new Error(JSON.stringify(result?.error ?? `Deployment failed with HTTP ${status}`))
+  }
+  failure ??= new Error(JSON.stringify(result?.error ?? 'Deployment returned no data'))
+
+  const attempts = options.attempts ?? 4
+  const delayMs = options.delayMs ?? 3_000
+  const lookupTimeoutMs = options.lookupTimeoutMs ?? 15_000
+  // Whether any lookup answered that no deployment holds the ID yet (404).
+  // It only changes the message: the upload may still commit afterwards.
+  let notFoundYet = false
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs))
+    // A lookup that does not answer in time counts as a failed one.
+    const found = await withDeadline(
+      (signal) =>
+        lookup(
+          {
+            project_id: options.projectId,
+            environment_id: options.environmentId,
+            upload_request_id: options.uploadRequestId,
+          },
+          signal
+        ),
+      lookupTimeoutMs
+    )
+    if (found?.data) {
+      // The server answered the upload with a Problem and the deployment it
+      // committed has since ended: that Problem is why. Keep it, so the
+      // failure is explained rather than only announced.
+      const detail = problemDetail(result?.error)
+      if (detail && deploymentEndedUnsuccessfully(found.data)) {
+        return { ...found.data, failureDetail: detail }
+      }
+      return found.data
+    }
+    if (found?.response?.status === 404) notFoundYet = true
+  }
+  throw new UploadOutcomeUnknownError(options.uploadRequestId, failure, notFoundYet)
 }
