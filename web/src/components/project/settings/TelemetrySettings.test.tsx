@@ -101,19 +101,23 @@ test('allowing request paths in Cloud adds url.path and http.target to the allow
   ])
 })
 
-test('a single allowed request path key shows as partial and clearing it removes it', async () => {
-  const saved = renderSettings(['service.version', 'url.path'])
-  const toggle = await screen.findByRole('checkbox', {
-    name: 'Allow request paths in Cloud',
+for (const key of ['url.path', 'http.target']) {
+  test(`a project allowing only ${key} shows it as partial, and clearing it saves neither path key`, async () => {
+    const saved = renderSettings(['service.version', key])
+    const toggle = await screen.findByRole('checkbox', {
+      name: 'Allow request paths in Cloud',
+    })
+    expect(toggle.getAttribute('aria-checked')).toBe('mixed')
+    expect(
+      screen.getByText(`Only ${key} is allowed now.`, { exact: false })
+    ).toBeTruthy()
+    // Partial → both → none: the operator can clear the one saved key.
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(saved.length).toBe(1))
+    expect(saved[0].attribute_allowlist).toEqual(['service.version'])
   })
-  expect(toggle.getAttribute('aria-checked')).toBe('mixed')
-  expect(screen.getByText(/Only url\.path is allowed now/)).toBeTruthy()
-  // Partial → both → none: the operator can clear the one saved key.
-  fireEvent.click(toggle)
-  expect(toggle.getAttribute('aria-checked')).toBe('true')
-  fireEvent.click(toggle)
-  expect(toggle.getAttribute('aria-checked')).toBe('false')
-  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
-  await waitFor(() => expect(saved.length).toBe(1))
-  expect(saved[0].attribute_allowlist).toEqual(['service.version'])
-})
+}
