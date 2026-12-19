@@ -487,7 +487,38 @@ pub(crate) async fn run_or_fail_planned_source_upload(
         "The deployment could not be admitted to run after {ADMISSION_ATTEMPTS} attempts: {error}"
     );
     error!(deployment_id, %error, "Source deployment could not be admitted to run; settling it as failed");
-    match fail_unadmitted_source_upload(&db, &workflow_executor, &deployment, reason).await {
+    settle_unadmitted_source_upload(&settlement_retry(), deployment_id, || {
+        fail_unadmitted_source_upload(&db, &workflow_executor, &deployment, reason.clone())
+    })
+    .await;
+}
+
+/// Attempts at settling an unadmitted source upload as failed.
+const SETTLEMENT_ATTEMPTS: u32 = 8;
+
+/// The settlement's own backoff, separate from admission's: 1s doubling to
+/// a 15s cap over [`SETTLEMENT_ATTEMPTS`], about a minute in all, so a
+/// short database outage does not leave the upload pending.
+fn settlement_retry() -> temps_core::retry::RetryConfig {
+    temps_core::retry::RetryConfig::new(SETTLEMENT_ATTEMPTS)
+        .with_base_delay(std::time::Duration::from_secs(1))
+        .with_max_delay(std::time::Duration::from_secs(15))
+}
+
+/// Run `settle` (the guarded failure settlement of an unadmitted upload)
+/// under `retry`. Retrying is safe: the settlement applies only while the
+/// deployment is still pending, in one transaction. If every attempt fails
+/// the upload stays pending until the environment's next deployment
+/// supersedes it, which is logged.
+async fn settle_unadmitted_source_upload<F, Fut>(
+    retry: &temps_core::retry::RetryConfig,
+    deployment_id: i32,
+    settle: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, DbErr>>,
+{
+    match retry.retry(settle).await {
         Ok(true) => {}
         Ok(false) => info!(
             deployment_id,
@@ -495,8 +526,9 @@ pub(crate) async fn run_or_fail_planned_source_upload(
         ),
         Err(error) => error!(
             deployment_id,
+            attempts = retry.max_attempts,
             %error,
-            "Could not settle an unadmitted source deployment as failed"
+            "Could not settle an unadmitted source deployment as failed; it stays pending until superseded"
         ),
     }
 }
@@ -507,7 +539,7 @@ pub(crate) async fn run_or_fail_planned_source_upload(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter, Set};
+    use sea_orm::{ActiveModelTrait, ColumnTrait, PaginatorTrait, QueryFilter, Set};
     use temps_entities::deployments::DeploymentMetadata;
     use temps_entities::preset::Preset;
     use temps_entities::source_type::SourceType;
@@ -744,6 +776,57 @@ mod tests {
         }
         abandon_and_assert_settled(&mut fixture, "Queueing the deployment failed: queue closed")
             .await;
+    }
+
+    /// Astra on #2572: settling an upload that could not be admitted fails
+    /// once on a transient database error. It is retried, separately from
+    /// admission, and the upload ends failed instead of staying pending.
+    #[tokio::test]
+    async fn an_unadmitted_upload_whose_settlement_fails_once_still_ends_failed() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        insert_job(&fixture.db, fixture.deployment.id, "build_image", 0).await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let retry = temps_core::retry::RetryConfig::new(SETTLEMENT_ATTEMPTS)
+            .with_base_delay(std::time::Duration::from_millis(10));
+
+        settle_unadmitted_source_upload(&retry, fixture.deployment.id, || {
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fixture = &fixture;
+            async move {
+                if attempt == 0 {
+                    return Err(DbErr::Custom("connection reset by peer".to_string()));
+                }
+                fail_unadmitted_source_upload(
+                    &fixture.db,
+                    &fixture.workflow_executor,
+                    &fixture.deployment,
+                    "admission kept failing".to_string(),
+                )
+                .await
+            }
+        })
+        .await;
+
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let deployment = deployments::Entity::find_by_id(fixture.deployment.id)
+            .one(fixture.db.as_ref())
+            .await
+            .expect("read the deployment")
+            .expect("the deployment is kept");
+        assert_eq!(deployment.state, "failed");
+        assert_eq!(
+            deployment.cancelled_reason.as_deref(),
+            Some("admission kept failing")
+        );
+        let pending = deployment_jobs::Entity::find()
+            .filter(deployment_jobs::Column::DeploymentId.eq(fixture.deployment.id))
+            .filter(deployment_jobs::Column::Status.eq(EntityJobStatus::Pending))
+            .count(fixture.db.as_ref())
+            .await
+            .expect("count pending jobs");
+        assert_eq!(pending, 0, "a failed deployment keeps no pending job");
     }
 
     /// CodeRabbit on #2572: the full settlement fails partway (here the
