@@ -360,7 +360,9 @@ compares the two merges; only merging branches that are up to date with
     table for minutes. The cancel goes over a connection of its own
     (`temps migrate` holds a pool of one), and a validation counts as
     stopped only once PostgreSQL confirmed the cancel; any other failure is
-    reported as one. Whether the copy is complete is read before the rows it
+    reported as one. The backend a cancel was aimed at is closed rather than
+    returned to the pool, since a request that got no reply in time may
+    still arrive and would cancel the next statement run there. Whether the copy is complete is read before the rows it
     qualifies, so a copy finishing mid-read never makes a row look missing. `temps migrate` reports an interrupted run as
     interrupted, and `temps serve` waits up to 30 seconds at a plain
     shutdown, as it does at a handover, for the batch under way to commit
