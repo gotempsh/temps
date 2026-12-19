@@ -17,6 +17,7 @@ mod permission_decorator;
 mod permission_guard;
 pub mod permissions;
 pub mod plugin_delegation;
+pub mod second_person;
 
 pub mod api_key_scope;
 pub use api_key_scope::{enforce_api_key_path, ApiKeyScope};

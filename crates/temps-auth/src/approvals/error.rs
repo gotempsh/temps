@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Why an approval request could not be recorded, decided or run.
+
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ApprovalError {
+    #[error("Approval request {request_id} was not found")]
+    NotFound { request_id: i32 },
+
+    #[error("Approval request {request_id} is {status}; only a pending request can be decided")]
+    NotPending { request_id: i32, status: String },
+
+    #[error("Approval request {request_id} expired at {expired_at} and can no longer be approved")]
+    Expired {
+        request_id: i32,
+        expired_at: DateTime<Utc>,
+    },
+
+    #[error(
+        "User {user_id} asked for approval request {request_id} and cannot decide it; \
+         a different person has to"
+    )]
+    ApproverIsRequester { request_id: i32, user_id: i32 },
+
+    #[error(
+        "Approval request {request_id} can only be decided from a signed-in browser session; \
+         API keys, CLI tokens and deployment tokens can ask for approval but never give it"
+    )]
+    SessionRequired { request_id: i32 },
+
+    #[error(
+        "User {user_id} has no second factor enrolled in Temps and cannot approve request \
+         {request_id}; enrol one in account settings first"
+    )]
+    ApproverMfaNotEnrolled { request_id: i32, user_id: i32 },
+
+    #[error(
+        "User {user_id} enrolled their second factor too recently to approve request \
+         {request_id}; they can approve from {eligible_at}"
+    )]
+    ApproverMfaTooRecent {
+        request_id: i32,
+        user_id: i32,
+        eligible_at: DateTime<Utc>,
+    },
+
+    #[error(
+        "No enrolment time is recorded for user {user_id}'s second factor, so they cannot \
+         approve request {request_id}; re-enrol the second factor"
+    )]
+    ApproverMfaEnrollmentUnknown { request_id: i32, user_id: i32 },
+
+    #[error(
+        "Approving request {request_id} requires user {user_id} to verify their second factor \
+         in this session first"
+    )]
+    StepUpRequired { request_id: i32, user_id: i32 },
+
+    #[error("Permission '{permission}' is required to approve request {request_id}")]
+    MissingPermission { request_id: i32, permission: String },
+
+    #[error(
+        "The account that asked for approval request {request_id} no longer exists, so the \
+         request cannot be approved"
+    )]
+    RequesterGone { request_id: i32 },
+
+    #[error("Only the account that asked for approval request {request_id} can cancel it")]
+    NotRequester { request_id: i32 },
+
+    #[error("A note on request {request_id} is {length} characters; the limit is {limit}")]
+    NoteTooLong {
+        request_id: i32,
+        length: usize,
+        limit: usize,
+    },
+
+    #[error(
+        "Approval request {request_id} cannot be run: the approval service is not connected \
+         to the API router yet"
+    )]
+    ReplayUnavailable { request_id: i32 },
+
+    #[error("Approval setting '{field}' is invalid: {reason}")]
+    InvalidSettings { field: &'static str, reason: String },
+
+    #[error(
+        "Approvals cannot be turned on: no other administrator has a second factor enrolled, \
+         so nobody could approve a request from user {user_id}"
+    )]
+    NoEligibleApprover { user_id: i32 },
+
+    #[error("Failed to {operation} the stored request of approval request {request_id}: {reason}")]
+    Encryption {
+        operation: &'static str,
+        request_id: i32,
+        reason: String,
+    },
+
+    #[error("Database error while handling approvals: {0}")]
+    Database(#[from] sea_orm::DbErr),
+}

@@ -594,6 +594,15 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["list_chat_plugin_watches", "change_chat_plugin_watch"],
     ),
     (
+        "second-person approvals (ADR-136): a decision must be a person's, made in a browser session with a second factor, and the assistant acts as the signed-in user, so letting it approve, reject, withdraw a request or change the approval settings would let one person act as two",
+        &[
+            "approve_approval_request",
+            "reject_approval_request",
+            "cancel_approval_request",
+            "update_approval_settings",
+        ],
+    ),
+    (
         "the assistant's own chat machinery; it must not drive or approve itself",
         &[
             "accept_blueprint_version",

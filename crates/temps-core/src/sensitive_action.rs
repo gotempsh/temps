@@ -183,6 +183,24 @@ pub enum SensitiveAction {
     AllowContainerCapabilities {
         project_id: i32,
     },
+    /// Replace a project's Compose security policy: which checks on a
+    /// Compose file (privileged containers, the Docker socket, host
+    /// namespaces) the project may skip.
+    UpdateComposeSecurityPolicy {
+        project_id: i32,
+    },
+    /// Create a project, from a request or from a template: new code starts
+    /// running on the installation's hosts.
+    CreateProject,
+    /// Change where a project's code comes from: its repository, the branch
+    /// it deploys, or the kind of source (Git, image, uploaded files).
+    ChangeProjectSource {
+        project_id: i32,
+    },
+    /// Change the second-person approval settings while approvals are on:
+    /// turning them off, or changing who can approve and for how long a
+    /// request stands (ADR-136).
+    ChangeApprovalSettings,
 }
 
 impl SensitiveAction {
@@ -235,6 +253,10 @@ impl SensitiveAction {
             Self::ChangeTailnetPrincipals { .. } => "change_tailnet_principals",
             Self::PublishEnvironmentHosts { .. } => "publish_environment_hosts",
             Self::AllowContainerCapabilities { .. } => "allow_container_capabilities",
+            Self::UpdateComposeSecurityPolicy { .. } => "update_compose_security_policy",
+            Self::CreateProject => "create_project",
+            Self::ChangeProjectSource { .. } => "change_project_source",
+            Self::ChangeApprovalSettings => "change_approval_settings",
         }
     }
 }
@@ -257,6 +279,13 @@ pub enum SensitiveActionPrincipal {
     DeploymentToken {
         token_id: i32,
     },
+    /// A caller no policy can challenge: a plugin acting inside a delegated
+    /// grant, or an in-process call with no stored browser session. It can
+    /// never verify a second factor, so an action that needs verification is
+    /// refused for it; it can ask for an approval like any machine credential.
+    Unattended {
+        user_id: Option<i32>,
+    },
 }
 
 /// Result of evaluating an action against the active policy.
@@ -271,6 +300,11 @@ pub enum SensitiveActionDecision {
     Deny {
         reason: String,
     },
+    /// The action may not run on this principal's word alone: a second person
+    /// has to approve it (ADR-136). The caller records the request with its
+    /// parameters and stops; approval runs exactly what was recorded. A
+    /// caller that cannot record the request refuses the action.
+    RequireApproval,
 }
 
 /// Infrastructure failure while evaluating a sensitive action.
@@ -448,6 +482,19 @@ mod tests {
             }
             .as_str(),
             "publish_environment_hosts"
+        );
+        assert_eq!(
+            SensitiveAction::UpdateComposeSecurityPolicy { project_id: 1 }.as_str(),
+            "update_compose_security_policy"
+        );
+        assert_eq!(SensitiveAction::CreateProject.as_str(), "create_project");
+        assert_eq!(
+            SensitiveAction::ChangeProjectSource { project_id: 1 }.as_str(),
+            "change_project_source"
+        );
+        assert_eq!(
+            SensitiveAction::ChangeApprovalSettings.as_str(),
+            "change_approval_settings"
         );
     }
 

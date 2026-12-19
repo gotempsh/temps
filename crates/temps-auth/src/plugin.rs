@@ -79,6 +79,23 @@ impl TempsPlugin for AuthPlugin {
                 Arc::new(crate::DefaultSensitiveActionAuthorizer::new(db.clone()));
             context.register_service(sensitive_action_authorizer);
 
+            // Second-person approvals (ADR-136). The replay handle is filled
+            // once the server has built its router; until then an approval
+            // answers that it cannot run yet.
+            let approval_replay = Arc::new(crate::approvals::ApprovalReplayHandle::new());
+            context.register_service(approval_replay.clone());
+            let approval_service = Arc::new(crate::approvals::ApprovalService::new(
+                db.clone(),
+                encryption_service.clone(),
+                approval_replay,
+            ));
+            context.register_service(approval_service.clone());
+            let change_approvals: Arc<dyn temps_core::ChangeApprovals> = approval_service;
+            context.register_service(change_approvals);
+            context.register_service(Arc::new(crate::approvals::ApprovalSettingsService::new(
+                db.clone(),
+            )));
+
             // Create OidcService
             let oidc_service = Arc::new(crate::oidc_service::OidcService::new(
                 db.clone(),
@@ -151,10 +168,19 @@ impl TempsPlugin for AuthPlugin {
                 ),
         );
 
+        let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
+        let approvals_state = Arc::new(crate::approvals::ApprovalsState {
+            approvals: context.require_service::<crate::approvals::ApprovalService>(),
+            settings: context.require_service::<crate::approvals::ApprovalSettingsService>(),
+            gate: crate::approvals::ApprovalGate::from_context(context),
+            audit_service,
+        });
+
         // Use the existing configure_routes function which includes all endpoints
         let auth_routes = handlers::configure_routes()
             .merge(crate::oidc_handler::configure_oidc_routes())
-            .with_state(auth_state);
+            .with_state(auth_state)
+            .merge(crate::approvals::configure_routes().with_state(approvals_state));
         Some(PluginRoutes::new(temps_authz::never_for_plugins(
             auth_routes,
             "Sign-in, sessions and accounts",
@@ -170,6 +196,7 @@ impl TempsPlugin for AuthPlugin {
         let auth_schema = <handlers::AuthApiDoc as OpenApiTrait>::openapi();
         let user_schema = <handlers::UserApiDoc as OpenApiTrait>::openapi();
         let oidc_schema = <crate::oidc_handler::OidcApiDoc as OpenApiTrait>::openapi();
+        let approvals_schema = <crate::approvals::ApprovalsApiDoc as OpenApiTrait>::openapi();
 
         // Create a new combined OpenAPI schema
         let mut combined = OpenApiBuilder::new()
@@ -196,6 +223,9 @@ impl TempsPlugin for AuthPlugin {
         for (path, path_item) in oidc_schema.paths.paths {
             combined.paths.paths.insert(path, path_item);
         }
+        for (path, path_item) in approvals_schema.paths.paths {
+            combined.paths.paths.insert(path, path_item);
+        }
 
         // Merge components from auth, user, and OIDC schemas.
         let mut merged_components = ComponentsBuilder::new();
@@ -203,6 +233,7 @@ impl TempsPlugin for AuthPlugin {
             auth_schema.components.as_ref(),
             user_schema.components.as_ref(),
             oidc_schema.components.as_ref(),
+            approvals_schema.components.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -222,6 +253,10 @@ impl TempsPlugin for AuthPlugin {
             TagBuilder::new()
                 .name("Users")
                 .description(Some("User management endpoints"))
+                .build(),
+            TagBuilder::new()
+                .name("Approvals")
+                .description(Some("Second-person approval of sensitive changes"))
                 .build(),
         ]);
 

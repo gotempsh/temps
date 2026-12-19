@@ -14,6 +14,7 @@ mod apikey_handler_types;
 mod apikey_plugin;
 mod apikey_service;
 mod apikey_types;
+pub mod approvals;
 mod audit;
 mod auth_cookies;
 mod auth_service;
@@ -52,6 +53,10 @@ mod user_service;
 pub use middleware::*;
 pub use temps_core::resolve_client_ip;
 
+pub use approvals::{
+    approval_required_problem, ApprovalGate, ApprovalReplayHandle, ApprovalService,
+    ApprovalSettingsService, ApprovalSubmission, HeldJson, HeldTarget,
+};
 pub use sensitive_action::{
     require_sensitive_action, DefaultSensitiveActionAuthorizer, StepUpError, StepUpService,
     STEP_UP_TTL_MINUTES,

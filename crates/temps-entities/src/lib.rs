@@ -35,6 +35,8 @@ pub mod analytics_identity_salts;
 pub mod analytics_ingest_keys;
 pub mod analytics_person_deletions;
 pub mod analytics_traffic_filters;
+pub mod approval_requests;
+pub mod approval_settings;
 pub mod audience;
 // Signed-in addresses (ADR 065 D8).
 pub mod autofix_incident_events;
@@ -230,6 +232,7 @@ pub mod traefik_route_certificates;
 pub mod types;
 pub mod upstream_config;
 pub mod user_login_guards;
+pub mod user_mfa_enrollments;
 pub mod user_mfa_guards;
 pub mod user_roles;
 pub mod users;

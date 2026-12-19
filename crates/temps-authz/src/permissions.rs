@@ -67,6 +67,11 @@ pub enum Permission {
     // Audit permissions
     AuditRead,
 
+    // Second-person approval permissions (ADR-136). Read lists approval
+    // requests; write approves or rejects them and changes the settings.
+    ApprovalsRead,
+    ApprovalsWrite,
+
     // Backup permissions
     BackupsRead,
     BackupsWrite,
@@ -325,6 +330,8 @@ impl fmt::Display for Permission {
             Permission::ApiKeysDelete => "api_keys:delete",
             Permission::ApiKeysCreate => "api_keys:create",
             Permission::AuditRead => "audit:read",
+            Permission::ApprovalsRead => "approvals:read",
+            Permission::ApprovalsWrite => "approvals:write",
             Permission::BackupsRead => "backups:read",
             Permission::BackupsWrite => "backups:write",
             Permission::BackupsDelete => "backups:delete",
@@ -495,6 +502,8 @@ impl Permission {
             "api_keys:delete" => Some(Permission::ApiKeysDelete),
             "api_keys:create" => Some(Permission::ApiKeysCreate),
             "audit:read" => Some(Permission::AuditRead),
+            "approvals:read" => Some(Permission::ApprovalsRead),
+            "approvals:write" => Some(Permission::ApprovalsWrite),
             "backups:read" => Some(Permission::BackupsRead),
             "backups:write" => Some(Permission::BackupsWrite),
             "backups:delete" => Some(Permission::BackupsDelete),
@@ -662,6 +671,8 @@ impl Permission {
             Permission::ApiKeysDelete,
             Permission::ApiKeysCreate,
             Permission::AuditRead,
+            Permission::ApprovalsRead,
+            Permission::ApprovalsWrite,
             Permission::BackupsRead,
             Permission::BackupsWrite,
             Permission::BackupsDelete,
@@ -861,6 +872,8 @@ impl Role {
                 Permission::ApiKeysDelete,
                 Permission::ApiKeysRead,
                 Permission::ApiKeysWrite,
+                Permission::ApprovalsRead,
+                Permission::ApprovalsWrite,
                 Permission::AuditRead,
                 Permission::BackupsCreate,
                 Permission::BackupsDelete,
@@ -1027,6 +1040,7 @@ impl Role {
                 Permission::ApiKeysDelete,
                 Permission::ApiKeysRead,
                 Permission::ApiKeysWrite,
+                Permission::ApprovalsRead,
                 Permission::AuditRead,
                 Permission::BackupsCreate,
                 Permission::BackupsDelete,
@@ -1172,6 +1186,7 @@ impl Role {
             // list) is deliberately absent: those settings affect every tenant on
             // the instance, so they are an administrator action.
             Role::User => &[
+                Permission::ApprovalsRead,
                 Permission::ProjectsRead,
                 Permission::ProjectsWrite,
                 Permission::ProjectsCreate,
@@ -1288,6 +1303,7 @@ impl Role {
                 Permission::WorkflowEventsCreate,
             ],
             Role::Reader => &[
+                Permission::ApprovalsRead,
                 Permission::ProjectsRead,
                 Permission::DeploymentsRead,
                 Permission::DomainsRead,

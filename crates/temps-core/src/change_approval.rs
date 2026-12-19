@@ -1,0 +1,301 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Second-person approval of sensitive changes (ADR-136).
+//!
+//! When the [`SensitiveActionAuthorizer`](crate::SensitiveActionAuthorizer)
+//! answers [`RequireApproval`](crate::SensitiveActionDecision::RequireApproval),
+//! the handler does not run the change. It hands the request it received,
+//! byte for byte, to [`ChangeApprovals`], which stores it. When a second
+//! person approves, the stored request is sent through the same router again
+//! carrying an [`ApprovedChange`], and the handler's gate lets that one
+//! request through. Nothing is rebuilt from the approver's input, so what was
+//! approved is what runs.
+//!
+//! This module holds only what domain crates need to ask for an approval.
+//! The record, the approver rules and the replay live in `temps-auth`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::http::Method;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+use crate::SensitiveActionPrincipal;
+
+/// Largest request body that can be held for approval. A change that needs
+/// more than this (an upload) cannot wait for a second person and is refused.
+pub const MAX_HELD_REQUEST_BYTES: usize = 256 * 1024;
+
+/// The request a gated handler received, kept so approval can send it again
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayableRequest {
+    pub method: Method,
+    /// Path and query as the console router saw them, `/api` prefix included.
+    pub uri: String,
+    /// The body exactly as it arrived; empty for a request without one.
+    pub body: Bytes,
+}
+
+/// One line of what a change will do, shown to the approver. Never a secret:
+/// the handler writes names and counts, not values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalDetail {
+    pub label: String,
+    pub value: String,
+}
+
+impl ApprovalDetail {
+    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// How the person or machine asking for a change authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeRequesterKind {
+    UserSession,
+    ApiKey,
+    CliToken,
+    DeploymentToken,
+    Unattended,
+}
+
+impl ChangeRequesterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserSession => "user_session",
+            Self::ApiKey => "api_key",
+            Self::CliToken => "cli_token",
+            Self::DeploymentToken => "deployment_token",
+            Self::Unattended => "unattended",
+        }
+    }
+}
+
+/// Who asked for a change. `user_id` is the account behind the credential,
+/// when there is one; it is what the "never the requester" rule compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeRequester {
+    pub kind: ChangeRequesterKind,
+    pub user_id: Option<i32>,
+    /// The API key or deployment token id, for the record.
+    pub credential_id: Option<i32>,
+}
+
+impl From<&SensitiveActionPrincipal> for ChangeRequester {
+    fn from(principal: &SensitiveActionPrincipal) -> Self {
+        match principal {
+            SensitiveActionPrincipal::UserSession { user_id, .. } => Self {
+                kind: ChangeRequesterKind::UserSession,
+                user_id: Some(*user_id),
+                credential_id: None,
+            },
+            SensitiveActionPrincipal::ApiKey { user_id, key_id } => Self {
+                kind: ChangeRequesterKind::ApiKey,
+                user_id: Some(*user_id),
+                credential_id: Some(*key_id),
+            },
+            SensitiveActionPrincipal::CliToken { user_id } => Self {
+                kind: ChangeRequesterKind::CliToken,
+                user_id: Some(*user_id),
+                credential_id: None,
+            },
+            SensitiveActionPrincipal::DeploymentToken { token_id } => Self {
+                kind: ChangeRequesterKind::DeploymentToken,
+                user_id: None,
+                credential_id: Some(*token_id),
+            },
+            SensitiveActionPrincipal::Unattended { user_id } => Self {
+                kind: ChangeRequesterKind::Unattended,
+                user_id: *user_id,
+                credential_id: None,
+            },
+        }
+    }
+}
+
+/// A change waiting to be recorded for approval.
+#[derive(Debug, Clone)]
+pub struct NewChangeRequest {
+    /// [`SensitiveAction::as_str`](crate::SensitiveAction::as_str) of the gated action.
+    pub action: &'static str,
+    pub requester: ChangeRequester,
+    pub project_id: Option<i32>,
+    pub environment_id: Option<i32>,
+    /// Permission the approver must hold as well, in its `domain:verb` form:
+    /// the one the handler itself required of the requester.
+    pub required_permission: String,
+    /// One sentence naming the change, shown in lists.
+    pub summary: String,
+    pub details: Vec<ApprovalDetail>,
+    pub request: ReplayableRequest,
+}
+
+/// Receipt for a recorded request, returned to the requester.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRequestTicket {
+    pub id: i32,
+    pub action: String,
+    pub summary: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Why a change could not be recorded for approval.
+#[derive(Debug, Error)]
+pub enum ChangeApprovalError {
+    #[error(
+        "The request for '{action}' is {bytes} bytes; at most {limit} bytes can be held for approval"
+    )]
+    RequestTooLarge {
+        action: &'static str,
+        bytes: usize,
+        limit: usize,
+    },
+    #[error(
+        "{pending} requests from this requester already wait for approval (limit {limit}); \
+         have them approved, rejected or cancelled before asking for '{action}'"
+    )]
+    TooManyPending {
+        action: &'static str,
+        pending: u64,
+        limit: u64,
+    },
+    #[error("Failed to record the approval request for '{action}': {reason}")]
+    Storage {
+        action: &'static str,
+        reason: String,
+    },
+}
+
+/// Records changes that need a second person's approval.
+///
+/// Registered as `Arc<dyn ChangeApprovals>`. Gated handlers reach it through
+/// `temps_auth::ApprovalGate`, never directly.
+#[async_trait]
+pub trait ChangeApprovals: Send + Sync {
+    async fn request_approval(
+        &self,
+        request: NewChangeRequest,
+    ) -> Result<ChangeRequestTicket, ChangeApprovalError>;
+}
+
+/// A [`ChangeApprovals`] that records nothing: every request fails, so a
+/// change that needs approval never runs unapproved. For tests and tools
+/// that build an approval gate without an approvals service behind it.
+pub struct NoChangeApprovals;
+
+#[async_trait]
+impl ChangeApprovals for NoChangeApprovals {
+    async fn request_approval(
+        &self,
+        request: NewChangeRequest,
+    ) -> Result<ChangeRequestTicket, ChangeApprovalError> {
+        Err(ChangeApprovalError::Storage {
+            action: request.action,
+            reason: "no approvals service is available to record the request".to_string(),
+        })
+    }
+}
+
+/// In-process evidence that this request is an approved change being run.
+///
+/// Inserted into the request's extensions by the approvals service when it
+/// replays a stored request; an HTTP client cannot supply it. It opens the
+/// gate for exactly one action, once: [`claim`](Self::claim) succeeds for the
+/// approved action's name the first time and never again.
+#[derive(Debug, Clone)]
+pub struct ApprovedChange {
+    request_id: i32,
+    action: String,
+    claimed: Arc<AtomicBool>,
+}
+
+impl ApprovedChange {
+    pub fn new(request_id: i32, action: impl Into<String>) -> Self {
+        Self {
+            request_id,
+            action: action.into(),
+            claimed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn request_id(&self) -> i32 {
+        self.request_id
+    }
+
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+
+    /// Use the approval for `action`. True only for the approved action, and
+    /// only the first time it is asked.
+    pub fn claim(&self, action: &str) -> bool {
+        self.action == action
+            && self
+                .claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    /// Whether a gate used this approval. A replay that ends without it never
+    /// reached the gated action.
+    pub fn was_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_opens_its_own_action_once() {
+        let approved = ApprovedChange::new(7, "create_project");
+        assert!(!approved.was_claimed());
+        assert!(
+            !approved.claim("change_project_source"),
+            "an approval for one action must not open another"
+        );
+        assert!(!approved.was_claimed());
+        assert!(approved.claim("create_project"));
+        assert!(approved.was_claimed());
+        assert!(
+            !approved.claim("create_project"),
+            "an approval is used once"
+        );
+    }
+
+    #[test]
+    fn a_clone_shares_the_single_use() {
+        let approved = ApprovedChange::new(7, "create_project");
+        let seen_by_handler = approved.clone();
+        assert!(seen_by_handler.claim("create_project"));
+        assert!(approved.was_claimed());
+        assert!(!approved.claim("create_project"));
+    }
+
+    #[test]
+    fn requester_keeps_the_account_behind_a_machine_credential() {
+        let requester = ChangeRequester::from(&SensitiveActionPrincipal::ApiKey {
+            user_id: 4,
+            key_id: 9,
+        });
+        assert_eq!(requester.kind, ChangeRequesterKind::ApiKey);
+        assert_eq!(requester.user_id, Some(4));
+        assert_eq!(requester.credential_id, Some(9));
+
+        let token =
+            ChangeRequester::from(&SensitiveActionPrincipal::DeploymentToken { token_id: 3 });
+        assert_eq!(token.user_id, None);
+        assert_eq!(token.credential_id, Some(3));
+        assert_eq!(token.kind.as_str(), "deployment_token");
+    }
+}

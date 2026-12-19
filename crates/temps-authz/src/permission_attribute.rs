@@ -165,6 +165,10 @@ define_permissions! {
     // Audit
     AuditRead => Permission::AuditRead,
 
+    // Second-person approvals
+    ApprovalsRead => Permission::ApprovalsRead,
+    ApprovalsWrite => Permission::ApprovalsWrite,
+
     // Backups
     BackupsRead => Permission::BackupsRead,
     BackupsWrite => Permission::BackupsWrite,

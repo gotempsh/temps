@@ -14997,3 +14997,124 @@ async fn tables_named(db: &DatabaseConnection, name: &str) -> anyhow::Result<i64
         .expect("a count")
         .try_get::<i64>("", "n")?)
 }
+
+/// ADR-136: second-person approvals add three tables and a trigger on
+/// `users`. Accounts that already have a second factor are backfilled with
+/// the latest time it can have been enabled; the trigger keeps the record
+/// for every later enable and disable; the settings table holds at most one
+/// row; and down removes all of it without touching `users`.
+#[tokio::test]
+async fn second_person_approvals_migration_tracks_mfa_enrollment_and_round_trips(
+) -> anyhow::Result<()> {
+    use sea_orm::{DatabaseBackend, Statement};
+    let container = start_pg_container!("second-person approvals");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261221_000002_second_person_approvals";
+    let migrations = Migrator::migrations();
+    let migration = migrations.iter().find(|m| m.name() == target).unwrap();
+    let manager = SchemaManager::new(&db);
+    Migrator::up(&db, Some(migrations.len() as u32 - steps_back_to(target))).await?;
+
+    // An enrolled account and one without a second factor, before the
+    // migration exists.
+    db.execute_unprepared(
+        r#"
+INSERT INTO users(id,name,email,mfa_enabled,updated_at)
+    VALUES (9801,'Enrolled','enrolled@example.com',true,'2026-01-02T03:04:05Z'),
+           (9802,'Not enrolled','plain@example.com',false,now());
+"#,
+    )
+    .await?;
+    migration.up(&manager).await?;
+
+    let enrolled_at = |user_id: i32| {
+        let db = &db;
+        async move {
+            db.query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "SELECT to_char(enrolled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') \
+                     AS at FROM user_mfa_enrollments WHERE user_id = {user_id}"
+                ),
+            ))
+            .await
+            .map(|row| row.map(|row| row.try_get::<String>("", "at").unwrap()))
+        }
+    };
+    assert_eq!(
+        enrolled_at(9801).await?.as_deref(),
+        Some("2026-01-02T03:04:05"),
+        "an existing factor is dated by the account's last update"
+    );
+    assert_eq!(enrolled_at(9802).await?, None);
+
+    // Enabling a factor records when; disabling it forgets it; re-enabling
+    // starts the clock again.
+    db.execute_unprepared("UPDATE users SET mfa_enabled = true WHERE id = 9802")
+        .await?;
+    let first = enrolled_at(9802).await?.expect("recorded on enable");
+    db.execute_unprepared("UPDATE users SET mfa_enabled = false WHERE id = 9801")
+        .await?;
+    assert_eq!(enrolled_at(9801).await?, None, "forgotten on disable");
+    db.execute_unprepared("UPDATE users SET mfa_enabled = true WHERE id = 9801")
+        .await?;
+    let renewed = enrolled_at(9801).await?.expect("recorded again");
+    assert!(renewed.as_str() > "2026-01-02T03:04:05", "{renewed}");
+    // An update that leaves the factor alone keeps the date.
+    db.execute_unprepared("UPDATE users SET name = 'Renamed' WHERE id = 9802")
+        .await?;
+    assert_eq!(enrolled_at(9802).await?, Some(first));
+
+    // Off by default, one row at most, bounded values.
+    db.execute_unprepared("INSERT INTO approval_settings (id) VALUES (1)")
+        .await?;
+    let row = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT enabled, approver_mfa_min_age_hours, request_ttl_hours FROM approval_settings",
+        ))
+        .await?
+        .expect("settings row");
+    assert!(!row.try_get::<bool>("", "enabled")?);
+    assert_eq!(row.try_get::<i32>("", "approver_mfa_min_age_hours")?, 24);
+    assert_eq!(row.try_get::<i32>("", "request_ttl_hours")?, 24);
+    assert!(db
+        .execute_unprepared("INSERT INTO approval_settings (id) VALUES (2)")
+        .await
+        .is_err());
+    assert!(db
+        .execute_unprepared("UPDATE approval_settings SET request_ttl_hours = 0")
+        .await
+        .is_err());
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO approval_requests (action, status, requester_kind, required_permission, \
+             summary, request_method, request_uri, request_digest, request_body_encrypted, \
+             expires_at) VALUES ('create_project', 'approved', 'api_key', 'projects:create', \
+             's', 'POST', '/api/projects', 'd', 'b', now())"
+        )
+        .await
+        .is_err(),
+        "an unknown status is refused"
+    );
+
+    migration.down(&manager).await?;
+    let left = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM information_schema.tables WHERE table_name IN \
+             ('approval_settings','approval_requests','user_mfa_enrollments')",
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(left.try_get::<i64>("", "n")?, 0);
+    // `users` keeps working without the trigger.
+    db.execute_unprepared("UPDATE users SET mfa_enabled = false WHERE id = 9801")
+        .await?;
+    migration.up(&manager).await?;
+    Ok(())
+}

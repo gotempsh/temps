@@ -1,0 +1,319 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Request and response shapes of the approvals API, and its handler state.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use temps_core::AuditLogger;
+use utoipa::{IntoParams, ToSchema};
+
+use super::gate::ApprovalGate;
+use super::service::{
+    ApprovalListFilter, ApprovalPerson, ApprovalRequestPage, ApprovalRequestView, ApprovalService,
+    ApprovalViewer,
+};
+use super::settings::{ApprovalSettings, ApprovalSettingsService};
+
+/// Where the console sends someone to turn approvals on.
+pub const APPROVALS_SETUP_PATH: &str = "/settings/approvals/settings";
+
+pub struct ApprovalsState {
+    pub approvals: Arc<ApprovalService>,
+    pub settings: Arc<ApprovalSettingsService>,
+    pub gate: ApprovalGate,
+    pub audit_service: Arc<dyn AuditLogger>,
+}
+
+/// Lifecycle status of an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRequestStatus {
+    /// Waiting for a second person.
+    Pending,
+    /// Approved; the stored request is running.
+    Executing,
+    /// Approved and ran successfully.
+    Executed,
+    /// Approved, and the stored request failed; `error` says why.
+    Failed,
+    /// An approver said no.
+    Rejected,
+    /// The requester withdrew it.
+    Cancelled,
+    /// Nobody decided before it expired.
+    Expired,
+}
+
+impl ApprovalRequestStatus {
+    /// The status stored on a row. A value this build does not know is
+    /// reported as `failed` rather than guessed.
+    fn from_stored(status: &str, request_id: i32) -> Self {
+        match status {
+            "pending" => Self::Pending,
+            "executing" => Self::Executing,
+            "executed" => Self::Executed,
+            "failed" => Self::Failed,
+            "rejected" => Self::Rejected,
+            "cancelled" => Self::Cancelled,
+            "expired" => Self::Expired,
+            other => {
+                tracing::error!(
+                    request_id,
+                    status = other,
+                    "Approval request has an unknown status; reporting it as failed"
+                );
+                Self::Failed
+            }
+        }
+    }
+}
+
+/// Which requests to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalListStatus {
+    /// Waiting for a decision (the default).
+    #[default]
+    Pending,
+    /// No longer waiting: executed, failed, rejected, cancelled or expired.
+    Decided,
+    All,
+}
+
+impl From<ApprovalListStatus> for ApprovalListFilter {
+    fn from(status: ApprovalListStatus) -> Self {
+        match status {
+            ApprovalListStatus::Pending => Self::Pending,
+            ApprovalListStatus::Decided => Self::Decided,
+            ApprovalListStatus::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ListApprovalRequestsQuery {
+    /// `pending` (default), `decided` or `all`.
+    pub status: Option<ApprovalListStatus>,
+    /// Only the requests about this project.
+    pub project_id: Option<i32>,
+    /// Page number, starting at 1.
+    pub page: Option<u64>,
+    /// Requests per page: 20 by default, 100 at most.
+    pub page_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ApprovalPersonResponse {
+    pub id: i32,
+    pub name: String,
+    pub email: String,
+}
+
+impl From<ApprovalPerson> for ApprovalPersonResponse {
+    fn from(person: ApprovalPerson) -> Self {
+        Self {
+            id: person.id,
+            name: person.name,
+            email: person.email,
+        }
+    }
+}
+
+/// One line of what a change will do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalDetailResponse {
+    pub label: String,
+    pub value: String,
+}
+
+/// An approval request. The stored request's body is never returned.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct ApprovalRequestResponse {
+    pub id: i32,
+    /// Stable name of the gated action, e.g. `create_project`.
+    pub action: String,
+    pub status: ApprovalRequestStatus,
+    /// One sentence naming the change.
+    pub summary: String,
+    /// What the change will do.
+    pub details: Vec<ApprovalDetailResponse>,
+    /// How the requester authenticated: `user_session`, `api_key`,
+    /// `cli_token`, `deployment_token` or `unattended`.
+    pub requester_kind: String,
+    /// Who asked. Absent for a credential with no account.
+    pub requested_by: Option<ApprovalPersonResponse>,
+    pub project_id: Option<i32>,
+    pub environment_id: Option<i32>,
+    /// Permission an approver needs besides `approvals:write`.
+    pub required_permission: String,
+    /// HTTP method of the request that runs on approval.
+    pub request_method: String,
+    /// Path of the request that runs on approval.
+    pub request_path: String,
+    /// Who approved or rejected it.
+    pub decided_by: Option<ApprovalPersonResponse>,
+    /// The approver's note on a rejection.
+    pub decision_note: Option<String>,
+    /// HTTP status the request answered with when it ran.
+    pub result_status: Option<i32>,
+    /// Why the run failed.
+    pub error: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Whether the caller may approve or reject it: it is pending, they hold
+    /// `approvals:write` and they did not ask for it. Approving also needs a
+    /// second factor, which is checked when they try.
+    pub can_decide: bool,
+    /// Whether the caller asked for it and can still withdraw it.
+    pub can_cancel: bool,
+}
+
+impl ApprovalRequestResponse {
+    pub fn new(view: ApprovalRequestView, viewer: ApprovalViewer) -> Self {
+        let row = view.request;
+        let status = ApprovalRequestStatus::from_stored(&row.status, row.id);
+        let pending = status == ApprovalRequestStatus::Pending && row.expires_at > Utc::now();
+        let is_requester = row.requested_by.is_some() && row.requested_by == viewer.user_id;
+        let details = serde_json::from_value::<Vec<ApprovalDetailResponse>>(row.details)
+            .unwrap_or_else(|error| {
+                tracing::error!(
+                    request_id = row.id,
+                    %error,
+                    "Approval request details are not a list of label and value"
+                );
+                Vec::new()
+            });
+        let request_path = row
+            .request_uri
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        Self {
+            id: row.id,
+            action: row.action,
+            status,
+            summary: row.summary,
+            details,
+            requester_kind: row.requester_kind,
+            requested_by: view.requester.map(Into::into),
+            project_id: row.project_id,
+            environment_id: row.environment_id,
+            required_permission: row.required_permission,
+            request_method: row.request_method,
+            request_path,
+            decided_by: view.decided_by.map(Into::into),
+            decision_note: row.decision_note,
+            result_status: row.result_status,
+            error: row.error,
+            expires_at: row.expires_at,
+            created_at: row.created_at,
+            decided_at: row.decided_at,
+            finished_at: row.finished_at,
+            can_decide: pending && viewer.can_decide && !is_requester,
+            can_cancel: pending && is_requester,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct ApprovalRequestListResponse {
+    pub items: Vec<ApprovalRequestResponse>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+    pub total_pages: u64,
+}
+
+impl ApprovalRequestListResponse {
+    pub fn new(page: ApprovalRequestPage, viewer: ApprovalViewer) -> Self {
+        Self {
+            total_pages: page.total.div_ceil(page.page_size.max(1)),
+            total: page.total,
+            page: page.page,
+            page_size: page.page_size,
+            items: page
+                .items
+                .into_iter()
+                .map(|view| ApprovalRequestResponse::new(view, viewer))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RejectApprovalRequest {
+    /// Why, for the requester. Optional, at most 500 characters.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Whether approvals are on, and what waits for the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ApprovalsStatusResponse {
+    /// Whether second-person approvals are turned on.
+    pub configured: bool,
+    /// Why not, when they are off.
+    pub reason: Option<String>,
+    /// Console path of the setting that turns them on.
+    pub setup_path: Option<String>,
+    /// Whether the caller holds `approvals:write`.
+    pub can_decide: bool,
+    /// Pending requests from other people the caller could decide.
+    pub awaiting_my_decision: u64,
+    /// The caller's own pending requests.
+    pub my_pending: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ApprovalSettingsResponse {
+    /// Whether the gated actions wait for a second person.
+    pub enabled: bool,
+    /// Hours an approver's second factor must have been enrolled.
+    pub approver_mfa_min_age_hours: i32,
+    /// Hours a request waits before it expires.
+    pub request_ttl_hours: i32,
+    /// Whether the caller may change these settings.
+    pub can_edit: bool,
+    /// Administrators other than the caller with a second factor enrolled.
+    /// Turning approvals on needs at least one.
+    pub other_eligible_approvers: u64,
+}
+
+impl ApprovalSettingsResponse {
+    pub fn new(settings: ApprovalSettings, can_edit: bool, other_eligible_approvers: u64) -> Self {
+        Self {
+            enabled: settings.enabled,
+            approver_mfa_min_age_hours: settings.approver_mfa_min_age_hours,
+            request_ttl_hours: settings.request_ttl_hours,
+            can_edit,
+            other_eligible_approvers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateApprovalSettingsRequest {
+    pub enabled: bool,
+    /// 0 to 8760. 0 lets a newly enrolled second factor approve at once.
+    pub approver_mfa_min_age_hours: i32,
+    /// 1 to 720.
+    pub request_ttl_hours: i32,
+}
+
+impl From<UpdateApprovalSettingsRequest> for ApprovalSettings {
+    fn from(request: UpdateApprovalSettingsRequest) -> Self {
+        Self {
+            enabled: request.enabled,
+            approver_mfa_min_age_hours: request.approver_mfa_min_age_hours,
+            request_ttl_hours: request.request_ttl_hours,
+        }
+    }
+}
