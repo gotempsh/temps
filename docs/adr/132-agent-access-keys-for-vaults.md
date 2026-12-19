@@ -53,7 +53,15 @@ An agent key is a Temps API key, like a project-scoped one:
   covers `tkv_` and `bundle_id`.
 - **Role:** `vault_launcher`. It grants exactly one permission, starting and
   ending access sessions of its own bundle, and nothing else on the API.
-  Every other handler refuses it through the normal `permission_guard!`.
+- **Confined in the authentication layer, not by each handler.** The
+  `bundle_id` scope is a key scope of its own, with a deny-by-default
+  allowlist of methods and routes: the three session endpoints (§3). The
+  shared authentication layer checks it before any handler runs and answers
+  403 for every other route, including the ones any authenticated key can
+  call today (`/user/me`, `/platform/version`, the API key handlers that
+  check only for a signed-in caller). A new route is closed to agent keys
+  until it is added to the list. `permission_guard!` stays as a second
+  check, not the boundary.
 - **Everything else is the existing API key:**
   - hash-only storage, shown once with `Cache-Control: no-store`;
   - `expires_at`, `last_used_at`, revoke and rotate;
@@ -84,7 +92,17 @@ A key starts ordinary ADR-103 access sessions:
   renewed;
 - the CLI renews a session before it expires; a renewal is refused once the
   key is revoked or expired;
-- revoking the key revokes its live sessions in the same transaction.
+- renewing or ending a session requires it to belong to the calling key's
+  consumer: two keys of the same bundle cannot renew or end each other's
+  sessions;
+- revoking the key revokes its live sessions in the same transaction, and so
+  does deleting it from the API keys list, which is a revocation too;
+- moving the key's expiry earlier, which the key update allows, cuts every
+  live session of the key to the new expiry in the same transaction, ending
+  the ones already past it, and their proxy bindings with them. An update
+  keeps the scope's rules: the expiry cannot be cleared or set more than 90
+  days ahead, and only an admin can change it, as only an admin can issue
+  the key.
 
 So revocation, expiry and bundle pinning behave exactly as they do for
 sandboxes, through the same code.
@@ -198,21 +216,21 @@ API key deletes its consumer row, so the name and the issuer are also kept
 in `access_consumer_attributions` (§7), which has no foreign key: events of a
 deleted key still say whose they were.
 
-- **Paths are redacted before they are stored.** Tokenless event details
-  carry no header, body or query string, but a path segment can carry a
-  secret (`/v1/<token>/...`). The shipper keeps a segment only when it is at
-  most 24 characters of lower-case ASCII letters, digits, `.`, `-` and `_`,
-  holds at least one letter or digit and at most 4 digits, and does not
-  start with a common credential prefix (`sk-`, `ghp_`, `xox`, ...): `v1`,
-  `messages`, `chat` and `completions` are kept. Every other segment is
-  stored as `*`, and tests cover each rule. UUIDs, numbers of more than
-  four digits, and anything mixed-case or longer than 24 characters never
-  reach the table. Anything else that fits the rule is kept as written,
-  whatever it means: a model name, a resource slug, a short number such as
-  `1234`, or a secret that happens to be at most 24 lower-case letters with
-  no known prefix. That is the price of a path an operator can read, and
-  the log is readable only by admins, like the vault itself. An allowlist
-  of known routes per provider would close that gap and is left for later.
+- **Paths are redacted before they are stored, by an allowlist.** Tokenless
+  event details carry no header, body or query string, but a path segment
+  can carry a secret (`/v1/<token>/...`), and a secret can be short, lower
+  case or all digits (a 12-letter webhook token, `1234`), so no rule about
+  what a segment looks like can tell it apart. The shipper keeps a segment
+  only when it is a literal segment of one of the service's path rules, the
+  policy an admin wrote: `v1` and `messages` from `/v1/messages`. Every other
+  segment is stored as `*`: one a rule matched with a wildcard, one no rule
+  names, and every segment of a request no rule matched. The same applies to
+  the free text of an event: a refusal reason is stored as its reason code,
+  and any path or value it quotes is masked the same way. The redaction the
+  phase 1 access log already ships (by the shape of a segment) is replaced
+  by this one in the same change, and tests cover short lower-case
+  credentials, numeric secrets and credentials inside refusal reasons. The
+  log is readable only by admins, like the vault and its policies.
 
 - The data plane already batches events. The shipper inserts each batch in
   one statement through a bounded channel, with `ON CONFLICT (event_id, at)
@@ -239,6 +257,13 @@ The shipper keeps per-consumer and per-service counters in memory over a
 
 Both resolve after a window below the threshold. Key expiry needs no alarm:
 the API keys page already shows expiry.
+
+A refused request that no rule matched has no grant to look its consumer up
+by. Like a sandbox's binding, an agent session's proxy binding carries
+trusted consumer and session labels, set by Temps when it creates the
+binding and never taken from the request, so the shipper attributes such a
+refusal to its consumer and it counts toward `VaultAccessDenied` like any
+other.
 
 ### 6. Console
 
@@ -338,11 +363,15 @@ key's consumer, kept after the key is deleted:
 ```sql
 consumer_id text        PRIMARY KEY,  -- consumer_api_key_<id>, no foreign key
 name        text        NOT NULL,     -- the key's name, updated on rename
-issued_by   integer,                  -- api_keys.created_by_user_id
+issued_by   integer,                  -- COALESCE(created_by_user_id, user_id) at issue
 recorded_at timestamptz NOT NULL DEFAULT now()
 ```
 
-A trigger on `api_keys` writes it when a `tkv_` key is inserted or renamed.
+A trigger on `api_keys` writes it when a `tkv_` key is inserted, recording
+as the issuer the user who created the key, or its owner when no creator is
+recorded. A rename updates only the name: the issuer recorded at issue is
+never changed, and the row stays as it was when the key or the issuing user
+is deleted.
 The access log reads the live key first and this row when the key is gone.
 
 **Changed: `api_keys`**
@@ -429,15 +458,22 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
 ## Required verification before acceptance
 
 - **Keys:**
-  - a `tkv_` key is refused by every API route except starting and ending
-    its own bundle's sessions;
-  - it cannot start a session from another bundle;
+  - a `tkv_` key is refused by every API route except starting, renewing
+    and ending its own bundle's sessions, by the authentication layer's
+    allowlist, including `/user/me`, `/platform/version` and the API key
+    handlers;
+  - it cannot start a session from another bundle, and of two keys on the
+    same bundle neither can renew or end the other's sessions;
   - the prefix and scope must agree, and the database rejects `bundle_id`
     combined with another scope;
   - issuing one without an expiry, or with more than 90 days, is refused;
   - it is issued only by an admin.
 - **Sessions:**
-  - revoking the key ends its live sessions and refuses renewal;
+  - revoking the key, or deleting it from the API keys list, ends its live
+    sessions and refuses renewal;
+  - moving the key's expiry earlier shortens or ends its live sessions and
+    their bindings; an update cannot clear the expiry or set it more than 90
+    days ahead;
   - the bundle version is pinned.
 - **CLI:** `temps vault run` works end to end against Temps, with a streamed
   model response:
@@ -449,7 +485,14 @@ values (an API key with `bundle_id`, a consumer of kind `api_key`), as the
   sandbox placeholders.
 - **Access log:**
   - rows are written for sandbox and agent requests;
-  - no header, body, query string or secret material is stored;
+  - no header, body, query string or secret material is stored: a path keeps
+    only the literal segments of the service's path rules, with tests for
+    short lower-case credentials, numeric secrets and credentials inside
+    refusal reasons;
+  - a refused request that no rule matched is attributed to its agent
+    consumer through the binding's labels and counts toward the alarm;
+  - a deleted key's events keep its name and the issuer recorded at issue
+    (`COALESCE(created_by_user_id, user_id)`), unchanged by renames;
   - a full channel drops events with the metric and never blocks the proxy.
 - **Alerts:** each one fires and resolves.
 - **Clients and checks:** regenerate both OpenAPI clients, and run the Rust,
