@@ -108,7 +108,10 @@ pub async fn run_access_data_model_backfill_until(
     // instead, so an operator can fix it.
     let unrecorded = temps_migrations::unrecorded_references(db)
         .await
-        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?;
+        .map_err(|source| SchemaError::AccessReferenceCheck {
+            operation: "look for grants and sessions whose version has no recorded revision",
+            source,
+        })?;
     if !unrecorded.is_empty() {
         return Err(SchemaError::AccessUnrecordedReferences {
             grants: unrecorded.grants,
@@ -140,17 +143,79 @@ async fn references_validated(db: &DatabaseConnection) -> SchemaResult<bool> {
             [names.into()],
         ))
         .await
-        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?;
+        .map_err(|source| SchemaError::AccessReferenceCheck {
+            operation: "read which access reference constraints are validated",
+            source,
+        })?;
     let validated = row
         .map(|row| row.try_get::<i64>("", "validated"))
         .transpose()
-        .map_err(|source| SchemaError::AccessReferenceForeignKeys { source })?
+        .map_err(|source| SchemaError::AccessReferenceCheck {
+            operation: "decode which access reference constraints are validated",
+            source,
+        })?
         .unwrap_or(0);
     Ok(validated == expected)
 }
 
 /// How often an in-flight validation looks at `stop`.
 const VALIDATION_STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a cancellation request may take, connection included.
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks PostgreSQL to cancel the statement backend `pid` runs. `Ok(true)`
+/// when PostgreSQL accepted the request; `Err` names why it could not be
+/// sent.
+type CancelRequest =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send>>;
+
+/// Cancel over a connection of its own, outside the pool: the validation
+/// holds one of the pool's connections, and `temps migrate`'s pool has only
+/// that one, so a cancel through the pool would wait for the validation it
+/// is meant to stop.
+fn cancel_over_own_connection(
+    options: std::sync::Arc<sqlx::postgres::PgConnectOptions>,
+) -> impl Fn(i32) -> CancelRequest + Send + Sync {
+    move |pid| {
+        let options = options.clone();
+        Box::pin(async move {
+            use sqlx::Connection;
+            let request = async {
+                let mut connection = sqlx::PgConnection::connect_with(&options).await?;
+                let accepted: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                    .bind(pid)
+                    .fetch_one(&mut connection)
+                    .await?;
+                // Closing only tidies up; the request has been answered.
+                let _ = connection.close().await;
+                Ok::<bool, sqlx::Error>(accepted)
+            };
+            match tokio::time::timeout(CANCEL_TIMEOUT, request).await {
+                Ok(Ok(accepted)) => Ok(accepted),
+                Ok(Err(error)) => Err(format!("cancel of backend {pid} failed: {error}")),
+                Err(_) => Err(format!(
+                    "cancel of backend {pid} did not complete within {}s",
+                    CANCEL_TIMEOUT.as_secs()
+                )),
+            }
+        })
+    }
+}
+
+/// Whether `error` is PostgreSQL reporting a cancelled statement (57014).
+fn is_query_cancelled(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::{DbErr, RuntimeErr};
+    match error {
+        DbErr::Exec(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error)) => {
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .is_some_and(|code| code == "57014")
+        }
+        _ => false,
+    }
+}
 
 /// Validate the constraints phase 2 added `NOT VALID`. Each is one
 /// transaction: `VALIDATE CONSTRAINT` takes a lock that lets reads and
@@ -162,6 +227,21 @@ const VALIDATION_STOP_POLL: std::time::Duration = std::time::Duration::from_mill
 async fn validate_access_references(
     db: &DatabaseConnection,
     stop: &(dyn Fn() -> bool + Send + Sync),
+) -> SchemaResult<bool> {
+    let cancel = cancel_over_own_connection(db.get_postgres_connection_pool().connect_options());
+    validate_access_references_with(db, stop, &cancel).await
+}
+
+/// [`validate_access_references`] with the cancel request given, so a test
+/// can make it fail. A validation counts as stopped only when PostgreSQL
+/// accepted the cancel and the statement then failed as cancelled: a cancel
+/// is only a request, so any other failure (a lost connection, a constraint
+/// that does not hold) is returned as the error it is, and the caller
+/// reports an outcome it cannot vouch for instead of a clean stop.
+async fn validate_access_references_with(
+    db: &DatabaseConnection,
+    stop: &(dyn Fn() -> bool + Send + Sync),
+    cancel: &(dyn Fn(i32) -> CancelRequest + Send + Sync),
 ) -> SchemaResult<bool> {
     for &(constraint, table) in temps_migrations::ACCESS_REFERENCE_CONSTRAINTS {
         if stop() {
@@ -188,40 +268,56 @@ async fn validate_access_references(
             "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='600s'; \
              ALTER TABLE {table} VALIDATE CONSTRAINT {constraint}"
         );
-        let mut cancelled = false;
+        // Sent on a task of its own, so the validation keeps being polled
+        // while the request connects.
+        let mut cancelling: Option<tokio::task::JoinHandle<Result<bool, String>>> = None;
         let result = {
             let validate = tx.execute_unprepared(&sql);
             tokio::pin!(validate);
             loop {
                 tokio::select! {
                     result = &mut validate => break result,
-                    () = tokio::time::sleep(VALIDATION_STOP_POLL), if !cancelled => {
+                    () = tokio::time::sleep(VALIDATION_STOP_POLL), if cancelling.is_none() => {
                         if stop() {
-                            cancelled = true;
-                            // A failed cancel only means the validation finishes.
-                            let _ = db
-                                .execute(sea_orm::Statement::from_sql_and_values(
-                                    sea_orm::DatabaseBackend::Postgres,
-                                    "SELECT pg_cancel_backend($1)",
-                                    [pid.into()],
-                                ))
-                                .await;
+                            cancelling = Some(tokio::spawn(cancel(pid)));
                         }
                     }
                 }
             }
         };
         match result {
+            // Finished before the cancel reached it: keep it, and stop at
+            // the next constraint.
             Ok(_) => tx.commit().await.map_err(failed)?,
-            Err(_) if cancelled => {
-                tracing::info!(
-                    constraint,
-                    table,
-                    "Stopped validating an access reference; the next run validates it"
-                );
-                return Ok(false);
+            Err(error) => {
+                let cancel_outcome = match cancelling {
+                    Some(request) => Some(
+                        request
+                            .await
+                            .unwrap_or_else(|error| Err(format!("cancel task failed: {error}"))),
+                    ),
+                    None => None,
+                };
+                if matches!(cancel_outcome, Some(Ok(true))) && is_query_cancelled(&error) {
+                    tracing::info!(
+                        constraint,
+                        table,
+                        "Stopped validating an access reference; the next run validates it"
+                    );
+                    return Ok(false);
+                }
+                if let Some(outcome) = cancel_outcome {
+                    tracing::warn!(
+                        constraint,
+                        table,
+                        cancel = ?outcome,
+                        error = %error,
+                        "A stop was requested while validating an access reference, but the \
+                         validation failed without a confirmed cancellation"
+                    );
+                }
+                return Err(failed(error));
             }
-            Err(error) => return Err(failed(error)),
         }
     }
     Ok(true)
@@ -437,5 +533,160 @@ UPDATE access_sessions SET access_consumer_id = NULL WHERE id = '';
         assert!(unvalidated(&db).await.is_empty());
         drop(db);
         test.cleanup().await;
+    }
+
+    /// The fixture with the foreign keys added and nothing validated yet.
+    async fn references_to_validate(db: &DatabaseConnection) {
+        db.execute_unprepared(FIXTURE).await.unwrap();
+        temps_migrations::backfill_access_foundation(db)
+            .await
+            .unwrap();
+        temps_migrations::backfill_access_consumer_references(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            temps_migrations::add_post_copy_foreign_keys(db, &|| false)
+                .await
+                .unwrap(),
+            temps_migrations::PostCopyForeignKeys::Added
+        );
+    }
+
+    /// `temps migrate` runs this on a pool of one connection, which the
+    /// validation holds: the cancel goes over a connection of its own, so a
+    /// stop still ends a validation that waits.
+    #[tokio::test]
+    async fn a_stop_cancels_validation_on_a_one_connection_pool() {
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        references_to_validate(db.as_ref()).await;
+        let mut options = sea_orm::ConnectOptions::new(test.database_url.clone());
+        options
+            .max_connections(1)
+            .min_connections(1)
+            .sqlx_logging(false);
+        let single = Arc::new(sea_orm::Database::connect(options).await.unwrap());
+
+        let (_, table) = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS[0];
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared(&format!(
+                "LOCK TABLE {table} IN SHARE UPDATE EXCLUSIVE MODE"
+            ))
+            .await
+            .unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let run = {
+            let single = single.clone();
+            let stopping = stopping.clone();
+            tokio::spawn(async move {
+                validate_access_references(single.as_ref(), &move || {
+                    stopping.load(Ordering::Acquire)
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stopping.store(true, Ordering::Release);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(3), run)
+            .await
+            .expect("the cancel does not wait for the pool's only connection")
+            .unwrap()
+            .unwrap();
+        assert!(!finished, "a confirmed cancel is a stop");
+        holder.rollback().await.unwrap();
+        assert_eq!(
+            unvalidated(&db).await.len(),
+            temps_migrations::ACCESS_REFERENCE_CONSTRAINTS.len()
+        );
+        drop(single);
+        drop(db);
+        test.cleanup().await;
+    }
+
+    /// A stop is only a request. When the cancel cannot be sent and the
+    /// validation then loses its connection, the run reports that failure
+    /// rather than a clean stop.
+    #[tokio::test]
+    async fn a_failure_after_an_unconfirmed_cancel_is_an_error() {
+        let Some(mut test) = database().await else {
+            return;
+        };
+        let db = test.connection_arc();
+        references_to_validate(db.as_ref()).await;
+        let (_, table) = temps_migrations::ACCESS_REFERENCE_CONSTRAINTS[0];
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared(&format!(
+                "LOCK TABLE {table} IN SHARE UPDATE EXCLUSIVE MODE"
+            ))
+            .await
+            .unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let run = {
+            let db = db.clone();
+            let stopping = stopping.clone();
+            tokio::spawn(async move {
+                // The request never reaches PostgreSQL, and the validation's
+                // connection is lost meanwhile.
+                let terminate = {
+                    let db = db.clone();
+                    move |pid: i32| -> CancelRequest {
+                        let db = db.clone();
+                        Box::pin(async move {
+                            db.execute(Statement::from_sql_and_values(
+                                DatabaseBackend::Postgres,
+                                "SELECT pg_terminate_backend($1)",
+                                [pid.into()],
+                            ))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                            Err("cancel could not be sent".to_string())
+                        })
+                    }
+                };
+                validate_access_references_with(
+                    db.as_ref(),
+                    &move || stopping.load(Ordering::Acquire),
+                    &terminate,
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stopping.store(true, Ordering::Release);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), run)
+            .await
+            .expect("the validation ends once its connection is lost")
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(SchemaError::VaultConstraint { .. })),
+            "{outcome:?}"
+        );
+        holder.rollback().await.unwrap();
+        drop(db);
+        test.cleanup().await;
+    }
+
+    /// A failed read is reported as the read it was, not as adding the
+    /// foreign keys.
+    #[tokio::test]
+    async fn a_failed_read_names_the_read() {
+        let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection reset".into())])
+            .into_connection();
+        let error = references_validated(&db).await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            matches!(error, SchemaError::AccessReferenceCheck { .. }),
+            "{message}"
+        );
+        assert!(
+            message.contains("read which access reference constraints are validated"),
+            "{message}"
+        );
+        assert!(!message.contains("add the"), "{message}");
     }
 }

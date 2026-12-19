@@ -53,6 +53,15 @@ pub enum SchemaError {
         source: sea_orm::DbErr,
     },
     #[error(
+        "Failed to {operation} while checking the references of access sessions and grants \
+         (access_grants, access_sessions): {source}"
+    )]
+    AccessReferenceCheck {
+        operation: &'static str,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+    #[error(
         "Cannot validate the revision references of access grants and sessions: these name a \
          service or bundle version that has no recorded revision, which the previous schema \
          allowed (a version newer than the service's or bundle's current one, or zero) and \
@@ -90,6 +99,7 @@ impl From<SchemaError> for ServiceError {
             | SchemaError::AccessFoundationBackfill { .. }
             | SchemaError::AccessConsumerBackfill { .. }
             | SchemaError::AccessReferenceForeignKeys { .. }
+            | SchemaError::AccessReferenceCheck { .. }
             | SchemaError::AccessUnrecordedReferences { .. }) => {
                 ServiceError::Database(error.to_string())
             }

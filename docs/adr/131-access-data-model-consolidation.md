@@ -357,7 +357,11 @@ compares the two merges; only merging branches that are up to date with
     operator deletes or points at a recorded version.
   - The post-copy step checks for a stop before each transaction and
     cancels a validation under way when asked to stop, since one can scan a
-    table for minutes. `temps migrate` reports an interrupted run as
+    table for minutes. The cancel goes over a connection of its own
+    (`temps migrate` holds a pool of one), and a validation counts as
+    stopped only once PostgreSQL confirmed the cancel; any other failure is
+    reported as one. Whether the copy is complete is read before the rows it
+    qualifies, so a copy finishing mid-read never makes a row look missing. `temps migrate` reports an interrupted run as
     interrupted, and `temps serve` waits up to 30 seconds at a plain
     shutdown, as it does at a handover, for the batch under way to commit
     or roll back.
