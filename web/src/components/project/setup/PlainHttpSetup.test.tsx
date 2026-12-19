@@ -267,3 +267,148 @@ test('the prompt button offers a retry when the setup failed to load', () => {
   expect(loaded).toContain('Hand off to agent')
   expect(loaded).not.toContain('Retry prompt')
 })
+
+test('the analytics browser example stores nothing for a cookieless project', () => {
+  const view = (cookieless: boolean) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <PlainHttpSetupView
+          project={project}
+          setup={signalFixture('analytics')}
+          origin="https://console.example.com"
+          nowMs={1_795_000_000_000}
+          cookieless={cookieless}
+        />
+      </MemoryRouter>
+    )
+  expect(view(false)).toContain('store.setItem(k, crypto.randomUUID())')
+  // It only deletes what an earlier persistent snippet stored.
+  expect(view(true)).not.toContain('getItem')
+  expect(view(true)).not.toContain('setItem')
+})
+
+// ADR 109 D3: the server refuses replay data for a cookieless project, so
+// the replay setup offers no code that stores a visitor or tab id and says
+// how to turn replay on instead.
+test('session replay of a cookieless project shows how to turn it on, not code storing ids', () => {
+  const view = (cookieless: boolean) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <PlainHttpSetupView
+          project={project}
+          setup={signalFixture('session_replay')}
+          origin="https://console.example.com"
+          nowMs={1_795_000_000_000}
+          defaultRawOpen
+          cookieless={cookieless}
+        />
+      </MemoryRouter>
+    )
+  // The SDK tab records with stored ids; the curl test sends a visitor id.
+  const persistent = view(false)
+  expect(persistent).toContain('enableSessionRecording')
+  expect(persistent).toContain('visitorId')
+
+  const cookieless = view(true)
+  expect(cookieless).not.toContain('enableSessionRecording')
+  expect(cookieless).not.toContain('visitorId')
+  expect(cookieless).not.toContain('temps_vid')
+  expect(cookieless).toContain('session replay is off')
+  expect(cookieless).toContain(
+    'href="/projects/my-app/analytics/settings#visitor-identity"'
+  )
+  expect(cookieless).toContain('Hand off to agent')
+})
+
+/**
+ * Mounts the prompt button with the ingest setup loaded and the project's
+ * identity `mode` cached, clicks it and returns what it copied.
+ */
+async function copiedPrompt(
+  signal: 'analytics' | 'session_replay' | 'logs',
+  mode: 'cookieless' | 'persistent'
+): Promise<string> {
+  const { act } = await import('@testing-library/react')
+  const { getAnalyticsIdentitySettingsOptions } =
+    await import('@/api/client/@tanstack/react-query.gen')
+  const client = ingestSetupClient({
+    kind: 'loaded',
+    data: ingestSetupFixture(),
+  })
+  const identity = getAnalyticsIdentitySettingsOptions({
+    path: { project_id: project.id },
+  })
+  // Fresh for the whole test, so mounting does not refetch it.
+  client.setQueryDefaults(identity.queryKey, { staleTime: Infinity })
+  client.setQueryData(identity.queryKey, {
+    accept_browser_identify: true,
+    limitations: [],
+    mode,
+    project_id: project.id,
+    updated_at: '2026-01-01T00:00:00Z',
+  })
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const copied: string[] = []
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText: async (text: string) => void copied.push(text) },
+  })
+  try {
+    const view = mount(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <CopySetupPromptButton project={project} signal={signal} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    await act(async () => {
+      fireEvent.click(view.getByRole('button', { name: 'Hand off to agent' }))
+    })
+    view.unmount()
+    expect(copied).toHaveLength(1)
+    return copied[0]
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+}
+
+test('the copied analytics prompt follows the project’s identity mode', async () => {
+  const cookieless = await copiedPrompt('analytics', 'cookieless')
+  expect(cookieless).toContain('send no visitor_id or session_id')
+  expect(cookieless).not.toContain('Send visitor_id and session_id')
+  expect(cookieless).not.toContain('"visitor_id"')
+
+  const persistent = await copiedPrompt('analytics', 'persistent')
+  expect(persistent).toContain('Send visitor_id and session_id')
+})
+
+test('the copied session replay prompt of a cookieless project adds no replay', async () => {
+  const cookieless = await copiedPrompt('session_replay', 'cookieless')
+  expect(cookieless).toContain('Do not add session replay')
+  expect(cookieless).not.toContain('visitorId')
+
+  const persistent = await copiedPrompt('session_replay', 'persistent')
+  expect(persistent).toContain('"visitorId"')
+})
+
+// While the identity mode loads, the replay and analytics prompts cannot say
+// what the project supports: a persistent project would otherwise be told
+// to skip replay. The button waits; a signal that does not depend on the
+// mode is ready at once.
+test('the prompt waits for the identity mode before it can be copied', () => {
+  for (const signal of ['session_replay', 'analytics'] as const) {
+    const html = renderWithCache(
+      { kind: 'loaded', data: ingestSetupFixture() },
+      <CopySetupPromptButton project={project} signal={signal} />
+    )
+    expect(html).toContain('Hand off to agent')
+    expect(html).toContain('disabled=""')
+    expect(html).toContain('Loading the project&#x27;s visitor identity')
+  }
+  const logs = renderWithCache(
+    { kind: 'loaded', data: ingestSetupFixture() },
+    <CopySetupPromptButton project={project} signal="logs" />
+  )
+  expect(logs).not.toContain('disabled=""')
+})

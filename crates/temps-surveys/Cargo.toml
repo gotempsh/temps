@@ -15,6 +15,7 @@ temps-core = { path = "../temps-core" }
 temps-authz = { path = "../temps-authz" }
 temps-entities = { path = "../temps-entities" }
 temps-flags = { path = "../temps-flags" }
+temps-analytics = { path = "../temps-analytics" }
 temps-routes = { path = "../temps-routes" }
 temps-geo = { path = "../temps-geo" }
 

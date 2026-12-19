@@ -16,6 +16,9 @@ temps-authz = { path = "../temps-authz" }
 temps-entities = { path = "../temps-entities" }
 temps-routes = { path = "../temps-routes" }
 temps-geo = { path = "../temps-geo" }
+# The daily visitor id of a cookieless project (ADR 109 D3), which flag
+# rollouts bucket an anonymous visitor by.
+temps-analytics = { path = "../temps-analytics" }
 
 # Web framework
 axum.workspace = true
@@ -51,6 +54,7 @@ tokio = { workspace = true, features = ["sync"] }
 woothee.workspace = true
 
 [dev-dependencies]
+temps-test-utils = { path = "../temps-test-utils" }
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 async-trait.workspace = true
 

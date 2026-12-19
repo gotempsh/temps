@@ -13,9 +13,9 @@ use utoipa::ToSchema;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AnalyticsIdentitySettings {
     pub project_id: i32,
-    /// `persistent` (the default): ids stored in a cookie or `localStorage`,
-    /// visitors recognised across days. `cookieless`: nothing stored on the
-    /// device; a visitor is a new visitor every day.
+    /// `persistent`: ids stored in a cookie or `localStorage`, visitors
+    /// recognised across days. `cookieless` (the default for new projects):
+    /// nothing stored on the device; a visitor is a new visitor every day.
     pub mode: AnalyticsIdentityMode,
     /// Whether `identify()` from the browser is applied (ADR 109 D4). When
     /// `false`, only the app's backend can identify a visitor. Defaults to
@@ -66,6 +66,7 @@ pub const COOKIELESS_LIMITATIONS: &[&str] = &[
     "Visitor profiles and journeys cover a single day.",
     "Session replay is off: a replay needs an id stored on the device.",
     "Identify stores nothing: a user id on a daily visitor would link its days together.",
+    "Feature flag rollouts and sampled surveys place an anonymous visitor by the day's id, so their group can change from one day to the next.",
 ];
 
 impl AnalyticsIdentitySettings {

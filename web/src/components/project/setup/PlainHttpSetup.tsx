@@ -15,6 +15,7 @@ import {
   KeyRound,
   Package,
   RotateCw,
+  ShieldCheck,
   type LucideIcon,
 } from 'lucide-react'
 import type { IngestSignalSetup } from '@/api/client'
@@ -31,6 +32,7 @@ import { CopyAiPromptButton } from '@/components/ui/ai-prompt-code-block'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { HAND_OFF_LABEL } from '@/lib/agent-handoff'
+import { cookielessFactLine } from '@/lib/visitor-identity'
 import { monitoringSetupPrompt } from '@/lib/monitoring-setup-prompt'
 import {
   analyticsBrowserSnippet,
@@ -44,9 +46,15 @@ import {
   type LibraryExample,
 } from '@/lib/plain-http-setup'
 
+import { useCookielessTracker } from '../use-cookieless-tracker'
 import { findSignal, useIngestSetup } from './use-ingest-setup'
 
 type ProjectRef = { id: number; name: string; slug: string }
+
+/** The signals whose instructions depend on the analytics identity mode. */
+function dependsOnIdentityMode(signal: IngestSignalName): boolean {
+  return signal === 'analytics' || signal === 'session_replay'
+}
 
 const titles: Record<IngestSignalName, string> = {
   analytics: 'Analytics',
@@ -68,25 +76,44 @@ export function CopySetupPromptButton({
 }) {
   const query = useIngestSetup(project.id, environmentId)
   const setup = findSignal(query.data, signal)
-  if (!setup && query.isError) {
+  // A cookieless project's prompt stores and sends no ids (ADR 109 D3).
+  const identity = useCookielessTracker(
+    project.id,
+    dependsOnIdentityMode(signal)
+  )
+  if ((!setup && query.isError) || identity.failed) {
     // The prompt needs the server-resolved endpoints; say so and let the
     // user ask for them again.
     return (
       <Button
         variant="outline"
         size="sm"
-        title="Could not load the ingest endpoints for the prompt"
+        title={
+          identity.failed
+            ? "Could not load the project's visitor identity for the prompt"
+            : 'Could not load the ingest endpoints for the prompt'
+        }
         disabled={query.isFetching}
-        onClick={() => void query.refetch()}
+        onClick={() => {
+          if (identity.failed) identity.retry()
+          if (!setup) void query.refetch()
+        }}
       >
         <RotateCw className="size-3.5" />
         Retry prompt
       </Button>
     )
   }
-  if (!setup) {
+  // Until the identity mode is read the prompt cannot say what the project
+  // supports (a persistent project would be told to skip replay).
+  if (!setup || !identity.known) {
     return (
-      <Button variant="outline" size="sm" disabled>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled
+        title={setup ? "Loading the project's visitor identity" : undefined}
+      >
         {HAND_OFF_LABEL}
       </Button>
     )
@@ -97,7 +124,8 @@ export function CopySetupPromptButton({
         signal,
         project,
         window.location.origin,
-        setup
+        setup,
+        { cookieless: identity.cookieless }
       )}
     />
   )
@@ -170,9 +198,11 @@ const libraryTitles: Record<IngestSignalName, string> = {
 function LibraryStep({
   setup,
   serviceName,
+  cookieless,
 }: {
   setup: IngestSignalSetup
   serviceName: string
+  cookieless: boolean
 }) {
   const env = <InlineCode className="text-xs">${setup.auth.env_var}</InlineCode>
   switch (setup.signal) {
@@ -250,7 +280,7 @@ function LibraryStep({
           <CodeBlock
             defaultWrap
             language="javascript"
-            code={analyticsBrowserSnippet(setup)}
+            code={analyticsBrowserSnippet(setup, { cookieless })}
           />
         </>
       )
@@ -262,10 +292,12 @@ function RawHttpDetails({
   setup,
   serviceName,
   nowMs,
+  cookieless,
 }: {
   setup: IngestSignalSetup
   serviceName: string
   nowMs?: number
+  cookieless: boolean
 }) {
   return (
     <div className="space-y-4">
@@ -299,7 +331,7 @@ function RawHttpDetails({
         <CodeBlock
           defaultWrap
           language="json"
-          code={JSON.stringify(analyticsPayloads(), null, 2)}
+          code={JSON.stringify(analyticsPayloads({ cookieless }), null, 2)}
         />
       )}
       <div className="space-y-2">
@@ -309,7 +341,7 @@ function RawHttpDetails({
         <CodeBlock
           defaultWrap
           language="bash"
-          code={verificationCurl(setup, serviceName, nowMs)}
+          code={verificationCurl(setup, serviceName, nowMs, { cookieless })}
         />
       </div>
     </div>
@@ -325,6 +357,7 @@ export function PlainHttpSetupView({
   defaultRawOpen = false,
   credentialValue,
   showCredentialStep = true,
+  cookieless = false,
 }: {
   project: ProjectRef
   setup: IngestSignalSetup
@@ -339,8 +372,19 @@ export function PlainHttpSetupView({
   credentialValue?: string
   /** False when the page already shows the credential above this view. */
   showCredentialStep?: boolean
+  /**
+   * The project's analytics store nothing on the device: the browser
+   * snippet then keeps and sends no ids, and session replay, which the
+   * server refuses for such a project, shows how to turn it on instead.
+   */
+  cookieless?: boolean
 }) {
-  const prompt = monitoringSetupPrompt(setup.signal, project, origin, setup)
+  const prompt = monitoringSetupPrompt(setup.signal, project, origin, setup, {
+    cookieless,
+  })
+  // The server refuses replay data for a cookieless project, so no example
+  // that stores a visitor or session id is shown (ADR 109 D3).
+  const replayOff = setup.signal === 'session_replay' && cookieless
   return (
     <div className="space-y-6" data-testid={`plain-http-${setup.signal}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -353,7 +397,26 @@ export function PlainHttpSetupView({
         <CopyAiPromptButton prompt={prompt} />
       </div>
 
-      {!setup.configured && (
+      {replayOff && (
+        <Alert>
+          <ShieldCheck className="size-4" />
+          <AlertTitle>{cookielessFactLine('replays')}</AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center gap-2">
+            <span>
+              Switch visitor identity to persistent to record replays.
+            </span>
+            <Button asChild size="sm" variant="outline">
+              <Link
+                to={`/projects/${project.slug}/analytics/settings#visitor-identity`}
+              >
+                Visitor identity
+              </Link>
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {!replayOff && !setup.configured && (
         <Alert>
           <KeyRound className="size-4" />
           <AlertTitle>{setup.reason}</AlertTitle>
@@ -370,7 +433,7 @@ export function PlainHttpSetupView({
         </Alert>
       )}
 
-      {showCredentialStep && (
+      {!replayOff && showCredentialStep && (
         <Step icon={KeyRound} title="1. Get the credential">
           <p className="text-sm text-muted-foreground">
             {setup.auth.browser_safe
@@ -402,32 +465,41 @@ export function PlainHttpSetupView({
         </Step>
       )}
 
-      <Step
-        icon={setup.signal === 'analytics' ? FileCode : Package}
-        title={
-          showCredentialStep
-            ? `2. ${libraryTitles[setup.signal]}`
-            : libraryTitles[setup.signal]
-        }
-      >
-        <LibraryStep setup={setup} serviceName={project.slug} />
-      </Step>
+      {!replayOff && (
+        <>
+          <Step
+            icon={setup.signal === 'analytics' ? FileCode : Package}
+            title={
+              showCredentialStep
+                ? `2. ${libraryTitles[setup.signal]}`
+                : libraryTitles[setup.signal]
+            }
+          >
+            <LibraryStep
+              setup={setup}
+              serviceName={project.slug}
+              cookieless={cookieless}
+            />
+          </Step>
 
-      <Collapsible defaultOpen={defaultRawOpen} className="group/raw">
-        <CollapsibleTrigger asChild>
-          <Button variant="ghost" size="sm" className="-ml-2">
-            <ChevronRight className="size-4 transition-transform group-data-[state=open]/raw:rotate-90" />
-            Without a library: endpoints and a curl test
-          </Button>
-        </CollapsibleTrigger>
-        <CollapsibleContent className="pt-3">
-          <RawHttpDetails
-            setup={setup}
-            serviceName={project.slug}
-            nowMs={nowMs}
-          />
-        </CollapsibleContent>
-      </Collapsible>
+          <Collapsible defaultOpen={defaultRawOpen} className="group/raw">
+            <CollapsibleTrigger asChild>
+              <Button variant="ghost" size="sm" className="-ml-2">
+                <ChevronRight className="size-4 transition-transform group-data-[state=open]/raw:rotate-90" />
+                Without a library: endpoints and a curl test
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-3">
+              <RawHttpDetails
+                setup={setup}
+                serviceName={project.slug}
+                nowMs={nowMs}
+                cookieless={cookieless}
+              />
+            </CollapsibleContent>
+          </Collapsible>
+        </>
+      )}
     </div>
   )
 }
@@ -439,12 +511,15 @@ export function PlainHttpSetup({
   environmentId,
   credentialValue,
   showCredentialStep,
+  cookieless,
 }: {
   project: ProjectRef
   signal: IngestSignalName
   environmentId?: number
   credentialValue?: string
   showCredentialStep?: boolean
+  /** See `PlainHttpSetupView`. */
+  cookieless?: boolean
 }) {
   const query = useIngestSetup(project.id, environmentId)
   const setup = findSignal(query.data, signal)
@@ -500,6 +575,7 @@ export function PlainHttpSetup({
         origin={window.location.origin}
         credentialValue={credentialValue}
         showCredentialStep={showCredentialStep}
+        cookieless={cookieless}
       />
     </div>
   )

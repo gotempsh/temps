@@ -2057,6 +2057,11 @@ mod tests {
             error_source_root: Set(None),
             enable_preview_environments: Set(false),
             source_type: Set(temps_entities::source_type::SourceType::Git),
+            // These tests exercise stored visitor ids; a new project would
+            // otherwise start cookieless. The cookieless tests switch it.
+            analytics_identity_mode: Set(
+                temps_entities::analytics_identity_mode::AnalyticsIdentityMode::Persistent,
+            ),
             created_at: Set(chrono::Utc::now()),
             updated_at: Set(chrono::Utc::now()),
             ..Default::default()

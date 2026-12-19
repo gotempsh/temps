@@ -10,6 +10,7 @@ pub mod queries;
 pub mod referrer_scope;
 pub mod traits;
 pub mod user_agent;
+pub mod visitor_creation_cap;
 
 pub use ch_backfill::{
     apply_clickhouse_schema, backfill_events_window, count_events_window, BackfillCursor,
@@ -31,3 +32,4 @@ pub use queries::{
 };
 pub use traits::AnalyticsEvents;
 pub use user_agent::*;
+pub use visitor_creation_cap::{VisitorCreationCap, MAX_NEW_VISITORS_PER_PROJECT_PER_MINUTE};

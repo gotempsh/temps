@@ -5,7 +5,10 @@ import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
-import { getProjectOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getAnalyticsIdentitySettingsOptions,
+  getProjectOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import { ingestSetupClient } from '@/components/project/setup/ingest-setup-cache.test-helpers'
 import { HAND_OFF_LABEL } from '@/lib/agent-handoff'
 import { ingestSetupFixture } from '@/lib/ingest-setup.fixture'
@@ -98,6 +101,11 @@ describe('empty observability pages teach the setup', () => {
     client.setQueryData<object>(
       getProjectOptions({ path: { id: 7 } }).queryKey,
       { id: 7, name: 'Storefront', slug: 'storefront' }
+    )
+    // The analytics prompt waits for the project's identity mode.
+    client.setQueryData<object>(
+      getAnalyticsIdentitySettingsOptions({ path: { project_id: 7 } }).queryKey,
+      { mode: 'persistent', project_id: 7 }
     )
     for (const kind of ['traces', 'errors', 'logs', 'analytics'] as const) {
       const html = render(

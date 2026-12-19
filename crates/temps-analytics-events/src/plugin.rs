@@ -57,15 +57,20 @@ impl TempsPlugin for EventsPlugin {
             // Shared with Speed ingest, which reads what event ingest notes.
             let referrer_excluded_page_views =
                 Arc::new(crate::traffic_settings::ReferrerExcludedPageViews::new());
+            // One visitor-creation budget per project, shared with Speed
+            // ingest, which also creates visitor rows on a lookup miss.
+            let visitor_creation_cap = crate::services::VisitorCreationCap::new();
             let events_service = Arc::new(
                 crate::services::AnalyticsEventsService::with_traffic_controls(
                     db,
                     traffic_settings.clone(),
                     traffic_filters.clone(),
                     referrer_excluded_page_views.clone(),
-                ),
+                )
+                .with_visitor_creation_cap(visitor_creation_cap.clone()),
             );
             context.register_service(events_service);
+            context.register_service(Arc::new(visitor_creation_cap));
             context.register_service(traffic_settings);
             context.register_service(traffic_filters);
             context.register_service(referrer_excluded_page_views);

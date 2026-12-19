@@ -30,10 +30,16 @@ use utoipa::ToSchema;
 #[sea_orm(rs_type = "String", db_type = "Text")]
 #[serde(rename_all = "snake_case")]
 pub enum AnalyticsIdentityMode {
-    /// The default, and what every project did before ADR 109: the proxy
+    /// What every project did before ADR 109, and what projects created
+    /// before cookieless became the column default still do: the proxy
     /// sets `_temps_visitor_id` (365 days) and `_temps_sid` (30 minutes), and
     /// the SDK keeps its ids in `localStorage`. Visitors are recognised across
     /// days, which visitor profiles, retention and session replay rely on.
+    ///
+    /// `Default` here is only the in-memory fallback (model literals, a
+    /// stored value this binary does not know), kept on the behaviour a
+    /// project had before it had a mode. A new project's mode comes from the
+    /// column default, which is `cookieless`.
     #[default]
     #[sea_orm(string_value = "persistent")]
     Persistent,
@@ -70,8 +76,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_is_persistent() {
-        // Existing projects keep their cookies, profiles and replays on upgrade.
+    fn the_in_memory_default_is_persistent() {
+        // The fallback for a value this binary cannot read keeps what the
+        // project did before it had a mode. New projects get `cookieless`
+        // from the column default instead.
         assert_eq!(
             AnalyticsIdentityMode::default(),
             AnalyticsIdentityMode::Persistent
