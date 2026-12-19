@@ -400,6 +400,40 @@ describe('source upload request id', () => {
     expect(deploymentEndedUnsuccessfully({ id: 36, slug: 'app-36' })).toBe(false)
   })
 
+  test('a failed upload whose deployment the lookup finds failed keeps the server\'s reason', async () => {
+    const problem = {
+      title: 'Service Provisioning Failed',
+      detail: 'Service 41 (postgres-main) failed to start: container exited with code 1',
+      status: 500,
+    }
+    const deployment = await deployUploadedSource({
+      ...base,
+      upload: async () => ({ error: problem, response: { status: 500 } }),
+      lookup: async () => ({ data: { id: 37, slug: 'app-37', state: 'failed' } }),
+    })
+    expect(deployment.state).toBe('failed')
+    expect(deployment.failureDetail).toBe(problem.detail)
+
+    // A deployment the lookup finds still running is not explained by the
+    // upload's error: it started.
+    const running = await deployUploadedSource({
+      ...base,
+      upload: async () => ({ error: problem, response: { status: 500 } }),
+      lookup: async () => ({ data: { id: 38, slug: 'app-38', state: 'pending' } }),
+    })
+    expect(running.failureDetail).toBeUndefined()
+
+    // A lost answer carries no Problem to report.
+    const lost = await deployUploadedSource({
+      ...base,
+      upload: async () => {
+        throw new TypeError('fetch failed: socket hang up')
+      },
+      lookup: async () => ({ data: { id: 39, slug: 'app-39', state: 'failed' } }),
+    })
+    expect(lost.failureDetail).toBeUndefined()
+  })
+
   test('an outcome no lookup could learn is unknown, so nothing it may have created is removed', async () => {
     const outcome = deployUploadedSource({
       ...base,

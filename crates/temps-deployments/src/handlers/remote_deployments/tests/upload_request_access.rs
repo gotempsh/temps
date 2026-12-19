@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Who may learn about the deployment an `upload_request_id` started:
-//! the lookup GET and a retried upload both answer only a caller that may
-//! read deployments of the project.
+//! Source uploads keyed by an `upload_request_id`. Who may learn about the
+//! deployment one started: the lookup GET and a retried upload both answer
+//! only a caller that may read deployments of the project. And once its
+//! deployment is committed under the ID, it is started or settled as failed
+//! even when the client goes away.
 
 use std::sync::Arc;
 
@@ -415,4 +417,143 @@ async fn a_retry_is_answered_while_every_upload_permit_is_taken() {
     drop(permits);
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert!(body.contains(&api.deployment.slug), "{body}");
+}
+
+/// A ZIP archive with one small page, as `temps deploy drop` uploads.
+fn source_archive() -> Vec<u8> {
+    use std::io::Write as _;
+    let mut buffer = Vec::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+    zip.start_file("index.html", zip::write::SimpleFileOptions::default())
+        .expect("start the archive entry");
+    zip.write_all(b"<h1>hello</h1>")
+        .expect("write the archive entry");
+    zip.finish().expect("finish the archive");
+    buffer
+}
+
+/// A source upload of [`source_archive`] under `upload_request_id`.
+fn source_upload(api: &Api, upload_request_id: &str) -> Request<Body> {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        b"--upload-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source.zip\"\r\nContent-Type: application/zip\r\n\r\n",
+    );
+    body.extend_from_slice(&source_archive());
+    body.extend_from_slice(b"\r\n--upload-boundary--\r\n");
+    Request::post(format!(
+        "/projects/{}/environments/{}/deploy/source?upload_request_id={upload_request_id}",
+        api.project_id, api.environment_id
+    ))
+    .header(
+        header::CONTENT_TYPE,
+        "multipart/form-data; boundary=upload-boundary",
+    )
+    .body(Body::from(body))
+    .expect("request")
+}
+
+/// Astra on #2572: a client that disconnects after its upload's deployment
+/// is committed, while the deployment is being planned, drops the handler.
+/// Planning and what follows it must still run: otherwise the deployment
+/// stays pending with nothing to run it, and every retry with its
+/// `upload_request_id` is told it started. Planning is held at its job
+/// insert by a table lock while the request is dropped; once released, the
+/// deployment is settled (here failed, as the test queue has no consumer),
+/// never left pending.
+#[tokio::test]
+async fn an_upload_dropped_while_planning_is_still_settled() {
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement,
+        TransactionTrait,
+    };
+
+    let Some(api) = Api::start().await else {
+        return;
+    };
+    let db = api.state.db.clone();
+    let upload_request_id = "dropped-while-planning";
+
+    let lock = db
+        .as_ref()
+        .begin()
+        .await
+        .expect("begin the lock transaction");
+    lock.execute_unprepared("LOCK TABLE deployment_jobs IN EXCLUSIVE MODE")
+        .await
+        .expect("lock the planned jobs table");
+
+    // Another test may briefly hold every upload permit: retry on its 429.
+    let mut request = None;
+    for _ in 0..50 {
+        let router = api.router(Some(member(READING_MEMBER)));
+        let handle = tokio::spawn(router.oneshot(source_upload(&api, upload_request_id)));
+        // Wait until planning is blocked on the lock, or the request ends.
+        let mut planning_blocked = false;
+        for _ in 0..300 {
+            if handle.is_finished() {
+                break;
+            }
+            let waiting = db
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS waiting FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                     WHERE c.relname = 'deployment_jobs' AND NOT l.granted",
+                ))
+                .await
+                .expect("read lock waits")
+                .and_then(|row| row.try_get::<i64>("", "waiting").ok())
+                .unwrap_or(0);
+            if waiting > 0 {
+                planning_blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if planning_blocked {
+            request = Some(handle);
+            break;
+        }
+        let response = handle
+            .await
+            .expect("the request task")
+            .expect("route the request");
+        assert_eq!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the upload ended before planning reached the lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let request = request.expect("planning never reached the job insert");
+
+    let pending = deployments::Entity::find()
+        .filter(deployments::Column::UploadRequestId.eq(upload_request_id))
+        .one(db.as_ref())
+        .await
+        .expect("read the upload's deployment")
+        .expect("the upload's deployment is committed before planning");
+    assert_eq!(pending.state, "pending");
+
+    // The client goes away: its handler future is dropped mid-planning.
+    request.abort();
+    let _ = request.await;
+    lock.rollback().await.expect("release the lock");
+
+    let mut state = pending.state.clone();
+    for _ in 0..300 {
+        state = deployments::Entity::find_by_id(pending.id)
+            .one(db.as_ref())
+            .await
+            .expect("read the upload's deployment")
+            .map(|deployment| deployment.state)
+            .unwrap_or_else(|| "removed".to_string());
+        if state != "pending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        state, "failed",
+        "a deployment whose upload was dropped mid-planning was left {state}"
+    );
 }

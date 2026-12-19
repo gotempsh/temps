@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 use super::audit::{
     DeployFromImageAudit, DeployFromImageUploadAudit, DeployFromStaticAudit,
-    DeployFromUploadedSourceAudit, ExternalImageDeletedAudit, ExternalImageRegisteredAudit,
-    StaticBundleDeletedAudit, StaticBundleUploadedAudit,
+    ExternalImageDeletedAudit, ExternalImageRegisteredAudit, StaticBundleDeletedAudit,
+    StaticBundleUploadedAudit,
 };
 use super::image_upload::stage_image_tarball;
 use super::types::AppState;
 use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
-use crate::services::uploaded_source::{abandon_uploaded_source, rollback_uploaded_source};
+use crate::services::uploaded_source::rollback_uploaded_source;
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -635,86 +635,37 @@ pub async fn deploy_from_uploaded_source(
             .with_detail(format!("Failed to commit source deployment: {error}")));
     }
 
-    if let Err(error) = state
-        .workflow_planner
-        .create_deployment_jobs(deployment.id, super::docker_socket::deploy_caller(&auth))
-        .await
-    {
-        abandon_uploaded_source(
-            &state.db,
-            &state.log_service,
-            &state.workflow_executor,
-            &deployment,
-            bundle.id,
-            &absolute_path,
-            format!("Planning the deployment failed: {error}"),
-        )
-        .await;
-        return Err(job_creation_problem(error.as_ref()));
-    }
-
-    if let Err(error) = state
-        .queue_service
-        .send(Job::DeploymentCreated(DeploymentCreatedJob {
-            deployment_id: deployment.id,
+    // The row is committed and keyed by its upload_request_id: a retry is now
+    // answered with it. Planning and then queueing it, or settling it as
+    // failed, must therefore finish even if the client disconnects, which
+    // drops this handler's future. A spawned task is not dropped with it.
+    let deployment_id = deployment.id;
+    let start = tokio::spawn(start_committed_source_upload(
+        state.clone(),
+        auth,
+        metadata,
+        CommittedSourceUpload {
+            deployment,
+            bundle_id: bundle.id,
+            archive_path: absolute_path,
+            environment_name: environment.name,
+        },
+    ));
+    let response = start.await.map_err(|error| {
+        error!(
             project_id,
             environment_id,
-            environment_name: environment.name.clone(),
-            branch: None,
-            commit_sha: None,
-        }))
-        .await
-    {
-        abandon_uploaded_source(
-            &state.db,
-            &state.log_service,
-            &state.workflow_executor,
-            &deployment,
-            bundle.id,
-            &absolute_path,
-            format!("Queueing the deployment failed: {error}"),
-        )
-        .await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Deployment Queue Failed")
-            .with_detail(error.to_string()));
-    }
-    let workflow_executor = state.workflow_executor.clone();
-    let deployment_gate = state.deployment_gate.clone();
-    let db = state.db.clone();
-    let environment_name = environment.name.clone();
-    let deployment_id = deployment.id;
-    tokio::spawn(async move {
-        let _ = crate::services::job_processor::JobProcessorService::gate_check_then_run(
-            &db,
-            &workflow_executor,
-            &deployment_gate,
-            project_id,
-            &environment_name,
             deployment_id,
-        )
-        .await;
-    });
-
-    let audit = DeployFromUploadedSourceAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id,
-        deployment_id,
-        source_bundle_id: bundle.id,
-    };
-    if let Err(error) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create uploaded-source audit log: {error}");
-    }
-
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(uploaded_source_response(deployment)),
-    ))
+            %error,
+            "The task starting a committed source upload did not finish"
+        );
+        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Deployment Start Failed")
+            .with_detail(format!(
+                "Starting source deployment {deployment_id} of environment {environment_id} did not finish: {error}"
+            ))
+    })??;
+    Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
 /// The answer for a deployment started from an uploaded source archive.
@@ -3211,6 +3162,9 @@ fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static))
     }
 }
 
+mod committed_source_upload;
+use committed_source_upload::{start_committed_source_upload, CommittedSourceUpload};
+
 #[cfg(test)]
 mod tests {
     mod upload_request_access;
@@ -3668,11 +3622,18 @@ mod tests {
             .expect("handler exists");
         let body = &source[start..];
         let body = &body[..body[1..].find("\npub async fn ").unwrap_or(body.len())];
-        assert_eq!(body.matches("abandon_uploaded_source(").count(), 2);
         assert!(
-            !body.contains("rollback_uploaded_source(&state.db, Some(deployment.id)"),
-            "a committed deployment is settled through abandon_uploaded_source"
+            body.contains("tokio::spawn(start_committed_source_upload("),
+            "a committed upload is started in a task that outlives the request"
         );
+        let start = include_str!("remote_deployments/committed_source_upload.rs");
+        assert_eq!(start.matches("abandon_uploaded_source(").count(), 2);
+        for code in [body, start] {
+            assert!(
+                !code.contains("rollback_uploaded_source(&state.db, Some(deployment.id)"),
+                "a committed deployment is settled through abandon_uploaded_source"
+            );
+        }
     }
 
     /// The source upload stores its ID, checks a retry before reading the

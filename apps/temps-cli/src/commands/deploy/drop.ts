@@ -477,6 +477,7 @@ export async function drop(path: string, options: DropOptions): Promise<void> {
       // already ended: it failed before it started. Report it, `--no-wait`
       // included, instead of calling it running.
       failSpinner(`Deployment ${deployment.slug} ${deployment.state} before it started`)
+      if (deployment.failureDetail) warning(`Reason: ${deployment.failureDetail}`)
       info(`Dashboard: ${dashboard}`)
       process.exitCode = 1
       return
@@ -527,12 +528,34 @@ export async function removeIncompleteProject(
 }
 
 /** A deployment a drop started, as the server reports it. */
-export type StartedDeployment = { id: number; slug: string; state?: string }
+export type StartedDeployment = {
+  id: number
+  slug: string
+  state?: string
+  /**
+   * Why the upload's deployment ended before it started, when the server
+   * said so in its answer to the upload (a Problem's detail) and a lookup
+   * then confirmed the deployment ended.
+   */
+  failureDetail?: string
+}
 
 type SourceUploadResult = {
   data?: StartedDeployment
   error?: unknown
   response?: { status: number }
+}
+
+/**
+ * What a Problem Details answer says went wrong: its `detail`, else its
+ * `title`. `undefined` for anything that is not a Problem with either.
+ */
+export function problemDetail(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const { detail, title } = error as { detail?: unknown; title?: unknown }
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (typeof title === 'string' && title.trim()) return title
+  return undefined
 }
 
 /** Whether `deployment` has already ended without succeeding. */
@@ -685,7 +708,16 @@ export async function deployUploadedSource(
         ),
       lookupTimeoutMs
     )
-    if (found?.data) return found.data
+    if (found?.data) {
+      // The server answered the upload with a Problem and the deployment it
+      // committed has since ended: that Problem is why. Keep it, so the
+      // failure is explained rather than only announced.
+      const detail = problemDetail(result?.error)
+      if (detail && deploymentEndedUnsuccessfully(found.data)) {
+        return { ...found.data, failureDetail: detail }
+      }
+      return found.data
+    }
     if (found?.response?.status === 404) notFoundYet = true
   }
   throw new UploadOutcomeUnknownError(options.uploadRequestId, failure, notFoundYet)

@@ -21,8 +21,11 @@ let exitCode: typeof process.exitCode
 let source: string
 /** The state of the deployment the upload answers with. */
 let uploadedState = 'pending'
+/** A Problem the upload answers with instead of its deployment. */
+let uploadProblem: { title: string; detail: string; status: number } | undefined
 
 beforeEach(async () => {
+  uploadProblem = undefined
   printed = []
   requests = []
   exitCode = process.exitCode ?? 0
@@ -55,6 +58,28 @@ beforeEach(async () => {
     }
     if (request.method === 'GET' && path.endsWith('/projects/9/environments')) {
       return Response.json([{ id: 12, name: 'production' }])
+    }
+    const uploaded = {
+      id: 77,
+      project_id: 9,
+      environment_id: 12,
+      slug: 'shop-77',
+      state: uploadedState,
+      source_type: 'uploaded_source',
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    if (request.method === 'GET' && path.includes('/projects/9/environments/12/deploy/source/')) {
+      return Response.json(uploaded)
+    }
+    if (
+      uploadProblem &&
+      request.method === 'POST' &&
+      path.endsWith('/projects/9/environments/12/deploy/source')
+    ) {
+      return Response.json(uploadProblem, {
+        status: uploadProblem.status,
+        headers: { 'Content-Type': 'application/problem+json' },
+      })
     }
     if (request.method === 'POST' && path.endsWith('/projects/9/environments/12/deploy/source')) {
       return Response.json(
@@ -120,4 +145,27 @@ test('drop --no-wait reports a started deployment as running', async () => {
 
   expect(process.exitCode).toBe(0)
   expect(printed.join('\n')).toContain('running in the background')
+})
+
+// Astra on #2572: the upload is answered with a 500 Problem naming why it
+// failed (a linked service could not be provisioned), and the lookup finds
+// the deployment it committed already failed. The Problem is the reason, so
+// it is printed, not dropped for a bare "failed before it started".
+test('drop prints the server\'s reason when the upload failed and its deployment did too', async () => {
+  uploadedState = 'failed'
+  uploadProblem = {
+    title: 'Service Provisioning Failed',
+    detail: 'Service 41 (postgres-main) failed to start: container exited with code 1',
+    status: 500,
+  }
+  await drop(source, { wait: false })
+
+  const output = printed.join('\n')
+  expect(process.exitCode).toBe(1)
+  // The 500 was checked against the server before it was reported.
+  expect(
+    requests.some((request) => request.startsWith('GET') && request.includes('/deploy/source/'))
+  ).toBe(true)
+  expect(output).toContain('shop-77 failed before it started')
+  expect(output).toContain('Service 41 (postgres-main) failed to start: container exited with code 1')
 })
