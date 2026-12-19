@@ -32,6 +32,8 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+temps-audit = { path = "../temps-audit" }
+temps-geo = { path = "../temps-geo" }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 testcontainers = { workspace = true }

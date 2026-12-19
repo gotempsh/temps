@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Which security notifications are sent.
+//!
+//! Every notification in `temps_core::security_events::SECURITY_EVENT_RULES`
+//! is on unless a `security_notification_settings` row says otherwise, so a
+//! notification added later is on from the start.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use temps_core::security_events::{security_event_rule, SecurityEventRule, SECURITY_EVENT_RULES};
+use temps_entities::security_notification_settings;
+
+use super::error::SecurityNotificationSettingsError;
+
+/// One security notification and whether it is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityNotificationSetting {
+    pub rule: &'static SecurityEventRule,
+    pub enabled: bool,
+    /// When an administrator last changed it; `None` when never.
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// A requested change to one notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityNotificationChange {
+    pub key: String,
+    pub enabled: bool,
+}
+
+/// What an update changed. A request that restates the stored value changes
+/// nothing and appears in neither list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityNotificationUpdate {
+    pub turned_on: Vec<&'static str>,
+    pub turned_off: Vec<&'static str>,
+}
+
+impl SecurityNotificationUpdate {
+    pub fn is_empty(&self) -> bool {
+        self.turned_on.is_empty() && self.turned_off.is_empty()
+    }
+}
+
+pub struct SecurityNotificationSettingsService {
+    db: Arc<DatabaseConnection>,
+}
+
+impl SecurityNotificationSettingsService {
+    pub fn new(db: Arc<DatabaseConnection>) -> Self {
+        Self { db }
+    }
+
+    /// Every security notification, in catalog order, with its setting.
+    pub async fn list(
+        &self,
+    ) -> Result<Vec<SecurityNotificationSetting>, SecurityNotificationSettingsError> {
+        let stored: HashMap<String, security_notification_settings::Model> =
+            security_notification_settings::Entity::find()
+                .all(self.db.as_ref())
+                .await
+                .map_err(SecurityNotificationSettingsError::database("load"))?
+                .into_iter()
+                .map(|row| (row.event_key.clone(), row))
+                .collect();
+        Ok(SECURITY_EVENT_RULES
+            .iter()
+            .map(|rule| {
+                let row = stored.get(rule.key);
+                SecurityNotificationSetting {
+                    rule,
+                    enabled: effective(rule, row.map(|row| row.enabled)),
+                    updated_at: row.map(|row| row.updated_at),
+                }
+            })
+            .collect())
+    }
+
+    /// Whether the notification of `rule` is sent.
+    pub async fn is_enabled(
+        &self,
+        rule: &'static SecurityEventRule,
+    ) -> Result<bool, SecurityNotificationSettingsError> {
+        if !rule.can_be_turned_off {
+            return Ok(true);
+        }
+        let stored = security_notification_settings::Entity::find_by_id(rule.key)
+            .one(self.db.as_ref())
+            .await
+            .map_err(SecurityNotificationSettingsError::database("load"))?;
+        Ok(effective(rule, stored.map(|row| row.enabled)))
+    }
+
+    /// Turn the named notifications on or off, all or none.
+    ///
+    /// Refuses an unknown key, a key listed twice and turning off a
+    /// notification that cannot be. Returns what actually changed, read and
+    /// written in one transaction so the result matches what was stored.
+    pub async fn update(
+        &self,
+        changes: &[SecurityNotificationChange],
+        updated_by: Option<i32>,
+    ) -> Result<SecurityNotificationUpdate, SecurityNotificationSettingsError> {
+        if changes.is_empty() {
+            return Err(SecurityNotificationSettingsError::NoEvents);
+        }
+        let mut seen = HashSet::new();
+        let mut requested = Vec::with_capacity(changes.len());
+        for change in changes {
+            let rule = security_event_rule(&change.key).ok_or_else(|| {
+                SecurityNotificationSettingsError::UnknownEvent {
+                    key: change.key.clone(),
+                }
+            })?;
+            if !seen.insert(rule.key) {
+                return Err(SecurityNotificationSettingsError::DuplicateEvent {
+                    key: change.key.clone(),
+                });
+            }
+            if !change.enabled && !rule.can_be_turned_off {
+                return Err(SecurityNotificationSettingsError::CannotBeTurnedOff {
+                    key: change.key.clone(),
+                });
+            }
+            requested.push((rule, change.enabled));
+        }
+
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(SecurityNotificationSettingsError::database(
+                "begin updating",
+            ))?;
+        let stored: HashMap<String, bool> = security_notification_settings::Entity::find()
+            .all(&txn)
+            .await
+            .map_err(SecurityNotificationSettingsError::database("load"))?
+            .into_iter()
+            .map(|row| (row.event_key, row.enabled))
+            .collect();
+
+        let now = Utc::now();
+        let mut update = SecurityNotificationUpdate::default();
+        for (rule, enabled) in requested {
+            if effective(rule, stored.get(rule.key).copied()) == enabled {
+                continue;
+            }
+            security_notification_settings::Entity::insert(
+                security_notification_settings::ActiveModel {
+                    event_key: Set(rule.key.to_string()),
+                    enabled: Set(enabled),
+                    updated_by: Set(updated_by),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                },
+            )
+            .on_conflict(
+                OnConflict::column(security_notification_settings::Column::EventKey)
+                    .update_columns([
+                        security_notification_settings::Column::Enabled,
+                        security_notification_settings::Column::UpdatedBy,
+                        security_notification_settings::Column::UpdatedAt,
+                    ])
+                    .to_owned(),
+            )
+            .exec(&txn)
+            .await
+            .map_err(SecurityNotificationSettingsError::database("store"))?;
+            if enabled {
+                update.turned_on.push(rule.key);
+            } else {
+                update.turned_off.push(rule.key);
+            }
+        }
+        txn.commit()
+            .await
+            .map_err(SecurityNotificationSettingsError::database("commit"))?;
+        Ok(update)
+    }
+}
+
+/// The setting in effect: on without a row, and always on for a notification
+/// that cannot be turned off, whatever a row says.
+fn effective(rule: &SecurityEventRule, stored: Option<bool>) -> bool {
+    !rule.can_be_turned_off || stored.unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+    use temps_core::security_events::NOTIFICATION_SETTINGS_RULE_KEY;
+    use temps_test_utils::TestDatabase;
+
+    fn change(key: &str, enabled: bool) -> SecurityNotificationChange {
+        SecurityNotificationChange {
+            key: key.to_string(),
+            enabled,
+        }
+    }
+
+    fn mock_service(db: MockDatabase) -> SecurityNotificationSettingsService {
+        SecurityNotificationSettingsService::new(Arc::new(db.into_connection()))
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_are_refused_before_anything_is_read() {
+        // No query results are prepared: reaching the database would fail.
+        let service = mock_service(MockDatabase::new(DatabaseBackend::Postgres));
+
+        let error = service.update(&[], Some(1)).await.unwrap_err();
+        assert!(matches!(error, SecurityNotificationSettingsError::NoEvents));
+
+        let error = service
+            .update(&[change("not_an_event", false)], Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "'not_an_event' is not a security notification"
+        );
+
+        let error = service
+            .update(
+                &[
+                    change("administrator_granted", false),
+                    change("administrator_granted", true),
+                ],
+                Some(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SecurityNotificationSettingsError::DuplicateEvent { key } if key == "administrator_granted"
+        ));
+
+        let error = service
+            .update(&[change(NOTIFICATION_SETTINGS_RULE_KEY, false)], Some(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SecurityNotificationSettingsError::CannotBeTurnedOff { key }
+                if key == NOTIFICATION_SETTINGS_RULE_KEY
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_database_error_names_the_operation() {
+        let service = mock_service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([DbErr::Custom("store unavailable".to_string())]),
+        );
+
+        let error = service.list().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to load security notification settings: Custom Error: store unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_always_on_notification_ignores_a_stored_row_and_needs_no_query() {
+        let service = mock_service(MockDatabase::new(DatabaseBackend::Postgres));
+        let rule = security_event_rule(NOTIFICATION_SETTINGS_RULE_KEY).unwrap();
+
+        assert!(service.is_enabled(rule).await.unwrap());
+        assert!(effective(rule, Some(false)));
+    }
+
+    async fn test_db() -> Option<TestDatabase> {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping security notification settings test: database unavailable");
+            return None;
+        }
+        Some(TestDatabase::with_migrations().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn everything_is_on_until_changed_and_updates_report_only_real_changes() {
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let service = SecurityNotificationSettingsService::new(test.connection_arc());
+
+        let initial = service.list().await.unwrap();
+        assert_eq!(initial.len(), SECURITY_EVENT_RULES.len());
+        assert!(initial
+            .iter()
+            .all(|setting| setting.enabled && setting.updated_at.is_none()));
+
+        // Turning on what is already on changes nothing.
+        let unchanged = service
+            .update(&[change("administrator_granted", true)], None)
+            .await
+            .unwrap();
+        assert!(unchanged.is_empty());
+
+        let update = service
+            .update(
+                &[
+                    change("administrator_granted", false),
+                    change("worker_node_enrolled", false),
+                    change("single_sign_on_changed", true),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            update.turned_off,
+            vec!["administrator_granted", "worker_node_enrolled"]
+        );
+        assert!(update.turned_on.is_empty());
+
+        let granted = security_event_rule("administrator_granted").unwrap();
+        let sign_on = security_event_rule("single_sign_on_changed").unwrap();
+        assert!(!service.is_enabled(granted).await.unwrap());
+        assert!(service.is_enabled(sign_on).await.unwrap());
+        let listed = service.list().await.unwrap();
+        let off: Vec<_> = listed
+            .iter()
+            .filter(|setting| !setting.enabled)
+            .map(|setting| setting.rule.key)
+            .collect();
+        assert_eq!(off, vec!["administrator_granted", "worker_node_enrolled"]);
+        assert!(listed
+            .iter()
+            .find(|setting| setting.rule.key == "administrator_granted")
+            .unwrap()
+            .updated_at
+            .is_some());
+
+        let back_on = service
+            .update(&[change("administrator_granted", true)], None)
+            .await
+            .unwrap();
+        assert_eq!(back_on.turned_on, vec!["administrator_granted"]);
+        assert!(service.is_enabled(granted).await.unwrap());
+        drop(service);
+        test.cleanup().await;
+    }
+
+    /// An invalid entry refuses the whole request: the valid one before it
+    /// is not stored.
+    #[tokio::test]
+    async fn a_refused_request_stores_nothing() {
+        let Some(mut test) = test_db().await else {
+            return;
+        };
+        let service = SecurityNotificationSettingsService::new(test.connection_arc());
+
+        assert!(service
+            .update(
+                &[
+                    change("administrator_granted", false),
+                    change(NOTIFICATION_SETTINGS_RULE_KEY, false),
+                ],
+                None,
+            )
+            .await
+            .is_err());
+
+        assert!(service
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .all(|setting| setting.enabled));
+        drop(service);
+        test.cleanup().await;
+    }
+}

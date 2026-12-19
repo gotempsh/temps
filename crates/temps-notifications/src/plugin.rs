@@ -23,6 +23,11 @@ use utoipa::OpenApi as OpenApiTrait;
 use crate::{
     digest::{DigestScheduler, DigestService},
     handlers::{configure_routes, NotificationProvidersApiDoc, NotificationState},
+    security_events::{
+        self, security_event_queue, SecurityEventDispatcher, SecurityEventWorker,
+        SecurityNotificationSettingsService, SecurityNotificationState,
+        SecurityNotificationsApiDoc, SECURITY_EVENT_QUEUE_CAPACITY,
+    },
     services::{NotificationPreferencesService, NotificationService},
     NotificationRoutingService,
 };
@@ -73,7 +78,7 @@ impl TempsPlugin for NotificationsPlugin {
             // This avoids double-wrapping since the plugin system will wrap it in Arc
             let dyn_notification_service: Arc<dyn temps_core::notifications::NotificationService> =
                 notification_service.clone();
-            context.register_service(dyn_notification_service);
+            context.register_service(dyn_notification_service.clone());
 
             // Create NotificationPreferencesService
             let notification_preferences_service =
@@ -87,6 +92,40 @@ impl TempsPlugin for NotificationsPlugin {
 
             // Get audit service for logging write operations
             let audit_service = context.require_service::<dyn temps_core::AuditLogger>();
+
+            // Security event notifications: the audit writer offers stored
+            // rows to this queue, and one background task turns them into
+            // notifications. Installed before any request can be audited.
+            let audit_event_tap = context.require_service::<temps_core::AuditEventTap>();
+            let (security_event_sink, security_event_receiver, security_event_stats) =
+                security_event_queue(SECURITY_EVENT_QUEUE_CAPACITY);
+            audit_event_tap
+                .install(security_event_sink)
+                .map_err(|error| PluginError::PluginRegistrationFailed {
+                    plugin_name: "notifications".to_string(),
+                    error: error.to_string(),
+                })?;
+            let security_notification_settings =
+                Arc::new(SecurityNotificationSettingsService::new(db.clone()));
+            let security_event_worker = SecurityEventWorker::spawn(
+                SecurityEventDispatcher::new(
+                    db.clone(),
+                    security_notification_settings.clone(),
+                    dyn_notification_service.clone(),
+                    security_event_stats.clone(),
+                ),
+                security_event_receiver,
+            );
+            // Held by the registry for the life of the process; dropping it
+            // stops the task.
+            context.register_service(Arc::new(security_event_worker));
+            context.register_service(Arc::new(SecurityNotificationState::new(
+                security_notification_settings,
+                notification_routing_service.clone(),
+                notification_service.clone(),
+                security_event_stats,
+                audit_service.clone(),
+            )));
 
             // Create NotificationState for handlers
             let notification_state = Arc::new(NotificationState::new(
@@ -116,13 +155,18 @@ impl TempsPlugin for NotificationsPlugin {
         let notification_state = context.require_service::<NotificationState>();
 
         // Build notification routes using the existing configure_routes function
-        let routes = configure_routes().with_state(notification_state);
+        let routes = configure_routes().with_state(notification_state).merge(
+            security_events::handlers::configure_routes()
+                .with_state(context.require_service::<SecurityNotificationState>()),
+        );
 
         Some(PluginRoutes::new(routes))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {
-        Some(<NotificationProvidersApiDoc as OpenApiTrait>::openapi())
+        let mut schema = <NotificationProvidersApiDoc as OpenApiTrait>::openapi();
+        schema.merge(<SecurityNotificationsApiDoc as OpenApiTrait>::openapi());
+        Some(schema)
     }
 }
 

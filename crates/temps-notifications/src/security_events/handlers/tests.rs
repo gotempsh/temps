@@ -1,0 +1,486 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, MockDatabase, Set};
+use temps_core::security_events::NOTIFICATION_SETTINGS_RULE_KEY;
+use temps_entities::notification_providers;
+use temps_test_utils::TestDatabase;
+use tower::ServiceExt;
+
+use super::*;
+use crate::routing::CreateNotificationRoute;
+
+/// Records audit events; refuses them while `failing` is set.
+#[derive(Default)]
+struct RecordingAuditLogger {
+    events: Mutex<Vec<(String, serde_json::Value)>>,
+    failing: AtomicBool,
+}
+
+impl RecordingAuditLogger {
+    fn events(&self) -> Vec<(String, serde_json::Value)> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditLogger for RecordingAuditLogger {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(temps_core::AuditError::write(
+                operation.operation_type(),
+                "audit store unavailable",
+            ));
+        }
+        let data = serde_json::from_str(&operation.serialize()?).unwrap();
+        self.events
+            .lock()
+            .unwrap()
+            .push((operation.operation_type(), data));
+        Ok(())
+    }
+}
+
+fn state_over(
+    db: Arc<DatabaseConnection>,
+    audit: Arc<RecordingAuditLogger>,
+) -> Arc<SecurityNotificationState> {
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+        "security-notification-handler-test",
+    ));
+    Arc::new(SecurityNotificationState::new(
+        Arc::new(SecurityNotificationSettingsService::new(db.clone())),
+        Arc::new(NotificationRoutingService::new(db.clone())),
+        Arc::new(NotificationService::new(db, encryption)),
+        Arc::new(SecurityEventStats::default()),
+        audit,
+    ))
+}
+
+fn auth(role: temps_authz::Role) -> temps_authz::AuthContext {
+    let now = chrono::Utc::now();
+    let user = temps_entities::users::Model {
+        id: 0,
+        name: "Ada".to_string(),
+        email: "ada@example.test".to_string(),
+        password_hash: None,
+        email_verified: true,
+        email_verification_token: None,
+        email_verification_expires: None,
+        password_reset_token: None,
+        password_reset_expires: None,
+        must_change_password: false,
+        deleted_at: None,
+        mfa_secret: None,
+        mfa_enabled: false,
+        mfa_recovery_codes: None,
+        oidc_subject: None,
+        oidc_provider_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    temps_authz::AuthContext::new_session(user, role)
+}
+
+fn metadata() -> RequestMetadata {
+    RequestMetadata {
+        ip_address: "203.0.113.9".to_string(),
+        user_agent: "handler-test".to_string(),
+        headers: axum::http::HeaderMap::new(),
+        visitor_id_cookie: None,
+        session_id_cookie: None,
+        base_url: "http://localhost".to_string(),
+        scheme: "http".to_string(),
+        host: "localhost".to_string(),
+        is_secure: false,
+    }
+}
+
+/// Send `method /security-notifications` with `body`, as `auth` (anonymous
+/// when `None`).
+async fn send(
+    state: Arc<SecurityNotificationState>,
+    method: &str,
+    body: Option<serde_json::Value>,
+    auth: Option<temps_authz::AuthContext>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri("/security-notifications");
+    if body.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let mut request = request
+        .body(match body {
+            Some(body) => Body::from(body.to_string()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    request.extensions_mut().insert(metadata());
+    if let Some(auth) = auth {
+        request.extensions_mut().insert(auth);
+    }
+    let response = configure_routes()
+        .with_state(state)
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        })
+    };
+    (status, json)
+}
+
+fn turn(key: &str, enabled: bool) -> serde_json::Value {
+    serde_json::json!({"events": [{"key": key, "enabled": enabled}]})
+}
+
+/// A state whose database would fail any query: the guards must answer first.
+fn unreachable_state() -> Arc<SecurityNotificationState> {
+    state_over(
+        Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+        Arc::new(RecordingAuditLogger::default()),
+    )
+}
+
+#[tokio::test]
+async fn both_endpoints_require_authentication() {
+    for (method, body) in [
+        ("GET", None),
+        ("PUT", Some(turn("administrator_granted", false))),
+    ] {
+        let (status, _) = send(unreachable_state(), method, body, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_user_without_the_settings_permissions_is_refused() {
+    for role in [temps_authz::Role::User, temps_authz::Role::Reader] {
+        let (status, body) = send(unreachable_state(), "GET", None, Some(auth(role.clone()))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "GET as {role}");
+        assert_eq!(
+            body["type"], "https://temps.sh/probs/insufficient-permissions",
+            "{body}"
+        );
+        assert_eq!(body["required_permission"], "settings:read");
+
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = state_over(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            audit.clone(),
+        );
+        let (status, _) = send(
+            state,
+            "PUT",
+            Some(turn("administrator_granted", false)),
+            Some(auth(role.clone())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "PUT as {role}");
+        assert!(audit.events().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn invalid_changes_answer_400_as_problem_details() {
+    for (body, problem_type, title, key) in [
+        (
+            turn("not_an_event", false),
+            "https://temps.sh/probs/unknown-security-notification",
+            "Unknown security notification",
+            Some("not_an_event"),
+        ),
+        (
+            turn(NOTIFICATION_SETTINGS_RULE_KEY, false),
+            "https://temps.sh/probs/security-notification-always-on",
+            "Security notification cannot be turned off",
+            Some(NOTIFICATION_SETTINGS_RULE_KEY),
+        ),
+        (
+            serde_json::json!({"events": [
+                {"key": "administrator_granted", "enabled": false},
+                {"key": "administrator_granted", "enabled": true}
+            ]}),
+            "https://temps.sh/probs/duplicate-security-notification",
+            "Security notification listed twice",
+            Some("administrator_granted"),
+        ),
+        (
+            serde_json::json!({"events": []}),
+            "https://temps.sh/probs/no-security-notification-changes",
+            "No security notification to change",
+            None,
+        ),
+    ] {
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = state_over(
+            Arc::new(MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection()),
+            audit.clone(),
+        );
+
+        let (status, problem) = send(
+            state,
+            "PUT",
+            Some(body),
+            Some(auth(temps_authz::Role::Admin)),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(problem["type"], problem_type);
+        assert_eq!(problem["title"], title);
+        assert!(problem["detail"].as_str().is_some_and(|d| !d.is_empty()));
+        if let Some(key) = key {
+            assert_eq!(problem["key"], key);
+        }
+        assert!(audit.events().is_empty(), "a refused change is not audited");
+    }
+}
+
+#[tokio::test]
+async fn a_database_failure_answers_500_without_the_database_error() {
+    let state = state_over(
+        Arc::new(
+            MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom(
+                    "connection to 10.0.0.5 refused".to_string(),
+                )])
+                .into_connection(),
+        ),
+        Arc::new(RecordingAuditLogger::default()),
+    );
+
+    let (status, problem) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        problem["title"],
+        "Security notification settings unavailable"
+    );
+    assert!(!problem.to_string().contains("10.0.0.5"), "{problem}");
+}
+
+async fn test_db() -> Option<TestDatabase> {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping security notification handler test: database unavailable");
+        return None;
+    }
+    Some(TestDatabase::with_migrations().await.unwrap())
+}
+
+fn event<'a>(body: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["key"] == key)
+        .unwrap_or_else(|| panic!("{key} is not listed in {body}"))
+}
+
+/// With no provider the section is still served: every notification is
+/// listed and on, and the response says exactly what is missing and where
+/// to fix it.
+#[tokio::test]
+async fn without_a_provider_the_settings_are_listed_with_what_is_missing() {
+    let Some(mut test) = test_db().await else {
+        return;
+    };
+    let state = state_over(
+        test.connection_arc(),
+        Arc::new(RecordingAuditLogger::default()),
+    );
+
+    let (status, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["configured"], false);
+    assert_eq!(body["reason"], "No notification provider is configured");
+    assert_eq!(body["setup_path"], "/settings/notifications/new");
+    let events = body["events"].as_array().unwrap();
+    assert_eq!(events.len(), SECURITY_EVENT_RULES.len());
+    assert!(events.iter().all(|event| event["enabled"] == true));
+    let granted = event(&body, "administrator_granted");
+    assert_eq!(granted["label"], "Administrator created or promoted");
+    assert_eq!(granted["severity"], "critical");
+    assert_eq!(granted["can_be_turned_off"], true);
+    assert_eq!(
+        event(&body, NOTIFICATION_SETTINGS_RULE_KEY)["can_be_turned_off"],
+        false
+    );
+    let severities: Vec<_> = body["delivery"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["severity"].as_str().unwrap())
+        .collect();
+    assert_eq!(severities, vec!["warning", "critical"]);
+    assert_eq!(body["dropped_events"], 0);
+    assert_eq!(body["queue_capacity"], SECURITY_EVENT_QUEUE_CAPACITY as u64);
+    assert_eq!(
+        body["remembered_networks_per_account"],
+        MAX_REMEMBERED_NETWORKS_PER_ACCOUNT
+    );
+    test.cleanup().await;
+}
+
+/// A provider reached only by a critical route: critical notifications are
+/// deliverable, warning ones are not, and the response points at the routes.
+#[tokio::test]
+async fn delivery_is_reported_per_severity() {
+    let Some(mut test) = test_db().await else {
+        return;
+    };
+    let db = test.connection_arc();
+    let now = chrono::Utc::now();
+    let provider = notification_providers::ActiveModel {
+        name: Set("On-call channel".to_string()),
+        provider_type: Set("slack".to_string()),
+        config: Set("test-config".to_string()),
+        enabled: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    NotificationRoutingService::new(db.clone())
+        .create(CreateNotificationRoute {
+            name: "Critical only".to_string(),
+            enabled: true,
+            min_severity: "critical".to_string(),
+            max_severity: "emergency".to_string(),
+            provider_ids: vec![provider.id],
+        })
+        .await
+        .unwrap();
+    let state = state_over(db, Arc::new(RecordingAuditLogger::default()));
+
+    let (status, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let delivery = body["delivery"].as_array().unwrap();
+    assert_eq!(delivery[0]["severity"], "warning");
+    assert_eq!(delivery[0]["configured"], false);
+    assert_eq!(delivery[1]["severity"], "critical");
+    assert_eq!(delivery[1]["configured"], true);
+    assert_eq!(delivery[1]["provider_count"], 1);
+    assert_eq!(body["configured"], false);
+    assert_eq!(
+        body["reason"],
+        "No enabled notification route sends warning notifications to an enabled provider"
+    );
+    assert_eq!(body["setup_path"], "/settings/notifications?tab=routes");
+    test.cleanup().await;
+}
+
+#[tokio::test]
+async fn turning_a_notification_off_stores_it_and_audits_who_did_it() {
+    let Some(mut test) = test_db().await else {
+        return;
+    };
+    let audit = Arc::new(RecordingAuditLogger::default());
+    let state = state_over(test.connection_arc(), audit.clone());
+    let admin = || Some(auth(temps_authz::Role::Admin));
+
+    let (status, body) = send(
+        state.clone(),
+        "PUT",
+        Some(turn("administrator_granted", false)),
+        admin(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(event(&body, "administrator_granted")["enabled"], false);
+    assert!(event(&body, "administrator_granted")["updated_at"].is_string());
+    assert_eq!(event(&body, "worker_node_enrolled")["enabled"], true);
+    let events = audit.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, "SECURITY_NOTIFICATION_SETTINGS_UPDATED");
+    assert_eq!(
+        events[0].1["turned_off"],
+        serde_json::json!(["administrator_granted"])
+    );
+    assert_eq!(events[0].1["turned_on"], serde_json::json!([]));
+    assert_eq!(events[0].1["context"]["ip_address"], "203.0.113.9");
+
+    // Saying it again changes nothing, so there is nothing to audit.
+    let (status, _) = send(
+        state.clone(),
+        "PUT",
+        Some(turn("administrator_granted", false)),
+        admin(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(audit.events().len(), 1);
+
+    // The stored setting is what the next read returns.
+    let (_, body) = send(state.clone(), "GET", None, admin()).await;
+    assert_eq!(event(&body, "administrator_granted")["enabled"], false);
+
+    let (status, body) = send(
+        state,
+        "PUT",
+        Some(turn("administrator_granted", true)),
+        admin(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event(&body, "administrator_granted")["enabled"], true);
+    assert_eq!(
+        audit.events()[1].1["turned_on"],
+        serde_json::json!(["administrator_granted"])
+    );
+    test.cleanup().await;
+}
+
+/// The audit record is what tells the other administrators. When it cannot
+/// be written the notification stays on.
+#[tokio::test]
+async fn a_change_that_cannot_be_audited_is_not_kept() {
+    let Some(mut test) = test_db().await else {
+        return;
+    };
+    let audit = Arc::new(RecordingAuditLogger::default());
+    audit.failing.store(true, Ordering::SeqCst);
+    let state = state_over(test.connection_arc(), audit.clone());
+
+    let (status, problem) = send(
+        state.clone(),
+        "PUT",
+        Some(turn("administrator_granted", false)),
+        Some(auth(temps_authz::Role::Admin)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{problem}");
+    assert_eq!(
+        problem["title"],
+        "Security notification settings not changed"
+    );
+    audit.failing.store(false, Ordering::SeqCst);
+    let (_, body) = send(state, "GET", None, Some(auth(temps_authz::Role::Admin))).await;
+    assert_eq!(event(&body, "administrator_granted")["enabled"], true);
+    test.cleanup().await;
+}

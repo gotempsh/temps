@@ -2581,7 +2581,7 @@ pub struct NotificationDeliveryCoverageResponse {
     pub setup_path: Option<String>,
 }
 
-fn delivery_coverage_response(
+pub(crate) fn delivery_coverage_response(
     coverage: NotificationRouteCoverage,
     cloud_delivery: bool,
 ) -> NotificationDeliveryCoverageResponse {

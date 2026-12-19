@@ -107,6 +107,7 @@ pub mod sandbox_runtime;
 pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
+pub mod security_events;
 pub mod self_update;
 pub mod sensitive_action;
 pub mod serve_profile;
